@@ -134,12 +134,17 @@ Vault {
   created_by: PeerId
 }
 Member record (signed by an existing member):
-  { vault_id, member: PeerId, added_by: PeerId, hlc, sig }
+  { vault_id, member: PeerId, role: Full | Storage, added_by: PeerId, hlc, sig }
 ```
 
 The member list is the set of all valid member records. v1 never removes
 members; the record type exists so rotation/revocation can be added without a
-format change.
+format change. `role` is reserved: v1 only ever creates `Full` members. A
+`Storage` member (deferred) is a device whose key is in the roster but which
+never receives the vault key — it replicates and forwards signed ciphertext it
+cannot read (a "blind peer" in PearPass terms, e.g. an always-on home server),
+solving the "both devices must be online at once" gap without trusting anyone
+with secrets.
 
 ### 4.3 Entries
 
@@ -204,7 +209,10 @@ Nothing secret is ever written to disk in plaintext. Deleting the SQLite file
 1. On connect (either direction), both sides send, per shared vault, a
    **version vector**: `{ author PeerId → highest HLC seen }`.
 2. Each side streams records the other is missing (by per-author HLC gaps),
-   then member records the other lacks.
+   then member records the other lacks. **Checkpoint order**: the current
+   (latest-per-entry) records and tombstones are sent first, so a freshly
+   joined device has a usable vault within seconds; superseded historical
+   records stream lazily afterwards.
 3. Receiver verifies signature + membership, inserts into `records`; if
    unlocked, decrypts and updates `entry_index`; if locked, marks the index
    stale for that vault.
@@ -343,7 +351,10 @@ Screens (phase 1):
   optional Nostr-based discovery backend (publish encrypted address hints as
   ephemeral events to a topic-derived room on free public Nostr relays — a
   second, self-hostable rendezvous network and a proof of the
-  swappable-transport abstraction; prior art: Bramble).
+  swappable-transport abstraction; prior art: Bramble), storage-only members
+  ("blind peers", see §4.2 — prior art: PearPass), local log compaction
+  (LWW permits pruning superseded records once all members have them; decide
+  jointly with the history UI, which wants them kept).
 
 ## 11. Repository layout
 
