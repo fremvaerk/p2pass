@@ -24,10 +24,10 @@ designed-for (the data model and abstractions leave room) but not built.
 | Reachability | Sync from anywhere on the internet. |
 | Networking | **iroh**. Relay/DHT used only for discovery and hole-punch signaling; application data is never sent over a relay (connection fails rather than degrades). mDNS on LAN. Relays are open-source and self-hostable; documented as untrusted rendezvous infrastructure. |
 | p2p swappability | Core depends on a `Transport` trait; iroh lives in its own crate. |
-| Conflicts | Per-entry last-writer-wins. No user-facing conflict UI. |
+| Conflicts | Per-entry last-writer-wins on a hybrid logical clock (HLC), so newest wall-clock edit wins with deterministic tiebreakers. No user-facing conflict UI. |
 | Vault scope | Single user, many devices. A vault is the unit of pairing — each vault is its own peer group. No global "my devices" concept. |
 | Keys | Per-vault random symmetric key; wrapped on each device by a local key derived from that device's master password (Argon2id). Master password may differ per device. |
-| Pairing | Per-vault invite as QR or string. One-time, 10-minute expiry. Vault key is sent only after the joiner proves the secret **and the inviter confirms in a dialog**. |
+| Pairing | Per-vault invite as QR or string. Single-use, 10-minute expiry by local timer, burned on any failure. Vault key is sent only after the joiner proves the secret and the inviter **confirms a short authentication string (SAS) in a dialog** — so even a photographed/leaked invite cannot admit an attacker unnoticed. |
 | Revocation | Out of scope for v1. Signed member list exists from day one so rotation can be added. |
 | Locked sync | Yes — sync continues while locked; records are stored encrypted and indexed on unlock. |
 | Biometrics | Release an OS-secure-storage-cached copy of the local key (Touch ID / Face ID / Keystore). Password required after reboot or repeated biometric failure. |
@@ -98,8 +98,12 @@ pub trait Transport: Send + Sync {
 }
 ```
 
-`Topic = blake3("p2pass/vault/" || vault_id)` so rendezvous infrastructure never
-learns the raw vault id. `PeerId` is the device's Ed25519 public key; iroh's
+`Topic = HMAC(topic_key, "p2pass/topic/v1")` where `topic_key` is a subkey
+derived from the vault key. Rendezvous infrastructure never learns the vault
+id, and — because the topic requires the vault key — non-members cannot even
+test a guessed vault id against the DHT/relay. A joiner computes the topic
+only after receiving the vault key; the invite's address hints cover discovery
+during the join itself. `PeerId` is the device's Ed25519 public key; iroh's
 endpoint id is the same key, so transport authentication and record signatures
 share one identity.
 
@@ -130,7 +134,7 @@ Vault {
   created_by: PeerId
 }
 Member record (signed by an existing member):
-  { vault_id, member: PeerId, added_by: PeerId, lamport, sig }
+  { vault_id, member: PeerId, added_by: PeerId, hlc, sig }
 ```
 
 The member list is the set of all valid member records. v1 never removes
@@ -160,16 +164,23 @@ Passkey  { rp_id, rp_name, user_handle, user_name, credential_id, private_key (C
 Record {
   vault_id:  [u8;32]
   entry_id:  [u8;16]
-  version:   (lamport: u64, author: PeerId)   // total order: lamport, then author bytes
+  version:   HLC (wall_ms: u64, counter: u16, author: PeerId)  // total order: wall_ms, counter, author bytes
   ciphertext: Vec<u8>  // XChaCha20-Poly1305(vault_key, nonce, Entry JSON); AAD = vault_id||entry_id||version
   sig:       Ed25519 signature by author over all fields above
 }
 ```
 
-- Records are immutable and append-only. A write = new record with
-  `lamport = max(seen lamport for vault) + 1`.
+- Records are immutable and append-only. A write stamps a **hybrid logical
+  clock**: `wall_ms = max(now_ms, highest wall_ms seen for vault)`; `counter`
+  increments when `wall_ms` did not advance, else resets to 0. This keeps
+  "newest edit wins" true for users even across devices with skewed clocks or
+  long-offline edit sprees (a pure Lamport counter can let an old offline edit
+  beat a newer one).
 - **Current state** of an entry = the record with the highest `version`.
   Older records are retained (history is free; UI for it is deferred).
+- Tombstone semantics are explicit: a delete is a stamped record like any
+  other; an edit stamped **after** a delete undeletes the entry, and stale
+  copies on other devices can never resurrect a deleted entry.
 - A record is accepted only if `author` is in the vault's member list (or is
   the member record that introduces the author, signed by an existing member).
 
@@ -191,8 +202,8 @@ Nothing secret is ever written to disk in plaintext. Deleting the SQLite file
 ## 5. Sync protocol
 
 1. On connect (either direction), both sides send, per shared vault, a
-   **version vector**: `{ author PeerId → highest lamport seen }`.
-2. Each side streams records the other is missing (by author/lamport gaps),
+   **version vector**: `{ author PeerId → highest HLC seen }`.
+2. Each side streams records the other is missing (by per-author HLC gaps),
    then member records the other lacks.
 3. Receiver verifies signature + membership, inserts into `records`; if
    unlocked, decrypts and updates `entry_index`; if locked, marks the index
@@ -219,15 +230,25 @@ member record, wraps the key, joins the topic.
 Invite { vault_id, inviter: PeerId, addr_hints: Vec<AddrHint>, secret: [u8;32], expires_at }
 ```
 
-The inviter holds `secret` in memory only; it is single-use and expires after
-10 minutes.
+The inviter holds `secret` in memory only. It is single-use, is **burned on
+any failure** (a rejected or failed join never re-arms the invite), and
+expires after 10 minutes measured by a **local timer** on the inviter (immune
+to clock skew; `expires_at` in the payload is advisory for the joiner's UI).
+Every await in the join protocol is wrapped in a timeout.
 
 **Join** —
 1. Joiner connects to `inviter` (via hints, then discovery).
 2. Joiner sends `JoinRequest { vault_id, proof = HMAC(secret, inviter_id || joiner_id) , device_name }`.
-3. Inviter verifies the proof, burns the secret, and shows a **confirm dialog**:
-   "*device_name* (short fingerprint) wants to join *vault name*. Allow?" —
-   with a 2-minute timeout. Decline → `JoinRejected`, connection closed.
+3. Inviter verifies the proof and burns the secret. Both sides derive a
+   **short authentication string**: 6 decimal digits =
+   `HKDF(secret || transport session secret, inviter_id || joiner_id, "p2pass/sas/v1")`.
+   The joiner displays it; the inviter's **confirm dialog** shows it too:
+   "*device_name* wants to join *vault name*. Code: **123 456** — does the
+   joining device show the same code? Allow?" — with a 2-minute timeout.
+   Decline → `JoinRejected`, connection closed. Binding the SAS to the
+   transport session means an attacker who photographed the invite QR cannot
+   pass unnoticed: their session would show a different code on the inviter's
+   screen than on the victim's.
 4. On allow, inviter creates a member record for the joiner and sends
    `JoinAccepted { member_record, vault_key sealed to joiner's device key (X25519 derived from Ed25519) }`.
 5. Joiner wraps the vault key with its local key, stores the member record,
@@ -271,7 +292,7 @@ Screens (phase 1):
 - Settings → Browsers (phase 2): list of paired browsers, per-browser vault
   checkboxes, revoke browser
 - Settings → Devices: per-vault read-only list of member devices
-- Join-confirm dialog (modal, can appear while app is in background → system
+- Join-confirm dialog with SAS code (modal, can appear while app is in background → system
   notification brings it forward)
 
 ## 9. Chrome extension (apps/extension, apps/native-host)
@@ -318,7 +339,11 @@ Screens (phase 1):
   Settings shows the `export SSH_AUTH_SOCK=...` line.
 - **Later**: device revocation + vault key rotation (new `KeyRotation` record
   type), Linux/Windows builds, import (Bitwarden JSON, 1PUX, CSV), secure
-  notes, history UI, self-hosted relay guide, strict no-relay mode UI toggle.
+  notes, history UI, self-hosted relay guide, strict no-relay mode UI toggle,
+  optional Nostr-based discovery backend (publish encrypted address hints as
+  ephemeral events to a topic-derived room on free public Nostr relays — a
+  second, self-hostable rendezvous network and a proof of the
+  swappable-transport abstraction; prior art: Bramble).
 
 ## 11. Repository layout
 
