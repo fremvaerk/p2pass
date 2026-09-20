@@ -19,6 +19,9 @@ built.
 
 ## 2. Decisions
 
+Each row has a corresponding Architecture Decision Record with the options
+considered and rejected: see `docs/adr/README.md`.
+
 | Topic | Decision |
 |---|---|
 | Sync model | Fully symmetric p2p; every device is a full replica. No hosted data store. |
