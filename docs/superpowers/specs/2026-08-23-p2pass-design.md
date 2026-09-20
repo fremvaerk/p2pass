@@ -590,7 +590,10 @@ all requests other than `Pair` return `Locked`.
   Settings shows the `export SSH_AUTH_SOCK=...` line.
 - **Later**: encrypted export/backup (`.p2pass` file: records + vault key
   under a passphrase-derived key — closes the "lost every device" hole),
-  device revocation + vault key rotation (new `KeyRotation` record type),
+  device revocation + vault key rotation (new `KeyRotation` record type;
+  prior art for the key-agreement side: Keyhive/BeeKEM by Ink & Switch —
+  TreeKEM-style group keys with post-compromise security, pre-alpha as of
+  2026-09),
   Linux/Windows builds, import (Bitwarden JSON, 1PUX, CSV), secure notes,
   history UI, self-hosted relay guide, strict no-relay mode UI toggle,
   optional Nostr-based discovery backend (publish encrypted address hints as
