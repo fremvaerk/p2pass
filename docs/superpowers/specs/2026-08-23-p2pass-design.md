@@ -1,6 +1,6 @@
 # p2pass — Design Spec
 
-Date: 2026-08-23
+Date: 2026-08-23 (revised 2026-09-20 after external review)
 Status: approved design, pre-implementation
 Source brief: `docs/project.md`
 
@@ -12,26 +12,27 @@ Desktop (macOS first), mobile (iOS first), and a Chrome extension that is a thin
 client of the desktop app.
 
 Non-goals for v1: sharing vaults with other people, device revocation / key
-rotation, import from other managers, secure notes, entry history UI,
-Linux/Windows/Android builds, self-hosted relay tooling. All of these are
-designed-for (the data model and abstractions leave room) but not built.
+rotation, import from other managers, encrypted export/backup, secure notes,
+entry history UI, Linux/Windows/Android builds, self-hosted relay tooling. All
+of these are designed-for (the data model and abstractions leave room) but not
+built.
 
-## 2. Decisions (from the grilling session)
+## 2. Decisions
 
 | Topic | Decision |
 |---|---|
 | Sync model | Fully symmetric p2p; every device is a full replica. No hosted data store. |
-| Reachability | Sync from anywhere on the internet. |
-| Networking | **iroh**. Relay/DHT used only for discovery and hole-punch signaling; application data is never sent over a relay (connection fails rather than degrades). mDNS on LAN. Relays are open-source and self-hostable; documented as untrusted rendezvous infrastructure. |
+| Reachability | Sync works wherever a **direct** connection can be established: LAN (mDNS), or across the internet when hole-punching succeeds (~90% of residential/mobile pairings). When only a relayed path exists, sync **pauses** and the UI says so; a per-vault opt-in "Allow relayed sync (still end-to-end encrypted)" toggle, off by default, lifts the pause. |
+| Networking | **iroh**. Relay/DHT used for discovery and hole-punch signaling; application data crosses a relay only if the per-vault toggle is on. mDNS on LAN. Relays are open-source and self-hostable; documented as untrusted rendezvous infrastructure. |
 | p2p swappability | Core depends on a `Transport` trait; iroh lives in its own crate. |
-| Conflicts | Per-entry last-writer-wins on a hybrid logical clock (HLC), so newest wall-clock edit wins with deterministic tiebreakers. No user-facing conflict UI. |
+| Conflicts | Per-entry last-writer-wins on a hybrid logical clock (HLC). The guarantee is a deterministic total order that tracks wall-clock time when clocks are sane; it is not a real-time guarantee under skew. No user-facing conflict UI. |
 | Vault scope | Single user, many devices. A vault is the unit of pairing — each vault is its own peer group. No global "my devices" concept. |
 | Keys | Per-vault random symmetric key; wrapped on each device by a local key derived from that device's master password (Argon2id). Master password may differ per device. |
 | Pairing | Per-vault invite as QR or string. Single-use, 10-minute expiry by local timer, burned on any failure. Vault key is sent only after the joiner proves the secret and the inviter **confirms a short authentication string (SAS) in a dialog** — so even a photographed/leaked invite cannot admit an attacker unnoticed. |
 | Revocation | Out of scope for v1. Signed member list exists from day one so rotation can be added. |
 | Locked sync | Yes — sync continues while locked; records are stored encrypted and indexed on unlock. |
-| Biometrics | Release an OS-secure-storage-cached copy of the local key (Touch ID / Face ID / Keystore). Password required after reboot or repeated biometric failure. |
-| Extension | Chrome MV3, thin client over Native Messaging. Desktop holds all keys and enforces a per-browser vault ACL. Extension never persists secrets. |
+| Biometrics | Release an OS-secure-storage-cached copy of the local key (Touch ID / Face ID / Keystore). Password required after reboot, after the OS biometric lockout triggers, and after a master-password change. |
+| Extension | Chrome MV3, thin client over Native Messaging. Desktop holds all keys and enforces a per-browser vault ACL **and** per-request origin checks. The extension persists exactly one thing: its browser authorization token (not a vault secret). |
 | Extension scope | Autofill, save-on-submit, popup search/copy, TOTP, passkeys (WebAuthn interception with "use browser/OS instead" fallback). |
 | Entry types | Login, SshKey, Card, Identity, Passkey. |
 | Extras | Password generator. |
@@ -40,9 +41,21 @@ designed-for (the data model and abstractions leave room) but not built.
 | Storage | Append-only encrypted record log + SQLite index (rusqlite). Log is source of truth; index is rebuildable. |
 | Frontend | React + TypeScript + Tailwind inside Tauri 2. |
 | Design | 1Password-like: polished, native-feeling, light and dark following the OS. |
+| Recovery | No backup path in v1: paired devices are each other's backup. Losing every device (or every device's master password) loses the vault. Encrypted export is a later feature. |
 | First usable milestone | Core + macOS app + Chrome extension. iOS after. |
 
-### Why "no relays" is defined the way it is
+### 2.1 What the privacy promise covers
+
+- **Protected**: all entry contents and vault names (encrypted under the vault
+  key); the local search index (encrypted under the local key); all keys.
+- **Visible to rendezvous infrastructure (relay/DHT/mDNS peers)**: device
+  identities (Ed25519 public keys), IP addresses, opaque topic hashes, timing.
+  An observer can learn that two devices belong together, not what they hold.
+- **Stored in plaintext locally only**: member lists, peer address hints,
+  browser ACLs. These never leave the device except member records, which
+  travel to vault members.
+
+### 2.2 Why "no relays" is defined the way it is
 
 Hole-punching between two NATed devices always requires a third party for
 signaling (both sides must learn each other's public address and send
@@ -51,8 +64,10 @@ relay servers (and optionally the Mainline DHT for address lookup). Neither
 approach lets two devices behind home/CGNAT NATs connect with *zero* third
 parties. The requirement is therefore interpreted as: **no third party ever
 sees vault data**, and the rendezvous infrastructure must be open and
-self-hostable. A strict "no relay" mode (`RelayMode::Disabled`: LAN, public
-IP, or UPnP/NAT-PMP only) is a configuration option, not the default.
+self-hostable. Because direct connectivity is not universal, the strict rule
+is the default and the relayed data path is an explicit per-vault opt-in
+(§2 Reachability). A strict "no relay at all" mode (`RelayMode::Disabled`:
+LAN, public IP, or UPnP/NAT-PMP only) is a configuration option.
 
 ## 3. Architecture
 
@@ -80,7 +95,7 @@ Rules:
 - Keep it simple: no plugin systems, no generic event buses, no abstractions
   beyond `Transport` and the entry-type enum.
 
-### 3.1 `Transport` trait (crates/core)
+### 3.1 `Transport` and `Stream` traits (crates/core)
 
 ```rust
 pub trait Transport: Send + Sync {
@@ -90,69 +105,118 @@ pub trait Transport: Send + Sync {
     async fn join_topic(&self, topic: Topic) -> Result<()>;
     async fn leave_topic(&self, topic: Topic) -> Result<()>;
     /// Open a bidirectional, authenticated, encrypted stream to a peer.
-    async fn connect(&self, peer: PeerId, addr_hint: Option<AddrHint>) -> Result<Box<dyn Stream>>;
+    async fn connect(&self, peer: PeerId, addr_hint: Option<AddrHint>, policy: PathPolicy) -> Result<Box<dyn Stream>>;
     /// Next inbound stream (peer identity is verified by the transport).
     async fn accept(&self) -> Result<(PeerId, Box<dyn Stream>)>;
-    /// Discovery events: peer seen for topic.
+    /// Discovery and connectivity events (peer seen, path changed, connection lost).
     fn events(&self) -> impl futures::Stream<Item = TransportEvent>;
+}
+
+pub enum PathPolicy { DirectOnly, AllowRelay }
+
+pub trait Stream: AsyncRead + AsyncWrite + Send {
+    fn peer(&self) -> PeerId;
+    /// Current path; `Relayed` under `DirectOnly` is an error the sync engine treats as disconnect.
+    fn path(&self) -> PathKind;               // Direct | Relayed
+    /// TLS 1.3 keying-material exporter (RFC 8446 §7.5) bound to this connection.
+    /// Used for SAS; the transport must not expose any other key material.
+    fn export_keying_material(&self, label: &str, context: &[u8], out: &mut [u8]) -> Result<()>;
 }
 ```
 
-`Topic = HMAC(topic_key, "p2pass/topic/v1")` where `topic_key` is a subkey
-derived from the vault key. Rendezvous infrastructure never learns the vault
-id, and — because the topic requires the vault key — non-members cannot even
-test a guessed vault id against the DHT/relay. A joiner computes the topic
-only after receiving the vault key; the invite's address hints cover discovery
-during the join itself. `PeerId` is the device's Ed25519 public key; iroh's
-endpoint id is the same key, so transport authentication and record signatures
-share one identity.
+**Topics.** `Topic = HMAC-SHA256(topic_key, "p2pass/topic/v1")` where
+`topic_key = HKDF(vault_key, "p2pass/topic-key/v1")`. Rendezvous
+infrastructure never learns the vault id, and non-members cannot test a
+guessed vault id against the DHT/relay. `topic_key` is one-way derived, so
+holding it does not reveal the vault key; it is therefore **stored in the OS
+keychain next to the device key**, accessible while locked, so a restarted
+locked device can still announce and sync. A joiner receives `topic_key` in
+`JoinAccepted` alongside the vault key; a future `Storage` member receives
+only `topic_key`. The invite's address hints cover discovery during the join.
 
-`net-iroh` configuration: mDNS discovery on; DNS/pkarr + relay discovery on;
-relay mode = signaling only (path selection rejects relayed data paths);
-QUIC ALPN `p2pass/sync/1`.
+**Identity.** `PeerId` is the device's Ed25519 public key; iroh's endpoint id
+is the same key, so transport authentication and record signatures share one
+identity.
+
+**net-iroh configuration.** mDNS discovery on; DNS/pkarr + relay discovery
+on; QUIC ALPN `p2pass/sync/1`. `PathPolicy::DirectOnly` is implemented by
+checking the connection's path after establishment and on every path-change
+event; if it is (or becomes) relayed, the stream is closed and the sync engine
+records "peer reachable only via relay" for the UI. `AllowRelay` is used only
+for vaults with the opt-in toggle on. The join handshake (§6) runs under the
+vault's policy; for a vault that does not exist yet on the joiner, the
+joiner's default policy (`DirectOnly`) applies.
 
 ## 4. Data model
 
 ### 4.1 Identity and keys
 
-- **Device key**: Ed25519 keypair generated on first run, stored in the OS
-  keychain, accessible while the app is locked (needed for sync).
-- **Local key**: 32 bytes = Argon2id(master password, per-device salt).
-  Parameters: m=64 MiB, t=3, p=4 (tunable, stored next to the salt).
+- **Device signing key**: Ed25519 keypair generated on first run, stored in the
+  OS keychain, accessible while the app is locked (needed for sync).
+- **Device encryption key**: an independent X25519 keypair generated alongside
+  it (no Ed25519→X25519 conversion), published in the device's member records.
+  Stored like the signing key.
+- **Local key**: 32 bytes = Argon2id(master password, per-device 16-byte
+  salt). Parameters: m=64 MiB, t=3, p=4 on desktop; tuned lower on mobile
+  during phase 3; the parameters used are stored next to the salt.
 - **Vault key**: 32 random bytes per vault. Stored on each member device
-  wrapped with the local key (XChaCha20-Poly1305, AAD = vault_id).
-- **Biometric cache**: the local key, stored in Keychain/Secure Enclave
-  (macOS/iOS) gated by biometrics. Invalidated on reboot, on 5 failed attempts,
-  on master-password change.
+  wrapped with the local key. Wrapping format:
+  `nonce(24) || XChaCha20-Poly1305(local_key, nonce, vault_key, AAD = "p2pass/wrap/v1" || vault_id)`.
+- **Sealing** (vault key to a joiner, §6): `crypto_box_seal` construction —
+  ephemeral X25519 → HSalsa20-derived shared key → XSalsa20-Poly1305, as
+  specified by libsodium's sealed boxes, against the joiner's device
+  encryption key. Plaintext = `vault_key || topic_key`.
+- **Biometric cache**: the local key, stored as a Keychain item with
+  `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly` and a `SecAccessControl`
+  of `biometryCurrentSet` (macOS/iOS; Android: Keystore key with
+  `setUserAuthenticationRequired` + biometric-only). Failure lockout is the
+  OS's own (LAContext / BiometricPrompt lock after repeated failures) — the app
+  does not count attempts. Reboot invalidation: the cache item records the
+  boot session (`kern.boottime`); on unlock, a mismatch discards it and
+  requires the password. A master-password change deletes the item before the
+  new generation is committed (§7).
 
-### 4.2 Vault
+### 4.2 Vault, genesis, and membership
 
 ```
-Vault {
-  vault_id:   [u8; 32]   random
-  name:       String     (stored inside an encrypted record, not plaintext)
-  created_by: PeerId
-}
-Member record (signed by an existing member):
-  { vault_id, member: PeerId, role: Full | Storage, added_by: PeerId, hlc, sig }
+VaultMeta record (encrypted, entry_id = 0x00..00, kind = VaultMeta):
+  { name: String, created_by: PeerId, created_at }
+
+Member record (plaintext, signed):
+  { vault_id, member: PeerId, enc_key: X25519Pub, role: Full | Storage,
+    added_by: PeerId, hlc, sig }
 ```
 
-The member list is the set of all valid member records. v1 never removes
-members; the record type exists so rotation/revocation can be added without a
-format change. `role` is reserved: v1 only ever creates `Full` members. A
-`Storage` member (deferred) is a device whose key is in the roster but which
-never receives the vault key — it replicates and forwards signed ciphertext it
-cannot read (a "blind peer" in PearPass terms, e.g. an always-on home server),
-solving the "both devices must be online at once" gap without trusting anyone
-with secrets.
+- **Genesis**: `vault_id` is random 32 bytes. The creator writes the first
+  member record with `member == added_by == creator`, signed by the creator.
+  This is the only self-signed member record a vault may have; any other
+  self-signed record is invalid.
+- **Chain validation**: a member record is valid iff its signature verifies
+  under `added_by`, and `added_by` is itself a valid member of this vault (or
+  it is the genesis record). Validation is order-independent: records are
+  re-validated when new member records arrive.
+- **Trust anchor for a joiner**: the invite (a physical hand-off between two
+  devices the user holds) pins the inviter's `PeerId`. `JoinAccepted` carries
+  the full member chain; the joiner accepts it iff every record validates and
+  the inviter is in it. The creator's identity is thereby taken on the
+  authority of the physically authenticated inviter, which is the intended
+  trust model.
+- The member list is the set of all valid member records. v1 never removes
+  members; the record type exists so rotation/revocation can be added without
+  a format change. `role` is reserved: v1 only ever creates `Full` members. A
+  `Storage` member (deferred) is a device whose key is in the roster but which
+  holds `topic_key` and never the vault key — it replicates and forwards
+  signed ciphertext it cannot read (a "blind peer" in PearPass terms, e.g. an
+  always-on home server), solving the "both devices must be online at once"
+  gap without trusting anyone with secrets.
 
 ### 4.3 Entries
 
 ```
 Entry {
   entry_id: [u8;16]
-  kind:     Login | SshKey | Card | Identity | Passkey
-  fields:   per-kind struct (serde JSON inside the ciphertext)
+  kind:     VaultMeta | Login | SshKey | Card | Identity | Passkey
+  fields:   per-kind struct
   created_at, updated_at: u64 (unix ms, informational only)
   deleted:  bool   (tombstone)
 }
@@ -160,77 +224,149 @@ Login    { title, username, password, urls: Vec<String>, totp_secret: Option<Str
 SshKey   { title, private_key_pem, public_key, comment, confirm_on_use: bool }
 Card     { title, holder, number, expiry, cvv, notes }
 Identity { title, name fields, address fields, phone, email, notes }
-Passkey  { rp_id, rp_name, user_handle, user_name, credential_id, private_key (COSE), counter, created_at }
+Passkey  { rp_id, rp_name, user_handle, user_name, credential_id, private_key (COSE), created_at }
 ```
+
+**Passkeys** follow the synced-authenticator model (same as iCloud Keychain,
+Bitwarden): the signature counter is **always 0** (allowed by WebAuthn for
+multi-device credentials; a replicated incrementing counter would produce
+non-monotonic values across devices). Authenticator flags: UP=1, UV=1 (the
+vault is unlocked, i.e. the user authenticated via password or biometric),
+BE=1, BS=1 (backup-eligible and backed up — a synced credential). Attestation
+is `none`. Private keys are ES256 (P-256) by default.
 
 ### 4.4 Records (the sync unit)
 
 ```
 Record {
-  vault_id:  [u8;32]
-  entry_id:  [u8;16]
-  version:   HLC (wall_ms: u64, counter: u16, author: PeerId)  // total order: wall_ms, counter, author bytes
-  ciphertext: Vec<u8>  // XChaCha20-Poly1305(vault_key, nonce, Entry JSON); AAD = vault_id||entry_id||version
-  sig:       Ed25519 signature by author over all fields above
+  header: RecordHeader {
+    format:    u8 = 1
+    vault_id:  [u8;32]
+    entry_id:  [u8;16]
+    author:    PeerId
+    seq:       u64            // per-author, contiguous from 1, never reused
+    hlc:       (wall_ms: u64, counter: u32)
+    nonce:     [u8;24]        // random per record
+  }
+  ciphertext: Vec<u8>         // XChaCha20-Poly1305(vault_key, nonce, plaintext, AAD = canonical(header))
+  sig:        [u8;64]         // Ed25519(author, canonical(header) || ciphertext)
 }
+plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
 ```
 
-- Records are immutable and append-only. A write stamps a **hybrid logical
-  clock**: `wall_ms = max(now_ms, highest wall_ms seen for vault)`; `counter`
-  increments when `wall_ms` did not advance, else resets to 0. This keeps
-  "newest edit wins" true for users even across devices with skewed clocks or
-  long-offline edit sprees (a pure Lamport counter can let an old offline edit
-  beat a newer one).
-- **Current state** of an entry = the record with the highest `version`.
-  Older records are retained (history is free; UI for it is deferred).
-- Tombstone semantics are explicit: a delete is a stamped record like any
-  other; an edit stamped **after** a delete undeletes the entry, and stale
-  copies on other devices can never resurrect a deleted entry.
-- A record is accepted only if `author` is in the vault's member list (or is
-  the member record that introduces the author, signed by an existing member).
+- **Canonical encoding**: deterministic CBOR (RFC 8949 §4.2.1) of the header
+  map with fixed key order. The same bytes are used as AEAD AAD and as the
+  signed message, so no field can be altered without breaking both.
+- **Version order** for LWW is `(hlc.wall_ms, hlc.counter, author bytes)`.
+  `seq` is *not* part of the order; it exists for transfer bookkeeping (§5).
+- **HLC rules** (per device, one clock for all vaults, persisted in
+  `devices.clock` after every stamp so restarts never move backwards):
+  - local write: `wall = max(now, last.wall)`; `counter = last.counter + 1`
+    if `wall == last.wall` else `0`.
+  - receiving a record with `(w, c)`: if `w > last.wall` then
+    `last = (w, c)`; if `w == last.wall` then `last.counter = max(last.counter, c)`.
+  - a record whose `wall_ms` is more than **1 hour ahead of local `now`** is
+    rejected at ingest (`ClockTooFarAhead`), bounding how far one bad clock
+    can drag the vault. `counter` is u32; reaching `u32::MAX` within one
+    millisecond is treated as an error, not wrapped.
+- **What the order guarantees**: a total order that all devices agree on,
+  which equals wall-clock order whenever device clocks are within skew of
+  each other. With skewed clocks the later-stamped edit wins, which may not
+  be the later real-world edit. This is the accepted LWW trade-off; it is not
+  presented to users as "newest always wins".
+- **Current state** of an entry = the highest-version record that is
+  *usable* (decrypts and parses). A record that verifies (signature,
+  membership) but fails decryption or schema validation on unlock is moved to
+  `quarantine`, the next-highest usable record becomes current, and the UI
+  shows a per-vault warning. Older usable records are retained (history is
+  free; UI for it is deferred).
+- **Tombstones**: a delete is a stamped record with `deleted = true`. Records
+  already seen cannot resurrect anything (they are already ordered). A
+  *concurrent* edit stamped higher than the delete wins and undeletes — the
+  same rule as any other concurrent write.
+- A record is accepted only if `author` is a valid member (§4.2) at ingest
+  time. Since member records are always transferred before entry records
+  (§5), an unknown author is an error, not a buffering case.
+- **Limits**: record size ≤ 64 KiB (attachments are not a v1 feature);
+  a peer sending a larger frame is disconnected.
 
 ### 4.5 On-disk storage (SQLite, one file per device)
 
 | table | content | protection |
 |---|---|---|
-| `devices` | own device key id, salt, Argon2 params | plaintext (no secrets) |
-| `wrapped_keys` | vault_id → vault key wrapped with local key | wrapped |
-| `records` | all records for all vaults, ciphertext | encrypted by vault key |
+| `devices` | own peer id, salt, Argon2 params, `clock` (last HLC), `key_generation` | plaintext (no secrets) |
+| `wrapped_keys` | vault_id → wrapped vault key, `key_generation` | wrapped (§4.1) |
+| `records` | all records, ciphertext; unique on `(author, seq)` | encrypted by vault key |
+| `quarantine` | records that verified but did not decrypt/parse | encrypted by vault key |
 | `members` | member records | signed, plaintext PeerIds |
-| `peers` | known peer ids + last-seen addr hints per vault | plaintext (ids only) |
-| `entry_index` | entry_id, kind, searchable fields (title, username, urls, rp_id) | encrypted with local key, rebuilt from `records` on unlock if missing/stale |
-| `browsers` | browser id, token hash, allowed vault ids | token hashed |
+| `peers` | known peer ids + last-seen addr hints per vault, backoff state | plaintext (ids only) |
+| `entry_index` | one row per entry: `entry_id`, `vault_id`, encrypted blob of {kind, title, username, urls, rp_id}, `index_generation` | per-row XChaCha20-Poly1305 under local key |
+| `browsers` | browser id, token hash, allowed vault ids | token hashed (BLAKE3) |
+
+**Index execution model**: on unlock the index rows are decrypted into an
+in-memory structure (an in-memory SQLite database with FTS, or a plain
+vector — decided in phase 1 by vault sizes tested); all search runs there.
+Nothing decrypted is written to disk. A rebuild writes rows tagged with a new
+`index_generation` and flips `devices.index_generation` in the same
+transaction, so an interrupted rebuild is simply redone.
 
 Nothing secret is ever written to disk in plaintext. Deleting the SQLite file
 = leaving all vaults on this device.
 
 ## 5. Sync protocol
 
-1. On connect (either direction), both sides send, per shared vault, a
-   **version vector**: `{ author PeerId → highest HLC seen }`.
-2. Each side streams records the other is missing (by per-author HLC gaps),
-   then member records the other lacks. **Checkpoint order**: the current
-   (latest-per-entry) records and tombstones are sent first, so a freshly
-   joined device has a usable vault within seconds; superseded historical
-   records stream lazily afterwards.
-3. Receiver verifies signature + membership, inserts into `records`; if
-   unlocked, decrypts and updates `entry_index`; if locked, marks the index
-   stale for that vault.
-4. Local writes are pushed immediately to all currently connected peers of
+Per-author `seq` numbers are contiguous, so "I have everything from author A
+up to seq N" is exact. That is the version vector:
+
+```
+VersionVector = { author PeerId → highest contiguous seq held }
+```
+
+Records received out of order (checkpoint mode, below) are stored but do not
+advance the contiguous mark until the gap is filled; `records` is unique on
+`(author, seq)`, so duplicates are dropped silently.
+
+**Session** (one QUIC stream per shared vault):
+
+1. `Hello { vaults: [topic] }` both ways; the intersection is synced.
+2. `Members` — every member record the sender holds for the vault. Received
+   member records are validated (§4.2) before anything else is accepted.
+3. `VersionVector` both ways.
+4. **Checkpoint phase** (only when the receiver's vector is empty for this
+   vault, i.e. a fresh joiner): sender streams the current (highest usable)
+   record for every entry plus all tombstones, marked `Checkpoint`. The
+   receiver stores them as out-of-order records and immediately materialises
+   a usable vault.
+5. **Backfill phase**: for each author, sender streams records from the
+   receiver's contiguous mark upwards in `seq` order; out-of-order records
+   already held are skipped by the unique index and the contiguous mark
+   advances over them.
+6. `Done { vector }` from each side once it has nothing more to send. A sync is
+   **complete** when both `Done` vectors are equal. An interrupted session
+   leaves the store consistent: the contiguous marks reflect exactly what is
+   held, and the next session resumes from them (a partially received
+   checkpoint is simply completed by backfill).
+7. Local writes are pushed immediately (`Records`) on every open session for
    that vault.
 
-Triggers: app start, unlock, network-change event from transport, discovery
-event for a known peer, local write. There is no periodic full-sync loop; iroh
-keepalives maintain connections.
+**Triggers and retry**: app start, unlock, transport connectivity/discovery
+events, local write. Additionally, per peer: a failed connection attempt or a
+session that ends without both `Done`s schedules a retry with exponential
+backoff (1 s → 5 min, jittered), reset on success. Backoff state lives in
+`peers`. A vault is shown as "in sync" only after a complete session with
+every known peer that is currently reachable.
 
-Wire format: length-prefixed CBOR messages over one QUIC stream per vault.
-Message types: `Hello{vaults: [topic]}`, `VersionVector`, `Records`,
-`Members`, `Done`.
+**Wire format**: length-prefixed (u32 LE, ≤ 256 KiB per frame) deterministic
+CBOR. Message types: `Hello`, `Members`, `VersionVector`, `Records{items,
+checkpoint: bool}`, `Done`. Any malformed frame, oversize frame, invalid
+signature, or unknown author closes the stream (and counts as a failed
+session for backoff).
 
 ## 6. Creating, joining, and leaving vaults
 
-**Create** — any device. Generates `vault_id`, `vault_key`, a self-signed
-member record, wraps the key, joins the topic.
+**Create** — any device. Generates `vault_id`, `vault_key`, `topic_key`,
+the genesis member record, and a `VaultMeta` record; wraps the key; stores
+`topic_key` in the keychain; joins the topic.
 
 **Invite** — shown as QR and as a base32 string (same payload):
 
@@ -245,41 +381,72 @@ to clock skew; `expires_at` in the payload is advisory for the joiner's UI).
 Every await in the join protocol is wrapped in a timeout.
 
 **Join** —
+
 1. Joiner connects to `inviter` (via hints, then discovery).
-2. Joiner sends `JoinRequest { vault_id, proof = HMAC(secret, inviter_id || joiner_id) , device_name }`.
-3. Inviter verifies the proof and burns the secret. Both sides derive a
-   **short authentication string**: 6 decimal digits =
-   `HKDF(secret || transport session secret, inviter_id || joiner_id, "p2pass/sas/v1")`.
+2. Joiner sends `JoinRequest { vault_id, proof = HMAC(secret, inviter_id || joiner_id), enc_key, device_name }`.
+3. Inviter **claims** the invite under a mutex (state `Pending → Claimed`);
+   a second `JoinRequest` for the same invite gets `JoinRejected`. It verifies
+   the proof (failure → burn, `JoinRejected`). Both sides derive the **short
+   authentication string**: 6 decimal digits =
+   `HKDF(secret || ekm, inviter_id || joiner_id, "p2pass/sas/v1") mod 10^6`
+   where `ekm` is 32 bytes from `Stream::export_keying_material("p2pass/sas/v1", vault_id)`.
    The joiner displays it; the inviter's **confirm dialog** shows it too:
    "*device_name* wants to join *vault name*. Code: **123 456** — does the
    joining device show the same code? Allow?" — with a 2-minute timeout.
-   Decline → `JoinRejected`, connection closed. Binding the SAS to the
-   transport session means an attacker who photographed the invite QR cannot
-   pass unnoticed: their session would show a different code on the inviter's
-   screen than on the victim's.
-4. On allow, inviter creates a member record for the joiner and sends
-   `JoinAccepted { member_record, vault_key sealed to joiner's device key (X25519 derived from Ed25519) }`.
-5. Joiner wraps the vault key with its local key, stores the member record,
-   and starts a normal sync.
+   Decline or timeout → burn, `JoinRejected`, connection closed. Binding the
+   SAS to the transport session means an attacker who photographed the invite
+   QR cannot pass unnoticed: their session would show a different code on the
+   inviter's screen than on the victim's.
+4. On allow, the inviter **commits** in one SQLite transaction: new member
+   record for the joiner (`role: Full`, `enc_key`), invite state `Admitted`.
+   Only then does it send
+   `JoinAccepted { members: full chain, vault_meta_record, sealed: seal(enc_key, vault_key || topic_key) }`.
+5. Joiner validates the chain (§4.2), unwraps, and **commits** in one
+   transaction: wrapped vault key, member records, `VaultMeta`; stores
+   `topic_key` in the keychain; then sends `JoinAck` and starts a normal sync.
+6. Inviter marks the invite `Completed` on `JoinAck`. If the connection drops
+   between steps 4 and 6, the inviter shows: "*device_name* was added to
+   *vault name* but may not have received the key. If it doesn't appear in
+   sync, create a new invite." The membership stands (revocation is deferred);
+   the joiner either has the key (and will sync) or has nothing (and must
+   re-join with a new invite, producing a second member record for the same
+   device — harmless).
 
 A proof that doesn't verify, a burned secret, or an expired invite all yield
 the same `JoinRejected` (no oracle).
 
-**Leave** — delete wrapped key, records, and index rows for that vault locally;
-leave the topic. Other devices are not informed in v1.
+**Leave** — in one transaction: delete wrapped key, records, quarantine,
+index rows, member records, peer hints, and browser-ACL entries for that
+vault; remove `topic_key` from the keychain; leave the topic. Other devices
+still list this device as a member and will offer to sync; this device answers
+`Hello` without the vault's topic, so nothing is exchanged. Re-joining later
+creates a fresh member record and starts with an empty browser ACL.
 
 ## 7. Unlock and lock
 
-- **First run**: set master password → derive local key → create device key →
-  offer biometric enrolment.
+- **First run**: set master password → derive local key → create device
+  signing + encryption keys → offer biometric enrolment.
 - **Unlock**: password → Argon2id → local key in memory → unwrap vault keys →
-  rebuild stale index rows. Or: biometric → OS releases cached local key.
-- **Lock**: zeroize local key and vault keys in memory; `entry_index` stays on
-  disk (encrypted). Auto-lock after N minutes idle (default 15), on system
-  sleep, and on explicit lock. Sync and the ssh-agent socket keep running;
-  the agent refuses to sign while locked (and prompts for unlock).
-- Changing the master password rewraps local `wrapped_keys` and re-encrypts
-  the index; nothing is sent to peers.
+  decrypt index into memory → rebuild stale index rows and process
+  `quarantine` candidates. Or: biometric → OS releases cached local key.
+- **Lock** = a single core event that (a) zeroizes local key, vault keys, the
+  in-memory index, and every decrypted entry held by core; (b) fails every
+  in-flight secret-returning call with `Locked`; (c) is broadcast to UIs. The
+  desktop UI drops all entry state and shows the lock screen; the extension
+  background receives `Locked` over the native port, clears its state, and
+  closes any open popup. Secrets handed to a UI are one-shot values the UI
+  must not cache; the UI keeps them only while displayed. `entry_index` stays
+  on disk (encrypted). Auto-lock after N minutes idle (default 15), on system
+  sleep, and on explicit lock. Sync and the ssh-agent socket keep running; the
+  agent refuses to sign while locked (and prompts for unlock).
+- **Master-password change** is a generation switch: (1) derive the new local
+  key; (2) in one SQLite transaction write new `wrapped_keys` and `entry_index`
+  rows tagged `key_generation + 1`, delete the old ones, and set
+  `devices.key_generation`; (3) delete the biometric cache item; (4) offer
+  re-enrolment. On startup, a biometric cache whose stored generation ≠
+  `devices.key_generation` is deleted and the password is required. A crash
+  before (2) commits leaves the old generation intact; a crash between (2) and
+  (3) leaves a stale cache that the generation check rejects.
 
 ## 8. Desktop app (apps/desktop)
 
@@ -297,41 +464,112 @@ Screens (phase 1):
 - Entry list + detail + edit for all five kinds, password generator
   (length, charsets, passphrase mode)
 - Lock screen
+- Sync status per vault: in sync / syncing / "device X reachable only via
+  relay — sync paused" with the per-vault "Allow relayed sync" toggle
 - Settings → Browsers (phase 2): list of paired browsers, per-browser vault
   checkboxes, revoke browser
 - Settings → Devices: per-vault read-only list of member devices
-- Join-confirm dialog with SAS code (modal, can appear while app is in background → system
-  notification brings it forward)
+- Join-confirm dialog with SAS code (modal, can appear while app is in
+  background → system notification brings it forward)
+- Vault warning banner when `quarantine` is non-empty
 
 ## 9. Chrome extension (apps/extension, apps/native-host)
 
+### 9.1 Transport and trust boundary
+
 - **native-host**: tiny Rust binary registered as the Native Messaging host.
-  It forwards stdin/stdout frames to the desktop app over a unix socket
-  (`$HOME/Library/Application Support/p2pass/ext.sock`); holds no state. If the
-  app isn't running it launches it.
+  Its manifest restricts `allowed_origins` to the p2pass extension id, so
+  Chrome launches it only for our extension. It forwards frames verbatim
+  between stdin/stdout and the desktop app's unix socket
+  (`$HOME/Library/Application Support/p2pass/ext.sock`, mode 0600, in a
+  0700 directory); it holds no state and does no translation. If the app isn't
+  running it launches it.
+- **Framing**: both hops use Chrome's Native Messaging format — u32 native-
+  endian length prefix + UTF-8 JSON, ≤ 1 MiB per message (Chrome's limit).
+  The desktop validates every message against a schema; a malformed or
+  oversize message closes that browser's connection.
+- **Local threat model**: any process running as the user can open the socket.
+  That is the same boundary as the user's keychain; it is why the socket does
+  not grant anything by itself — every request must carry a browser token
+  (below) and pass origin checks, and the pairing dialog is the only way to
+  mint a token.
 - **Pairing**: first connection from a browser profile → desktop shows
-  "Chrome (profile name) wants to connect" → on allow, desktop mints a
-  `browser_id` + random token; extension stores both in `chrome.storage.local`.
-  Every subsequent message carries the token; the desktop looks up the ACL.
-- **ACL**: `browsers.allowed_vaults`. Enforced in the desktop process; the
-  extension never receives data from other vaults.
-- **Messages** (extension → desktop, CBOR/JSON over native messaging):
-  `ListMatching{origin}` → titles/usernames/entry ids ·
-  `GetCredential{entry_id}` → one-shot secret ·
-  `SaveCredential{origin, username, password, vault_id}` ·
-  `Totp{entry_id}` → code + ttl ·
-  `PasskeyCreate{...}` / `PasskeyGet{...}` → WebAuthn responses signed in core ·
-  `GeneratePassword{options}`.
-- **Components**: background service worker (owns the port, caches nothing
-  secret); content script (form detection, fill, submit capture, WebAuthn
-  interception); popup (React, shares components with desktop via a workspace
-  package; state cleared on close).
-- **Passkeys**: page-context script wraps `navigator.credentials.create/get`.
-  p2pass prompt lists matching passkeys from permitted vaults and has a
+  "Chrome (*profile name*) wants to connect". The profile name is
+  self-reported by the extension and is only a label. On allow, desktop mints
+  a `browser_id` + 32-byte random token; the extension stores both in
+  `chrome.storage.local` (this token is the one persisted item and is an
+  authorization token, not a vault secret). Every subsequent message carries
+  the token; the desktop matches its BLAKE3 hash and loads the ACL. Revoking
+  a browser deletes the row.
+- **Vault ACL**: `browsers.allowed_vaults`. Enforced in the desktop process;
+  the extension never receives data from other vaults.
+
+### 9.2 Origin binding
+
+Every request that touches a credential is bound to a page origin the
+extension has **observed**, never one the page claims:
+
+- The content script never sends an origin. The background service worker
+  reads `sender.origin`, `sender.tab.id`, `sender.frameId`, and
+  `sender.documentId` from the `chrome.runtime` message and attaches
+  `{origin, tab_id, frame_id, document_id}` to the request. Requests from
+  non-http(s) origins are refused.
+- **Desktop-side checks** (core, not JS):
+  - `ListMatching{origin}` returns only Login entries whose `urls` match the
+    origin: scheme must be `https` (or `http` on localhost), and the host must
+    be the entry URL's host or share its **registrable domain** (public-suffix
+    list, eTLD+1), which is the Bitwarden "base domain" default. Per-entry
+    `match: Exact` restricts to host equality.
+  - `GetCredential{entry_id, origin}` re-runs the same match for that entry
+    and refuses on mismatch, so a matching list for one origin cannot be
+    replayed against another.
+  - `SaveCredential{origin, ...}` stores the observed origin as the entry URL.
+- **Navigation invalidation**: a fill or save is delivered only if the
+  `document_id` in the response still matches the frame's current document;
+  otherwise it is dropped. Fill happens only in the frame that requested it,
+  and cross-origin iframes are handled as their own origin (no top-frame
+  inheritance).
+- **User authorization**: fills are user-initiated (click on the in-page
+  dropdown or popup); there is no automatic fill on page load.
+
+### 9.3 Messages (extension → desktop)
+
+`Pair{profile_name}` · `ListMatching{origin}` → titles/usernames/entry ids ·
+`GetCredential{entry_id, origin}` → one-shot secret ·
+`SaveCredential{origin, username, password, vault_id}` ·
+`Totp{entry_id, origin}` → code + ttl ·
+`PasskeyCreate{...}` / `PasskeyGet{...}` (below) ·
+`GeneratePassword{options}` · desktop → extension: `Locked`, `Unlocked`,
+`AclChanged`.
+
+### 9.4 Components
+
+Background service worker (owns the port, caches nothing secret); content
+script (form detection, fill, submit capture, WebAuthn bridge); popup (React,
+shares components with desktop via a workspace package; state cleared on
+close and on `Locked`).
+
+### 9.5 Passkeys
+
+- A page-context script wraps `navigator.credentials.create/get` and forwards
+  the **options only** to the content script → background. The background
+  builds the request with the observed origin (§9.2).
+- Core enforces WebAuthn RP-ID scoping: `rp.id` (default = origin host) must
+  equal the origin host or be a registrable-domain suffix of it; otherwise the
+  request is refused. Core constructs `clientDataJSON` itself from the
+  observed origin, challenge, and type — never from page-supplied data — and
+  signs the authenticator data + client-data hash with the entry's key
+  (§4.3: counter 0, UP/UV/BE/BS set).
+- The p2pass prompt lists matching passkeys from permitted vaults and has a
   "Use browser/OS instead" button that calls the original implementation.
   Optional per-site "always use OS" preference.
-- **Locked desktop**: extension shows "Unlock p2pass" and a button that
-  focuses the desktop app.
+- `PasskeyCreate` writes a new `Passkey` entry to the vault the user picks in
+  the prompt.
+
+### 9.6 Locked desktop
+
+Extension shows "Unlock p2pass" and a button that focuses the desktop app;
+all requests other than `Pair` return `Locked`.
 
 ## 10. Later phases (designed for, not built in v1)
 
@@ -339,15 +577,22 @@ Screens (phase 1):
   plus a Swift `ASCredentialProviderViewController` extension (passwords +
   passkeys) linking `crates/ffi` as an XCFramework. SQLite file in an App
   Group container; local key in a shared Keychain access group, biometric-
-  gated. The extension only reads; sync runs in the main app. Android mirrors
-  this with the Autofill Framework and Keystore.
+  gated (the OS lockout and generation checks of §4.1/§7 apply across both
+  processes). The extension reads and may **append records** (passkey
+  registration, save-on-fill) — appends are safe because records are
+  immutable and `seq` is per author, with the app and extension sharing the
+  device identity under a file lock; sync and index rebuilds run in the main
+  app only, so a stale index in the extension means "search the main app".
+  Android mirrors this with the Autofill Framework and Keystore.
 - **Phase 4 — ssh-agent**: desktop listens on `$HOME/.p2pass/agent.sock`,
   implements the ssh-agent protocol (list identities, sign). Signing uses the
   decrypted `SshKey` entry in memory; `confirm_on_use` shows a dialog.
   Settings shows the `export SSH_AUTH_SOCK=...` line.
-- **Later**: device revocation + vault key rotation (new `KeyRotation` record
-  type), Linux/Windows builds, import (Bitwarden JSON, 1PUX, CSV), secure
-  notes, history UI, self-hosted relay guide, strict no-relay mode UI toggle,
+- **Later**: encrypted export/backup (`.p2pass` file: records + vault key
+  under a passphrase-derived key — closes the "lost every device" hole),
+  device revocation + vault key rotation (new `KeyRotation` record type),
+  Linux/Windows builds, import (Bitwarden JSON, 1PUX, CSV), secure notes,
+  history UI, self-hosted relay guide, strict no-relay mode UI toggle,
   optional Nostr-based discovery backend (publish encrypted address hints as
   ephemeral events to a topic-derived room on free public Nostr relays — a
   second, self-hostable rendezvous network and a proof of the
@@ -372,16 +617,30 @@ docs/
 
 ## 12. Testing
 
-- **core**: unit tests for crypto (known-answer vectors), record signing /
-  verification, LWW merge (property-based: merge is commutative, associative,
-  idempotent), version-vector exchange with an in-memory `Transport` and
-  simulated partitions, lock/unlock zeroization, index rebuild.
-- **net-iroh**: integration test — two endpoints on localhost, create + invite
-  + join + sync, with the relay disabled.
+- **core**: unit tests for crypto (known-answer vectors for wrap, seal,
+  record AEAD, canonical CBOR), record signing / verification, membership
+  chain validation (order-independent, rejects second self-signed record),
+  HLC rules (restart monotonicity, drift rejection, counter overflow error),
+  LWW merge (property-based: merge is commutative, associative, idempotent),
+  sync with an in-memory `Transport`: version-vector exchange, interrupted
+  checkpoint then backfill converges, duplicate delivery, out-of-order
+  delivery, simulated partitions; quarantine fallback; lock zeroization and
+  in-flight call cancellation; master-password change crash points (kill
+  between each step, restart, assert state); index rebuild generations.
+- **net-iroh**: integration tests — two endpoints on localhost: create +
+  invite + join + sync with the relay disabled; SAS derivation matches on both
+  ends; and, with a local iroh relay running and direct paths blocked
+  (firewalled UDP), `DirectOnly` refuses to sync and `AllowRelay` syncs — the
+  relay's traffic log shows only ciphertext frames. Path-change during a
+  session under `DirectOnly` closes the stream.
 - **desktop**: Tauri command tests against a temp SQLite; manual checklist for
-  Touch ID, QR scan, join-confirm, auto-lock.
-- **extension**: Playwright against a fixture site (login form, TOTP, WebAuthn
-  virtual authenticator), using a mock native host.
+  Touch ID, reboot invalidation, QR scan, join-confirm (including the
+  disconnect-after-admit message), auto-lock.
+- **extension**: Playwright against a fixture site (login form in top frame
+  and cross-origin iframe, TOTP, WebAuthn virtual authenticator), using a mock
+  native host; tests that a credential listed for `a.example` is refused for
+  `b.example`, that a fill is dropped after navigation, and that an RP ID
+  outside the origin is refused.
 - CI: `cargo test --workspace`, `cargo clippy -D warnings`, extension unit +
   Playwright, on macOS runners.
 
@@ -389,9 +648,28 @@ docs/
 
 | Phase | Deliverable | Done when |
 |---|---|---|
-| 1 | core + net-iroh + macOS desktop | Two Macs create/join a vault via QR, CRUD all entry kinds, sync over internet and LAN, lock/unlock with Touch ID |
-| 2 | Chrome extension + native host + browser ACL | Autofill, save-on-submit, popup search/copy, TOTP, passkeys with OS fallback, per-browser vault access |
+| 1 | core + net-iroh + macOS desktop | Two Macs create/join a vault via QR with SAS, CRUD all entry kinds, sync over internet (direct) and LAN, correct pause + opt-in on relay-only paths, lock/unlock with Touch ID |
+| 2 | Chrome extension + native host + browser ACL | Autofill, save-on-submit, popup search/copy, TOTP, passkeys with OS fallback, per-browser vault access, origin binding tests green |
 | 3 | iOS app + AutoFill/passkey extension | Phone joins a vault via QR, autofills in Safari/apps |
 | 4 | ssh-agent | `ssh` uses a key from a vault with optional confirm |
 
 Each phase gets its own implementation plan.
+
+## Appendix — review log
+
+- 2026-08-23: initial design (grilling session).
+- 2026-08-24: amendments from Bramble review (HLC, SAS, invite hardening,
+  key-derived topics) and PearPass review (Storage role, checkpoint sync,
+  compaction).
+- 2026-09-13: external review (Codex), 17 findings + 7 open questions.
+  All applied on 2026-09-20: per-author `seq` reconciliation (#1),
+  origin binding and RP-ID scoping (#2), HLC rules and narrowed guarantee
+  (#3), genesis and chain validation, members-first transfer (#4), full
+  crypto formats and separate X25519 key (#5), `Stream::export_keying_material`
+  (#6), qualified reachability + per-vault relay opt-in (#7), lock semantics
+  for plaintext (#8), quarantine and limits (#9), join state machine and
+  commit points (#10), passkey counter/flags (#11), retry/backoff and sync
+  completion (#12), password-change generations (#13), `VaultMeta` record
+  (#14), `topic_key` in keychain (#15), index execution model (#16), framing
+  (#17); open questions answered in §2 Recovery, §9.1, §6 Leave, §10 iOS,
+  §2.1, §4.1.
