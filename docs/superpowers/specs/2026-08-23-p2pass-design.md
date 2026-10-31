@@ -1,6 +1,6 @@
 # p2pass — Design Spec
 
-Date: 2026-08-23 (revised 2026-09-20 after external review)
+Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders)
 Status: approved design, pre-implementation
 Source brief: `docs/project.md`
 
@@ -38,6 +38,7 @@ considered and rejected: see `docs/adr/README.md`.
 | Extension | Chrome MV3, thin client over Native Messaging. Desktop holds all keys and enforces a per-browser vault ACL **and** per-request origin checks. The extension persists exactly one thing: its browser authorization token (not a vault secret). |
 | Extension scope | Autofill, save-on-submit, popup search/copy, TOTP, passkeys (WebAuthn interception with "use browser/OS instead" fallback). |
 | Entry types | Login, SshKey, Card, Identity, Passkey. |
+| Folders | One level per vault in v1 (a `Folder` entry + an optional `folder` field on every entry); folders inside folders in v2. Organization only: the vault stays the only boundary for pairing, keys, and the browser ACL. |
 | Extras | Password generator. |
 | ssh-agent | Desktop app acts as an ssh-agent over a unix socket; keys never written to disk unencrypted. Phase 4. |
 | iOS autofill | Native Swift Credential Provider extension linking the Rust core via uniffi; shared App Group + Keychain group. Phase 3. |
@@ -218,11 +219,13 @@ Member record (plaintext, signed):
 ```
 Entry {
   entry_id: [u8;16]
-  kind:     VaultMeta | Login | SshKey | Card | Identity | Passkey
+  kind:     VaultMeta | Folder | Login | SshKey | Card | Identity | Passkey
   fields:   per-kind struct
+  folder:   Option<[u8;16]>  (entry_id of a Folder in the same vault)
   created_at, updated_at: u64 (unix ms, informational only)
   deleted:  bool   (tombstone)
 }
+Folder   { name }
 Login    { title, username, password, urls: Vec<String>, totp_secret: Option<String>, notes }
 SshKey   { title, private_key_pem, public_key, comment, confirm_on_use: bool }
 Card     { title, holder, number, expiry, cvv, notes }
@@ -237,6 +240,27 @@ non-monotonic values across devices). Authenticator flags: UP=1, UV=1 (the
 vault is unlocked, i.e. the user authenticated via password or biometric),
 BE=1, BS=1 (backup-eligible and backed up — a synced credential). Attestation
 is `none`. Private keys are ES256 (P-256) by default.
+
+**Folders** (one level in v1; ADR 0022) organize entries inside one vault
+and grant nothing: pairing, keys, and the browser ACL stay per vault.
+
+- A `Folder` is an ordinary LWW entry with a random `entry_id` (unlike
+  `VaultMeta`'s fixed id). `folder` is always `None` on `Folder` and
+  `VaultMeta` entries; v2 nesting adds `parent: Option<[u8;16]>` to
+  `Folder` instead. `Folder` is decoded tolerantly (unknown fields ignored),
+  so a v2 folder record is not quarantined on a v1 device.
+- `folder` is resolved only within the entry's own vault. If it does not
+  resolve to a non-deleted `Folder` — not yet synced, deleted (also
+  concurrently with a move), or another kind — the entry shows under
+  "No folder".
+- Moving an entry to a folder writes one new record of that entry. Under
+  whole-entry LWW a concurrent move and edit of the same entry loses one
+  change (§2 Conflicts).
+- Deleting a folder writes one tombstone and does not rewrite its entries;
+  they show under "No folder". If a concurrent higher-stamped folder edit
+  undeletes it (§4.4), they show in it again. A dangling `folder` is cleared
+  the next time the entry is saved with "No folder".
+- Same-name folders created concurrently both exist; there is no dedup.
 
 ### 4.4 Records (the sync unit)
 
@@ -303,7 +327,7 @@ plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
 | `quarantine` | records that verified but did not decrypt/parse | encrypted by vault key |
 | `members` | member records | signed, plaintext PeerIds |
 | `peers` | known peer ids + last-seen addr hints per vault, backoff state | plaintext (ids only) |
-| `entry_index` | one row per entry: `entry_id`, `vault_id`, encrypted blob of {kind, title, username, urls, rp_id}, `index_generation` | per-row XChaCha20-Poly1305 under local key |
+| `entry_index` | one row per entry: `entry_id`, `vault_id`, encrypted blob of {kind, title, username, urls, rp_id, folder} (a `Folder` row's title is its name), `index_generation` | per-row XChaCha20-Poly1305 under local key |
 | `browsers` | browser id, token hash, allowed vault ids | token hashed (BLAKE3) |
 
 **Index execution model**: on unlock the index rows are decrypted into an
@@ -456,8 +480,9 @@ creates a fresh member record and starts with an empty browser ACL.
 Tauri 2, React 19, TypeScript, Tailwind. Tauri commands are a thin layer over
 the core API; no business logic in TypeScript.
 
-Layout: three panes — vaults & entry kinds · entry list · entry detail.
-⌘K search across permitted vaults. Light/dark follow the OS. Native macOS
+Layout: three panes — vaults (each with its folders and "No folder") &
+entry kinds · entry list · entry detail. ⌘K search across permitted vaults
+and all their folders. Light/dark follow the OS. Native macOS
 window chrome, system font, native-feeling controls.
 
 Screens (phase 1):
@@ -466,6 +491,15 @@ Screens (phase 1):
   camera or paste string), leave vault
 - Entry list + detail + edit for all five kinds, password generator
   (length, charsets, passphrase mode)
+- Folders (§4.3): create / rename / delete a folder in the sidebar (delete
+  keeps its items, which move to "No folder"); the edit form has a Folder
+  field; drag and drop an item onto a folder moves it there
+- "Move to vault…": a separate action with its own confirmation, because it
+  re-encrypts the item under the other vault key and changes which devices
+  hold it. It writes the entry into the target vault with `folder` cleared
+  and a tombstone in the source vault; the dialog states that devices holding
+  only the source vault lose the item and that prior versions stay in the
+  source vault's history (§4.4)
 - Lock screen
 - Sync status per vault: in sync / syncing / "device X reachable only via
   relay — sync paused" with the per-vault "Allow relayed sync" toggle
@@ -505,7 +539,9 @@ Screens (phase 1):
   the token; the desktop matches its BLAKE3 hash and loads the ACL. Revoking
   a browser deletes the row.
 - **Vault ACL**: `browsers.allowed_vaults`. Enforced in the desktop process;
-  the extension never receives data from other vaults.
+  the extension never receives data from other vaults. The ACL stays per
+  vault; the extension does not use folders (it matches by website), and
+  `SaveCredential` writes `folder = None`.
 
 ### 9.2 Origin binding
 
@@ -576,8 +612,8 @@ all requests other than `Pair` return `Locked`.
 
 ## 10. Later phases (designed for, not built in v1)
 
-- **Phase 3 — iOS**: Tauri mobile app (same React UI, responsive list→detail)
-  plus a Swift `ASCredentialProviderViewController` extension (passwords +
+- **Phase 3 — iOS**: Tauri mobile app (same React UI, responsive list→detail;
+  folders on the vault screen) plus a Swift `ASCredentialProviderViewController` extension (passwords +
   passkeys) linking `crates/ffi` as an XCFramework. SQLite file in an App
   Group container; local key in a shared Keychain access group, biometric-
   gated (the OS lockout and generation checks of §4.1/§7 apply across both
@@ -586,7 +622,8 @@ all requests other than `Pair` return `Locked`.
   immutable and `seq` is per author, with the app and extension sharing the
   device identity under a file lock; sync and index rebuilds run in the main
   app only, so a stale index in the extension means "search the main app".
-  Android mirrors this with the Autofill Framework and Keystore.
+  The AutoFill extension ignores folders (it matches by website) and its
+  saves write `folder = None`. Android mirrors this with the Autofill Framework and Keystore.
 - **Phase 4 — ssh-agent**: desktop listens on `$HOME/.p2pass/agent.sock`,
   implements the ssh-agent protocol (list identities, sign). Signing uses the
   decrypted `SshKey` entry in memory; `confirm_on_use` shows a dialog.
@@ -605,7 +642,9 @@ all requests other than `Pair` return `Locked`.
   swappable-transport abstraction; prior art: Bramble), storage-only members
   ("blind peers", see §4.2 — prior art: PearPass), local log compaction
   (LWW permits pruning superseded records once all members have them; decide
-  jointly with the history UI, which wants them kept).
+  jointly with the history UI, which wants them kept), folders inside
+  folders (v2, see ADR 0022: `parent` on `Folder` plus a deterministic
+  cycle-repair rule), tags.
 
 ## 11. Repository layout
 
@@ -628,6 +667,10 @@ docs/
   chain validation (order-independent, rejects second self-signed record),
   HLC rules (restart monotonicity, drift rejection, counter overflow error),
   LWW merge (property-based: merge is commutative, associative, idempotent),
+  folders (deleting a folder keeps its items under "No folder"; concurrent
+  folder delete + item move converges to "No folder"; an item synced before
+  its folder shows under "No folder", then in the folder; a `folder` id from
+  another vault is not resolved; unknown `Folder` fields do not quarantine),
   sync with an in-memory `Transport`: version-vector exchange, interrupted
   checkpoint then backfill converges, duplicate delivery, out-of-order
   delivery, simulated partitions; quarantine fallback; lock zeroization and
@@ -679,3 +722,5 @@ Each phase gets its own implementation plan.
   (#14), `topic_key` in keychain (#15), index execution model (#16), framing
   (#17); open questions answered in §2 Recovery, §9.1, §6 Leave, §10 iOS,
   §2.1, §4.1.
+- 2026-10-31: folders, one level per vault (ADR 0022): §2, §4.3, §4.5, §8,
+  §9.1, §10, §12.
