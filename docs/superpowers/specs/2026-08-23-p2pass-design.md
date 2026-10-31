@@ -1,6 +1,6 @@
 # p2pass — Design Spec
 
-Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders, 2026-10-31 `Secret` kind and CLI, 2026-10-31 Slint UI)
+Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders, 2026-10-31 `Secret` kind and CLI, 2026-10-31 Slint UI, 2026-10-31 license and UI gate results)
 Status: approved design, pre-implementation
 Source brief: `docs/project.md`
 
@@ -1011,9 +1011,12 @@ invite, join, lock), a standalone/headless CLI, an MCP server,
 
 - **Phase 3 — iOS**: Slint iOS app (Slint iOS is a tech preview; shares
   `.slint` components with desktop, phone layout list→detail; folders on the
-  vault screen; if the ADR 0025 VoiceOver gate fails, a SwiftUI shell over
-  `crates/ffi` instead) plus a Swift `ASCredentialProviderViewController`
-  extension (passwords + passkeys) linking `crates/ffi` as an XCFramework (a
+  vault screen). **Before the iOS app work starts**, VoiceOver on iOS must
+  pass on a Slint build (ADR 0025 gate, not tested yet); if it fails and
+  cannot be fixed upstream, a SwiftUI shell over `crates/ffi` replaces the
+  Slint iOS app. The iOS app is tested by hand for touch navigation,
+  scrolling, keyboard avoidance and a Face ID match (§12). Plus a Swift
+  `ASCredentialProviderViewController` extension (passwords + passkeys) linking `crates/ffi` as an XCFramework (a
   second target in the same Xcode project; it does not link Slint or Skia).
   SQLite file in an App Group container; local key in a shared Keychain access group, biometric-
   gated (the OS lockout and generation checks of §4.1/§7 apply across both
@@ -1058,6 +1061,7 @@ invite, join, lock), a standalone/headless CLI, an MCP server,
 
 ```
 Cargo.toml              # workspace
+LICENSE                 # GNU GPL version 3 text; p2pass is GPL-3.0-or-later (ADR 0025)
 crates/core/            # p2pass-core: model, crypto, log, index, sync, Transport trait
 crates/net-iroh/        # Transport impl on iroh
 crates/ffi/             # uniffi bindings (phase 3)
@@ -1096,8 +1100,15 @@ docs/
   session under `DirectOnly` closes the stream.
 - **desktop**: Rust-level tests of the UI-facing API against a temp SQLite,
   plus `Window::take_snapshot()` screenshot tests; manual checklist for
-  Touch ID, reboot invalidation, QR scan, join-confirm (including the
-  disconnect-after-admit message), auto-lock.
+  Touch ID (including cancel), reboot invalidation, QR scan, join-confirm
+  (including the disconnect-after-admit message), auto-lock, IME input
+  (Ukrainian and Japanese: composition text inline, candidate window near
+  the field), typing / paste / selection / the reveal button in the
+  password field, and a VoiceOver smoke test (ADR 0025 gate items moved
+  here).
+- **iOS app** (phase 3): before the work starts, VoiceOver on iOS (ADR 0025
+  gate); manual checklist for touch navigation, scrolling, keyboard
+  avoidance, Face ID match, and the desktop text-input items above.
 - **extension**: Playwright against a fixture site (login form in top frame
   and cross-origin iframe, TOTP, WebAuthn virtual authenticator), using a mock
   native host; tests that a credential listed for `a.example` is refused for
@@ -1220,3 +1231,7 @@ Each phase gets its own implementation plan.
   (ADR 0025, supersedes ADR 0018), after a Slint prototype on macOS and the
   iOS simulator: §2 (Frontend, Design), §3, §8, §9.4, §10, §11, §12. The
   extension popup stays React + TypeScript; `packages/ui` is dropped.
+- 2026-10-31: p2pass is GPL-3.0-or-later (`LICENSE` with the GPLv3 text;
+  ADR 0025). ADR 0025 gate results: macOS VoiceOver pass, iOS VoiceOver not
+  tested (now required before phase-3 iOS app work), the other gate checks
+  not run and moved to the test checklists: §10, §11, §12.
