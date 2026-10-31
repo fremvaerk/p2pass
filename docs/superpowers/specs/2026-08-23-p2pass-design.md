@@ -1,6 +1,6 @@
 # p2pass — Design Spec
 
-Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders, 2026-10-31 `Secret` kind and CLI)
+Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders, 2026-10-31 `Secret` kind and CLI, 2026-10-31 Slint UI)
 Status: approved design, pre-implementation
 Source brief: `docs/project.md`
 
@@ -47,8 +47,8 @@ considered and rejected: see `docs/adr/README.md`.
 | ssh-agent | Desktop app acts as an ssh-agent over a unix socket; keys never written to disk unencrypted. Phase 4. |
 | iOS autofill | Native Swift Credential Provider extension linking the Rust core via uniffi; shared App Group + Keychain group. Phase 3. |
 | Storage | Append-only encrypted record log + SQLite index (rusqlite). Log is source of truth; index is rebuildable. |
-| Frontend | React + TypeScript + Tailwind inside Tauri 2. |
-| Design | 1Password-like: polished, native-feeling, light and dark following the OS. |
+| Frontend | Slint (Skia renderer) for the desktop app and the iOS app; no web engine. The extension popup is React + TypeScript (ADR 0025). |
+| Design | "Quiet native": system font, neutral greys, teal accent, light and dark following the OS; reference is the design canvas named in ADR 0025. |
 | Recovery | No backup path in v1: paired devices are each other's backup. Losing every device (or every device's master password) loses the vault. Encrypted export is a later feature. |
 | First usable milestone | Core + macOS app + Chrome extension. iOS after. |
 
@@ -86,7 +86,7 @@ LAN, public IP, or UPnP/NAT-PMP only) is a configuration option.
 │ crates/ffi (uniffi → Swift/Kotlin)                             │
 └────────────────────────────────────────────────────────────────┘
         ▲                    ▲                     ▲
- apps/desktop (Tauri+React)  apps/mobile (Tauri)   Swift iOS AutoFill ext
+ apps/desktop (Slint)        apps/mobile (Slint)   Swift iOS AutoFill ext
  + apps/native-host shim     phase 3               phase 3
  + ssh-agent (phase 4)
         ▲                    (ext.sock, §9.1)
@@ -99,7 +99,7 @@ Rules:
 - Everything security-relevant lives in `core`. UIs call a narrow API
   (`vault.list()`, `entry.save()`, `invite.create()`, `invite.accept()`,
   `unlock(password)`, `lock()`) and never see keys or ciphertext.
-- `core` has no UI, Tauri, or iroh dependency. It is unit-testable with an
+- `core` has no UI or iroh dependency. It is unit-testable with an
   in-memory `Transport`.
 - The connected-app socket server (§9.1) is part of the desktop app's Rust
   side, not of its UI layer. `apps/native-host` and `apps/cli` hold no keys
@@ -545,8 +545,11 @@ creates a fresh member record and starts with an empty connected-app ACL.
 
 ## 8. Desktop app (apps/desktop)
 
-Tauri 2, React 19, TypeScript, Tailwind. Tauri commands are a thin layer over
-the core API; no business logic in TypeScript.
+Slint (Skia renderer) + Rust (ADR 0025). The UI code calls the core API
+directly from Rust; no business logic in `.slint` files, which hold only
+layout, styling and bindings. Async work (sync, network) runs on a tokio
+runtime on its own thread and delivers results to the UI with
+`slint::Weak::upgrade_in_event_loop`.
 
 Layout: three panes — vaults (each with its folders and "No folder") &
 entry kinds · entry list · entry detail. ⌘K search across permitted vaults
@@ -755,8 +758,8 @@ declined or timed out), `Changed` (entry changed during a dialog), `Locked`,
 
 Background service worker (owns the port, caches nothing secret); content
 script (form detection, fill, submit capture, WebAuthn bridge); popup (React,
-shares components with desktop via a workspace package; state cleared on
-close and on `Locked`).
+with its own components in `apps/extension`, not shared with the Slint
+desktop app; state cleared on close and on `Locked`).
 
 ### 9.5 Passkeys
 
@@ -1006,10 +1009,13 @@ invite, join, lock), a standalone/headless CLI, an MCP server,
 
 ## 10. Later phases (designed for, not built in v1)
 
-- **Phase 3 — iOS**: Tauri mobile app (same React UI, responsive list→detail;
-  folders on the vault screen) plus a Swift `ASCredentialProviderViewController` extension (passwords +
-  passkeys) linking `crates/ffi` as an XCFramework. SQLite file in an App
-  Group container; local key in a shared Keychain access group, biometric-
+- **Phase 3 — iOS**: Slint iOS app (Slint iOS is a tech preview; shares
+  `.slint` components with desktop, phone layout list→detail; folders on the
+  vault screen; if the ADR 0025 VoiceOver gate fails, a SwiftUI shell over
+  `crates/ffi` instead) plus a Swift `ASCredentialProviderViewController`
+  extension (passwords + passkeys) linking `crates/ffi` as an XCFramework (a
+  second target in the same Xcode project; it does not link Slint or Skia).
+  SQLite file in an App Group container; local key in a shared Keychain access group, biometric-
   gated (the OS lockout and generation checks of §4.1/§7 apply across both
   processes). The extension reads and may **append records** (passkey
   registration, save-on-fill) — appends are safe because records are
@@ -1055,11 +1061,11 @@ Cargo.toml              # workspace
 crates/core/            # p2pass-core: model, crypto, log, index, sync, Transport trait
 crates/net-iroh/        # Transport impl on iroh
 crates/ffi/             # uniffi bindings (phase 3)
-apps/desktop/           # Tauri 2 + React
+apps/desktop/           # Slint + Rust desktop app
+apps/mobile/            # Slint iOS app, XcodeGen project (phase 3)
 apps/extension/         # Chrome MV3 (TypeScript, Vite)
 apps/native-host/       # Native Messaging shim
 apps/cli/               # `p2pass` read-only CLI (phase 2)
-packages/ui/            # shared React components (desktop + extension popup)
 docs/
 ```
 
@@ -1088,7 +1094,8 @@ docs/
   (firewalled UDP), `DirectOnly` refuses to sync and `AllowRelay` syncs — the
   relay's traffic log shows only ciphertext frames. Path-change during a
   session under `DirectOnly` closes the stream.
-- **desktop**: Tauri command tests against a temp SQLite; manual checklist for
+- **desktop**: Rust-level tests of the UI-facing API against a temp SQLite,
+  plus `Window::take_snapshot()` screenshot tests; manual checklist for
   Touch ID, reboot invalidation, QR scan, join-confirm (including the
   disconnect-after-admit message), auto-lock.
 - **extension**: Playwright against a fixture site (login form in top frame
@@ -1209,3 +1216,7 @@ Each phase gets its own implementation plan.
   expiry; chooser shows ID prefixes and member devices; tagged reference
   selectors; server check by audit token and full code requirement; exit
   codes for the 65 s timeout and a second `Unpaired`.
+- 2026-10-31: Slint replaces React + Tauri 2 for the desktop and iOS apps
+  (ADR 0025, supersedes ADR 0018), after a Slint prototype on macOS and the
+  iOS simulator: §2 (Frontend, Design), §3, §8, §9.4, §10, §11, §12. The
+  extension popup stays React + TypeScript; `packages/ui` is dropped.

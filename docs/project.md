@@ -29,4 +29,4 @@ References:
 
 Tech stack:
 * Rust
-* Tauri 2.0
+* Slint (ADR 0025 replaced Tauri 2.0)
