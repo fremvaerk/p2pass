@@ -1,6 +1,6 @@
 # 0013 — Chrome extension is a thin client over Native Messaging with origin binding
 
-Status: accepted · Date: 2026-08-23, revised 2026-09-20 (origin binding)
+Status: accepted; the popup-only `PopupSearch` and `CopySecretField` messages carry no origin by design, and the socket is shared with the CLI (ADR 0023, 0024; spec §9.3) · Date: 2026-08-23, revised 2026-09-20 (origin binding)
 
 ## Context
 The brief says the extension "can simply connect to the desktop app". A

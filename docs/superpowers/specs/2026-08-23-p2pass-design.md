@@ -276,6 +276,12 @@ CBOR of §4.4; no format change).
 - The extension never autofills a `Secret`; the popup can search it and copy
   a `Text` field (§9.3).
 
+**Name limits** (designer's call, so that connected-app metadata always
+fits a frame, §9.3): an entry title, a vault name and a folder name are at
+most 512 UTF-8 bytes each, and a `Secret` field name at most 128 bytes.
+They are part of schema validation (§4.4): the editor refuses longer names,
+and a record that breaks a limit is quarantined.
+
 **Passkeys** follow the synced-authenticator model (same as iCloud Keychain,
 Bitwarden): the signature counter is **always 0** (allowed by WebAuthn for
 multi-device credentials; a replicated incrementing counter would produce
@@ -577,10 +583,11 @@ Screens (phase 1):
 - Connected-app dialogs (phase 2, modal, brought forward like the
   join-confirm dialog): pairing ("Chrome (*profile*) wants to connect",
   "p2pass CLI wants to connect"), vault approval ("p2pass CLI wants access
-  to vault *name*", or a chooser when a name matches several vaults), and
-  the `confirm_on_use` confirm for a CLI read or a popup copy. Each dialog
-  belongs to one request and closes when that request is cancelled or
-  times out (§9.7)
+  to vault *name*", or a chooser that shows an ID prefix and member devices
+  for each vault when a name matches several), and the `confirm_on_use`
+  confirm for a CLI read or a popup copy. Each dialog belongs to one
+  request and closes when that request is cancelled or times out; the
+  shared unlock prompt closes when no request waits for it (§9.7)
 - Settings → Devices: per-vault read-only list of member devices
 - Join-confirm dialog with SAS code (modal, can appear while app is in
   background → system notification brings it forward)
@@ -630,10 +637,13 @@ are thin clients: they hold no keys and no vault data at rest.
 - **Server authenticity** (designer's call): a same-user process could bind
   a fake socket to steal the CLI token. Before it sends a token, the CLI
   checks that the socket's directory is owned by the user with mode 0700,
-  reads the server's process id from the connection (`LOCAL_PEERPID`), and
-  verifies that this process is code-signed with the p2pass Team ID (a
-  `SecCode` requirement check). On failure it sends nothing and exits `1`.
-  The desktop app takes a single-instance lock at start, then removes a
+  reads the server's audit token from the connection (`LOCAL_PEERTOKEN`,
+  which identifies one process generation, unlike a reusable process id),
+  gets that process's code object (`SecCodeCopyGuestWithAttributes` with
+  the audit token), and checks it against the requirement
+  `anchor apple generic and certificate leaf[subject.OU] = "<Team ID>" and
+  identifier "<desktop bundle id>"`. On failure it sends nothing and exits
+  `1`. The desktop app takes a single-instance lock at start, then removes a
   stale socket file before it binds.
 - **Pairing**: first connection from a client → desktop shows a pairing
   dialog: "Chrome (*profile name*) wants to connect" or "p2pass CLI wants to
@@ -681,6 +691,13 @@ extension has **observed**, never one the page claims:
 
 ### 9.3 Messages
 
+Every connected-app message, from a browser or the CLI, carries a
+`request_id` chosen by the client, unique among the open requests on its
+connection; every answer echoes it. `Cancel{target_request_id}` (both
+kinds, with its own `request_id`) cancels an open request on the same
+connection (§9.7); it has no answer, an unknown or finished target is
+ignored, and the cancelled request gets no further answer.
+
 **Extension → desktop** (kind `Browser`):
 `Pair{kind: Browser, label: profile_name}` ·
 `ListMatching{origin}` → titles/usernames/entry ids ·
@@ -689,12 +706,16 @@ extension has **observed**, never one the page claims:
 `Totp{entry_id, origin}` → code + ttl ·
 `PasskeyCreate{...}` / `PasskeyGet{...}` (below) ·
 `GeneratePassword{options}` ·
-`PopupSearch{query}` (designer's call) → at most 50 results from the
-browser's approved vaults: entry id, vault name, title, kind, and the
-username (Login) or field names (`Secret`); never values ·
+`PopupSearch{query}` (designer's call) → `{results, truncated}`: at most 50
+results from the browser's approved vaults (entry id, vault name, title,
+kind, and the username of a Login or the field names of a `Secret`; never
+values), and fewer if the next result would make the frame larger than
+1 MiB; `truncated` says that more results exist (refine the query) ·
 `CopySecretField{entry_id, field}` (designer's call) → one-shot text
-value, only for a `Text` field of a `Secret` (§4.3); a `Secret` with
-`confirm_on_use` opens the desktop confirm dialog first ·
+value, only for a `Text` field of a `Secret` (§4.3), under the waiting-read
+contract of §9.7 (confirm for `confirm_on_use`, version binding,
+revalidation, `Changed`) ·
+`Cancel{target_request_id}` ·
 desktop → extension: `Locked`, `Unlocked`, `AclChanged`.
 
 `PopupSearch` and `CopySecretField` are for the popup only: the background
@@ -706,23 +727,28 @@ origin-bound messages; `confirm_on_use` is the protection that holds against
 a holder of the token. Autofill uses only `ListMatching`, which never
 returns a `Secret`.
 
-**CLI → desktop** (kind `Cli`, §9.7). Every CLI message carries a
-`request_id` chosen by the CLI, unique on its connection; every answer
-echoes it. `Pair{kind: Cli, label}` → client id + token ·
+**CLI → desktop** (kind `Cli`, §9.7): `Pair{kind: Cli, label}` → client id +
+token ·
 `List{cursor: Option}` → `ListPage{items, next_cursor: Option}`, where each
 item is vault id and name, entry id, folder name, title, kind and readable
 field names (never values); items are ordered by `(vault_id, entry_id)`, the
 cursor is the last item's pair, and the desktop puts items into a page only
-while the serialized JSON frame stays ≤ 1 MiB. Each page is a new request:
+while the serialized JSON frame, envelope and cursor included, stays
+≤ 1 MiB. The name limits (§4.3) bound one item to well under 1 MiB even with
+worst-case JSON escaping, so a page always holds at least one item; if one
+does not fit anyway, the desktop answers `ProtocolError` (CLI exit `1`),
+never an empty page. Each page is a new request:
 token, ACL and lock are checked again, and an entry changed between pages
 may be missing or new, but is never listed twice ·
-`Read{vault, entry, field}` (the parsed reference components, §9.7) →
+`Read{vault: Selector, entry: Selector, field: String}` with
+`Selector = Name(String) | Id(hex)` (the parsed reference components, §9.7;
+the desktop never reclassifies a `Name` as an ID) →
 one-shot value (`text`, or `bytes` as standard base64 in JSON) plus the
 resolved `vault_id`, or an error: `NotFound`, `Ambiguous{ids}`,
 `NotReadable` (kind or field not allowed), `Denied` (approval or confirm
 declined or timed out), `Changed` (entry changed during a dialog), `Locked`,
 `Unpaired` (unknown or revoked token), `Busy` (dialog limits, §9.7) ·
-`Cancel{request_id}` ·
+`Cancel{target_request_id}` ·
 `GeneratePassword{options}`.
 
 ### 9.4 Components
@@ -776,7 +802,9 @@ and decryption.
   (comma-separated). In every column, `\` is printed as `\\`, tab as `\t`,
   LF as `\n`, CR as `\r`, `,` as `\,`, and any other control character as
   `\u{XXXX}`, so one entry is always one line. `list` never prints values
-  and never opens a dialog; unapproved vaults are not shown. If a later page
+  and never opens an approval, chooser or confirm dialog (it can need
+  pairing and unlock, like every CLI request); unapproved vaults are not
+  shown. If a later page
   fails (§9.3), `list` exits non-zero and its output is incomplete.
 - `p2pass generate [options]` prints a password made by the desktop
   generator, with the same options (length, charsets, passphrase mode). It
@@ -799,6 +827,7 @@ calls:
   followed by the lowercase hex of the `vault_id` (64 characters) or
   `entry_id` (32 characters). Any other component is a name; a name that
   starts with `@` is written `%40...`. The field component is always a name.
+  The CLI sends each component tagged as `Name` or `Id` (§9.3).
 - Names match exactly (case-sensitive, after decoding) against vault names,
   entry titles and field names.
 - Readable fields: every field of a `Secret`, and `username`, `password` and
@@ -807,38 +836,45 @@ calls:
   including SshKey private keys (the ssh-agent covers them, §10) and Passkey
   keys.
 
-**Request handling in the desktop** (`Read`; `List` uses steps 1 and 2 and
-checks token, ACL and lock again for each page):
+**Secret reads that wait** (`Read` from the CLI and `CopySecretField` from
+the popup share this contract; `List` uses steps 1 and 2 and checks token,
+ACL and lock again for each page):
 
-1. **Authenticate.** No token in the Keychain, or the desktop answers
-   `Unpaired` → the CLI sends `Pair` and the desktop shows the pairing
-   dialog. A token of kind `Browser` is refused before any lookup or prompt.
-2. **Unlock.** If the desktop is locked, it holds the request and shows its
-   unlock prompt (Touch ID or password). All waiting requests share one
-   unlock prompt.
-3. **Resolve the vault, then check approval.** The vault component is
-   matched against all vaults on the device. Nothing about an unapproved
-   vault — its ID, its entries, or whether a name matches more than one —
-   is returned before the user grants access.
+1. **Authenticate.** A token of the wrong kind is refused before any lookup
+   or prompt. For the CLI: no token in the Keychain, or `Unpaired` → the
+   recovery under "Client identity" below.
+2. **Unlock.** A browser request on a locked desktop gets `Locked` at once
+   (§9.6). A CLI request waits: the desktop holds it and shows its unlock
+   prompt (Touch ID or password).
+3. **Resolve the vault, then check approval** (CLI `Read` only; a popup
+   request names an `entry_id` and must be in an approved vault, otherwise
+   `Denied`). The vault component is matched against all vaults on the
+   device. Nothing about an unapproved vault — its ID, its entries, or
+   whether a name matches more than one — is returned before the user
+   grants access.
    - No vault matches → `NotFound`, with no dialog.
    - Exactly one match and it is approved → continue.
    - More than one match, all approved → `Ambiguous{ids}` (approved vault
      IDs only).
    - At least one match is unapproved → desktop dialog. For one match: "p2pass
-     CLI wants access to vault *name*". For several: a chooser that lists the
-     matching vaults; the user picks one or denies. Allow adds the picked
-     vault to the client's ACL; there are no further prompts per call for
-     that vault. Deny or timeout → `Denied`. A name that matches several
-     vaults opens the chooser on each read; the reply carries the picked
-     vault ID so the CLI can print the `@<id>` reference to use instead.
+     CLI wants access to vault *name*". For several: a chooser that shows,
+     for each matching vault, its name, the first 8 hex characters of its
+     ID, and its member device names (Settings → Devices), so vaults with
+     the same name can be told apart; the user picks one or denies. Allow
+     adds the picked vault to the client's ACL; there are no further
+     prompts per call for that vault. Deny or timeout → `Denied`. The
+     chooser opens again on each read while any vault that matches the name
+     is unapproved; when all are approved, the result is `Ambiguous`. After
+     a chooser, the CLI prints `hint: use p2pass://@<vault_id>/...` on
+     stderr (never on stdout).
    A caller can learn that a name matches some vault only by causing a
    dialog the user sees.
 4. **Resolve entry and field** inside the one approved vault: `NotFound`,
    `Ambiguous{ids}` (entry IDs, among non-deleted entries), or
    `NotReadable`. These errors are returned only after step 3.
 5. **Confirm.** A `Secret` with `confirm_on_use` opens a confirm dialog for
-   this read ("p2pass CLI wants to read *field* of *title*"). Deny or
-   timeout → `Denied`.
+   this read ("p2pass CLI wants to read *field* of *title*", or "Chrome
+   (*profile*) wants to copy …"). Deny or timeout → `Denied`.
 6. **Revalidate, then answer.** The request is bound to
    `(connection, request_id, client_id, vault_id, entry_id, field)` and to
    the entry version resolved in step 4. Immediately before the value is
@@ -846,67 +882,82 @@ checks token, ACL and lock again for each page):
    still in the client's ACL and on the device, the desktop is unlocked, and
    the entry's current version is still the bound one. A name is never
    resolved again after a dialog. If the entry changed while a dialog was
-   open → `Changed` (run the command again). Revoking the client, removing
-   the vault from its ACL, or leaving the vault cancels its pending requests
-   and closes their dialogs (`Unpaired` or `Denied`); a lock (§7) cancels
-   them with `Locked`.
+   open → `Changed` (run the command, or copy, again). Revoking the client,
+   removing the vault from its ACL, or leaving the vault cancels its pending
+   requests and closes their dialogs (`Unpaired` or `Denied`); a lock (§7)
+   cancels them with `Locked`.
 
 **Client identity** (designer's calls):
 
 - One CLI client per macOS user account: every `p2pass` install and
-  invocation shares one Keychain item (generic password, service
-  `p2pass-cli`, account `default`), which holds the
-  `client_id` and token. It is created with
-  `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, so it never syncs to
-  iCloud Keychain, and with no access group. The CLI binary is code-signed
-  with a stable identity, so the item's access list survives updates.
-- Pairing runs under an exclusive file lock
-  (`$HOME/Library/Application Support/p2pass/cli-pair.lock`): concurrent
-  first-use invocations wait, and then use the item the first one stored.
-- On `Unpaired` the CLI deletes the item and pairs again, once per
-  invocation. A declined pairing exits `3`. If the Keychain is not
-  accessible, the CLI exits `1`.
+  invocation shares one Keychain item, which holds the `client_id` and
+  token. It is a generic password (service `p2pass-cli`, account `default`)
+  in the user's **file-based login keychain**, not the data-protection
+  keychain: a bare command-line binary cannot carry the
+  `keychain-access-groups` entitlement that the data-protection keychain
+  needs. File-based items never sync to iCloud Keychain. The item's access
+  list trusts the CLI's designated code requirement, so another program
+  that reads it gets a macOS prompt, and an update signed with the same
+  Developer ID keeps access. `kSecUseDataProtectionKeychain`,
+  `kSecAttrAccessible` and access groups are not used.
+- Every Keychain change runs under one exclusive file lock
+  (`$HOME/Library/Application Support/p2pass/cli-pair.lock`), as one
+  transaction:
+  - **No item**: take the lock, read the item again; if another invocation
+    stored one meanwhile, use it. Otherwise pair, store, release.
+  - **`Unpaired` for token T**: take the lock, read the item again. If it
+    now holds a different token, release and retry the request once with
+    it. If it still holds T, delete it, pair, store the new token, release,
+    and retry once. So a late `Unpaired` for an old token never deletes a
+    newer one.
+  - At most one recovery per invocation: a second `Unpaired` exits `1`. A
+    declined pairing exits `3`. If the Keychain is not accessible, the CLI
+    exits `1`.
 - The label is "p2pass CLI"; the pairing dialog shows the label and what is
   granted: "can ask for access to vaults; reads need your approval per
   vault".
 
-**Dialog limits** (designer's calls): the desktop shows one connected-app
-dialog at a time and queues the others; a queued request keeps its own
-60-second budget. At most one pairing dialog is open or queued at a time; a
-second `Pair` gets `Busy`. Each client can have at most 8 requests waiting
-for the user; more get `Busy`. After a declined pairing, the desktop answers
-`Busy` to every CLI `Pair` for 30 seconds.
+**Dialogs, limits and deadlines** (designer's calls, enforced by the
+desktop, not only by the CLI):
 
-**Deadlines and cancellation** (designer's calls, enforced by the desktop,
-not only by the CLI):
-
+- Pairing, approval, chooser and confirm dialogs each belong to exactly one
+  request on one connection. The desktop shows one of them at a time and
+  queues the others.
+- The unlock prompt is the exception: it is one UI task with a set of
+  waiting CLI requests. A cancelled or expired request leaves the set; the
+  prompt closes when the set is empty. Unlock ends the wait for all of them.
 - Each request has one budget of 60 seconds, measured by the desktop from the
-  moment it receives the request, for all steps that wait for the user
-  (unlock, pairing, approval or chooser, confirm). Expiry while waiting for
-  unlock → `Locked`; expiry while a dialog is open → `Denied`, and the dialog
-  closes as declined.
-- A dialog belongs to exactly one request on one connection. If the
-  connection closes, or the client sends `Cancel{request_id}`, the desktop
-  cancels the request and closes its dialog. A late click on a cancelled
-  dialog has no effect: no value is sent, no ACL entry is added, no token is
-  minted.
-- If the socket does not answer, the CLI starts the desktop app, as the
-  native host does, and waits at most 60 seconds for the socket. The CLI
-  waits at most 65 seconds for an answer to a sent request, then sends
-  `Cancel` and exits.
+  moment it receives the request, for all steps that wait for the user.
+  Expiry while waiting for unlock → `Locked`. Expiry while a dialog for the
+  request is open or queued → `Denied`; an open dialog closes as declined,
+  a queued one is removed.
+- At most one pairing dialog is open or queued at a time; a second `Pair`
+  gets `Busy`. Each client can have at most 8 requests waiting for the
+  user; more get `Busy`. After a declined pairing, the desktop answers
+  `Busy` to every CLI `Pair` for 30 seconds.
+- If the connection closes, or the client sends `Cancel{target_request_id}`
+  (§9.3), the desktop cancels the request and closes or removes its dialog.
+  A late click on a cancelled dialog has no effect: no value is sent, no ACL
+  entry is added, no token is minted. The extension background sends
+  `Cancel` for a popup's pending requests when the popup closes, because
+  the native connection stays open.
+- If the socket does not answer, the CLI starts the desktop app by its
+  bundle id (LaunchServices), as the native host does, and waits at most 60
+  seconds for the socket. The CLI waits at most 65 seconds for an answer to
+  a sent request, then sends `Cancel` and exits `1`.
 - The answer is the commit point: once the desktop has written the value to
   the socket, a later lock or revoke cannot recall it (from the CLI, a
   socket buffer, or the consumer of stdout). Before that point, every
   cancellation rule above applies.
 
-**Exit codes** (designer's call): `0` success · `1` desktop unreachable,
-server check failed, Keychain not accessible, `Busy`, protocol error
-(including bad base64), or failed stdout write · `2` usage or reference error
-(`NotFound`, `Ambiguous`, `NotReadable`, bad reference, bytes to a
-terminal) · `3` `Denied` or `Changed` (including a dialog timeout and a
-declined pairing) · `4`
-`Locked` (unlock timeout or lock during the request). Errors go to stderr;
-stdout gets only the value.
+**Exit codes** (designer's call): `0` success · `1` desktop unreachable or
+no answer within 65 s, server check failed, Keychain not accessible, a
+second `Unpaired`, `Busy`, protocol error (including bad base64), or failed
+stdout write · `2` usage or reference error (`NotFound`, `Ambiguous`,
+`NotReadable`, bad reference, bytes to a terminal) · `3` `Denied` or
+`Changed` (including a dialog timeout and a declined pairing) · `4` `Locked`
+(unlock timeout or lock during the request). Errors go to stderr; stdout
+gets only the value.
 
 **Names or IDs** (designer's call): both are valid in a reference, and the
 examples use names because they are readable. The user docs recommend an
@@ -1073,10 +1124,22 @@ docs/
     unapproved vaults, escapes tab, newline and control characters in names,
     and pages correctly through a list larger than 1 MiB;
   - client identity and limits: two concurrent first-use invocations open
-    one pairing dialog; a revoked token leads to one new pairing; a 9th
-    waiting request and a second `Pair` get `Busy`; a server that is not
-    signed with the p2pass Team ID gets no token; a request without a
-    valid token never opens the unlock prompt;
+    one pairing dialog; a revoked token leads to one new pairing; a late
+    `Unpaired` for an old token does not delete a newer stored token; a
+    second `Unpaired` exits `1`; a 9th waiting request and a second `Pair`
+    get `Busy`; a server that does not match the desktop's code requirement
+    gets no token; a request without a valid token never opens the unlock
+    prompt; on a signed macOS build the Keychain item survives an update of
+    the CLI;
+  - dialogs: two requests wait for unlock and one is cancelled → the prompt
+    stays for the other; a queued confirm that expires gives `Denied`;
+    `Cancel` for an unknown target is ignored; a popup `CopySecretField`
+    that waits for confirm gives `Changed` after an entry edit, nothing
+    after its vault is unticked, and is cancelled when the popup closes;
+  - limits: `PopupSearch` with long titles returns `truncated` within 1 MiB;
+    a `List` item with maximum-length names and control characters fits one
+    page; a name over its limit is refused by the editor and quarantined at
+    ingest;
   - examples: both AWS wrappers exit non-zero and print nothing when a read
     is denied or locked; sops decrypts with `SOPS_AGE_KEY_CMD`.
   core unit tests cover `Secret` schema validation (duplicate or empty field
@@ -1138,3 +1201,11 @@ Each phase gets its own implementation plan.
   names stay valid, `@<id>` recommended for durable config; `confirm_on_use`
   stays under whole-entry LWW; strict `Secret` validator; answer is the
   commit point.
+- 2026-10-31: second Codex review applied: one waiting-read contract for
+  CLI `Read` and popup `CopySecretField`; `request_id` on all connected-app
+  messages and `Cancel{target_request_id}`; file-based login keychain item;
+  stale-`Unpaired` recovery under the lock; name limits and a byte-bounded
+  `PopupSearch`; shared unlock prompt with a waiter set and queued-dialog
+  expiry; chooser shows ID prefixes and member devices; tagged reference
+  selectors; server check by audit token and full code requirement; exit
+  codes for the 65 s timeout and a second `Unpaired`.

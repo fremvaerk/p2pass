@@ -64,12 +64,15 @@ Option 1 + a + iii, in phase 2 together with the extension.
   - `p2pass generate` makes a password with the desktop generator's options.
 - Reference: `p2pass://<vault>/<entry>/<field>`. Folders are not part of it.
   Designer's calls: exactly three components, split before one strict
-  percent-decode; a vault or entry component `@<hex>` is an ID, anything
-  else is a name. If an entry title or an approved vault name matches more
-  than one item, `read` fails non-zero and prints the matching IDs. IDs of
-  unapproved vaults are never returned: a name that matches an unapproved
-  vault opens the approval dialog (a chooser if several match) before any
-  entry lookup (spec §9.7).
+  percent-decode; a raw vault or entry component that starts with `@` is
+  an ID (`@<hex>`), anything else is a name (`%40` for a leading `@`), and
+  components travel tagged as `Name` or `Id`. Entry lookup happens only in
+  an approved vault. If a vault name matches only approved vaults and more
+  than one, or an entry title matches more than one entry, `read` fails
+  non-zero and prints the matching IDs. If any vault that matches the name
+  is unapproved, the desktop opens the approval dialog (a chooser with ID
+  prefixes and member devices if several match) and never returns
+  unapproved IDs (spec §9.7).
 - Designer's call: `read` works on `Secret` fields and on Login `username`,
   `password` and `totp` (the current code). It refuses all other kinds,
   including SshKey private keys (the ssh-agent covers them) and Passkey
@@ -90,11 +93,17 @@ Option 1 + a + iii, in phase 2 together with the extension.
     when it times out, its connection closes or the CLI sends `Cancel`; a
     late click has no effect. `List` answers in pages that each fit the
     1 MiB frame limit.
-  - Designer's calls (open questions settled): one CLI client per macOS
-    user (one shared Keychain item, `ThisDeviceOnly`, pairing under a file
-    lock); the desktop shows one dialog at a time, with `Busy` limits on
-    queued requests and pairing; before it sends its token, the CLI checks
-    that the socket server is code-signed with the p2pass Team ID.
+  - Designer's calls (open questions settled, second review applied): one
+    CLI client per macOS user (one shared item in the file-based login
+    keychain, never synced; every Keychain change, including recovery from
+    `Unpaired`, under one file lock so a late answer never deletes a newer
+    token); the desktop shows one dialog at a time, with `Busy` limits on
+    queued requests and pairing, and one shared unlock prompt for all
+    waiting requests; before it sends its token, the CLI checks the socket
+    server's code signature (audit token, Team ID and desktop bundle id).
+  - The waiting-read rules (version binding, revalidation, deadline,
+    cancellation) also cover the extension popup's `CopySecretField`, the
+    only other connected-app read that can wait for a dialog.
   - Settings → Browsers becomes Settings → Connected apps: browsers and CLI
     clients, per-client vault checkboxes, revoke.
   - Designer's call: message sets are separated by client kind. A CLI token

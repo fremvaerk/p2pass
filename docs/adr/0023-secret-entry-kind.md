@@ -40,8 +40,9 @@ Secret      { title, fields: Vec<SecretField>, notes, confirm_on_use: bool }
 SecretField { name, value: Text(String) | Bytes(Vec<u8>), concealed: bool }
 ```
 
-- Field names are non-empty and unique within one entry, so a reference
-  (ADR 0024) resolves to exactly one field. A record with an empty or
+- Field names are non-empty, at most 128 UTF-8 bytes (designer's call, so
+  connected-app metadata fits a frame), and unique within one entry, so a
+  reference (ADR 0024) resolves to exactly one field. A record with an empty or
   duplicate field name fails schema validation and is quarantined (spec
   §4.4); the editor refuses to save such an entry.
 - `Text` values may be multiline (age key, kubeconfig, `.env`, PEM). Small
