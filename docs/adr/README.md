@@ -25,10 +25,11 @@ a new one is added and the old one's status updated.
 | [0015](0015-passkeys-intercept-with-os-fallback.md) | Passkeys intercepted with "use browser/OS instead"; counter always 0 |
 | [0016](0016-ios-autofill-native-extension-uniffi.md) | iOS autofill via a Swift extension sharing the Rust core |
 | [0017](0017-ssh-agent-in-app.md) | Desktop app acts as an ssh-agent |
-| [0018](0018-frontend-react-tauri.md) | React + TypeScript + Tailwind inside Tauri 2; 1Password-like design |
+| [0018](0018-frontend-react-tauri.md) | React + TypeScript + Tailwind inside Tauri 2; 1Password-like design (superseded by 0025) |
 | [0019](0019-phasing-and-v1-scope.md) | Phase order and v1 non-goals (incl. no export/backup) |
 | [0020](0020-crypto-primitives-and-encoding.md) | Crypto primitives, separate X25519 key, canonical CBOR; no post-quantum in v1 |
 | [0021](0021-topic-derived-from-vault-key.md) | Discovery topic derived from a vault-key subkey |
 | [0022](0022-folders-one-level-per-vault.md) | Folders: one level per vault in v1, nesting in v2; the vault stays the only boundary |
 | [0023](0023-secret-entry-kind.md) | `Secret` entry kind: named text or bytes fields in one record (phase 1) |
 | [0024](0024-cli-desktop-companion.md) | Read-only CLI as a companion of the desktop app; pair once, approve each vault once (phase 2) |
+| [0025](0025-ui-slint-no-web-engine.md) | Slint for the desktop and iOS apps, no web engine (supersedes 0018); extension popup stays React |

@@ -1,6 +1,8 @@
 # 0018 — React + TypeScript + Tailwind inside Tauri 2; 1Password-like design
 
-Status: accepted · Date: 2026-08-23
+Status: superseded by [0025](0025-ui-slint-no-web-engine.md) · Date: 2026-08-23
+
+> Superseded: ADR 0025 replaces React + Tauri 2 with Slint for the desktop and iOS apps (no web engine). The extension popup stays React + TypeScript.
 
 ## Context
 Tauri 2 needs a web frontend; the brief wants "nice design" and a Rust core.
