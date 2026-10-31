@@ -1,6 +1,6 @@
 # p2pass — Design Spec
 
-Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders)
+Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders, 2026-10-31 `Secret` kind and CLI)
 Status: approved design, pre-implementation
 Source brief: `docs/project.md`
 
@@ -9,11 +9,14 @@ Source brief: `docs/project.md`
 A peer-to-peer password manager. A user owns one or more **vaults**; each vault
 is replicated directly between the user's devices with no server holding data.
 Desktop (macOS first), mobile (iOS first), and a Chrome extension that is a thin
-client of the desktop app.
+client of the desktop app. A read-only CLI, also a thin client of the desktop
+app, gives secrets to terminal tools (sops, AWS `credential_process`).
 
 Non-goals for v1: sharing vaults with other people, device revocation / key
-rotation, import from other managers, encrypted export/backup, secure notes,
-entry history UI, Linux/Windows/Android builds, self-hosted relay tooling. All
+rotation, import from other managers, encrypted export/backup, a dedicated
+secure-note kind (a `Secret` entry with only notes covers plain notes), entry
+history UI, Linux/Windows/Android builds, self-hosted relay tooling, a
+standalone (headless) CLI, CLI write commands. All
 of these are designed-for (the data model and abstractions leave room) but not
 built.
 
@@ -37,8 +40,9 @@ considered and rejected: see `docs/adr/README.md`.
 | Biometrics | Release an OS-secure-storage-cached copy of the local key (Touch ID / Face ID / Keystore). Password required after reboot, after the OS biometric lockout triggers, and after a master-password change. |
 | Extension | Chrome MV3, thin client over Native Messaging. Desktop holds all keys and enforces a per-browser vault ACL **and** per-request origin checks. The extension persists exactly one thing: its browser authorization token (not a vault secret). |
 | Extension scope | Autofill, save-on-submit, popup search/copy, TOTP, passkeys (WebAuthn interception with "use browser/OS instead" fallback). |
-| Entry types | Login, SshKey, Card, Identity, Passkey. |
-| Folders | One level per vault in v1 (a `Folder` entry + an optional `folder` field on every entry); folders inside folders in v2. Organization only: the vault stays the only boundary for pairing, keys, and the browser ACL. |
+| Entry types | Login, SshKey, Card, Identity, Passkey, Secret (named text or bytes fields, one record per entry; ADR 0023). |
+| Folders | One level per vault in v1 (a `Folder` entry + an optional `folder` field on every entry); folders inside folders in v2. Organization only: the vault stays the only boundary for pairing, keys, and the connected-app ACL. |
+| CLI | Read-only `p2pass` binary, a thin client of the running desktop app over the extension's socket: `read`, `list`, `generate`. Pairs once, then each vault is approved once; per-entry `confirm_on_use`. Phase 2 (ADR 0024). |
 | Extras | Password generator. |
 | ssh-agent | Desktop app acts as an ssh-agent over a unix socket; keys never written to disk unencrypted. Phase 4. |
 | iOS autofill | Native Swift Credential Provider extension linking the Rust core via uniffi; shared App Group + Keychain group. Phase 3. |
@@ -56,8 +60,8 @@ considered and rejected: see `docs/adr/README.md`.
   identities (Ed25519 public keys), IP addresses, opaque topic hashes, timing.
   An observer can learn that two devices belong together, not what they hold.
 - **Stored in plaintext locally only**: member lists, peer address hints,
-  browser ACLs. These never leave the device except member records, which
-  travel to vault members.
+  connected-app ACLs (browsers and CLI clients). These never leave the
+  device except member records, which travel to vault members.
 
 ### 2.2 Why "no relays" is defined the way it is
 
@@ -85,8 +89,9 @@ LAN, public IP, or UPnP/NAT-PMP only) is a configuration option.
  apps/desktop (Tauri+React)  apps/mobile (Tauri)   Swift iOS AutoFill ext
  + apps/native-host shim     phase 3               phase 3
  + ssh-agent (phase 4)
-        ▲
+        ▲                    (ext.sock, §9.1)
  apps/extension (Chrome MV3, TypeScript) — thin client
+ apps/cli (`p2pass`, Rust) — thin client, phase 2
 ```
 
 Rules:
@@ -96,6 +101,9 @@ Rules:
   `unlock(password)`, `lock()`) and never see keys or ciphertext.
 - `core` has no UI, Tauri, or iroh dependency. It is unit-testable with an
   in-memory `Transport`.
+- The connected-app socket server (§9.1) is part of the desktop app's Rust
+  side, not of its UI layer. `apps/native-host` and `apps/cli` hold no keys
+  and no vault data; they only talk to that socket.
 - Keep it simple: no plugin systems, no generic event buses, no abstractions
   beyond `Transport` and the entry-type enum.
 
@@ -219,7 +227,7 @@ Member record (plaintext, signed):
 ```
 Entry {
   entry_id: [u8;16]
-  kind:     VaultMeta | Folder | Login | SshKey | Card | Identity | Passkey
+  kind:     VaultMeta | Folder | Login | SshKey | Card | Identity | Passkey | Secret
   fields:   per-kind struct
   folder:   Option<[u8;16]>  (entry_id of a Folder in the same vault)
   created_at, updated_at: u64 (unix ms, informational only)
@@ -231,7 +239,30 @@ SshKey   { title, private_key_pem, public_key, comment, confirm_on_use: bool }
 Card     { title, holder, number, expiry, cvv, notes }
 Identity { title, name fields, address fields, phone, email, notes }
 Passkey  { rp_id, rp_name, user_handle, user_name, credential_id, private_key (COSE), created_at }
+Secret   { title, fields: Vec<SecretField>, notes, confirm_on_use: bool }
+SecretField { name, value: Text(String) | Bytes(Vec<u8>), concealed: bool }
 ```
+
+**Secrets** (ADR 0023) hold values that no other kind has a place for: an age
+identity, AWS access keys, a kubeconfig, a `.env` file, a PEM certificate
+(`Text`, may be multiline), or a small binary such as `.p12`/`.pfx`,
+`.jks`/`.keystore` or a keytab (`Bytes`, a CBOR byte string in the canonical
+CBOR of §4.4; no format change).
+
+- Field names are non-empty and unique within one entry, so a CLI reference
+  (§9.7) resolves to exactly one field. A record with an empty or duplicate
+  field name fails schema validation and is quarantined (§4.4); the editor
+  refuses to save it.
+- `fields` may be empty; a `Secret` with only `notes` is a secure note.
+- The whole entry is one record, so the 64 KiB record limit (§4.4) applies
+  to the entry: about 60 KiB is usable for fields and notes. The editor
+  shows the size and refuses to save above the limit. Larger files need
+  attachments (§10).
+- `confirm_on_use` makes the desktop ask before each CLI read of the entry
+  (§9.7). It does not apply to the desktop UI or to a copy from the
+  extension popup, which are already direct user actions.
+- The extension never autofills a `Secret`; the popup can search it and copy
+  a `Text` field (§9.3).
 
 **Passkeys** follow the synced-authenticator model (same as iCloud Keychain,
 Bitwarden): the signature counter is **always 0** (allowed by WebAuthn for
@@ -242,7 +273,8 @@ BE=1, BS=1 (backup-eligible and backed up — a synced credential). Attestation
 is `none`. Private keys are ES256 (P-256) by default.
 
 **Folders** (one level in v1; ADR 0022) organize entries inside one vault
-and grant nothing: pairing, keys, and the browser ACL stay per vault.
+and grant nothing: pairing, keys, and the connected-app ACL stay per vault.
+They apply to `Secret` entries like any other kind.
 
 - A `Folder` is an ordinary LWW entry with a random `entry_id` (unlike
   `VaultMeta`'s fixed id). `folder` is always `None` on `Folder` and
@@ -326,8 +358,9 @@ plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
 - A record is accepted only if `author` is a valid member (§4.2) at ingest
   time. Since member records are always transferred before entry records
   (§5), an unknown author is an error, not a buffering case.
-- **Limits**: record size ≤ 64 KiB (attachments are not a v1 feature);
-  a peer sending a larger frame is disconnected.
+- **Limits**: record size ≤ 64 KiB (attachments are not a v1 feature); one
+  entry is one record, so this bounds a whole `Secret` entry (§4.3). A peer
+  sending a larger frame is disconnected.
 
 ### 4.5 On-disk storage (SQLite, one file per device)
 
@@ -339,8 +372,8 @@ plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
 | `quarantine` | records that verified but did not decrypt/parse | encrypted by vault key |
 | `members` | member records | signed, plaintext PeerIds |
 | `peers` | known peer ids + last-seen addr hints per vault, backoff state | plaintext (ids only) |
-| `entry_index` | one row per entry: `entry_id`, `vault_id`, encrypted blob of {kind, title, username, urls, rp_id, folder} (a `Folder` row's title is its name), `index_generation` | per-row XChaCha20-Poly1305 under local key |
-| `browsers` | browser id, token hash, allowed vault ids | token hashed (BLAKE3) |
+| `entry_index` | one row per entry: `entry_id`, `vault_id`, encrypted blob of {kind, title, username, urls, rp_id, folder, field names} (a `Folder` row's title is its name; field names only for `Secret`, values are never indexed), `index_generation` | per-row XChaCha20-Poly1305 under local key |
+| `clients` | connected apps (§9.1): client id, client kind (`Browser` \| `Cli`), label, token hash, allowed vault ids | token hashed (BLAKE3) |
 
 **Index execution model**: on unlock the index rows are decrypted into an
 in-memory structure (an in-memory SQLite database with FTS, or a plain
@@ -455,11 +488,11 @@ A proof that doesn't verify, a burned secret, or an expired invite all yield
 the same `JoinRejected` (no oracle).
 
 **Leave** — in one transaction: delete wrapped key, records, quarantine,
-index rows, member records, peer hints, and browser-ACL entries for that
-vault; remove `topic_key` from the keychain; leave the topic. Other devices
+index rows, member records, peer hints, and connected-app ACL entries for
+that vault; remove `topic_key` from the keychain; leave the topic. Other devices
 still list this device as a member and will offer to sync; this device answers
 `Hello` without the vault's topic, so nothing is exchanged. Re-joining later
-creates a fresh member record and starts with an empty browser ACL.
+creates a fresh member record and starts with an empty connected-app ACL.
 
 ## 7. Unlock and lock
 
@@ -470,10 +503,12 @@ creates a fresh member record and starts with an empty browser ACL.
   `quarantine` candidates. Or: biometric → OS releases cached local key.
 - **Lock** = a single core event that (a) zeroizes local key, vault keys, the
   in-memory index, and every decrypted entry held by core; (b) fails every
-  in-flight secret-returning call with `Locked`; (c) is broadcast to UIs. The
-  desktop UI drops all entry state and shows the lock screen; the extension
-  background receives `Locked` over the native port, clears its state, and
-  closes any open popup. Secrets handed to a UI are one-shot values the UI
+  in-flight secret-returning call with `Locked`, including CLI `Read`s
+  waiting for a confirm dialog; (c) is broadcast to UIs and connected apps.
+  The desktop UI drops all entry state and shows the lock screen; the
+  extension background receives `Locked` over the native port, clears its
+  state, and closes any open popup; a CLI with a request in flight gets
+  `Locked` and exits with an error (§9.7). Secrets handed to a UI are one-shot values the UI
   must not cache; the UI keeps them only while displayed. `entry_index` stays
   on disk (encrypted). Auto-lock after N minutes idle (default 15), on system
   sleep, and on explicit lock. Sync and the ssh-agent socket keep running; the
@@ -501,8 +536,15 @@ Screens (phase 1):
 - Onboarding (master password, Touch ID enrolment)
 - Vault list, create vault, invite (QR + copyable string), join (scan QR via
   camera or paste string), leave vault
-- Entry list + detail + edit for all five kinds, password generator
-  (length, charsets, passphrase mode)
+- Entry list + detail + edit for all six kinds (Login, SshKey, Card,
+  Identity, Passkey, Secret), password generator (length, charsets,
+  passphrase mode)
+- Secret edit/detail (§4.3): add, rename, reorder and remove fields; each
+  field is text (multiline) or bytes ("Load from file"), and concealed or
+  not; the form shows the entry size against the limit and the
+  `confirm_on_use` toggle. Detail shows a concealed value only after a
+  click, like a password; a bytes value shows its size and a "Save to
+  file" button, never its content. Text fields have a copy button
 - Folders (§4.3): create / rename / delete a folder in the sidebar (delete
   keeps its items, which move to "No folder"); the edit form has a Folder
   field; drag and drop an item onto a folder moves it there
@@ -514,14 +556,23 @@ Screens (phase 1):
 - Lock screen
 - Sync status per vault: in sync / syncing / "device X reachable only via
   relay — sync paused" with the per-vault "Allow relayed sync" toggle
-- Settings → Browsers (phase 2): list of paired browsers, per-browser vault
-  checkboxes, revoke browser
+- Settings → Connected apps (phase 2): list of paired browsers and CLI
+  clients with their kind and label, per-client vault checkboxes, revoke
+  client
+- Connected-app dialogs (phase 2, modal, brought forward like the
+  join-confirm dialog): pairing ("Chrome (*profile*) wants to connect",
+  "p2pass CLI wants to connect"), vault approval ("p2pass CLI wants access
+  to vault *name*"), and the `confirm_on_use` confirm for a CLI read
 - Settings → Devices: per-vault read-only list of member devices
 - Join-confirm dialog with SAS code (modal, can appear while app is in
   background → system notification brings it forward)
 - Vault warning banner when `quarantine` is non-empty
 
-## 9. Chrome extension (apps/extension, apps/native-host)
+## 9. Connected apps: Chrome extension and CLI (apps/extension, apps/native-host, apps/cli)
+
+The desktop app serves two kinds of local clients over one socket: the
+Chrome extension (via the native host, §9.2–§9.6) and the CLI (§9.7). Both
+are thin clients: they hold no keys and no vault data at rest.
 
 ### 9.1 Transport and trust boundary
 
@@ -532,27 +583,43 @@ Screens (phase 1):
   (`$HOME/Library/Application Support/p2pass/ext.sock`, mode 0600, in a
   0700 directory); it holds no state and does no translation. If the app isn't
   running it launches it.
-- **Framing**: both hops use Chrome's Native Messaging format — u32 native-
-  endian length prefix + UTF-8 JSON, ≤ 1 MiB per message (Chrome's limit).
+- **CLI**: `apps/cli` (§9.7) connects to the same socket directly, with the
+  same framing; there is no shim. The socket keeps its name `ext.sock`. The
+  socket server is in the desktop app's Rust side, not in its UI layer.
+- **Framing**: both extension hops and the CLI use Chrome's Native
+  Messaging format — u32 native-endian length prefix + UTF-8 JSON, ≤ 1 MiB
+  per message (Chrome's limit).
   The desktop validates every message against a schema; a malformed or
-  oversize message closes that browser's connection.
-- **Local threat model**: any process running as the user can open the socket.
-  That is the same boundary as the user's keychain; it is why the socket does
-  not grant anything by itself — every request must carry a browser token
-  (below) and pass origin checks, and the pairing dialog is the only way to
-  mint a token.
-- **Pairing**: first connection from a browser profile → desktop shows
-  "Chrome (*profile name*) wants to connect". The profile name is
-  self-reported by the extension and is only a label. On allow, desktop mints
-  a `browser_id` + 32-byte random token; the extension stores both in
-  `chrome.storage.local` (this token is the one persisted item and is an
-  authorization token, not a vault secret). Every subsequent message carries
-  the token; the desktop matches its BLAKE3 hash and loads the ACL. Revoking
-  a browser deletes the row.
-- **Vault ACL**: `browsers.allowed_vaults`. Enforced in the desktop process;
-  the extension never receives data from other vaults. The ACL stays per
-  vault; the extension does not use folders (it matches by website), and
-  `SaveCredential` writes `folder = None`.
+  oversize message closes that client's connection.
+- **Client kinds**: every paired client has a kind, `Browser` or `Cli`, fixed
+  at pairing. Each kind has its own message set (§9.3); only `Pair` and
+  `GeneratePassword` are shared. A message outside the token's kind is
+  refused, so a CLI token cannot send `ListMatching` or `GetCredential`,
+  and a browser token cannot send `Read`. Origin binding (§9.2) applies to
+  browser messages only.
+- **Local threat model**: any process running as the user can open the
+  socket, and can run `p2pass` with the token the CLI keeps in the user's
+  Keychain. That is the same boundary as the user's keychain. The socket
+  does not grant anything by itself — every request must carry a client
+  token (below), browser requests must pass origin checks, and the pairing
+  dialog is the only way to mint a token. For the CLI, the token alone does
+  not stop same-user malware: the per-vault approval and the per-entry
+  `confirm_on_use` (§4.3) are what limit exposure.
+- **Pairing**: first connection from a client → desktop shows a pairing
+  dialog: "Chrome (*profile name*) wants to connect" or "p2pass CLI wants to
+  connect". The profile name or CLI label is self-reported and is only a
+  label. On allow, desktop mints a `client_id` + 32-byte random token. The
+  extension stores both in `chrome.storage.local` (this token is its one
+  persisted item and is an authorization token, not a vault secret); the
+  CLI stores both in the macOS Keychain. Every subsequent message carries
+  the token; the desktop matches its BLAKE3 hash and loads the client's kind
+  and ACL. Revoking a client deletes the row.
+- **Vault ACL**: `clients.allowed_vaults`. Enforced in the desktop process;
+  a client never receives data from other vaults. A browser's vaults are
+  ticked in Settings → Connected apps; a CLI client also gets a vault the
+  first time a `Read` touches it and the user allows it (§9.7). The ACL
+  stays per vault and ignores folders. The extension does not use folders
+  (it matches by website), and `SaveCredential` writes `folder = None`.
 
 ### 9.2 Origin binding
 
@@ -582,15 +649,31 @@ extension has **observed**, never one the page claims:
 - **User authorization**: fills are user-initiated (click on the in-page
   dropdown or popup); there is no automatic fill on page load.
 
-### 9.3 Messages (extension → desktop)
+### 9.3 Messages
 
-`Pair{profile_name}` · `ListMatching{origin}` → titles/usernames/entry ids ·
+**Extension → desktop** (kind `Browser`):
+`Pair{kind: Browser, label: profile_name}` ·
+`ListMatching{origin}` → titles/usernames/entry ids ·
 `GetCredential{entry_id, origin}` → one-shot secret ·
 `SaveCredential{origin, username, password, vault_id}` ·
 `Totp{entry_id, origin}` → code + ttl ·
 `PasskeyCreate{...}` / `PasskeyGet{...}` (below) ·
-`GeneratePassword{options}` · desktop → extension: `Locked`, `Unlocked`,
-`AclChanged`.
+`GeneratePassword{options}` ·
+`CopySecretField{entry_id, field}` → one-shot text value, accepted only from
+the extension's popup page (the background checks the sender), never from a
+content script, and only for a `Text` field of a `Secret` (§4.3) ·
+desktop → extension: `Locked`, `Unlocked`, `AclChanged`.
+
+Popup search includes `Secret` entries (title and field names).
+
+**CLI → desktop** (kind `Cli`, §9.7): `Pair{kind: Cli, label}` → client id +
+token · `List{}` → per approved vault: vault id and name, and per entry:
+entry id, folder name, title, kind, readable field names (never values) ·
+`Read{vault, entry, field}` (the decoded reference segments) → one-shot
+value (`text`, or `bytes` as base64 in JSON), or an error: `NotFound`,
+`Ambiguous{ids}`, `NotReadable` (kind or field not allowed), `Denied`
+(approval or confirm declined or timed out), `Locked`, `Unpaired` (unknown
+or revoked token) · `GeneratePassword{options}`.
 
 ### 9.4 Components
 
@@ -619,7 +702,91 @@ close and on `Locked`).
 ### 9.6 Locked desktop
 
 Extension shows "Unlock p2pass" and a button that focuses the desktop app;
-all requests other than `Pair` return `Locked`.
+all browser requests other than `Pair` and `GeneratePassword` return
+`Locked`. CLI requests wait for unlock instead (§9.7).
+
+### 9.7 CLI (apps/cli)
+
+A small Rust binary `p2pass`, phase 2 (ADR 0024). It is read-only and holds no
+keys and no vault data; the desktop app does all resolution, authorization
+and decryption.
+
+**Commands**
+
+- `p2pass read <ref>` prints one field to stdout exactly as stored: a `Text`
+  value as-is, a `Bytes` value as raw bytes, with no added newline. If stdout
+  is a terminal, `read` refuses a `Bytes` value (redirect it to a file).
+- `p2pass list` prints one line per entry of the approved vaults, tab-
+  separated: vault, folder (empty for "No folder"), title, kind, readable
+  field names. It never prints values and never opens an approval dialog;
+  unapproved vaults are not shown.
+- `p2pass generate [options]` prints a password made by the desktop
+  generator, with the same options (length, charsets, passphrase mode). It
+  needs no vault access and works while the desktop is locked.
+
+**Reference**: `p2pass://<vault>/<entry>/<field>`. Folders are not part of
+it. Designer's calls:
+
+- Each segment is percent-encoded UTF-8 (a `/` in a title is `%2F`) and
+  matches a vault name, an entry title or a field name exactly (case-
+  sensitive) after decoding.
+- A vault segment of 64 lowercase hex characters, or an entry segment of 32,
+  is an ID (`vault_id` / `entry_id` in hex) and is matched as an ID.
+- If a vault name or an entry title matches more than one non-deleted item,
+  `read` fails with `Ambiguous` and prints the matching IDs; the user then
+  uses an ID segment.
+- Readable fields: every field of a `Secret`, and `username`, `password` and
+  `totp` (the current code, computed by core) of a Login. All other kinds are
+  `NotReadable`, including SshKey private keys (the ssh-agent covers them,
+  §10) and Passkey keys.
+
+**Authorization** (per CLI client, §9.1):
+
+1. No token in the Keychain, or the desktop answers `Unpaired` → the CLI
+   sends `Pair` and the desktop shows the pairing dialog.
+2. A `Read` that touches a vault not in the client's ACL → desktop dialog
+   "p2pass CLI wants access to vault *name*". Allow adds the vault to the
+   ACL; there are no further prompts per call. Deny → `Denied`.
+3. A `Read` of a `Secret` with `confirm_on_use` → desktop confirm dialog for
+   that read ("p2pass CLI wants to read *field* of *title*"). Deny →
+   `Denied`.
+
+**Desktop not running or locked**: if the socket does not answer, the CLI
+starts the desktop app, as the native host does. If the desktop is locked, it
+holds the CLI request and shows its unlock prompt (Touch ID or password); the
+request continues after unlock. Designer's call: the CLI waits at most 60
+seconds for any step that needs the user (start, unlock, pairing, approval,
+confirm). After that it exits with an error, and the desktop closes the open
+dialog as declined. A lock (§7) during a request fails it with `Locked`.
+
+**Exit codes** (designer's call): `0` success · `1` desktop unreachable or
+protocol error · `2` usage or reference error (`NotFound`, `Ambiguous`,
+`NotReadable`, bytes to a terminal) · `3` `Denied` (including a dialog
+timeout) · `4` `Locked` (unlock timeout or lock during the request). Errors go
+to stderr; stdout gets only the value.
+
+**Examples** (also in the user docs):
+
+```sh
+# sops: age identity from a Secret entry "sops-age" with a text field "key"
+export SOPS_AGE_KEY_CMD="p2pass read p2pass://Dev/sops-age/key"
+```
+
+```sh
+#!/bin/sh
+# AWS credential_process wrapper: ~/.aws/config →
+#   credential_process = /path/to/p2pass-aws-prod
+printf '{"Version":1,"AccessKeyId":"%s","SecretAccessKey":"%s"}' \
+  "$(p2pass read p2pass://Dev/aws-prod/access_key_id)" \
+  "$(p2pass read p2pass://Dev/aws-prod/secret_access_key)"
+```
+
+AWS key values contain only letters, digits, `+` and `/`, so no JSON escaping
+is needed. There is no AWS-specific command (ADR 0024).
+
+**Not in this version**: write commands, vault administration (create,
+invite, join, lock), a standalone/headless CLI, an MCP server,
+`inject`/`run` templating, an AWS command, attachments.
 
 ## 10. Later phases (designed for, not built in v1)
 
@@ -635,17 +802,21 @@ all requests other than `Pair` return `Locked`.
   app only, so a stale index in the extension means "search the main app".
   The AutoFill extension ignores folders (it matches by website) and its
   saves write `folder = None`. Android mirrors this with the Autofill Framework and Keystore.
+  iOS shows and copies the text fields of a `Secret` (§4.3); it does not
+  save bytes values to files.
 - **Phase 4 — ssh-agent**: desktop listens on `$HOME/.p2pass/agent.sock`,
   implements the ssh-agent protocol (list identities, sign). Signing uses the
   decrypted `SshKey` entry in memory; `confirm_on_use` shows a dialog.
-  Settings shows the `export SSH_AUTH_SOCK=...` line.
+  Settings shows the `export SSH_AUTH_SOCK=...` line. This is how ssh keys
+  reach terminal tools; the CLI (§9.7) does not print them.
 - **Later**: encrypted export/backup (`.p2pass` file: records + vault key
   under a passphrase-derived key — closes the "lost every device" hole),
   device revocation + vault key rotation (new `KeyRotation` record type;
   prior art for the key-agreement side: Keyhive/BeeKEM by Ink & Switch —
   TreeKEM-style group keys with post-compromise security, pre-alpha as of
   2026-09),
-  Linux/Windows builds, import (Bitwarden JSON, 1PUX, CSV), secure notes,
+  Linux/Windows builds, import (Bitwarden JSON, 1PUX, CSV), a dedicated
+  secure-note kind (rich text; plain notes fit a `Secret`, §4.3),
   history UI, self-hosted relay guide, strict no-relay mode UI toggle,
   optional Nostr-based discovery backend (publish encrypted address hints as
   ephemeral events to a topic-derived room on free public Nostr relays — a
@@ -655,7 +826,12 @@ all requests other than `Pair` return `Locked`.
   (LWW permits pruning superseded records once all members have them; decide
   jointly with the history UI, which wants them kept), folders inside
   folders (v2, see ADR 0022: `parent` on `Folder` plus a deterministic
-  cycle-repair rule), tags.
+  cycle-repair rule), tags, attachments and large files (chunked records
+  beyond the 64 KiB entry limit; they must ship together with log
+  compaction, because the append-only log keeps every version on every
+  device — ADR 0023), a standalone (headless) CLI that links core with its
+  own device identity and sync, for servers and CI (ADR 0024), CLI write
+  commands and `inject`/`run` templating.
 
 ## 11. Repository layout
 
@@ -667,6 +843,7 @@ crates/ffi/             # uniffi bindings (phase 3)
 apps/desktop/           # Tauri 2 + React
 apps/extension/         # Chrome MV3 (TypeScript, Vite)
 apps/native-host/       # Native Messaging shim
+apps/cli/               # `p2pass` read-only CLI (phase 2)
 packages/ui/            # shared React components (desktop + extension popup)
 docs/
 ```
@@ -704,6 +881,19 @@ docs/
   native host; tests that a credential listed for `a.example` is refused for
   `b.example`, that a fill is dropped after navigation, and that an RP ID
   outside the origin is refused.
+- **cli**: integration tests run the `p2pass` binary against a test desktop
+  socket server over a temp SQLite: an unapproved vault opens the approval
+  dialog (allow → value, deny → exit `3`) and a second read does not prompt;
+  `confirm_on_use` opens the confirm dialog on each read; a locked desktop
+  holds the request and the CLI exits `4` after 60 s without unlock; a lock
+  during a read returns `Locked`; a CLI token is refused for `ListMatching`
+  / `GetCredential`, and a browser token is refused for `Read`; an ambiguous
+  vault name or entry title exits `2` and prints the IDs, and an ID segment
+  then resolves; `read` of an SshKey or Passkey is `NotReadable`; a `Text`
+  value is printed byte-exact with no added newline; `list` prints no
+  values and no unapproved vaults. core unit tests cover `Secret` schema
+  validation (duplicate or empty field name → quarantine) and the entry
+  size limit.
 - CI: `cargo test --workspace`, `cargo clippy -D warnings`, extension unit +
   Playwright, on macOS runners.
 
@@ -711,8 +901,8 @@ docs/
 
 | Phase | Deliverable | Done when |
 |---|---|---|
-| 1 | core + net-iroh + macOS desktop | Two Macs create/join a vault via QR with SAS, CRUD all entry kinds, sync over internet (direct) and LAN, correct pause + opt-in on relay-only paths, lock/unlock with Touch ID |
-| 2 | Chrome extension + native host + browser ACL | Autofill, save-on-submit, popup search/copy, TOTP, passkeys with OS fallback, per-browser vault access, origin binding tests green |
+| 1 | core + net-iroh + macOS desktop | Two Macs create/join a vault via QR with SAS, CRUD all entry kinds (incl. `Secret` with text and bytes fields), sync over internet (direct) and LAN, correct pause + opt-in on relay-only paths, lock/unlock with Touch ID |
+| 2 | Chrome extension + native host + CLI + connected-app ACL | Autofill, save-on-submit, popup search/copy, TOTP, passkeys with OS fallback, per-client vault access, origin binding and CLI tests green; sops decrypts with `SOPS_AGE_KEY_CMD` and the AWS CLI authenticates with the `credential_process` wrapper (§9.7) |
 | 3 | iOS app + AutoFill/passkey extension | Phone joins a vault via QR, autofills in Safari/apps |
 | 4 | ssh-agent | `ssh` uses a key from a vault with optional confirm |
 
@@ -740,3 +930,8 @@ Each phase gets its own implementation plan.
   §9.1, §10, §12. Codex review of the change applied: Move to vault commits
   both records atomically and uses a fresh `entry_id`; folder schema errors
   vs dangling references; source copy can survive a move.
+- 2026-10-31: `Secret` entry kind (ADR 0023) and read-only CLI as a desktop
+  companion (ADR 0024): §1, §2, §2.1, §3, §4.3, §4.4, §4.5, §6, §7, §8, §9
+  (retitled; §9.1 client kinds, §9.3 CLI messages, new §9.7), §10, §11,
+  §12, §13. Settings → Browsers becomes Settings → Connected apps; the
+  `browsers` table becomes `clients`.
