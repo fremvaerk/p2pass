@@ -90,6 +90,11 @@ Option 1 + a + iii, in phase 2 together with the extension.
     when it times out, its connection closes or the CLI sends `Cancel`; a
     late click has no effect. `List` answers in pages that each fit the
     1 MiB frame limit.
+  - Designer's calls (open questions settled): one CLI client per macOS
+    user (one shared Keychain item, `ThisDeviceOnly`, pairing under a file
+    lock); the desktop shows one dialog at a time, with `Busy` limits on
+    queued requests and pairing; before it sends its token, the CLI checks
+    that the socket server is code-signed with the p2pass Team ID.
   - Settings → Browsers becomes Settings → Connected apps: browsers and CLI
     clients, per-client vault checkboxes, revoke.
   - Designer's call: message sets are separated by client kind. A CLI token

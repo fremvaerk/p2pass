@@ -253,6 +253,12 @@ CBOR of §4.4; no format change).
   (§9.7) resolves to exactly one field. A record with an empty or duplicate
   field name fails schema validation and is quarantined (§4.4); the editor
   refuses to save it.
+- Schema validation is strict: the value tag is exactly `Text` or `Bytes`,
+  and `concealed` and `confirm_on_use` are required booleans (a missing
+  `confirm_on_use` is a schema error, never a default of `false`). Core uses
+  the same validator for a local save, at ingest/unlock, and in an index
+  rebuild. A record that fails it is quarantined as a whole; none of its
+  fields is readable.
 - `fields` may be empty; a `Secret` with only `notes` is a secure note.
 - The whole entry is one record, so the record limit (§4.4) applies to the
   entry: about 60 KiB is usable for fields and notes (guidance only). Before
@@ -262,7 +268,11 @@ CBOR of §4.4; no format change).
 - `confirm_on_use` makes the desktop ask before each read of the entry by a
   connected app: a CLI `Read` (§9.7) and a popup `CopySecretField` (§9.3).
   The desktop cannot verify where a socket request comes from, so the popup
-  gets no exception. It does not apply inside the desktop UI.
+  gets no exception. It does not apply inside the desktop UI. The flag is an
+  ordinary entry field under whole-entry LWW (§2 Conflicts): a concurrent
+  edit on another device that did not see the flag change can revert it.
+  Designer's call: this is accepted and stated in the user docs; the detail
+  view always shows the current flag.
 - The extension never autofills a `Secret`; the popup can search it and copy
   a `Text` field (§9.3).
 
@@ -614,7 +624,17 @@ are thin clients: they hold no keys and no vault data at rest.
   same-user malware (the desktop cannot tell the real extension or CLI from
   another process that holds the token): the per-vault ACL and the
   per-entry `confirm_on_use` (§4.3), which applies to every connected-app
-  read, are what limit exposure.
+  read, are what limit exposure. The `clients` table is plaintext (§4.5), so
+  the desktop checks a token while locked; a caller without a valid token
+  can make only the pairing dialog appear, never the unlock prompt.
+- **Server authenticity** (designer's call): a same-user process could bind
+  a fake socket to steal the CLI token. Before it sends a token, the CLI
+  checks that the socket's directory is owned by the user with mode 0700,
+  reads the server's process id from the connection (`LOCAL_PEERPID`), and
+  verifies that this process is code-signed with the p2pass Team ID (a
+  `SecCode` requirement check). On failure it sends nothing and exits `1`.
+  The desktop app takes a single-instance lock at start, then removes a
+  stale socket file before it binds.
 - **Pairing**: first connection from a client → desktop shows a pairing
   dialog: "Chrome (*profile name*) wants to connect" or "p2pass CLI wants to
   connect". The profile name or CLI label is self-reported and is only a
@@ -701,7 +721,8 @@ one-shot value (`text`, or `bytes` as standard base64 in JSON) plus the
 resolved `vault_id`, or an error: `NotFound`, `Ambiguous{ids}`,
 `NotReadable` (kind or field not allowed), `Denied` (approval or confirm
 declined or timed out), `Changed` (entry changed during a dialog), `Locked`,
-`Unpaired` (unknown or revoked token) · `Cancel{request_id}` ·
+`Unpaired` (unknown or revoked token), `Busy` (dialog limits, §9.7) ·
+`Cancel{request_id}` ·
 `GeneratePassword{options}`.
 
 ### 9.4 Components
@@ -830,6 +851,32 @@ checks token, ACL and lock again for each page):
    and closes their dialogs (`Unpaired` or `Denied`); a lock (§7) cancels
    them with `Locked`.
 
+**Client identity** (designer's calls):
+
+- One CLI client per macOS user account: every `p2pass` install and
+  invocation shares one Keychain item (generic password, service
+  `p2pass-cli`, account `default`), which holds the
+  `client_id` and token. It is created with
+  `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, so it never syncs to
+  iCloud Keychain, and with no access group. The CLI binary is code-signed
+  with a stable identity, so the item's access list survives updates.
+- Pairing runs under an exclusive file lock
+  (`$HOME/Library/Application Support/p2pass/cli-pair.lock`): concurrent
+  first-use invocations wait, and then use the item the first one stored.
+- On `Unpaired` the CLI deletes the item and pairs again, once per
+  invocation. A declined pairing exits `3`. If the Keychain is not
+  accessible, the CLI exits `1`.
+- The label is "p2pass CLI"; the pairing dialog shows the label and what is
+  granted: "can ask for access to vaults; reads need your approval per
+  vault".
+
+**Dialog limits** (designer's calls): the desktop shows one connected-app
+dialog at a time and queues the others; a queued request keeps its own
+60-second budget. At most one pairing dialog is open or queued at a time; a
+second `Pair` gets `Busy`. Each client can have at most 8 requests waiting
+for the user; more get `Busy`. After a declined pairing, the desktop answers
+`Busy` to every CLI `Pair` for 30 seconds.
+
 **Deadlines and cancellation** (designer's calls, enforced by the desktop,
 not only by the CLI):
 
@@ -847,13 +894,25 @@ not only by the CLI):
   native host does, and waits at most 60 seconds for the socket. The CLI
   waits at most 65 seconds for an answer to a sent request, then sends
   `Cancel` and exits.
+- The answer is the commit point: once the desktop has written the value to
+  the socket, a later lock or revoke cannot recall it (from the CLI, a
+  socket buffer, or the consumer of stdout). Before that point, every
+  cancellation rule above applies.
 
 **Exit codes** (designer's call): `0` success · `1` desktop unreachable,
-protocol error, or failed stdout write · `2` usage or reference error
+server check failed, Keychain not accessible, `Busy`, protocol error
+(including bad base64), or failed stdout write · `2` usage or reference error
 (`NotFound`, `Ambiguous`, `NotReadable`, bad reference, bytes to a
-terminal) · `3` `Denied` or `Changed` (including a dialog timeout) · `4`
+terminal) · `3` `Denied` or `Changed` (including a dialog timeout and a
+declined pairing) · `4`
 `Locked` (unlock timeout or lock during the request). Errors go to stderr;
 stdout gets only the value.
+
+**Names or IDs** (designer's call): both are valid in a reference, and the
+examples use names because they are readable. The user docs recommend an
+`@<id>` reference (shown by `list`) for configuration that must keep working
+after a rename or when a second item gets the same name. A `Changed` or
+`Locked` result is never retried by the CLI; the calling tool decides.
 
 **Examples** (also in the user docs):
 
@@ -1013,6 +1072,11 @@ docs/
     `Bytes` value to a terminal is refused; `list` prints no values and no
     unapproved vaults, escapes tab, newline and control characters in names,
     and pages correctly through a list larger than 1 MiB;
+  - client identity and limits: two concurrent first-use invocations open
+    one pairing dialog; a revoked token leads to one new pairing; a 9th
+    waiting request and a second `Pair` get `Busy`; a server that is not
+    signed with the p2pass Team ID gets no token; a request without a
+    valid token never opens the unlock prompt;
   - examples: both AWS wrappers exit non-zero and print nothing when a read
     is denied or locked; sops decrypts with `SOPS_AGE_KEY_CMD`.
   core unit tests cover `Secret` schema validation (duplicate or empty field
@@ -1068,3 +1132,9 @@ Each phase gets its own implementation plan.
   `request_id` and `Cancel`; paged `List`; checked AWS wrappers plus a
   one-field variant; strict reference grammar with `@<hex>` IDs; escaped
   `list` output with IDs; record size vs frame size; `PopupSearch` message.
+- 2026-10-31: open questions of that review settled (designer's calls): one
+  shared Keychain item per user with a pairing file lock; dialog queue and
+  `Busy` limits; server code-signature check before the token is sent;
+  names stay valid, `@<id>` recommended for durable config; `confirm_on_use`
+  stays under whole-entry LWW; strict `Secret` validator; answer is the
+  commit point.
