@@ -1,6 +1,6 @@
 # 0025 — Slint for the desktop and iOS apps; no web engine
 
-Status: accepted, supersedes [0018](0018-frontend-react-tauri.md) · Date: 2026-10-31
+Status: accepted, supersedes [0018](0018-frontend-react-tauri.md) · Date: 2026-10-31, revised 2026-10-31 (license GPL-3.0-or-later; acceptance gate results)
 
 ## Context
 ADR 0018 chose React + TypeScript + Tailwind inside Tauri 2 for the desktop
@@ -40,7 +40,7 @@ Prototype results (FINDINGS checklist):
 | One `.slint` file + one `main.rs` for desktop and phone | pass |
 | iOS simulator build / launch / render / keyboard opens / secure field | pass |
 | Text input (typing, paste, selection, IME) | partial: needs a human |
-| Accessibility / VoiceOver | partial: roles and labels set, VoiceOver not heard |
+| Accessibility / VoiceOver | partial: roles and labels set, VoiceOver not heard; later macOS pass (user, 2026-10-31), iOS not tested (see Acceptance gate) |
 | Touch on the simulator | not tested (no Simulator window on this Xcode install) |
 
 ## Options considered
@@ -160,15 +160,34 @@ the fallback is a **SwiftUI shell over the Rust core via UniFFI, for iOS
 only** — not Makepad. The desktop decision does not depend on the iOS
 result.
 
-### Slint license: GPLv3 for now
+**Result (2026-10-31)**:
+
+- Item 1: VoiceOver on macOS **pass** (the user, on the Slint prototype).
+  VoiceOver on iOS **not tested**; it is now the condition to start the
+  phase-3 iOS app work. The SwiftUI-shell fallback rule above stays as
+  written.
+- Items 2–5: **not run**. The user chose to start phase-1 UI work without
+  them. They are no longer a blocker; they move into the test checklists of
+  the spec (§12 desktop manual checklist; §10 phase 3 and §12 for the iOS
+  items).
+
+### License: p2pass is GPL-3.0-or-later
 Slint is offered under GPLv3, the Slint Royalty-free License 2.0 (allows
 proprietary desktop and mobile apps, with a Slint attribution in the app,
 for example the `AboutSlint` widget, or on the web / store page) or a
 commercial license.
 
-Decision (user, 2026-10-31): **GPLv3 for now**. p2pass is distributed as
-GPLv3 open source. p2pass has no LICENSE file yet; adding the GPLv3 text is
-a separate change.
+Decision (user, 2026-10-31): p2pass is licensed **GPL-3.0-or-later** (SPDX
+id). The `LICENSE` file at the repository root holds the verbatim GNU GPL
+version 3 text; the "or later" part is stated by the SPDX id, not by that
+text. Slint is used under its GPLv3 option, which is GPL-3.0-only, so the
+combined app is distributed under GPLv3 — compatible with p2pass's
+or-later grant.
+
+Conventions:
+
+- Every crate's `Cargo.toml` sets `license = "GPL-3.0-or-later"`.
+- Source files may carry `SPDX-License-Identifier: GPL-3.0-or-later`.
 
 Revisit before the first iOS App Store release: GPL terms and the App Store
 terms are widely seen as in conflict, and the Slint code is not ours to
@@ -176,10 +195,23 @@ relicense. If that blocks the iOS app, switch the iOS app (or all apps) to
 the Royalty-free License 2.0 and add the attribution; check its exact terms
 then.
 
+Open (not decided): while the user is the only copyright holder,
+relicensing p2pass's own code or adding an App Store exception is simple.
+Once outside contributions arrive, either needs every contributor's
+consent. So, before accepting outside contributions, decide one of:
+
+- a contributor license agreement (CLA), or
+- a GPLv3 section 7 additional permission for app-store distribution of
+  p2pass's own code.
+
+Such a permission cannot cover Slint's code; for the iOS app that still
+means Slint's Royalty-free License 2.0.
+
 ## Consequences
 Remaining risks (FINDINGS §11):
 
-- **VoiceOver** on macOS and iOS is unverified; `accesskit_ios` 0.1.x is
+- **VoiceOver**: verified on macOS (the user, 2026-10-31); iOS is open and
+  must pass before phase-3 iOS app work starts. `accesskit_ios` 0.1.x is
   young. Gate above.
 - **Lock must cancel an open biometric prompt**: needs the direct
   `LAContext.invalidate()` call (robius has no cancel handle), or a patch to
@@ -196,7 +228,8 @@ Remaining risks (FINDINGS §11):
 - **Slint iOS is a tech preview**; expect API changes and smaller-community
   issues.
 - **GPLv3 and the iOS App Store**: possible conflict; revisit the license
-  choice before the first App Store release (see the license section).
+  choice before the first App Store release, and decide a CLA or a section 7
+  permission before outside contributions (see the license section).
 - **Slint compiler reserved names** (for example a property `row`, a
   callback `hide`) collide with builtins; clear compiler messages, small
   cost.
