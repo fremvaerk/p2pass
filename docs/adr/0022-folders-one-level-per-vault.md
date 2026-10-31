@@ -46,4 +46,7 @@ folders; search spans all folders.
   folder edit that undeletes the folder brings them back.
 - An item whose folder is unknown (not yet synced, deleted, or not a
   `Folder`) shows under "No folder".
+- Move to vault creates a new entry (fresh `entry_id`) in the target and a
+  tombstone in the source, committed in one local transaction. A concurrent
+  higher-stamped source edit can leave a copy in the source vault.
 - Folder names are entry contents, encrypted under the vault key.

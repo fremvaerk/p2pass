@@ -247,11 +247,13 @@ and grant nothing: pairing, keys, and the browser ACL stay per vault.
 - A `Folder` is an ordinary LWW entry with a random `entry_id` (unlike
   `VaultMeta`'s fixed id). `folder` is always `None` on `Folder` and
   `VaultMeta` entries; v2 nesting adds `parent: Option<[u8;16]>` to
-  `Folder` instead.
+  `Folder` instead. A `Folder` or `VaultMeta` record with `folder` set fails
+  schema validation and is quarantined (§4.4).
 - `folder` is resolved only within the entry's own vault. If it does not
   resolve to a non-deleted `Folder` — not yet synced, deleted (also
   concurrently with a move), or another kind — the entry shows under
-  "No folder".
+  "No folder". An unresolved `folder` is never a schema error, and neither
+  ingest nor an index rebuild clears it.
 - Moving an entry to a folder writes one new record of that entry. Under
   whole-entry LWW a concurrent move and edit of the same entry loses one
   change (§2 Conflicts).
@@ -260,6 +262,17 @@ and grant nothing: pairing, keys, and the browser ACL stay per vault.
   undeletes it (§4.4), they show in it again. A dangling `folder` is cleared
   the next time the entry is saved with "No folder".
 - Same-name folders created concurrently both exist; there is no dedup.
+
+**Moving an entry to another vault** is not a folder operation. It writes
+two records: a new entry in the target vault with a **fresh random
+`entry_id`** (all fields kept, including a Passkey's `credential_id` and
+private key; `folder` cleared), and a tombstone for the source entry. Both
+records are committed in one local transaction and offered to peers only
+after the commit, so a crash never leaves just one half. Each vault syncs
+on its own, so other devices may see the halves at different times. A
+concurrent source edit stamped higher than the tombstone wins (§4.4) and
+leaves a live copy in the source vault; that edit is not forwarded to the
+target. Prior versions stay decryptable in the source vault's history.
 
 ### 4.4 Records (the sync unit)
 
@@ -495,10 +508,9 @@ Screens (phase 1):
   field; drag and drop an item onto a folder moves it there
 - "Move to vault…": a separate action with its own confirmation, because it
   re-encrypts the item under the other vault key and changes which devices
-  hold it. It writes the entry into the target vault with `folder` cleared
-  and a tombstone in the source vault; the dialog states that devices holding
-  only the source vault lose the item and that prior versions stay in the
-  source vault's history (§4.4)
+  hold it (§4.3). The dialog states that, after sync, devices holding only
+  the source vault normally no longer show the item, and that prior versions
+  stay in the source vault's history
 - Lock screen
 - Sync status per vault: in sync / syncing / "device X reachable only via
   relay — sync paused" with the per-vault "Allow relayed sync" toggle
@@ -669,7 +681,10 @@ docs/
   folders (deleting a folder keeps its items under "No folder"; concurrent
   folder delete + item move converges to "No folder"; an item synced before
   its folder shows under "No folder", then in the folder; a `folder` id from
-  another vault is not resolved),
+  another vault is not resolved; a `Folder` with `folder` set is quarantined,
+  a dangling `folder` is not), move to vault (a crash between the two writes
+  exposes neither half; the target entry has a new `entry_id`; a concurrent
+  higher-stamped source edit leaves a live source copy),
   sync with an in-memory `Transport`: version-vector exchange, interrupted
   checkpoint then backfill converges, duplicate delivery, out-of-order
   delivery, simulated partitions; quarantine fallback; lock zeroization and
@@ -722,4 +737,6 @@ Each phase gets its own implementation plan.
   (#17); open questions answered in §2 Recovery, §9.1, §6 Leave, §10 iOS,
   §2.1, §4.1.
 - 2026-10-31: folders, one level per vault (ADR 0022): §2, §4.3, §4.5, §8,
-  §9.1, §10, §12.
+  §9.1, §10, §12. Codex review of the change applied: Move to vault commits
+  both records atomically and uses a fresh `entry_id`; folder schema errors
+  vs dangling references; source copy can survive a move.
