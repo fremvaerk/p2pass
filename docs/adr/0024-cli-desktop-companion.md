@@ -63,9 +63,13 @@ Option 1 + a + iii, in phase 2 together with the extension.
     title, kind and field names, never values.
   - `p2pass generate` makes a password with the desktop generator's options.
 - Reference: `p2pass://<vault>/<entry>/<field>`. Folders are not part of it.
-  Designer's calls: a segment is a name (percent-encoded) or an ID (hex); if
-  a vault name or entry title matches more than one item, `read` fails
-  non-zero and prints the matching IDs.
+  Designer's calls: exactly three components, split before one strict
+  percent-decode; a vault or entry component `@<hex>` is an ID, anything
+  else is a name. If an entry title or an approved vault name matches more
+  than one item, `read` fails non-zero and prints the matching IDs. IDs of
+  unapproved vaults are never returned: a name that matches an unapproved
+  vault opens the approval dialog (a chooser if several match) before any
+  entry lookup (spec §9.7).
 - Designer's call: `read` works on `Secret` fields and on Login `username`,
   `password` and `totp` (the current code). It refuses all other kinds,
   including SshKey private keys (the ssh-agent covers them) and Passkey
@@ -78,7 +82,14 @@ Option 1 + a + iii, in phase 2 together with the extension.
     opens a desktop dialog "p2pass CLI wants access to vault *name*"; allow
     adds the vault to that client's ACL. No further prompts per call.
   - `confirm_on_use` on a `Secret` entry opens a confirm dialog on each CLI
-    read of it.
+    read of it (and on each extension popup copy, ADR 0023).
+  - Designer's calls (after review): a pending request is bound to one entry
+    version and checked again (token, ACL, lock, version) just before the
+    value is sent; revoke, ACL removal, leave and lock cancel it. The desktop
+    enforces one 60-second budget per request and closes a request's dialog
+    when it times out, its connection closes or the CLI sends `Cancel`; a
+    late click has no effect. `List` answers in pages that each fit the
+    1 MiB frame limit.
   - Settings → Browsers becomes Settings → Connected apps: browsers and CLI
     clients, per-client vault checkboxes, revoke.
   - Designer's call: message sets are separated by client kind. A CLI token
@@ -89,24 +100,39 @@ Option 1 + a + iii, in phase 2 together with the extension.
   locked: the app shows its unlock prompt (Touch ID or password); the CLI
   waits at most 60 seconds, then exits with an error code. Lock also fails
   in-flight CLI reads with `Locked`.
-- AWS: no AWS-specific command. The docs show a wrapper script:
+- AWS: no AWS-specific command. The docs show wrapper scripts. The
+  recommended one keeps the whole credential JSON in one `Text` field, so
+  one read gives one consistent version (and temporary credentials fit):
 
   ```sh
   #!/bin/sh
+  exec p2pass read 'p2pass://Dev/aws-prod/credential_process'
+  ```
+
+  With two fields, each read is checked before any JSON is printed (review
+  2026-10-31: the first draft printed empty keys and exited 0 when a read
+  failed):
+
+  ```sh
+  #!/bin/sh
+  access_key_id=$(p2pass read 'p2pass://Dev/aws-prod/access_key_id') || exit "$?"
+  secret_access_key=$(p2pass read 'p2pass://Dev/aws-prod/secret_access_key') || exit "$?"
   printf '{"Version":1,"AccessKeyId":"%s","SecretAccessKey":"%s"}' \
-    "$(p2pass read p2pass://Dev/aws-prod/access_key_id)" \
-    "$(p2pass read p2pass://Dev/aws-prod/secret_access_key)"
+    "$access_key_id" "$secret_access_key"
   ```
 
   AWS key values contain only letters, digits, `+` and `/`, so no JSON
-  escaping is needed.
+  escaping is needed; p2pass does not check this. Two reads can see two
+  versions of the entry if it changes between them.
 - sops: `export SOPS_AGE_KEY_CMD="p2pass read p2pass://Dev/sops-age/key"`.
 
 ## Consequences
 - Local threat model, stated plainly: any process running as the user can
-  run `p2pass` and use its Keychain token. The token alone does not stop
-  same-user malware; the per-vault approval and `confirm_on_use` limit what
-  it can read. This is the same boundary as the extension socket and the
+  run `p2pass` and use its Keychain token, and a holder of a browser token
+  can send popup messages directly to the socket. A token alone does not
+  stop same-user malware; the per-vault approval and `confirm_on_use` limit
+  what it can read, and a caller learns that an unapproved vault name exists
+  only by causing a dialog the user sees. This is the same boundary as the extension socket and the
   user's keychain (ADR 0013).
 - The CLI is useless without a running, unlockable desktop: no servers, no
   CI. A headless mode (option 2) is the later answer.

@@ -1,6 +1,6 @@
 # 0011 — Append-only encrypted record log + per-row-encrypted SQLite index
 
-Status: accepted · Date: 2026-08-23, revised 2026-09-20 (index model)
+Status: accepted; the `browsers` table is now `clients` for all connected apps (ADR 0024) · Date: 2026-08-23, revised 2026-09-20 (index model)
 
 ## Context
 The sync unit and the on-disk format should be the same thing; search must

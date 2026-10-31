@@ -21,7 +21,7 @@ a new one is added and the old one's status updated.
 | [0011](0011-storage-record-log-plus-sqlite-index.md) | Append-only encrypted record log + per-row-encrypted SQLite index |
 | [0012](0012-sync-protocol-per-author-seq-checkpoint.md) | Per-author `seq` reconciliation, members first, checkpoint-first transfer |
 | [0013](0013-extension-thin-client-native-messaging.md) | Chrome extension is a thin client over Native Messaging with origin binding |
-| [0014](0014-browser-acl-pair-once-per-vault.md) | Browsers pair once; per-browser vault checkboxes |
+| [0014](0014-browser-acl-pair-once-per-vault.md) | Browsers pair once; per-browser vault checkboxes (extended to CLI clients by 0024) |
 | [0015](0015-passkeys-intercept-with-os-fallback.md) | Passkeys intercepted with "use browser/OS instead"; counter always 0 |
 | [0016](0016-ios-autofill-native-extension-uniffi.md) | iOS autofill via a Swift extension sharing the Rust core |
 | [0017](0017-ssh-agent-in-app.md) | Desktop app acts as an ssh-agent |

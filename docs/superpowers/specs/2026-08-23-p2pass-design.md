@@ -254,13 +254,15 @@ CBOR of §4.4; no format change).
   field name fails schema validation and is quarantined (§4.4); the editor
   refuses to save it.
 - `fields` may be empty; a `Secret` with only `notes` is a secure note.
-- The whole entry is one record, so the 64 KiB record limit (§4.4) applies
-  to the entry: about 60 KiB is usable for fields and notes. The editor
-  shows the size and refuses to save above the limit. Larger files need
-  attachments (§10).
-- `confirm_on_use` makes the desktop ask before each CLI read of the entry
-  (§9.7). Designer's call: it does not apply to the desktop UI or to a copy
-  from the extension popup, which are already direct user actions.
+- The whole entry is one record, so the record limit (§4.4) applies to the
+  entry: about 60 KiB is usable for fields and notes (guidance only). Before
+  a save, core serializes the complete candidate record and measures it; the
+  editor shows the size and refuses to save above the limit. Larger files
+  need attachments (§10).
+- `confirm_on_use` makes the desktop ask before each read of the entry by a
+  connected app: a CLI `Read` (§9.7) and a popup `CopySecretField` (§9.3).
+  The desktop cannot verify where a socket request comes from, so the popup
+  gets no exception. It does not apply inside the desktop UI.
 - The extension never autofills a `Secret`; the popup can search it and copy
   a `Text` field (§9.3).
 
@@ -358,9 +360,12 @@ plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
 - A record is accepted only if `author` is a valid member (§4.2) at ingest
   time. Since member records are always transferred before entry records
   (§5), an unknown author is an error, not a buffering case.
-- **Limits**: record size ≤ 64 KiB (attachments are not a v1 feature); one
-  entry is one record, so this bounds a whole `Secret` entry (§4.3). A peer
-  sending a larger frame is disconnected.
+- **Limits**: a record — the fully serialized `Record` (header,
+  ciphertext with its AEAD tag, signature) in its CBOR wire encoding — is
+  ≤ 65,536 bytes (attachments are not a v1 feature). One entry is one
+  record, so this bounds a whole `Secret` entry (§4.3). A peer sending an
+  oversize record is disconnected. This is separate from the sync frame
+  limit (≤ 256 KiB, §5); one `Records` frame may batch several records.
 
 ### 4.5 On-disk storage (SQLite, one file per device)
 
@@ -562,7 +567,10 @@ Screens (phase 1):
 - Connected-app dialogs (phase 2, modal, brought forward like the
   join-confirm dialog): pairing ("Chrome (*profile*) wants to connect",
   "p2pass CLI wants to connect"), vault approval ("p2pass CLI wants access
-  to vault *name*"), and the `confirm_on_use` confirm for a CLI read
+  to vault *name*", or a chooser when a name matches several vaults), and
+  the `confirm_on_use` confirm for a CLI read or a popup copy. Each dialog
+  belongs to one request and closes when that request is cancelled or
+  times out (§9.7)
 - Settings → Devices: per-vault read-only list of member devices
 - Join-confirm dialog with SAS code (modal, can appear while app is in
   background → system notification brings it forward)
@@ -600,11 +608,13 @@ are thin clients: they hold no keys and no vault data at rest.
 - **Local threat model**: any process running as the user can open the
   socket, and can run `p2pass` with the token the CLI keeps in the user's
   Keychain. That is the same boundary as the user's keychain. The socket
-  does not grant anything by itself — every request must carry a client
-  token (below), browser requests must pass origin checks, and the pairing
-  dialog is the only way to mint a token. For the CLI, the token alone does
-  not stop same-user malware: the per-vault approval and the per-entry
-  `confirm_on_use` (§4.3) are what limit exposure.
+  does not grant anything by itself — every request except `Pair` must carry a
+  client token (below), browser requests must pass origin checks, and the pairing
+  dialog is the only way to mint a token. A token alone does not stop
+  same-user malware (the desktop cannot tell the real extension or CLI from
+  another process that holds the token): the per-vault ACL and the
+  per-entry `confirm_on_use` (§4.3), which applies to every connected-app
+  read, are what limit exposure.
 - **Pairing**: first connection from a client → desktop shows a pairing
   dialog: "Chrome (*profile name*) wants to connect" or "p2pass CLI wants to
   connect". The profile name or CLI label is self-reported and is only a
@@ -659,22 +669,40 @@ extension has **observed**, never one the page claims:
 `Totp{entry_id, origin}` → code + ttl ·
 `PasskeyCreate{...}` / `PasskeyGet{...}` (below) ·
 `GeneratePassword{options}` ·
+`PopupSearch{query}` (designer's call) → at most 50 results from the
+browser's approved vaults: entry id, vault name, title, kind, and the
+username (Login) or field names (`Secret`); never values ·
 `CopySecretField{entry_id, field}` (designer's call) → one-shot text
-value, accepted only from the extension's popup page (the background checks
-the sender), never from a content script, and only for a `Text` field of a
-`Secret` (§4.3) ·
+value, only for a `Text` field of a `Secret` (§4.3); a `Secret` with
+`confirm_on_use` opens the desktop confirm dialog first ·
 desktop → extension: `Locked`, `Unlocked`, `AclChanged`.
 
-Popup search includes `Secret` entries (title and field names).
+`PopupSearch` and `CopySecretField` are for the popup only: the background
+accepts them only from the extension's popup page, never from a content
+script, and they carry no origin. The desktop cannot verify that a request
+really comes from the popup (the native host forwards frames verbatim), so
+for these two messages a browser token is a bearer token, as it is for the
+origin-bound messages; `confirm_on_use` is the protection that holds against
+a holder of the token. Autofill uses only `ListMatching`, which never
+returns a `Secret`.
 
-**CLI → desktop** (kind `Cli`, §9.7): `Pair{kind: Cli, label}` → client id +
-token · `List{}` → per approved vault: vault id and name, and per entry:
-entry id, folder name, title, kind, readable field names (never values) ·
-`Read{vault, entry, field}` (the decoded reference segments) → one-shot
-value (`text`, or `bytes` as base64 in JSON), or an error: `NotFound`,
-`Ambiguous{ids}`, `NotReadable` (kind or field not allowed), `Denied`
-(approval or confirm declined or timed out), `Locked`, `Unpaired` (unknown
-or revoked token) · `GeneratePassword{options}`.
+**CLI → desktop** (kind `Cli`, §9.7). Every CLI message carries a
+`request_id` chosen by the CLI, unique on its connection; every answer
+echoes it. `Pair{kind: Cli, label}` → client id + token ·
+`List{cursor: Option}` → `ListPage{items, next_cursor: Option}`, where each
+item is vault id and name, entry id, folder name, title, kind and readable
+field names (never values); items are ordered by `(vault_id, entry_id)`, the
+cursor is the last item's pair, and the desktop puts items into a page only
+while the serialized JSON frame stays ≤ 1 MiB. Each page is a new request:
+token, ACL and lock are checked again, and an entry changed between pages
+may be missing or new, but is never listed twice ·
+`Read{vault, entry, field}` (the parsed reference components, §9.7) →
+one-shot value (`text`, or `bytes` as standard base64 in JSON) plus the
+resolved `vault_id`, or an error: `NotFound`, `Ambiguous{ids}`,
+`NotReadable` (kind or field not allowed), `Denied` (approval or confirm
+declined or timed out), `Changed` (entry changed during a dialog), `Locked`,
+`Unpaired` (unknown or revoked token) · `Cancel{request_id}` ·
+`GeneratePassword{options}`.
 
 ### 9.4 Components
 
@@ -704,7 +732,8 @@ close and on `Locked`).
 
 Extension shows "Unlock p2pass" and a button that focuses the desktop app;
 all browser requests other than `Pair` return `Locked`. CLI requests wait
-for unlock instead (§9.7).
+for unlock instead, except `GeneratePassword`, which works while locked
+(§9.7).
 
 ### 9.7 CLI (apps/cli)
 
@@ -717,55 +746,114 @@ and decryption.
 - `p2pass read <ref>` prints one field to stdout exactly as stored: a `Text`
   value as-is, a `Bytes` value as raw bytes, with no added newline. If stdout
   is a terminal, `read` refuses a `Bytes` value (redirect it to a file).
-- `p2pass list` prints one line per entry of the approved vaults, tab-
-  separated: vault, folder (empty for "No folder"), title, kind, readable
-  field names. It never prints values and never opens an approval dialog;
-  unapproved vaults are not shown.
+  Nothing is printed unless the whole value was received; a failed write to
+  stdout exits `1`.
+- `p2pass list` prints one line per entry of the approved vaults, except
+  `VaultMeta` and `Folder` entries. Columns, tab-separated: vault ID
+  (`@<hex>`), vault name, entry ID (`@<hex>`), folder name (empty for "No
+  folder"), title (`rp_id` for a Passkey), kind, readable field names
+  (comma-separated). In every column, `\` is printed as `\\`, tab as `\t`,
+  LF as `\n`, CR as `\r`, `,` as `\,`, and any other control character as
+  `\u{XXXX}`, so one entry is always one line. `list` never prints values
+  and never opens a dialog; unapproved vaults are not shown. If a later page
+  fails (§9.3), `list` exits non-zero and its output is incomplete.
 - `p2pass generate [options]` prints a password made by the desktop
   generator, with the same options (length, charsets, passphrase mode). It
-  needs no vault access and works while the desktop is locked.
+  needs no vault access and is the one CLI request that works while the
+  desktop is locked.
 
-**Reference**: `p2pass://<vault>/<entry>/<field>`. Folders are not part of
-it. Designer's calls:
+**Reference grammar** (folders are not part of a reference). Designer's
+calls:
 
-- Each segment is percent-encoded UTF-8 (a `/` in a title is `%2F`) and
-  matches a vault name, an entry title or a field name exactly (case-
-  sensitive) after decoding.
-- A vault segment of 64 lowercase hex characters, or an entry segment of 32,
-  is an ID (`vault_id` / `entry_id` in hex) and is matched as an ID.
-- If a vault name or an entry title matches more than one non-deleted item,
-  `read` fails with `Ambiguous` and prints the matching IDs; the user then
-  uses an ID segment.
+- A reference is `p2pass://` followed by exactly three components separated
+  by `/`: vault, entry, field. The CLI uses its own parser, not a URL parser:
+  no host rules, no case folding, no `.`/`..` handling. A component may not
+  be empty and may not contain `?` or `#`; more or fewer than three
+  components is a usage error.
+- The split happens before decoding. Each raw component is then
+  percent-decoded exactly once into UTF-8; a bad escape, invalid UTF-8 or a
+  NUL is a usage error. So a `/` in a title is `%2F`, and a literal `%2F` in
+  a title is `%252F`.
+- A raw vault or entry component that starts with `@` is an ID: `@`
+  followed by the lowercase hex of the `vault_id` (64 characters) or
+  `entry_id` (32 characters). Any other component is a name; a name that
+  starts with `@` is written `%40...`. The field component is always a name.
+- Names match exactly (case-sensitive, after decoding) against vault names,
+  entry titles and field names.
 - Readable fields: every field of a `Secret`, and `username`, `password` and
   `totp` (the current code, computed by core) of a Login; `totp` of a Login
-  without a TOTP secret is `NotFound`. All other kinds are
-  `NotReadable`, including SshKey private keys (the ssh-agent covers them,
-  §10) and Passkey keys.
+  without a TOTP secret is `NotFound`. All other kinds are `NotReadable`,
+  including SshKey private keys (the ssh-agent covers them, §10) and Passkey
+  keys.
 
-**Authorization** (per CLI client, §9.1):
+**Request handling in the desktop** (`Read`; `List` uses steps 1 and 2 and
+checks token, ACL and lock again for each page):
 
-1. No token in the Keychain, or the desktop answers `Unpaired` → the CLI
-   sends `Pair` and the desktop shows the pairing dialog.
-2. A `Read` that touches a vault not in the client's ACL → desktop dialog
-   "p2pass CLI wants access to vault *name*". Allow adds the vault to the
-   ACL; there are no further prompts per call. Deny → `Denied`.
-3. A `Read` of a `Secret` with `confirm_on_use` → desktop confirm dialog for
-   that read ("p2pass CLI wants to read *field* of *title*"). Deny →
-   `Denied`.
+1. **Authenticate.** No token in the Keychain, or the desktop answers
+   `Unpaired` → the CLI sends `Pair` and the desktop shows the pairing
+   dialog. A token of kind `Browser` is refused before any lookup or prompt.
+2. **Unlock.** If the desktop is locked, it holds the request and shows its
+   unlock prompt (Touch ID or password). All waiting requests share one
+   unlock prompt.
+3. **Resolve the vault, then check approval.** The vault component is
+   matched against all vaults on the device. Nothing about an unapproved
+   vault — its ID, its entries, or whether a name matches more than one —
+   is returned before the user grants access.
+   - No vault matches → `NotFound`, with no dialog.
+   - Exactly one match and it is approved → continue.
+   - More than one match, all approved → `Ambiguous{ids}` (approved vault
+     IDs only).
+   - At least one match is unapproved → desktop dialog. For one match: "p2pass
+     CLI wants access to vault *name*". For several: a chooser that lists the
+     matching vaults; the user picks one or denies. Allow adds the picked
+     vault to the client's ACL; there are no further prompts per call for
+     that vault. Deny or timeout → `Denied`. A name that matches several
+     vaults opens the chooser on each read; the reply carries the picked
+     vault ID so the CLI can print the `@<id>` reference to use instead.
+   A caller can learn that a name matches some vault only by causing a
+   dialog the user sees.
+4. **Resolve entry and field** inside the one approved vault: `NotFound`,
+   `Ambiguous{ids}` (entry IDs, among non-deleted entries), or
+   `NotReadable`. These errors are returned only after step 3.
+5. **Confirm.** A `Secret` with `confirm_on_use` opens a confirm dialog for
+   this read ("p2pass CLI wants to read *field* of *title*"). Deny or
+   timeout → `Denied`.
+6. **Revalidate, then answer.** The request is bound to
+   `(connection, request_id, client_id, vault_id, entry_id, field)` and to
+   the entry version resolved in step 4. Immediately before the value is
+   sent, the desktop checks again: the token is still valid, the vault is
+   still in the client's ACL and on the device, the desktop is unlocked, and
+   the entry's current version is still the bound one. A name is never
+   resolved again after a dialog. If the entry changed while a dialog was
+   open → `Changed` (run the command again). Revoking the client, removing
+   the vault from its ACL, or leaving the vault cancels its pending requests
+   and closes their dialogs (`Unpaired` or `Denied`); a lock (§7) cancels
+   them with `Locked`.
 
-**Desktop not running or locked**: if the socket does not answer, the CLI
-starts the desktop app, as the native host does. If the desktop is locked, it
-holds the CLI request and shows its unlock prompt (Touch ID or password); the
-request continues after unlock. Designer's call: the CLI waits at most 60
-seconds for any step that needs the user (start, unlock, pairing, approval,
-confirm). After that it exits with an error, and the desktop closes the open
-dialog as declined. A lock (§7) during a request fails it with `Locked`.
+**Deadlines and cancellation** (designer's calls, enforced by the desktop,
+not only by the CLI):
 
-**Exit codes** (designer's call): `0` success · `1` desktop unreachable or
-protocol error · `2` usage or reference error (`NotFound`, `Ambiguous`,
-`NotReadable`, bytes to a terminal) · `3` `Denied` (including a dialog
-timeout) · `4` `Locked` (unlock timeout or lock during the request). Errors go
-to stderr; stdout gets only the value.
+- Each request has one budget of 60 seconds, measured by the desktop from the
+  moment it receives the request, for all steps that wait for the user
+  (unlock, pairing, approval or chooser, confirm). Expiry while waiting for
+  unlock → `Locked`; expiry while a dialog is open → `Denied`, and the dialog
+  closes as declined.
+- A dialog belongs to exactly one request on one connection. If the
+  connection closes, or the client sends `Cancel{request_id}`, the desktop
+  cancels the request and closes its dialog. A late click on a cancelled
+  dialog has no effect: no value is sent, no ACL entry is added, no token is
+  minted.
+- If the socket does not answer, the CLI starts the desktop app, as the
+  native host does, and waits at most 60 seconds for the socket. The CLI
+  waits at most 65 seconds for an answer to a sent request, then sends
+  `Cancel` and exits.
+
+**Exit codes** (designer's call): `0` success · `1` desktop unreachable,
+protocol error, or failed stdout write · `2` usage or reference error
+(`NotFound`, `Ambiguous`, `NotReadable`, bad reference, bytes to a
+terminal) · `3` `Denied` or `Changed` (including a dialog timeout) · `4`
+`Locked` (unlock timeout or lock during the request). Errors go to stderr;
+stdout gets only the value.
 
 **Examples** (also in the user docs):
 
@@ -774,17 +862,33 @@ to stderr; stdout gets only the value.
 export SOPS_AGE_KEY_CMD="p2pass read p2pass://Dev/sops-age/key"
 ```
 
+AWS `credential_process` (`~/.aws/config`:
+`credential_process = /path/to/p2pass-aws-prod`). The recommended form keeps
+the whole credential JSON in one `Text` field, so one read gives one
+consistent version (two separate reads can see two versions of the entry if
+it changes between them) and temporary credentials with `SessionToken` and
+`Expiration` fit too:
+
 ```sh
 #!/bin/sh
-# AWS credential_process wrapper: ~/.aws/config →
-#   credential_process = /path/to/p2pass-aws-prod
-printf '{"Version":1,"AccessKeyId":"%s","SecretAccessKey":"%s"}' \
-  "$(p2pass read p2pass://Dev/aws-prod/access_key_id)" \
-  "$(p2pass read p2pass://Dev/aws-prod/secret_access_key)"
+# field "credential_process" holds: {"Version":1,"AccessKeyId":"...","SecretAccessKey":"..."}
+exec p2pass read 'p2pass://Dev/aws-prod/credential_process'
 ```
 
-AWS key values contain only letters, digits, `+` and `/`, so no JSON escaping
-is needed. There is no AWS-specific command (ADR 0024).
+With two separate fields, each read is checked before any JSON is printed,
+so a failed read makes the wrapper fail instead of printing empty keys:
+
+```sh
+#!/bin/sh
+access_key_id=$(p2pass read 'p2pass://Dev/aws-prod/access_key_id') || exit "$?"
+secret_access_key=$(p2pass read 'p2pass://Dev/aws-prod/secret_access_key') || exit "$?"
+printf '{"Version":1,"AccessKeyId":"%s","SecretAccessKey":"%s"}' \
+  "$access_key_id" "$secret_access_key"
+```
+
+The second form needs no JSON escaping only because AWS key values contain
+only letters, digits, `+` and `/`; p2pass does not check that, so the values
+must be pasted correctly. There is no AWS-specific command (ADR 0024).
 
 **Not in this version**: write commands, vault administration (create,
 invite, join, lock), a standalone/headless CLI, an MCP server,
@@ -883,18 +987,38 @@ docs/
   `b.example`, that a fill is dropped after navigation, and that an RP ID
   outside the origin is refused.
 - **cli**: integration tests run the `p2pass` binary against a test desktop
-  socket server over a temp SQLite: an unapproved vault opens the approval
-  dialog (allow → value, deny → exit `3`) and a second read does not prompt;
-  `confirm_on_use` opens the confirm dialog on each read; a locked desktop
-  holds the request and the CLI exits `4` after 60 s without unlock; a lock
-  during a read returns `Locked`; a CLI token is refused for `ListMatching`
-  / `GetCredential`, and a browser token is refused for `Read`; an ambiguous
-  vault name or entry title exits `2` and prints the IDs, and an ID segment
-  then resolves; `read` of an SshKey or Passkey is `NotReadable`; a `Text`
-  value is printed byte-exact with no added newline; `list` prints no
-  values and no unapproved vaults. core unit tests cover `Secret` schema
-  validation (duplicate or empty field name → quarantine) and the entry
-  size limit.
+  socket server over a temp SQLite:
+  - authorization: an unapproved vault opens the approval dialog (allow →
+    value, deny → exit `3`) and a second read does not prompt;
+    `confirm_on_use` opens the confirm dialog on each CLI read and on each
+    popup `CopySecretField`, also when the browser token is sent directly to
+    the socket; a CLI token is refused for `ListMatching` / `GetCredential`
+    / `PopupSearch`, and a browser token is refused for `Read` / `List`;
+  - no leaks: a name that matches no vault gives `NotFound` with no dialog;
+    a name that matches two unapproved vaults, or one approved and one
+    unapproved vault, opens the chooser and returns no IDs before allow;
+    entry and field errors in an unapproved vault are never returned;
+  - lifecycle: revoking the client, removing the vault from its ACL,
+    leaving the vault, or locking while a confirm dialog is open sends no
+    value; an entry edit during the dialog gives `Changed`; killing the CLI
+    during an approval dialog closes it, and a late allow adds no ACL entry;
+    with no unlock the desktop answers `Locked` after 60 s (exit `4`), also
+    for a raw socket client that never times out itself;
+  - references: an ambiguous vault name or entry title exits `2` and prints
+    approved IDs only, and the `@<id>` reference then resolves; a title that
+    starts with `@` resolves as `%40...`; bad escapes, invalid UTF-8, NUL,
+    empty, extra or missing components exit `2`; `read` of an SshKey or
+    Passkey is `NotReadable`;
+  - output: a `Text` value is printed byte-exact with no added newline; a
+    `Bytes` value to a terminal is refused; `list` prints no values and no
+    unapproved vaults, escapes tab, newline and control characters in names,
+    and pages correctly through a list larger than 1 MiB;
+  - examples: both AWS wrappers exit non-zero and print nothing when a read
+    is denied or locked; sops decrypts with `SOPS_AGE_KEY_CMD`.
+  core unit tests cover `Secret` schema validation (duplicate or empty field
+  name → quarantine) and the record limit at exactly 65,536 bytes (accepted)
+  and 65,537 bytes (refused), with a `Records` frame of two 40 KiB records
+  accepted.
 - CI: `cargo test --workspace`, `cargo clippy -D warnings`, extension unit +
   Playwright, on macOS runners.
 
@@ -936,3 +1060,11 @@ Each phase gets its own implementation plan.
   (retitled; §9.1 client kinds, §9.3 CLI messages, new §9.7), §10, §11,
   §12, §13. Settings → Browsers becomes Settings → Connected apps; the
   `browsers` table becomes `clients`.
+- 2026-10-31: Codex review of the `Secret`/CLI change applied:
+  `confirm_on_use` also covers popup copies (no unverifiable popup
+  exception); vault approval before any entry lookup, with a chooser
+  instead of returning unapproved IDs; pending requests bound to one entry
+  version and revalidated before the answer; desktop-enforced 60 s budget,
+  `request_id` and `Cancel`; paged `List`; checked AWS wrappers plus a
+  one-field variant; strict reference grammar with `@<hex>` IDs; escaped
+  `list` output with IDs; record size vs frame size; `PopupSearch` message.

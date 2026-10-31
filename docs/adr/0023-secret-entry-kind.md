@@ -47,13 +47,17 @@ SecretField { name, value: Text(String) | Bytes(Vec<u8>), concealed: bool }
 - `Text` values may be multiline (age key, kubeconfig, `.env`, PEM). Small
   binaries are `Bytes` values. `fields` may be empty: a `Secret` with only
   `notes` is a secure note.
-- One entry is one record, so the existing 64 KiB record limit applies to
-  the whole entry (about 60 KiB usable after the header, signature and CBOR
-  overhead). The user confirmed this is enough. The editor shows the size
-  and refuses to save an entry above the limit.
-- `confirm_on_use` makes the desktop ask before each CLI read of the entry
-  (ADR 0024). Designer's call: it does not apply to the desktop UI or to a
-  copy from the extension popup, which are already direct user actions.
+- One entry is one record, so the existing record limit (65,536 bytes for
+  the fully serialized record, spec §4.4) applies to the whole entry: about
+  60 KiB is usable after the header, AEAD tag, signature and CBOR overhead.
+  The user confirmed this is enough. Before a save, core serializes and
+  measures the complete record; the editor shows the size and refuses to
+  save an entry above the limit.
+- `confirm_on_use` makes the desktop ask before each read of the entry by a
+  connected app: a CLI read (ADR 0024) and a copy from the extension popup.
+  The desktop cannot verify that a socket request really comes from the
+  popup, so the popup gets no exception (changed after review on
+  2026-10-31). It does not apply inside the desktop UI.
 - Folders (ADR 0022) apply to `Secret` entries like any other kind; the
   move-to-vault rules are unchanged.
 - Search index: title and field names are indexed; values are never

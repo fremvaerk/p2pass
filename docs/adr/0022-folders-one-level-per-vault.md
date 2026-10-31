@@ -1,6 +1,6 @@
 # 0022 — Folders: one level per vault in v1, nesting in v2
 
-Status: accepted · Date: 2026-10-31
+Status: accepted; the "browser ACL" below is now the connected-app ACL for browsers and CLI clients (ADR 0024) · Date: 2026-10-31
 
 ## Context
 A vault holds every entry in one flat list; large vaults get long. The user
