@@ -1,0 +1,4 @@
+# Orca / git worktrees
+.worktrees/
+# Playwright MCP output
+.playwright-mcp/
