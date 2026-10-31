@@ -160,15 +160,21 @@ the fallback is a **SwiftUI shell over the Rust core via UniFFI, for iOS
 only** — not Makepad. The desktop decision does not depend on the iOS
 result.
 
-### Open decision: Slint license (for the user)
-Not chosen here. p2pass has no LICENSE file yet. Slint is offered under:
+### Slint license: GPLv3 for now
+Slint is offered under GPLv3, the Slint Royalty-free License 2.0 (allows
+proprietary desktop and mobile apps, with a Slint attribution in the app,
+for example the `AboutSlint` widget, or on the web / store page) or a
+commercial license.
 
-- **GPLv3** — if p2pass is GPLv3-compatible open source;
-- **Slint Royalty-free License 2.0** — allows proprietary desktop and mobile
-  apps, but needs a Slint attribution in the app (for example the
-  `AboutSlint` widget) or on the web / store page; check the exact 2.0
-  terms before choosing;
-- **commercial** license.
+Decision (user, 2026-10-31): **GPLv3 for now**. p2pass is distributed as
+GPLv3 open source. p2pass has no LICENSE file yet; adding the GPLv3 text is
+a separate change.
+
+Revisit before the first iOS App Store release: GPL terms and the App Store
+terms are widely seen as in conflict, and the Slint code is not ours to
+relicense. If that blocks the iOS app, switch the iOS app (or all apps) to
+the Royalty-free License 2.0 and add the attribution; check its exact terms
+then.
 
 ## Consequences
 Remaining risks (FINDINGS §11):
@@ -189,6 +195,8 @@ Remaining risks (FINDINGS §11):
 - **Tray, menu bar, global hotkey**: untested.
 - **Slint iOS is a tech preview**; expect API changes and smaller-community
   issues.
+- **GPLv3 and the iOS App Store**: possible conflict; revisit the license
+  choice before the first App Store release (see the license section).
 - **Slint compiler reserved names** (for example a property `row`, a
   callback `hide`) collide with builtins; clear compiler messages, small
   cost.
