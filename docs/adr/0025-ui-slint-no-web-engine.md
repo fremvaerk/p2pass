@@ -1,6 +1,6 @@
 # 0025 — Slint for the desktop and iOS apps; no web engine
 
-Status: accepted, supersedes [0018](0018-frontend-react-tauri.md) · Date: 2026-10-31, revised 2026-10-31 (license GPL-3.0-or-later; acceptance gate results)
+Status: accepted, supersedes [0018](0018-frontend-react-tauri.md) · Date: 2026-10-31, revised 2026-10-31 (license GPL-3.0-or-later; acceptance gate results; no CLA)
 
 ## Context
 ADR 0018 chose React + TypeScript + Tailwind inside Tauri 2 for the desktop
@@ -193,19 +193,14 @@ Revisit before the first iOS App Store release: GPL terms and the App Store
 terms are widely seen as in conflict, and the Slint code is not ours to
 relicense. If that blocks the iOS app, switch the iOS app (or all apps) to
 the Royalty-free License 2.0 and add the attribution; check its exact terms
-then.
+then. Without a contributor license agreement (CLA), an App Store
+exception (or a relicense) for p2pass's own code needs the consent of every
+contributor at that time; such an exception cannot cover Slint's code in
+any case.
 
-Open (not decided): while the user is the only copyright holder,
-relicensing p2pass's own code or adding an App Store exception is simple.
-Once outside contributions arrive, either needs every contributor's
-consent. So, before accepting outside contributions, decide one of:
-
-- a contributor license agreement (CLA), or
-- a GPLv3 section 7 additional permission for app-store distribution of
-  p2pass's own code.
-
-Such a permission cannot cover Slint's code; for the iOS app that still
-means Slint's Royalty-free License 2.0.
+Decision (user, 2026-10-31): no CLA and no GPLv3 section 7 additional
+permission. p2pass is open source; contributions are accepted under the
+same license (GPL-3.0-or-later, inbound = outbound).
 
 ## Consequences
 Remaining risks (FINDINGS §11):
@@ -228,8 +223,7 @@ Remaining risks (FINDINGS §11):
 - **Slint iOS is a tech preview**; expect API changes and smaller-community
   issues.
 - **GPLv3 and the iOS App Store**: possible conflict; revisit the license
-  choice before the first App Store release, and decide a CLA or a section 7
-  permission before outside contributions (see the license section).
+  choice before the first App Store release (see the license section).
 - **Slint compiler reserved names** (for example a property `row`, a
   callback `hide`) collide with builtins; clear compiler messages, small
   cost.
