@@ -29,3 +29,4 @@ a new one is added and the old one's status updated.
 | [0019](0019-phasing-and-v1-scope.md) | Phase order and v1 non-goals (incl. no export/backup) |
 | [0020](0020-crypto-primitives-and-encoding.md) | Crypto primitives, separate X25519 key, canonical CBOR; no post-quantum in v1 |
 | [0021](0021-topic-derived-from-vault-key.md) | Discovery topic derived from a vault-key subkey |
+| [0022](0022-folders-one-level-per-vault.md) | Folders: one level per vault in v1, nesting in v2; the vault stays the only boundary |
