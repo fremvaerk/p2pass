@@ -35,9 +35,8 @@ folders; search spans all folders.
 ## Consequences
 - **v2: folders inside folders** — add optional `parent: Option<entry_id>`
   to `Folder` plus a deterministic cycle-repair rule that every device
-  applies the same way (designed with v2). To keep this open, v1 decodes `Folder` tolerantly: unknown fields are
-  ignored, so a v2 folder record is not quarantined on a v1 device (which
-  shows it at top level).
+  applies the same way (designed with v2). v1 and v2 devices will not run
+  side by side, so v1 needs no forward-compatibility rule for `parent`.
 - Whole-entry LWW: a concurrent move and edit of the same item loses one
   change, the same trade-off as ADR 0004.
 - Two devices can create same-name folders concurrently; both exist. No

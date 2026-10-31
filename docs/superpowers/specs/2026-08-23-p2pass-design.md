@@ -247,8 +247,7 @@ and grant nothing: pairing, keys, and the browser ACL stay per vault.
 - A `Folder` is an ordinary LWW entry with a random `entry_id` (unlike
   `VaultMeta`'s fixed id). `folder` is always `None` on `Folder` and
   `VaultMeta` entries; v2 nesting adds `parent: Option<[u8;16]>` to
-  `Folder` instead. `Folder` is decoded tolerantly (unknown fields ignored),
-  so a v2 folder record is not quarantined on a v1 device.
+  `Folder` instead.
 - `folder` is resolved only within the entry's own vault. If it does not
   resolve to a non-deleted `Folder` — not yet synced, deleted (also
   concurrently with a move), or another kind — the entry shows under
@@ -670,7 +669,7 @@ docs/
   folders (deleting a folder keeps its items under "No folder"; concurrent
   folder delete + item move converges to "No folder"; an item synced before
   its folder shows under "No folder", then in the folder; a `folder` id from
-  another vault is not resolved; unknown `Folder` fields do not quarantine),
+  another vault is not resolved),
   sync with an in-memory `Transport`: version-vector exchange, interrupted
   checkpoint then backfill converges, duplicate delivery, out-of-order
   delivery, simulated partitions; quarantine fallback; lock zeroization and
