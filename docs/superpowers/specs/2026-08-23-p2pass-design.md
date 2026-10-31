@@ -259,8 +259,8 @@ CBOR of §4.4; no format change).
   shows the size and refuses to save above the limit. Larger files need
   attachments (§10).
 - `confirm_on_use` makes the desktop ask before each CLI read of the entry
-  (§9.7). It does not apply to the desktop UI or to a copy from the
-  extension popup, which are already direct user actions.
+  (§9.7). Designer's call: it does not apply to the desktop UI or to a copy
+  from the extension popup, which are already direct user actions.
 - The extension never autofills a `Secret`; the popup can search it and copy
   a `Text` field (§9.3).
 
@@ -659,9 +659,10 @@ extension has **observed**, never one the page claims:
 `Totp{entry_id, origin}` → code + ttl ·
 `PasskeyCreate{...}` / `PasskeyGet{...}` (below) ·
 `GeneratePassword{options}` ·
-`CopySecretField{entry_id, field}` → one-shot text value, accepted only from
-the extension's popup page (the background checks the sender), never from a
-content script, and only for a `Text` field of a `Secret` (§4.3) ·
+`CopySecretField{entry_id, field}` (designer's call) → one-shot text
+value, accepted only from the extension's popup page (the background checks
+the sender), never from a content script, and only for a `Text` field of a
+`Secret` (§4.3) ·
 desktop → extension: `Locked`, `Unlocked`, `AclChanged`.
 
 Popup search includes `Secret` entries (title and field names).
@@ -702,8 +703,8 @@ close and on `Locked`).
 ### 9.6 Locked desktop
 
 Extension shows "Unlock p2pass" and a button that focuses the desktop app;
-all browser requests other than `Pair` and `GeneratePassword` return
-`Locked`. CLI requests wait for unlock instead (§9.7).
+all browser requests other than `Pair` return `Locked`. CLI requests wait
+for unlock instead (§9.7).
 
 ### 9.7 CLI (apps/cli)
 
@@ -736,7 +737,8 @@ it. Designer's calls:
   `read` fails with `Ambiguous` and prints the matching IDs; the user then
   uses an ID segment.
 - Readable fields: every field of a `Secret`, and `username`, `password` and
-  `totp` (the current code, computed by core) of a Login. All other kinds are
+  `totp` (the current code, computed by core) of a Login; `totp` of a Login
+  without a TOTP secret is `NotFound`. All other kinds are
   `NotReadable`, including SshKey private keys (the ssh-agent covers them,
   §10) and Passkey keys.
 
@@ -802,8 +804,7 @@ invite, join, lock), a standalone/headless CLI, an MCP server,
   app only, so a stale index in the extension means "search the main app".
   The AutoFill extension ignores folders (it matches by website) and its
   saves write `folder = None`. Android mirrors this with the Autofill Framework and Keystore.
-  iOS shows and copies the text fields of a `Secret` (§4.3); it does not
-  save bytes values to files.
+  iOS shows and copies the text fields of a `Secret` (§4.3).
 - **Phase 4 — ssh-agent**: desktop listens on `$HOME/.p2pass/agent.sock`,
   implements the ssh-agent protocol (list identities, sign). Signing uses the
   decrypted `SshKey` entry in memory; `confirm_on_use` shows a dialog.

@@ -52,7 +52,8 @@ SecretField { name, value: Text(String) | Bytes(Vec<u8>), concealed: bool }
   overhead). The user confirmed this is enough. The editor shows the size
   and refuses to save an entry above the limit.
 - `confirm_on_use` makes the desktop ask before each CLI read of the entry
-  (ADR 0024).
+  (ADR 0024). Designer's call: it does not apply to the desktop UI or to a
+  copy from the extension popup, which are already direct user actions.
 - Folders (ADR 0022) apply to `Secret` entries like any other kind; the
   move-to-vault rules are unchanged.
 - Search index: title and field names are indexed; values are never
