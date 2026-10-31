@@ -1,0 +1,358 @@
+# Phase 1 Implementation Plan — Index
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement the sub-plans task-by-task. This index has no tasks of its own; it fixes the order of the sub-plans and the interfaces between them.
+
+**Goal:** Ship phase 1 of p2pass: `crates/core` + `crates/net-iroh` + the macOS desktop app (`apps/desktop`, Slint).
+
+**Architecture:** A platform-neutral Rust core owns all crypto, storage, sync and pairing and is tested against an in-memory `Transport`. `net-iroh` is the only real `Transport`. The Slint desktop app calls the core API from Rust and never sees keys or ciphertext.
+
+**Tech Stack:** Rust 1.99.1, rusqlite (bundled SQLite), RustCrypto + dalek crates, ciborium, tokio, iroh 1.4, Slint 1.18 (`renderer-skia`), objc2 + security-framework on macOS.
+
+**Spec:** `docs/superpowers/specs/2026-08-23-p2pass-design.md` (§2–§8, §11–§13) and `docs/adr/0001`–`0025`.
+
+## Phase-1 acceptance (spec §13, verbatim)
+
+> Two Macs create/join a vault via QR with SAS, CRUD all entry kinds (incl. `Secret` with text and bytes fields), sync over internet (direct) and LAN, correct pause + opt-in on relay-only paths, lock/unlock with Touch ID
+
+Scope (ADR 0019, amended 2026-10-31): all entry kinds of §4.3 including `Folder` (one level, ADR 0022) and `Secret` (ADR 0023), password generator, vault create / join / leave (§6), unlock / lock (§7), relay policy (ADR 0002), topic from vault key (ADR 0021).
+
+Out of phase 1: §9 (extension, native host, CLI, connected-app socket and ACL), ssh-agent, `crates/ffi`, `apps/mobile`, nested folders, Linux / Windows / Android, export / import, history UI.
+
+## Sub-plans and order
+
+| # | File | Ends with |
+|---|---|---|
+| 1A | `2026-10-31-phase-1a-core-local-vault.md` | A single-device vault (create, CRUD all kinds, lock / unlock, password change) that passes the §12 core tests that need no second device. |
+| 1B | `2026-10-31-phase-1b-core-sync-pairing.md` | Two in-process cores pair with invite + SAS and converge over the in-memory transport, incl. relay pause / opt-in. |
+| 1C | `2026-10-31-phase-1c-net-iroh.md` | Two processes pair and sync over real iroh on one machine and on a LAN; `DirectOnly` refuses a relay-only path and `AllowRelay` syncs. |
+| 1D | `2026-10-31-phase-1d-desktop-slint.md` | The §13 acceptance on two Macs. |
+
+Why this order:
+
+- 1A first: every other plan consumes its record format, store and lock model. It needs no network.
+- 1B before 1C: sync and pairing logic are written once against the `Transport` / `Stream` traits (ADR 0003) and proven with a deterministic in-memory transport (partitions, path changes, kills) before real networking adds noise.
+- 1C before 1D: the desktop needs a real transport for the acceptance; 1C also proves the iroh assumptions (path detection, EKM, mDNS) that the UI status depends on.
+- 1D last: it is a thin layer on a finished API. Its Touch ID task depends on an open decision (below), so the rest of 1D must not wait on it.
+
+1C and 1D each start with a task that re-checks their Interfaces blocks against the real `crates/core` API and fixes the plan before any code is written.
+
+## Global Constraints (all sub-plans)
+
+- Rust 1.99.1 (rustup; `rust-toolchain.toml` pins it). Cargo workspace at the repo root, edition 2024, resolver 3.
+- Crate names and paths (§11): `crates/core` = `p2pass-core`, `crates/net-iroh` = `p2pass-net-iroh`, `apps/desktop` = `p2pass-desktop`.
+- Every crate's `Cargo.toml`: `license = "GPL-3.0-or-later"` (ADR 0025).
+- §3: "`core` has no UI or iroh dependency. It is unit-testable with an in-memory `Transport`."
+- §3: "Everything security-relevant lives in `core`. UIs call a narrow API (`vault.list()`, `entry.save()`, `invite.create()`, `invite.accept()`, `unlock(password)`, `lock()`) and never see keys or ciphertext."
+- §3: "Keep it simple: no plugin systems, no generic event buses, no abstractions beyond `Transport` and the entry-type enum." (Platform choices inside core are concrete enums, not traits.)
+- §4.5: "Nothing secret is ever written to disk in plaintext."
+- Crypto values come from ADR 0020 and §4.1/§4.4; nothing is invented.
+- Desktop: Slint 1.18.x, `renderer-skia` on macOS (ADR 0025), no business logic in `.slint` files, macOS first (Apple Silicon).
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass at the end of every task.
+- Conventional commits; no AI co-author line and no "Generated with" line in any commit.
+
+## Cross-plan interfaces
+
+These signatures are the contract. 1A creates the core API, 1B the transport traits, `Node` and pairing, 1C implements `Transport` for iroh, 1D consumes all of it. A sub-plan that must change one of them updates this section in the same commit.
+
+### `Transport` / `Stream` (1B, `crates/core/src/transport.rs`)
+
+Spec §3.1 made compilable (Spec questions SQ1, SQ2). `async fn` in a trait does not promise `Send` futures, so the methods return `impl Future + Send`; core uses the trait generically (`Arc<T: Transport>`), never as `dyn Transport`. `Stream` is object-safe and boxed.
+
+```rust
+use std::future::Future;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct PeerId(pub [u8; 32]);          // Ed25519 public key (§3.1 Identity)
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Topic(pub [u8; 32]);           // HMAC-SHA256(topic_key, "p2pass/topic/v1")
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AddrHint(pub Vec<u8>);         // opaque to core; encoded by the transport
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathPolicy { DirectOnly, AllowRelay }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathKind { Direct, Relayed }
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TransportEvent {
+    PeerSeen { peer: PeerId, topic: Option<Topic> },
+    PathChanged { peer: PeerId, path: PathKind },
+    ConnectionLost { peer: PeerId },
+}
+
+#[derive(thiserror::Error, Clone, PartialEq, Eq, Debug)]
+pub enum TransportError {
+    #[error("peer reachable only via relay")] RelayOnly,
+    #[error("peer unreachable")] Unreachable,
+    #[error("stream closed")] Closed,
+    #[error("timeout")] Timeout,
+    #[error("transport: {0}")] Other(String),
+}
+pub type TResult<T> = Result<T, TransportError>;
+
+pub trait Transport: Send + Sync + 'static {
+    fn local_peer_id(&self) -> PeerId;
+    /// Addresses a peer can use to reach this device now; goes into `Invite.addr_hints` (SQ1).
+    fn addr_hints(&self) -> Vec<AddrHint>;
+    fn join_topic(&self, topic: Topic) -> impl Future<Output = TResult<()>> + Send;
+    fn leave_topic(&self, topic: Topic) -> impl Future<Output = TResult<()>> + Send;
+    fn connect(&self, peer: PeerId, addr_hint: Option<AddrHint>, policy: PathPolicy)
+        -> impl Future<Output = TResult<Box<dyn Stream>>> + Send;
+    fn accept(&self) -> impl Future<Output = TResult<(PeerId, Box<dyn Stream>)>> + Send;
+    /// Each call returns a new subscription.
+    fn events(&self) -> impl futures::Stream<Item = TransportEvent> + Send + Unpin + 'static;
+}
+
+pub trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {
+    fn peer(&self) -> PeerId;
+    /// Current path; may change during the stream's life.
+    fn path(&self) -> PathKind;
+    /// TLS 1.3 exporter (RFC 8446 §7.5) bound to this connection. Only key material a transport exposes.
+    fn export_keying_material(&self, label: &str, context: &[u8], out: &mut [u8]) -> TResult<()>;
+}
+```
+
+Helpers in the same module: `pub fn io_error(e: TransportError) -> std::io::Error` and `pub fn classify(e: &std::io::Error) -> TransportError`, so a `RelayOnly` raised inside a stream read or write reaches the sync engine. The in-memory implementation `MemNetwork` / `MemTransport` is behind feature `mem-transport` (1B Task 2).
+
+`connect(.., DirectOnly)` returns `Err(RelayOnly)` when no direct path exists after the transport's upgrade window; a stream opened under `DirectOnly` whose path becomes `Relayed` fails its next read/write with `RelayOnly`.
+
+### Core API (1A; `Node` and invites in 1B; biometrics in 1D)
+
+```rust
+// crates/core/src/lib.rs re-exports
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(thiserror::Error, Debug)]
+pub enum Error {
+    Locked, NeedsSetup, AlreadySetUp, WrongPassword,
+    NotFound,
+    Schema(String),                    // §4.3/§4.4 validation failure
+    TooLarge { size: usize, limit: usize }, // record > 65_536 bytes
+    ClockTooFarAhead, ClockCounterOverflow,
+    InvalidSignature, UnknownAuthor, InvalidMember,
+    JoinRejected,                      // one error for every join failure (§6, no oracle)
+    BiometricUnavailable, BiometricCancelled, BiometricInvalidated,
+    Transport(TransportError),
+    Protocol(String),
+    Storage(String), KeyStore(String), Crypto,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct VaultId(pub [u8; 32]);
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct EntryId(pub [u8; 16]);
+
+pub struct KdfParams { pub m_kib: u32, pub t: u32, pub p: u32 }   // desktop: 65_536, 3, 4
+impl KdfParams { pub const DESKTOP: KdfParams; pub const TEST: KdfParams /* 64 KiB, 1, 1 */; }
+
+pub enum Clock { System, Manual(std::sync::Arc<std::sync::atomic::AtomicU64>) } // unix ms
+
+pub enum KeyStore {
+    Memory(MemoryKeyStore),                                  // tests
+    #[cfg(target_os = "macos")] Keychain { service: String }, // login keychain, generic passwords
+    #[cfg(feature = "test-keystore")] InsecureFile(std::path::PathBuf), // dev/test processes only
+}
+
+pub struct CoreConfig {
+    pub db_path: std::path::PathBuf,
+    pub keystore: KeyStore,
+    pub kdf: KdfParams,
+    pub clock: Clock,
+    pub device_name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LockState { NeedsSetup, Locked, Unlocked }
+
+#[derive(Clone)] pub struct Core { /* Arc<Inner> */ }
+impl Core {
+    pub fn open(cfg: CoreConfig) -> Result<Core>;   // creates the device identity when missing
+    pub fn peer_id(&self) -> PeerId;
+    /// Ed25519 seed for a `Transport` implementation only (§3.1: one key for transport and records).
+    pub fn transport_secret_key(&self) -> zeroize::Zeroizing<[u8; 32]>;
+    pub fn lock_state(&self) -> LockState;
+    pub fn setup(&self, password: &str) -> Result<()>;              // §7 first run
+    pub fn unlock(&self, password: &str) -> Result<()>;             // §7 unlock(password)
+    pub fn lock(&self);                                            // §7 lock()
+    pub fn change_password(&self, old: &str, new: &str) -> Result<()>;
+    pub fn events(&self) -> tokio::sync::broadcast::Receiver<CoreEvent>;
+    pub fn vault(&self) -> VaultApi<'_>;
+    pub fn entry(&self) -> EntryApi<'_>;
+    pub fn search(&self, query: &str) -> Result<Vec<EntrySummary>>; // all vaults, all folders
+    pub fn settings(&self) -> SettingsApi<'_>;
+    pub fn biometric(&self) -> BiometricApi<'_>;                    // 1D
+}
+
+impl VaultApi<'_> {
+    pub fn list(&self) -> Result<Vec<VaultSummary>>;
+    pub fn create(&self, name: &str) -> Result<VaultId>;
+    pub fn rename(&self, vault: VaultId, name: &str) -> Result<()>;
+    pub fn members(&self, vault: VaultId) -> Result<Vec<MemberInfo>>;
+    pub fn quarantine_count(&self, vault: VaultId) -> Result<usize>;
+    pub fn allow_relay(&self, vault: VaultId) -> Result<bool>;
+    pub fn set_allow_relay(&self, vault: VaultId, allow: bool) -> Result<()>;
+    // leave() is on Node (1B): it also leaves the topic.
+}
+
+impl EntryApi<'_> {
+    pub fn list(&self, vault: VaultId, filter: FolderFilter) -> Result<Vec<EntrySummary>>;
+    pub fn folders(&self, vault: VaultId) -> Result<Vec<FolderSummary>>;
+    pub fn get(&self, vault: VaultId, entry: EntryId) -> Result<Entry>;   // one-shot; UI must not cache
+    pub fn measure(&self, vault: VaultId, entry: &Entry) -> Result<usize>; // full record bytes
+    pub fn save(&self, vault: VaultId, entry: &Entry) -> Result<EntryId>;  // §3 entry.save()
+    pub fn delete(&self, vault: VaultId, entry: EntryId) -> Result<()>;
+    pub fn move_to_vault(&self, from: VaultId, entry: EntryId, to: VaultId) -> Result<EntryId>;
+}
+
+pub enum FolderFilter { All, NoFolder, Folder(EntryId) }
+
+pub struct Entry {
+    pub entry_id: EntryId,
+    pub folder: Option<EntryId>,
+    pub created_at: u64, pub updated_at: u64,   // unix ms, informational
+    pub deleted: bool,
+    pub body: EntryBody,
+}
+impl Entry { pub fn new(body: EntryBody) -> Entry; /* random entry_id */ pub fn kind(&self) -> Kind; }
+pub enum EntryBody { VaultMeta(VaultMeta), Folder(Folder), Login(Login), SshKey(SshKey),
+                     Card(Card), Identity(Identity), Passkey(Passkey), Secret(Secret) }
+pub enum Kind { VaultMeta, Folder, Login, SshKey, Card, Identity, Passkey, Secret }
+// Field structs: plan 1A Task 5 (§4.3 verbatim + SQ7 for Identity).
+
+pub struct VaultSummary { pub id: VaultId, pub name: String, pub entry_count: usize,
+                          pub quarantined: usize, pub allow_relay: bool }
+pub struct FolderSummary { pub id: EntryId, pub name: String, pub entry_count: usize }
+pub struct EntrySummary { pub vault: VaultId, pub id: EntryId, pub kind: Kind, pub title: String,
+                          pub username: Option<String>, pub urls: Vec<String>, pub rp_id: Option<String>,
+                          pub folder: Option<EntryId>, pub field_names: Vec<String> }
+pub struct MemberInfo { pub peer: PeerId, pub name: Option<String>, pub is_self: bool }
+
+pub struct SettingsApi<'a>;
+impl SettingsApi<'_> {
+    pub fn auto_lock_minutes(&self) -> Result<u32>;            // default 15
+    pub fn set_auto_lock_minutes(&self, m: u32) -> Result<()>;
+}
+
+pub mod generator {
+    pub enum Mode { Chars { length: usize, lower: bool, upper: bool, digits: bool, symbols: bool },
+                    Passphrase { words: usize, separator: String, capitalize: bool } }
+    pub fn generate(mode: &Mode) -> crate::Result<zeroize::Zeroizing<String>>;
+}
+pub mod totp { pub fn code(secret: &str, unix_s: u64) -> crate::Result<(String, u32 /* secs left */)>; }
+
+#[derive(Clone, Debug)]
+pub enum CoreEvent {
+    Locked, Unlocked,
+    VaultsChanged,
+    EntriesChanged { vault: VaultId },
+    QuarantineChanged { vault: VaultId, count: usize },
+    SyncStatus { vault: VaultId, status: SyncStatus },               // 1B
+    JoinConfirm { request: JoinRequestId, device_name: String, vault_name: String, sas: Sas }, // 1B
+    JoinConfirmClosed { request: JoinRequestId },                    // 1B: timeout or disconnect
+    JoinAdmittedNoAck { device_name: String, vault_name: String },   // 1B: §6 step 6 message
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SyncStatus { NoPeers, Syncing, InSync, Paused { relay_only: Vec<MemberInfo> } }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Sas(pub u32);  // Display: "123 456"
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct JoinRequestId(pub u64);
+```
+
+### `Node` and invites (1B, `crates/core/src/node.rs`, `invite.rs`)
+
+```rust
+#[derive(Clone)] pub struct Node<T: Transport> { /* core, Arc<T>, sync manager handle */ }
+impl<T: Transport> Node<T> {
+    /// Spawns the accept loop and the sync scheduler on the current tokio runtime.
+    pub fn start(core: Core, transport: std::sync::Arc<T>) -> Node<T>;
+    pub fn core(&self) -> &Core;
+    pub fn invite(&self) -> InviteApi<'_, T>;
+    pub fn leave(&self, vault: VaultId) -> impl Future<Output = Result<()>> + Send;
+    pub fn sync_status(&self, vault: VaultId) -> SyncStatus;
+    pub fn sync_now(&self);                                   // trigger (§5)
+    pub fn shutdown(&self) -> impl Future<Output = ()> + Send;
+}
+impl<T: Transport> InviteApi<'_, T> {
+    pub fn create(&self, vault: VaultId) -> Result<InviteTicket>;   // §3 invite.create()
+    pub fn cancel(&self, ticket: &InviteTicket);
+    pub fn confirm(&self, request: JoinRequestId, allow: bool);     // answer to CoreEvent::JoinConfirm
+    pub fn accept(&self, code: &str) -> impl Future<Output = Result<JoinSession>> + Send; // §3 invite.accept()
+}
+pub struct InviteTicket { pub code: String /* "P2PASS1:" + base32 */, pub expires_at: u64 }
+pub struct JoinSession { /* joiner side, after the SAS is known */ }
+impl JoinSession {
+    pub fn sas(&self) -> Sas;
+    pub fn vault_id(&self) -> VaultId;
+    /// Waits for JoinAccepted, commits, sends JoinAck. Err(JoinRejected) on decline/timeout/any failure.
+    pub fn finish(self) -> impl Future<Output = Result<VaultId>> + Send;
+}
+```
+
+### Biometric API (1D, `crates/core/src/biometric.rs`)
+
+```rust
+pub enum BiometricStatus { Unavailable, NotEnrolled, Enrolled }
+impl BiometricApi<'_> {
+    pub fn status(&self) -> BiometricStatus;
+    pub fn enroll(&self) -> Result<()>;         // needs Unlocked; stores local key under biometryCurrentSet
+    pub fn disable(&self) -> Result<()>;
+    /// Shows the Touch ID prompt; Ok → Unlocked. `Core::lock()` cancels it (BiometricCancelled).
+    pub fn unlock(&self) -> impl Future<Output = Result<()>> + Send;
+}
+```
+
+### Desktop
+
+1D consumes only the items above. It adds no core API of its own except `BiometricApi`, which it implements inside `crates/core`.
+
+Room left for later phases (not planned here): the connected-app socket server goes in a `apps/desktop/src/connected_apps/` module on the Rust side (phase 2); the `clients` table and the ACL clean-up in Leave come with a phase-2 migration; `crates/ffi` wraps the same `Core`/`Node` API (phase 3).
+
+## Phase-1 end-to-end acceptance checklist
+
+Run in 1D Task 13 on two Apple Silicon Macs ("A" and "B"). Each line maps to a phrase of §13.
+
+| §13 phrase | Check | Where proven first |
+|---|---|---|
+| "Two Macs create/join a vault via QR" | A creates vault "Shared"; A shows invite QR; B scans it with the camera; B lists "Shared". | 1B Task 9 (in-memory), 1C Task 7 (processes), 1D Tasks 9–10 |
+| "with SAS" | B shows a 6-digit code; A's confirm dialog shows the same code; Allow → join completes. Decline on a second invite → B shows "Join was rejected". | 1B Task 7 |
+| "CRUD all entry kinds" | On A: create, edit, delete one Login, SshKey, Card, Identity, Secret, Folder; Passkey: view, edit display fields, delete (SQ12). Each change appears on B. | 1A Task 13, 1D Tasks 6–8 |
+| "incl. `Secret` with text and bytes fields" | Secret with a multiline text field and a 20 KiB `.p12` bytes field; B "Save to file" gives byte-identical output (`shasum`). | 1A Task 13, 1D Task 7 |
+| "sync over internet (direct)" | A and B on different networks (B on a phone hotspot); edit on A shows on B; status shows "In sync"; net-iroh log shows a direct selected path. | 1C Task 7 (manual) |
+| "and LAN" | Both on one LAN with internet unplugged on the router; edit syncs via mDNS. | 1C Task 5, Task 7 |
+| "correct pause + opt-in on relay-only paths" | Block UDP on B (`pf` rule from 1C Task 6 notes); A shows "B reachable only via relay — sync paused"; turn on "Allow relayed sync" on both; sync resumes. | 1B Task 5, 1C Task 6 |
+| "lock/unlock with Touch ID" | Lock (menu, auto-lock, sleep); unlock with Touch ID; lock while the Touch ID prompt is open closes it; after reboot the password is required. Blocked on Open decision 1 (fork a). | 1D Task 12 |
+
+## Open decisions for the user
+
+1. **Code signing for the ADR 0010 Keychain item.** A Keychain item with a `biometryCurrentSet` access control lives in the data-protection keychain and needs a signed `.app` with a `keychain-access-groups` entitlement. On this Mac `security find-identity -v -p codesigning` reports **0 valid identities**. Plan 1D Task 12 has a fork:
+   - **(a)** You create an Apple Development signing identity: a free Apple ID "Personal Team" in Xcode (enough for local dev builds), or the paid Apple Developer Program (needed anyway for Developer ID distribution and notarization). Then Task 12 signs a dev build and proves the Keychain path (enrol, Touch ID unlock, reboot invalidation, generation check, lock cancels the prompt).
+   - **(b)** No identity now. 1D ships password unlock first, and Task 12 stays blocked on (a). The §13 phrase "lock/unlock with Touch ID" is then not met. The plan does not offer a weaker substitute (for example an LAContext-only gate around a key in memory), because that does not meet ADR 0010.
+   - Side effect in both cases: device keys and `topic_key`s use generic passwords in the login keychain (works unsigned). Unsigned or ad-hoc-signed dev builds change identity on each rebuild, so macOS asks "p2pass wants to use … in your keychain" after a rebuild. A stable signing identity from (a) removes most of these prompts.
+   - Needed from you for (a): the Team ID, and approval of the bundle id `dev.p2pass.desktop` (SQ16).
+
+## Spec questions
+
+Each item names the choice the plans make. The spec and ADRs are not edited.
+
+- **SQ1 (§3.1, §6)** `Transport` has no way to get this device's address hints, but `Invite.addr_hints` needs them. Plans add `fn addr_hints(&self) -> Vec<AddrHint>`.
+- **SQ2 (§3.1)** The trait as written does not compile for a multi-threaded runtime. Plans use `impl Future + Send` returns, tokio's `AsyncRead`/`AsyncWrite`, `Stream: Unpin`, and a `TransportError` with a `RelayOnly` case.
+- **SQ3 (§3.1, ADR 0021)** iroh 1.4 discovers by endpoint id and has no topic rendezvous. Plans dial known members by `PeerId` (pkarr/DNS on the internet, mDNS on the LAN) and publish 4-byte topic tags (at most 27, iroh's 245-byte `user_data` limit) in iroh's discovery `user_data` so `PeerSeen` can carry a topic. Rendezvous servers see the tags, which §2.1 already allows ("opaque topic hashes").
+- **SQ4 (§4.2, §6, §8)** Member records have no device name, but the join dialog and Settings → Devices show one. Plans send `device_name` in `JoinRequest` and `Hello` and store it in `peers.name` (local, plaintext). The member record format is unchanged.
+- **SQ5 (§2, §4.5, ADR 0002)** No table holds the "Allow relayed sync" toggle or the auto-lock interval. Plans add device-local tables `vault_settings` and `settings`. The accepting side also enforces its own vault policy, so relayed data flows only when both devices opted in.
+- **SQ6 (§5, §6)** "One QUIC stream per shared vault" vs `Hello { vaults: [topic] }`. Plans send exactly one topic per stream (the list stays for format stability). Join uses the same ALPN; the first frame on a stream decides: `Hello` → sync, `JoinRequest` → join.
+- **SQ7 (§4.3, §4.4)** Strict validation is specified only for `Secret`. Plans apply the same strictness (no unknown fields, all fields required) to every kind. `Identity` "name fields, address fields" becomes: `title, first_name, middle_name, last_name, company, address_line1, address_line2, city, region, postal_code, country, phone, email, notes`.
+- **SQ8 (ADR 0025, §7)** ADR 0025 names robius-authentication plus a direct `LAContext.invalidate()`. robius 0.3.1 creates its own `LAContext` per call (`src/sys/apple.rs:59`), and `invalidate()` cancels only the context it is called on, so the two do not compose. 1D owns one objc2 `LAContext` for the prompt, the Keychain read, and the cancel, and does not use robius.
+- **SQ9 (§4.5, §7)** With zero vaults nothing can be unwrapped, so a wrong password is not detectable. Plans add `devices.password_check` = wrap of a fixed 32-byte zero value with AAD `"p2pass/check/v1"`, tagged with `key_generation`.
+- **SQ10 (§3.1, §6)** HKDF inputs are not split into salt/IKM/info. Plans: `topic_key = HKDF-SHA256(salt = none, ikm = vault_key, info = "p2pass/topic-key/v1")`; SAS = `HKDF-SHA256(salt = inviter_id || joiner_id, ikm = secret || ekm, info = "p2pass/sas/v1")`, first 8 output bytes as big-endian u64, `mod 1_000_000`.
+- **SQ11 (§4.4, §5)** Quarantined records leave `records`. They passed signature and membership checks, so plans keep them in the log for transfer: they count toward the contiguous `seq` mark and are forwarded in backfill and checkpoint like any other record (the receiver quarantines them too).
+- **SQ12 (§8, §13)** "CRUD all entry kinds" for `Passkey`: a passkey is created by WebAuthn (phase 2). Phase 1 offers view, edit of `rp_name`/`user_name`, delete, and move — no "New passkey" form.
+- **SQ13 (§5 step 7)** Plans keep a session open after both `Done`s (a "live" phase) so local writes can be pushed on it.
+- **SQ14 (ADR 0019)** Passphrase mode needs a word list. Plans use the EFF large word list (7,776 words, CC BY 3.0 US) with an attribution file.
+- **SQ15 (§8)** Clipboard lifetime is unspecified. Plans clear a copied secret after 90 s, and on lock, if the clipboard still holds it. No "concealed" pasteboard marker in phase 1.
+- **SQ16 (§9.1)** The desktop bundle id is a placeholder in the spec. Plans use `dev.p2pass.desktop`.
+- **SQ17 (§7)** "Idle" for auto-lock is undefined. Plans use system-wide user idle time (`CGEventSourceSecondsSinceLastEventType`).
+- **SQ18 (§6)** Invite string: `P2PASS1:` + RFC 4648 base32 without padding (uppercase fits QR alphanumeric mode).
+- **SQ19 (§6)** "Every await … wrapped in a timeout": plans use 30 s for each network step and 2 min for the confirm dialog.
+- **SQ20 (§4.2, §4.4)** Canonical CBOR needs a key scheme. Plans use small unsigned-integer keys for the record header, the record wrapper and member records, and serde field names (sorted per RFC 8949 §4.2.1) for the entry plaintext; assignments are in 1A Task 3.
+- **SQ21 (§9.2)** `match: Exact` on Login entries is a phase-2 field. Under strict validation (SQ7) adding it later is a schema change; phase 1 does not add it.
+- **SQ22 (§4.4, §4.5, §5)** `seq` is "per-author" and `records` is "unique on `(author, seq)`", but the version vector is per vault. With one counter per author across vaults, every vault would see gaps and its contiguous mark would stall. Plans number `seq` per author **per vault** and make `records` unique on `(vault_id, author, seq)`.
+- **SQ23 (§5 step 6)** "Complete when both `Done` vectors are equal": a side may send `Done` before it has received the peer's records, so raw vectors can differ although the final states are equal. Plans send `Done.vector` = pointwise max of own and peer vector, and call a session complete when both `Done` vectors are equal **and** equal the local vector after all earlier frames are ingested.
+- **SQ24 (§8)** "System notification brings [the join-confirm dialog] forward": a `UNUserNotification` needs a signed bundle. Plans activate the app and request critical dock attention instead; a notification can follow Open decision 1 (a).
