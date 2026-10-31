@@ -1,6 +1,6 @@
 # 0019 — Phase order and v1 non-goals (incl. no export/backup)
 
-Status: accepted · Date: 2026-08-23, revised 2026-09-20 (backup decision)
+Status: accepted · Date: 2026-08-23, revised 2026-09-20 (backup decision), revised 2026-10-31 (`Secret` kind in phase 1, CLI in phase 2; ADR 0023, 0024)
 
 ## Context
 Six surfaces (core, macOS, extension, iOS, ssh-agent, Android/Linux/Windows)
@@ -12,14 +12,21 @@ cannot ship at once; the author must pick the first "usable" milestone.
    choice).
 3. macOS + iOS first, proving cross-device sync before the extension.
 4. Extras offered and declined for v1: secure notes, import, history UI.
-   Accepted: password generator.
+   Accepted: password generator. (2026-10-31: secure notes partly reversed —
+   a `Secret` entry with only `notes` covers a plain secure note, ADR 0023.)
+6. (2026-10-31) A terminal CLI for sops and AWS: **read-only CLI as a
+   desktop companion in phase 2**, next to the extension (ADR 0024), and a
+   `Secret` entry kind in phase 1 to hold the values (ADR 0023).
 5. (After review) Encrypted export/backup in v1 vs **defer** — deferred; paired
    devices are the backup, documented as a limitation.
 
 ## Decision
-Phases: 1 core + net-iroh + macOS · 2 extension + ACL · 3 iOS · 4 ssh-agent.
+Phases: 1 core + net-iroh + macOS (incl. the `Secret` kind) · 2 extension +
+native host + CLI + connected-app ACL · 3 iOS · 4 ssh-agent.
 Non-goals for v1: sharing with people, revocation/rotation, import, export,
-secure notes, history UI, Linux/Windows/Android, self-hosted relay tooling.
+a dedicated secure-note kind (a `Secret` with only notes is allowed), history
+UI, Linux/Windows/Android, self-hosted relay tooling, a standalone/headless
+CLI.
 
 ## Consequences
 - Each phase gets its own implementation plan.

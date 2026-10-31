@@ -1,6 +1,6 @@
 # 0014 — Browsers pair once; per-browser vault checkboxes
 
-Status: accepted · Date: 2026-08-23
+Status: accepted, extended by ADR 0024 (the ACL covers all connected-app clients: browsers and CLI) · Date: 2026-08-23
 
 ## Context
 Requirement: "a way to specify which browser has access to which vaults",

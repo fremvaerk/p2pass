@@ -30,3 +30,5 @@ a new one is added and the old one's status updated.
 | [0020](0020-crypto-primitives-and-encoding.md) | Crypto primitives, separate X25519 key, canonical CBOR; no post-quantum in v1 |
 | [0021](0021-topic-derived-from-vault-key.md) | Discovery topic derived from a vault-key subkey |
 | [0022](0022-folders-one-level-per-vault.md) | Folders: one level per vault in v1, nesting in v2; the vault stays the only boundary |
+| [0023](0023-secret-entry-kind.md) | `Secret` entry kind: named text or bytes fields in one record (phase 1) |
+| [0024](0024-cli-desktop-companion.md) | Read-only CLI as a companion of the desktop app; pair once, approve each vault once (phase 2) |
