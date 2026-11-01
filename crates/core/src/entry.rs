@@ -7,7 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-use crate::core::{Core, CoreEvent};
+use crate::core::{Core, CoreEvent, Unlocked};
 use crate::crypto::VaultKey;
 use crate::failpoint;
 use crate::index::IndexRow;
@@ -18,7 +18,7 @@ use crate::model::{
 use crate::record::{Record, sealed_len};
 use crate::store::Store;
 use crate::vault::next_header_fields;
-use crate::{EntryId, Error, Result, VaultId};
+use crate::{EntryId, Error, PeerId, Result, VaultId};
 
 /// Entry calls; `Core::entry()`.
 pub struct EntryApi<'a> {
@@ -239,13 +239,35 @@ fn stamped(core: &Core, entry: &Entry, has_record: bool) -> Entry {
     out
 }
 
-/// Sets `lost_version` on each summary from the record headers of its entry. One store query
-/// per entry: fine for the phase-1 sizes (Task 19 measures 10,000 entries).
-fn mark_lost(core: &Core, list: &mut [EntrySummary]) -> Result<()> {
+/// `lww::lost_versions` with the one usability rule (`ingest::usable`), so a record that does
+/// not open (not processed yet) is never current, never lost and never dismissed. Each record
+/// opens at most once; an entry with one record has no lost version and opens none.
+fn lost_versions(records: &[Record], vk: &VaultKey) -> LostVersions {
+    if records.len() < 2 {
+        return LostVersions::None;
+    }
+    let usable: HashSet<(PeerId, u64)> = records
+        .iter()
+        .filter(|r| crate::ingest::usable(r, vk).is_ok())
+        .map(|r| (r.header.author, r.header.seq))
+        .collect();
+    lww::lost_versions(records, |r| {
+        usable.contains(&(r.header.author, r.header.seq))
+    })
+}
+
+/// Sets `lost_version` on each summary from the records of its entry. One store query per
+/// entry: fine for the phase-1 sizes (Task 19 measures 10,000 entries). Takes the store, then
+/// the vault keys (the lock order); the caller holds neither.
+fn mark_lost(core: &Core, u: &Unlocked, list: &mut [EntrySummary]) -> Result<()> {
     let store = core.store();
+    let keys = u.vault_keys();
     for s in list {
+        let Some(vk) = keys.get(&s.vault) else {
+            continue;
+        };
         let records = store.records_for_entry(s.vault, s.id)?;
-        if let LostVersions::Lost(ids) = lww::lost_versions(&records, |_| true) {
+        if let LostVersions::Lost(ids) = lost_versions(&records, vk) {
             let dismissed = store.dismissed_lost(s.vault, s.id)?;
             s.lost_version = ids.iter().any(|id| !dismissed.contains(id));
         }
@@ -268,12 +290,13 @@ impl Core {
             }
             let needle = query.to_lowercase();
             let has = |s: &str| s.to_lowercase().contains(&needle);
-            let keys = u.vault_keys();
+            // A copy, so no vault-key lock is held when `mark_lost` takes the store.
+            let readable: HashSet<VaultId> = u.vault_keys().keys().copied().collect();
             let mut found: Vec<EntrySummary> = u
                 .index()
                 .rows()
                 .iter()
-                .filter(|r| shown(r) && keys.contains_key(&r.vault))
+                .filter(|r| shown(r) && readable.contains(&r.vault))
                 .filter(|r| {
                     has(&r.title)
                         || r.username.iter().any(|s| has(s))
@@ -284,7 +307,8 @@ impl Core {
                 .map(EntrySummary::of)
                 .collect();
             sort_summaries(&mut found);
-            mark_lost(self, &mut found)?;
+            self.test_hook("search_before_mark_lost");
+            mark_lost(self, u, &mut found)?;
             Ok(found)
         })
     }
@@ -316,7 +340,7 @@ impl EntryApi<'_> {
                 .collect();
             drop(index);
             sort_summaries(&mut list);
-            mark_lost(core, &mut list)?;
+            mark_lost(core, u, &mut list)?;
             Ok(list)
         })
     }
@@ -417,7 +441,7 @@ impl EntryApi<'_> {
                 let keys = u.vault_keys();
                 let vk = keys.get(&vault).ok_or(Error::NotFound)?;
                 let (_, row) = core.write_entry_record_with(tx, u, vault, vk, &to_write)?;
-                if let LostVersions::Lost(ids) = lww::lost_versions(&history, |_| true) {
+                if let LostVersions::Lost(ids) = lost_versions(&history, vk) {
                     Store::dismiss_lost(tx, vault, entry.entry_id, &ids)?;
                 }
                 Ok((entry.entry_id, row))
@@ -500,12 +524,12 @@ impl EntryApi<'_> {
     pub fn dismiss_lost_versions(&self, vault: VaultId, entry: EntryId) -> Result<()> {
         let core = self.core;
         core.with_unlocked(|u| {
-            if !u.vault_keys().contains_key(&vault) {
-                return Err(Error::NotFound);
-            }
+            // The store, then the vault keys (the lock order).
             let mut store = core.store();
+            let keys = u.vault_keys();
+            let vk = keys.get(&vault).ok_or(Error::NotFound)?;
             let history = store.records_for_entry(vault, entry)?;
-            if let LostVersions::Lost(ids) = lww::lost_versions(&history, |_| true) {
+            if let LostVersions::Lost(ids) = lost_versions(&history, vk) {
                 store.tx(|tx| Store::dismiss_lost(tx, vault, entry, &ids))?;
             }
             Ok(())
@@ -519,7 +543,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::PeerId;
     use crate::hlc::Hlc;
     use crate::keystore::MemoryKeyStore;
     use crate::model::{
@@ -709,6 +732,47 @@ mod tests {
 
     fn listed(f: &Fixture) -> Vec<EntrySummary> {
         f.c.entry().list(f.v, FolderFilter::All).unwrap()
+    }
+
+    #[test]
+    fn search_holds_no_vault_key_lock_while_it_waits_for_the_store() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let f = fixture();
+        f.c.entry().save(f.v, &login("Bank")).unwrap();
+        let (reached_tx, reached_rx) = mpsc::channel();
+        f.c.set_test_hook("search_before_mark_lost", move |_| {
+            reached_tx.send(()).unwrap();
+        });
+        // This thread holds the store mutex, as a writer that commits does.
+        let store = f.c.store();
+        let search = {
+            let c = f.c.clone();
+            std::thread::spawn(move || c.search("bank"))
+        };
+        reached_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A vault create adds its key after its commit: a write lock on the vault keys. If
+        // search held a read lock while it waits for the store, the writer would wait too, and
+        // a writer that holds the store and reads the vault keys would deadlock with both.
+        let (done_tx, done_rx) = mpsc::channel();
+        let adder = {
+            let c = f.c.clone();
+            std::thread::spawn(move || {
+                c.with_unlocked(|u| {
+                    u.add_vault_key(VaultId([9; 32]), Box::new(VaultKey::from_bytes([1; 32])));
+                    Ok(())
+                })
+                .unwrap();
+                done_tx.send(()).unwrap();
+            })
+        };
+        let added = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(store);
+        adder.join().unwrap();
+        let hits = search.join().unwrap().unwrap();
+        assert!(added.is_ok(), "the key write waited for search");
+        assert_eq!(hits.len(), 1);
     }
 
     #[test]

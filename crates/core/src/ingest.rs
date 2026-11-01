@@ -1355,6 +1355,29 @@ mod tests {
     }
 
     #[test]
+    fn unusable_unprocessed_record_is_never_a_lost_version() {
+        let f = fixture();
+        let e = login("mine");
+        f.c.entry().save(f.v, &e).unwrap();
+        // A parallel first write (no base, like the saved one) that does not open, left
+        // unprocessed in `records`.
+        let wrong = VaultKey::from_bytes([7; 32]);
+        let bad = raw_record(&f, &titled(&e, "bad"), 1, TEST_NOW_MS - 5_000, 0, &wrong);
+        failpoint::arm("process_entries");
+        let report = f.c.ingest_records(f.v, vec![bad], false).unwrap();
+        assert!(report.deferred.is_some());
+        assert_eq!(records_of(&f, e.entry_id).len(), 2);
+        let listed = f.c.entry().list(f.v, FolderFilter::All).unwrap();
+        assert!(!listed[0].lost_version, "list");
+        assert!(!f.c.search("mine").unwrap()[0].lost_version, "search");
+        // Neither a dismiss nor a save stores the id of the unusable record.
+        f.c.entry().dismiss_lost_versions(f.v, e.entry_id).unwrap();
+        f.c.entry().save(f.v, &titled(&e, "again")).unwrap();
+        let store = store_at(f.dir.path());
+        assert!(store.dismissed_lost(f.v, e.entry_id).unwrap().is_empty());
+    }
+
+    #[test]
     fn rename_reads_the_current_usable_metadata_record() {
         let f = fixture();
         let meta = records_of(&f, EntryId::VAULT_META).remove(0);
