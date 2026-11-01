@@ -61,12 +61,12 @@ Spec §3.1 made compilable (Spec questions SQ1, SQ2). `async fn` in a trait does
 ```rust
 use std::future::Future;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct PeerId(pub [u8; 32]);          // Ed25519 public key (§3.1 Identity)
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Topic(pub [u8; 32]);           // HMAC-SHA256(topic_key, "p2pass/topic/v1")
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct AddrHint(pub Vec<u8>);         // opaque to core; encoded by the transport
+// Defined in ids.rs (`id_type!`: bstr serde, Display, to_hex/from_hex), re-exported here and at the crate root.
+//   PeerId: Copy, Eq, Hash, Ord. Ed25519 public key (§3.1 Identity).
+//   Topic:  Copy, Eq, Hash, no Ord. HMAC-SHA256(topic_key, "p2pass/topic/v1").
+pub use crate::ids::{PeerId, Topic};
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AddrHint(#[serde(with = "serde_bytes")] pub Vec<u8>);   // opaque to core; encoded by the transport; CBOR bstr
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PathPolicy { DirectOnly, AllowRelay }
@@ -113,7 +113,7 @@ pub trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {
 }
 ```
 
-Helpers in the same module: `pub fn io_error(e: TransportError) -> std::io::Error` and `pub fn classify(e: &std::io::Error) -> TransportError`, so a `RelayOnly` raised inside a stream read or write reaches the sync engine. The in-memory implementation `MemNetwork` / `MemTransport` is behind feature `mem-transport` (1B Task 2).
+Helpers in the same module: `pub fn io_error(e: TransportError) -> std::io::Error` and `pub fn classify(e: &std::io::Error) -> TransportError`, so a `RelayOnly` raised inside a stream read or write reaches the sync engine. Every item of this module is re-exported from the crate root (`p2pass_core::{PeerId, Topic, AddrHint, PathPolicy, PathKind, TransportEvent, TransportError, TResult, Transport, Stream, io_error, classify}`); 1C imports them from there, and the frame codec from `p2pass_core::wire` (1B Task 3). The in-memory implementation `MemNetwork` / `MemTransport` / `MemStream` is behind feature `mem-transport` (1B Task 2) at `p2pass_core::transport::mem`.
 
 `connect(.., DirectOnly)` returns `Err(RelayOnly)` when no direct path exists after the transport's upgrade window; a stream opened under `DirectOnly` whose path becomes `Relayed` fails its next read/write with `RelayOnly`.
 
@@ -133,11 +133,11 @@ pub enum Error {
     InvalidSignature, UnknownAuthor, InvalidMember,
     JoinRejected,                      // one error for every join failure (§6, no oracle)
     BiometricUnavailable, BiometricCancelled, BiometricInvalidated,
-    Transport(TransportError),
+    Transport(TransportError),         // 1B Task 1: `#[from] TransportError`
     Protocol(String),
     Storage(String), KeyStore(String), Crypto,
     Forked { author: PeerId, seq: u64 },  // same (vault, author, seq), different bytes (§5 amended, 1A Task 10/16)
-    OwnHistoryBehind,                     // local write refused while my own records are backfilled after a restore (§5, SQ34)
+    OwnHistoryBehind,                     // 1B Task 4 (not in 1A): local write refused while my own records are backfilled after a restore (§5, SQ34)
 }
 
 // Record header (1A Tasks 7 and 10; §4.4 amended 2026-11-01). Canonical keys 1–9 (SQ20, SQ26).
@@ -255,14 +255,15 @@ pub enum CoreEvent {
     VaultsChanged,
     EntriesChanged { vault: VaultId },
     QuarantineChanged { vault: VaultId, count: usize },
-    SyncStatus { vault: VaultId, status: SyncStatus },               // 1B
-    JoinConfirm { request: JoinRequestId, device_name: String, vault_name: String, sas: Sas }, // 1B
-    JoinConfirmClosed { request: JoinRequestId },                    // 1B: timeout or disconnect
-    JoinAdmittedNoAck { device_name: String, vault_name: String },   // 1B: §6 step 6 message
+    SyncStatus { vault: VaultId, status: SyncStatus },               // 1B Task 5
+    JoinConfirm { request: JoinRequestId, device_name: String, vault_name: String, sas: Sas }, // 1B Task 7
+    JoinConfirmClosed { request: JoinRequestId },                    // 1B Task 7: timeout or disconnect
+    JoinAdmittedNoAck { device_name: String, vault_name: String },   // 1B Task 7: §6 step 6 message
     ForkDetected { vault: VaultId, author: PeerId },                 // 1A Task 16 / 1B: §5 forked author
-    LanBlocked { blocked: bool },                                    // 1B forwards TransportEvent::LanBlocked
+    LanBlocked { blocked: bool },                                    // 1B Task 5 forwards TransportEvent::LanBlocked
 }
 
+// SyncStatus: 1B Task 5; Sas and JoinRequestId: 1B Task 7 (all in core.rs, re-exported from lib.rs)
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SyncStatus { NoPeers, Syncing, InSync, Paused { relay_only: Vec<MemberInfo> } }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Sas(pub u32);  // Display: "123 456"
@@ -299,6 +300,8 @@ impl JoinSession {
     pub fn finish(self) -> impl Future<Output = Result<VaultId>> + Send;
 }
 ```
+
+Which 1B task adds what: Task 5 `Node::{start, core, sync_status, sync_now, lan_blocked, shutdown}`; Task 6 `Node::invite`, `InviteApi::{create, cancel}`, `InviteTicket`; Task 7 `InviteApi::{accept, confirm}`, `JoinSession`; Task 8 `Node::leave`.
 
 ### Biometric API (1D, `crates/core/src/biometric.rs`)
 
@@ -390,3 +393,6 @@ Each item names the choice the plans make. The spec and ADRs are not edited.
 - **SQ35 (§4.4)** Quarantine reasons are stored as the fixed strings `DecryptOrParse` and `UnknownVaultKey`, never an error text (an error text could quote secret values).
 - **SQ36 (§5)** Re-check timing: 5 minutes without any frame sent or received on that session; a session-local timer.
 - **SQ37 (§4.2)** The genesis author is pinned locally per vault (`vaults(vault_id, genesis)`) at create/join, because `VaultMeta.created_by` is encrypted and unreadable while locked; `valid_members(vault, genesis, records)` takes it. A joiner rejects a chain with ≠ 1 self-signed record. Several well-signed self-signed records of the pinned genesis author are all accepted by existing members (only the creator's key can make them).
+- **SQ38 (§4.1, §7)** §4.1 deletes the biometric cache item before the new generation is committed, §7 after. The code follows §7 (both are safe: open and unlock reject a cache item whose generation differs from `devices.key_generation`).
+- **SQ39 (§5, ADR 0002)** Relay refusal: a responder whose vault policy is `DirectOnly` and whose stream path is `Relayed` replies `Hello { vaults: [] }` (the frame a non-member gets) and closes. A dialer that holds the peer as a valid member and reads that reply over a relayed path marks the peer relay-only and shows `Paused`. No new message type (the §5 message list stays fixed). Cost: on a relayed path a dialer cannot tell "removed member" from "relay refused" until a direct path appears.
+- **SQ40 (§5)** Records of a forked author are not exchanged any more, also below the fork `seq`: the author is left out of `VersionVector`, `Done` and backfill, and its records in an incoming `Records` batch are dropped before ingest (ingest rejects a whole batch that holds one). A third device may miss the forked author's pre-fork records that no peer holds yet.
