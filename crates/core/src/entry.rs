@@ -12,7 +12,9 @@ use crate::crypto::VaultKey;
 use crate::failpoint;
 use crate::index::IndexRow;
 use crate::lww::{self, LostVersions};
-use crate::model::{Entry, Kind};
+use crate::model::{
+    Card, Entry, EntryBody, Folder, Identity, Kind, Login, Passkey, Secret, SshKey, VaultMeta,
+};
 use crate::record::{Record, sealed_len};
 use crate::store::Store;
 use crate::vault::next_header_fields;
@@ -115,6 +117,92 @@ fn live_folders(rows: &[IndexRow], vault: VaultId) -> HashSet<EntryId> {
         .collect()
 }
 
+/// The folder `row` is in: its `folder` if that is one of the live `folders` of its vault.
+fn resolved_folder(row: &IndexRow, folders: &HashSet<EntryId>) -> Option<EntryId> {
+    row.folder.filter(|f| folders.contains(f))
+}
+
+/// The tombstone body of `entry` (§4.4): the same kind with every field emptied (empty
+/// strings, lists and byte strings, `false` flags, no options, zero times), so a deleted or
+/// moved entry leaves no secret in its newest record and the record is small whatever the
+/// entry was. `entry_id` and `folder` are kept; `deleted` is true and `updated_at` is `now`.
+/// A Passkey's `created_at` is 0. Only `EntryApi` calls it, never for `VaultMeta`, but it
+/// keeps that body's `created_by` so the result still validates.
+pub(crate) fn tombstone_of(entry: &Entry, now: u64) -> Entry {
+    let body = match &entry.body {
+        EntryBody::VaultMeta(b) => EntryBody::VaultMeta(VaultMeta {
+            name: String::new(),
+            created_by: b.created_by,
+            created_at: 0,
+        }),
+        EntryBody::Folder(_) => EntryBody::Folder(Folder {
+            name: String::new(),
+        }),
+        EntryBody::Login(_) => EntryBody::Login(Login {
+            title: String::new(),
+            username: String::new(),
+            password: String::new(),
+            urls: Vec::new(),
+            totp_secret: None,
+            notes: String::new(),
+        }),
+        EntryBody::SshKey(_) => EntryBody::SshKey(SshKey {
+            title: String::new(),
+            private_key_pem: String::new(),
+            public_key: String::new(),
+            comment: String::new(),
+            confirm_on_use: false,
+        }),
+        EntryBody::Card(_) => EntryBody::Card(Card {
+            title: String::new(),
+            holder: String::new(),
+            number: String::new(),
+            expiry: String::new(),
+            cvv: String::new(),
+            notes: String::new(),
+        }),
+        EntryBody::Identity(_) => EntryBody::Identity(Identity {
+            title: String::new(),
+            first_name: String::new(),
+            middle_name: String::new(),
+            last_name: String::new(),
+            company: String::new(),
+            address_line1: String::new(),
+            address_line2: String::new(),
+            city: String::new(),
+            region: String::new(),
+            postal_code: String::new(),
+            country: String::new(),
+            phone: String::new(),
+            email: String::new(),
+            notes: String::new(),
+        }),
+        EntryBody::Passkey(_) => EntryBody::Passkey(Passkey {
+            rp_id: String::new(),
+            rp_name: String::new(),
+            user_handle: Vec::new(),
+            user_name: String::new(),
+            credential_id: Vec::new(),
+            private_key: Vec::new(),
+            created_at: 0,
+        }),
+        EntryBody::Secret(_) => EntryBody::Secret(Secret {
+            title: String::new(),
+            fields: Vec::new(),
+            notes: String::new(),
+            confirm_on_use: false,
+        }),
+    };
+    Entry {
+        entry_id: entry.entry_id,
+        folder: entry.folder,
+        created_at: 0,
+        updated_at: now,
+        deleted: true,
+        body,
+    }
+}
+
 /// Sorts by title (case-insensitive), then vault, then id.
 fn sort_summaries(list: &mut [EntrySummary]) {
     list.sort_by_cached_key(|s| (s.title.to_lowercase(), s.vault, s.id));
@@ -203,7 +291,7 @@ impl EntryApi<'_> {
             }
             let index = u.index();
             let folders = live_folders(index.rows(), vault);
-            let in_folder = |r: &IndexRow| r.folder.filter(|f| folders.contains(f));
+            let in_folder = |r: &IndexRow| resolved_folder(r, &folders);
             let mut list: Vec<EntrySummary> = index
                 .rows()
                 .iter()
@@ -237,7 +325,7 @@ impl EntryApi<'_> {
                 .rows()
                 .iter()
                 .filter(|r| r.vault == vault && shown(r))
-                .filter_map(|r| r.folder.filter(|f| ids.contains(f)))
+                .filter_map(|r| resolved_folder(r, &ids))
             {
                 *counts.entry(f).or_default() += 1;
             }
@@ -327,7 +415,7 @@ impl EntryApi<'_> {
         })
     }
 
-    /// Writes a tombstone: the current entry with `deleted = true`. `Error::NotFound` for a
+    /// Writes a tombstone (`tombstone_of`: the current entry's kind with emptied fields). `Error::NotFound` for a
     /// missing or already deleted entry, and for vault metadata.
     pub fn delete(&self, vault: VaultId, entry: EntryId) -> Result<()> {
         let core = self.core;
@@ -336,12 +424,11 @@ impl EntryApi<'_> {
                 let keys = u.vault_keys();
                 let vk = keys.get(&vault).ok_or(Error::NotFound)?;
                 let history = Store::records_for_entry_tx(tx, vault, entry)?;
-                let mut current = open_current(&history, vk)
+                let current = open_current(&history, vk)
                     .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
                     .ok_or(Error::NotFound)?;
-                current.deleted = true;
-                current.updated_at = core.now_ms();
-                let (_, row) = core.write_entry_record_with(tx, u, vault, vk, &current)?;
+                let tombstone = tombstone_of(&current, core.now_ms());
+                let (_, row) = core.write_entry_record_with(tx, u, vault, vk, &tombstone)?;
                 Ok(((), row))
             })?;
             core.broadcast(CoreEvent::EntriesChanged { vault });
@@ -353,8 +440,9 @@ impl EntryApi<'_> {
     /// field kept except `folder` (none: folders do not cross vaults) and `updated_at` (now),
     /// and a tombstone of the source in `from`. One transaction writes both records, so a
     /// failure in either leaves both vaults as they were. Returns the new id. `Error::Schema`
-    /// when the vaults are the same, `Error::NotFound` for a missing, deleted or metadata
-    /// source or a vault this session cannot read, `Error::TooLarge` from the write path.
+    /// when the vaults are the same or the source is a folder, `Error::NotFound` for a
+    /// missing, deleted or metadata source or a vault this session cannot read,
+    /// `Error::TooLarge` from the write path.
     pub fn move_to_vault(&self, from: VaultId, entry: EntryId, to: VaultId) -> Result<EntryId> {
         if from == to {
             return Err(Error::Schema("source and target vault are the same".into()));
@@ -369,6 +457,11 @@ impl EntryApi<'_> {
                 let source = open_current(&history, from_key)
                     .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
                     .ok_or(Error::NotFound)?;
+                if source.kind() == Kind::Folder {
+                    return Err(Error::Schema(
+                        "a folder cannot move to another vault".into(),
+                    ));
+                }
                 let now = core.now_ms();
                 let mut copy = source.clone();
                 copy.entry_id = EntryId::random();
@@ -376,11 +469,10 @@ impl EntryApi<'_> {
                 copy.updated_at = now;
                 let (_, copy_row) = core.write_entry_record_with(tx, u, to, to_key, &copy)?;
                 failpoint::hit("move_between_writes")?;
-                let mut tombstone = source;
-                tombstone.deleted = true;
-                tombstone.updated_at = now;
+                let tombstone = tombstone_of(&source, now);
                 let (_, tomb_row) =
                     core.write_entry_record_with(tx, u, from, from_key, &tombstone)?;
+                failpoint::hit("move_after_tombstone")?;
                 Ok((copy.entry_id, vec![copy_row, tomb_row]))
             })?;
             core.broadcast(CoreEvent::EntriesChanged { vault: from });
@@ -886,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_writes_a_tombstone_that_keeps_the_body() {
+    fn delete_writes_a_minimal_tombstone_and_keeps_the_old_record() {
         let f = fixture();
         let (c, v) = (&f.c, f.v);
         let e = login("gone");
@@ -900,7 +992,10 @@ mod tests {
         let vk = vault_key(c, v);
         let tomb = recs[0].open(&vk).unwrap();
         assert!(tomb.deleted);
-        assert_eq!(tomb.body, e.body);
+        assert_eq!(tomb, tombstone_of(&e, TEST_NOW_MS + 1_000));
+        assert_eq!(tomb.body.title(), "");
+        // The old record stays in the history with the full body.
+        assert_eq!(recs[1].open(&vk).unwrap().body, e.body);
         assert_eq!(tomb.updated_at, TEST_NOW_MS + 1_000);
         // The row stays but shows as deleted: no list or search hit, no vault count.
         assert!(listed(&f).is_empty());
@@ -1454,6 +1549,9 @@ mod tests {
         let (c, a) = (&f.c, f.v);
         let b = c.vault().create("Other").unwrap();
         let id = c.entry().save(a, &login("x")).unwrap();
+        let count = |v, id| store_at(&f).records_for_entry(v, id).unwrap().len();
+        let (src, meta) = (count(a, id), count(a, EntryId::VAULT_META));
+        let clock = store_at(&f).load_clock().unwrap();
         assert!(matches!(
             c.entry().move_to_vault(a, id, a),
             Err(Error::Schema(m)) if m == "source and target vault are the same"
@@ -1464,7 +1562,7 @@ mod tests {
         ));
         assert!(matches!(
             c.entry().move_to_vault(a, EntryId::VAULT_META, b),
-            Err(Error::NotFound | Error::Schema(_))
+            Err(Error::NotFound)
         ));
         assert!(matches!(
             c.entry().move_to_vault(a, id, VaultId([9; 32])),
@@ -1474,6 +1572,10 @@ mod tests {
             c.entry().move_to_vault(VaultId([9; 32]), id, b),
             Err(Error::NotFound)
         ));
+        // Every refusal above wrote no record and did not move the clock.
+        assert_eq!((count(a, id), count(a, EntryId::VAULT_META)), (src, meta));
+        assert_eq!(store_at(&f).load_clock().unwrap(), clock);
+        assert!(c.entry().list(b, FolderFilter::All).unwrap().is_empty());
         c.entry().delete(a, id).unwrap();
         assert!(matches!(
             c.entry().move_to_vault(a, id, b),
@@ -1488,24 +1590,99 @@ mod tests {
     }
 
     #[test]
-    fn move_to_vault_refused_second_write_rolls_back_the_first() {
+    fn move_to_vault_failure_after_both_writes_rolls_back_both() {
         let f = fixture();
         let (c, a) = (&f.c, f.v);
         let b = c.vault().create("Other").unwrap();
-        // A first record at the limit has no base; the tombstone has one and is larger, so
-        // the target write passes and the tombstone write fails.
-        let mut e = secret_with_bytes(1_000);
-        grow_to_wire_size(&f, &mut e, RECORD_LIMIT);
-        let id = c.entry().save(a, &e).unwrap();
+        let id = c.entry().save(a, &login("stay")).unwrap();
         let before = store_at(&f).records_for_entry(a, id).unwrap().len();
-        assert!(matches!(
-            c.entry().move_to_vault(a, id, b),
-            Err(Error::TooLarge { .. })
-        ));
+        let clock = store_at(&f).load_clock().unwrap();
+        crate::failpoint::arm("move_after_tombstone");
+        assert!(c.entry().move_to_vault(a, id, b).is_err());
         assert!(c.entry().get(a, id).is_ok());
+        assert_eq!(listed(&f).len(), 1);
         assert!(c.entry().list(b, FolderFilter::All).unwrap().is_empty());
         assert_eq!(store_at(&f).records_for_entry(a, id).unwrap().len(), before);
-        assert_eq!(listed(&f).len(), 1);
+        assert_eq!(store_at(&f).load_clock().unwrap(), clock);
+        c.lock();
+        c.unlock(PW).unwrap();
+        assert!(c.entry().get(a, id).is_ok());
+        assert!(c.entry().list(b, FolderFilter::All).unwrap().is_empty());
+    }
+
+    #[test]
+    fn move_to_vault_refuses_a_folder() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let fid = c.entry().save(a, &folder("Work")).unwrap();
+        let before = store_at(&f).records_for_entry(a, fid).unwrap().len();
+        assert!(matches!(
+            c.entry().move_to_vault(a, fid, b),
+            Err(Error::Schema(_))
+        ));
+        assert_eq!(c.entry().folders(a).unwrap().len(), 1);
+        assert!(c.entry().folders(b).unwrap().is_empty());
+        assert_eq!(
+            store_at(&f).records_for_entry(a, fid).unwrap().len(),
+            before
+        );
+    }
+
+    #[test]
+    fn tombstone_of_every_kind_validates_and_is_empty() {
+        let mut bodies = samples_of_every_user_kind();
+        bodies.push(EntryBody::VaultMeta(crate::model::VaultMeta {
+            name: "v".into(),
+            created_by: PeerId([1; 32]),
+            created_at: 9,
+        }));
+        for body in bodies {
+            let mut e = Entry::new(body);
+            if e.kind() == Kind::VaultMeta {
+                e.entry_id = EntryId::VAULT_META;
+            } else if e.kind() != Kind::Folder {
+                e.folder = Some(EntryId([8; 16]));
+            }
+            e.created_at = 11;
+            e.updated_at = 12;
+            let t = tombstone_of(&e, 77);
+            let kind = e.kind();
+            crate::schema::validate(&t).unwrap_or_else(|err| panic!("{kind:?}: {err:?}"));
+            assert_eq!(t.kind(), kind);
+            assert_eq!((t.entry_id, t.folder), (e.entry_id, e.folder));
+            assert!(t.deleted);
+            assert_eq!((t.created_at, t.updated_at), (0, 77));
+            assert_eq!(t.body.title(), "", "{kind:?}");
+            assert_ne!(t.body, e.body);
+        }
+    }
+
+    #[test]
+    fn delete_and_move_work_for_an_entry_at_the_record_limit() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        for mv in [false, true] {
+            let mut e = secret_with_bytes(1_000);
+            grow_to_wire_size(&f, &mut e, RECORD_LIMIT);
+            let id = c.entry().save(a, &e).unwrap();
+            if mv {
+                let new = c.entry().move_to_vault(a, id, b).unwrap();
+                assert_eq!(bytes_len(&c.entry().get(b, new).unwrap()), bytes_len(&e));
+            } else {
+                c.entry().delete(a, id).unwrap();
+            }
+            assert!(matches!(c.entry().get(a, id), Err(Error::NotFound)));
+            // History keeps the old full record next to the small tombstone.
+            let mut history = store_at(&f).records_for_entry(a, id).unwrap();
+            assert_eq!(history.len(), 2);
+            history.sort_by_key(|r| r.header.seq);
+            assert_eq!(history[0].wire_len(), RECORD_LIMIT);
+            assert!(history[1].wire_len() < 1_000);
+        }
+        assert_eq!(c.entry().list(b, FolderFilter::All).unwrap().len(), 1);
+        assert!(listed(&f).is_empty());
     }
 
     #[test]
