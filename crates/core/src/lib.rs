@@ -5,6 +5,7 @@ mod core;
 pub mod crypto;
 mod entry;
 pub mod failpoint;
+pub mod generator;
 pub mod hlc;
 pub mod identity;
 mod ids;
@@ -23,6 +24,7 @@ pub mod store;
 pub(crate) mod test_vectors;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
+pub mod totp;
 mod vault;
 
 pub use crate::core::{Core, CoreConfig, CoreEvent, LockState};

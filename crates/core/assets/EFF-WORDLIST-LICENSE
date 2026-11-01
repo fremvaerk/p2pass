@@ -1,0 +1,12 @@
+eff_large_wordlist.txt
+
+Source: https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+Author: Electronic Frontier Foundation
+License: Creative Commons Attribution 3.0 United States (CC BY 3.0 US),
+         https://creativecommons.org/licenses/by/3.0/us/
+
+Changes: the dice-number column was removed. Only the 7,776 words remain, one per
+line, in the original order. The words are unchanged.
+
+SHA-256 of the downloaded original (with dice numbers):
+addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e
