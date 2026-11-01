@@ -77,9 +77,10 @@ pub(crate) struct BiometricCachePayload {
 /// contents), so dropping an `Unlocked` zeroizes it all.
 ///
 /// `vault_keys` and `index` change while unlocked (a new vault, every write), so they sit
-/// behind their own locks. Lock order: the store mutex, then the hlc mutex or these locks.
-/// Never take the store mutex while holding one of these locks, and never take one of them
-/// twice on one thread (a waiting writer makes a second `read` block).
+/// behind their own locks. Lock order: the store mutex, then these locks, then the hlc
+/// mutex, which is a leaf (taken last, nothing taken while it is held). Never take the store
+/// mutex while holding one of these locks, and never take one of them twice on one thread (a
+/// waiting writer makes a second `read` block).
 pub(crate) struct Unlocked {
     pub(crate) local_key: LocalKey,
     vault_keys: RwLock<HashMap<VaultId, VaultKey>>,
