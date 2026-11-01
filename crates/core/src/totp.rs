@@ -154,9 +154,9 @@ fn percent_decode(value: &str) -> Result<Zeroizing<String>> {
             }
         }
     }
-    let text = String::from_utf8(std::mem::take(&mut *out))
-        .map_err(|_| schema("secret is not valid text"))?;
-    Ok(Zeroizing::new(text))
+    // Validate in place and copy from the borrowed slice: `out` is zeroized on every path.
+    let text = std::str::from_utf8(&out).map_err(|_| schema("secret is not valid text"))?;
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 /// RFC 4648 base32 decode. Case-insensitive; whitespace anywhere and `=` padding at the end are

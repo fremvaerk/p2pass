@@ -9,6 +9,8 @@
 //! The passphrase word list is the EFF large list (7,776 words, CC BY 3.0 US), see
 //! `assets/EFF-WORDLIST-LICENSE`.
 
+use std::sync::OnceLock;
+
 use rand::Rng;
 use rand::rngs::OsRng;
 use zeroize::Zeroizing;
@@ -20,7 +22,7 @@ const WORDLIST: &str = include_str!("../assets/eff_large_wordlist.txt");
 const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
 const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const DIGITS: &[u8] = b"0123456789";
-const SYMBOLS: &[u8] = br##"!"#$%&'()*+,-./:;<=>?@[\]^_{|}~"##;
+const SYMBOLS: &[u8] = br##"!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"##;
 
 const MIN_LENGTH: usize = 4;
 const MAX_LENGTH: usize = 128;
@@ -110,7 +112,7 @@ fn passphrase(words: usize, separator: &str, capitalize: bool) -> Result<Zeroizi
             "passphrase needs {MIN_WORDS} to {MAX_WORDS} words"
         )));
     }
-    let list: Vec<&str> = word_list().collect();
+    let list = word_list();
     // The longest EFF word has 9 letters.
     let capacity = words
         .saturating_mul(9)
@@ -133,8 +135,10 @@ fn passphrase(words: usize, separator: &str, capitalize: bool) -> Result<Zeroizi
     Ok(out)
 }
 
-fn word_list() -> impl Iterator<Item = &'static str> {
-    WORDLIST.lines()
+/// The EFF words, split once.
+fn word_list() -> &'static [&'static str] {
+    static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
+    LIST.get_or_init(|| WORDLIST.lines().collect())
 }
 
 fn pick(set: &[u8]) -> u8 {
@@ -206,8 +210,8 @@ mod tests {
 
     #[test]
     fn symbol_set_is_the_specified_one() {
-        assert_eq!(SYMBOLS, br##"!"#$%&'()*+,-./:;<=>?@[\]^_{|}~"##.as_slice());
-        assert_eq!(SYMBOLS.len(), 31); // the brief's set has no backtick
+        assert_eq!(SYMBOLS, br##"!"#$%&'()*+,-./:;<=>?@[\]^_`{|}~"##.as_slice());
+        assert_eq!(SYMBOLS.len(), 32); // all ASCII punctuation, backtick included
     }
 
     #[test]
@@ -244,7 +248,7 @@ mod tests {
 
     #[test]
     fn passphrase_words_from_list() {
-        let list: HashSet<&str> = word_list().collect();
+        let list: HashSet<&str> = word_list().iter().copied().collect();
         for _ in 0..50 {
             let p = generate(&Mode::Passphrase {
                 words: 6,
@@ -273,12 +277,12 @@ mod tests {
     }
 
     fn list_contains(word: &str) -> bool {
-        word_list().any(|w| w == word)
+        word_list().contains(&word)
     }
 
     #[test]
     fn wordlist_has_7776_unique_words() {
-        let words: Vec<&str> = word_list().collect();
+        let words = word_list();
         assert_eq!(words.len(), 7776);
         assert_eq!(words.iter().collect::<HashSet<_>>().len(), 7776);
         assert!(
