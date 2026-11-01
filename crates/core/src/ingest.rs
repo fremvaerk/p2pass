@@ -145,7 +145,7 @@ impl Core {
     /// `Error::InvalidMember` for a record of another vault and `Error::InvalidSignature` for a
     /// bad signature (nothing of the batch is stored then): a stored forgery would take the
     /// `(vault, member, added_by)` slot of the real record.
-    // The 1B sync session calls it.
+    // Plan 1B: the sync session calls it.
     #[allow(dead_code)]
     pub(crate) fn ingest_members(&self, vault: VaultId, recs: Vec<MemberRecord>) -> Result<usize> {
         let mut store = self.store();
@@ -190,7 +190,7 @@ impl Core {
     /// the records stay flagged for the next processing. `checkpoint` (§5 step 4) changes
     /// nothing here: checkpoint and backfill records are stored alike, and the contiguous
     /// marks come from `seq` alone.
-    // The 1B sync session calls it.
+    // Plan 1B: the sync session calls it.
     #[allow(dead_code)]
     pub(crate) fn ingest_records(
         &self,
@@ -319,7 +319,8 @@ impl Core {
     /// replaces the in-memory index. An interrupted rebuild (`rebuild_before_flip`) leaves the
     /// old generation authoritative; calling it again redoes it. Rows of vaults without a key
     /// are not carried over: they are rebuilt once the key is readable.
-    // Callers: an index repair action (UI phase). Tests use `rebuild_index_for_test`.
+    // Plan 1D: the index repair action of the desktop UI calls it. Tests use
+    // `rebuild_index_for_test`.
     #[allow(dead_code)]
     pub(crate) fn rebuild_index(&self) -> Result<()> {
         self.with_unlocked(|u| {

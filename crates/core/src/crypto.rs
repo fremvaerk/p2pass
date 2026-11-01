@@ -60,10 +60,11 @@ macro_rules! secret_key_type {
         #[derive(Zeroize, ZeroizeOnDrop)]
         pub struct $name([u8; KEY_LEN]);
 
-        // Raw bytes stay inside the crate: UIs never see keys (§3). Later tasks (store, records,
-        // keystore) are the callers; until they land some of these are unused.
-        #[allow(dead_code)]
+        // Raw bytes stay inside the crate: UIs never see keys (§3).
         impl $name {
+            // Tests build fixed keys with it. `TopicKey` has no caller yet: plan 1B reads a
+            // topic key from the key store and from a join with it.
+            #[allow(dead_code)]
             pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
                 Self(bytes)
             }

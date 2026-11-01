@@ -22,14 +22,13 @@ pub struct Index {
     rows: Vec<IndexRow>,
 }
 
-// Search (Task 14) and unlock processing (Task 16) are the readers; until they land some of
-// these are unused outside tests.
-#[allow(dead_code)]
 impl Index {
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }

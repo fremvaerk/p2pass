@@ -205,7 +205,7 @@ impl Unlocked {
             .store(index_generation, Ordering::SeqCst);
     }
 
-    // The vault damage warning reads it (UI phase); tests read it now.
+    // The vault damage warning reads it (plan 1D, desktop UI); tests read it now.
     #[allow(dead_code)]
     pub(crate) fn unreadable_vaults(&self) -> &[VaultId] {
         &self.unreadable_vaults
@@ -485,7 +485,7 @@ impl Core {
 
     /// A receiver that changes on every lock, for async secret calls (§7 (b)). Subscribe
     /// first, then check the state: a lock before the subscription is not signalled.
-    // Callers arrive with the async calls of plan 1B (CLI reads waiting for a confirm).
+    // Callers arrive with the async secret calls of plan 1B (reads that wait for a confirm).
     #[allow(dead_code)]
     pub(crate) fn lock_watch(&self) -> watch::Receiver<u64> {
         self.inner.lock_tx.subscribe()
