@@ -1,10 +1,14 @@
 //! p2pass core: vault, crypto, storage and sync logic. No UI and no iroh dependency.
 
 pub mod codec;
+pub mod crypto;
+pub mod identity;
 mod ids;
 #[cfg(test)]
 pub(crate) mod test_vectors;
 
+pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
+pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
 
 /// Result type used across the crate.
