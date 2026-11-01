@@ -1,6 +1,6 @@
 # 0021 — Discovery topic derived from a vault-key subkey
 
-Status: accepted · Date: 2026-08-24, revised 2026-09-20
+Status: accepted · Date: 2026-08-24, revised 2026-09-20, 2026-11-01 (`vault_key_gen` in records)
 
 ## Context
 Peers find each other by announcing a topic on mDNS/DHT/relay. The topic must
@@ -23,3 +23,11 @@ member can hold it without the vault key.
 ## Consequences
 - Joiners rely on the invite's address hints until they receive `topic_key`.
 - Topic rotation would follow vault-key rotation automatically.
+
+## Amendment 2026-11-01: records name their vault-key generation
+Because "topic rotation would follow vault-key rotation" (Consequences), a
+device must know which vault key a record needs. Every record header now
+carries `vault_key_gen: u32` (v1 always 0), inside the AEAD AAD and the
+signed bytes (spec §4.4; any-sync puts a `readKeyId` in every change). A
+record whose `vault_key_gen` names a key the device does not hold is
+quarantined with reason `UnknownVaultKey`.

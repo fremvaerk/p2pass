@@ -1,6 +1,6 @@
 # 0004 — Per-entry last-writer-wins on a hybrid logical clock
 
-Status: accepted · Date: 2026-08-23, revised 2026-08-24 (HLC), 2026-09-20 (guarantee narrowed)
+Status: accepted · Date: 2026-08-23, revised 2026-08-24 (HLC), 2026-09-20 (guarantee narrowed), 2026-11-01 (parallel edits detected via `base`)
 
 ## Context
 Devices edit offline and reconcile later. The merge rule determines data
@@ -30,4 +30,24 @@ stamped higher than a delete wins.
 - History is free (all records retained); a history UI and log compaction
   are later features that pull in opposite directions.
 - Concurrent edits to the same entry lose one side silently. Accepted for a
-  single-user product.
+  single-user product. (Amended 2026-11-01: the loss is detected and shown;
+  see below.)
+
+## Amendment 2026-11-01: detect parallel edits with `base`
+Source: comparison with Anytype any-sync, whose changes name the heads they
+were made on (spec appendix, 2026-11-01).
+
+- Every record header carries `base: Option<(PeerId, u64)>`, the
+  `(author, seq)` of the record that was current on the writing device when
+  the edit started (`None` only for an entry's first record). It is part of
+  the AEAD AAD and the signed bytes, and it is plaintext, so detection still
+  needs no decryption.
+- Two records of one entry with the same `base` are a parallel edit. LWW
+  still decides the current record; nothing merges in v1.
+- The entry shows a lost-version warning when a usable record exists that is
+  neither current nor on the current record's `base` chain. No warning while
+  the chain is incomplete (a base record not yet received).
+- The consequence "Concurrent edits to the same entry lose one side silently"
+  becomes: one side still loses, but the loss is **detected and shown**. A
+  per-field merge that uses `base` is a later feature; it needs no CRDT
+  library.
