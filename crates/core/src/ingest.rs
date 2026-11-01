@@ -32,7 +32,7 @@ use crate::crypto::VaultKey;
 use crate::index::{Index, IndexRow, seal_row};
 use crate::members::{MemberRecord, valid_peers};
 use crate::model::Entry;
-use crate::record::{RECORD_LIMIT, Record};
+use crate::record::{FORMAT, RECORD_LIMIT, Record};
 use crate::store::{InsertOutcome, Store};
 use crate::{EntryId, Error, PeerId, Result, VaultId, failpoint};
 
@@ -78,8 +78,11 @@ pub struct IngestReport {
     /// Records already held with the same bytes, dropped silently.
     pub duplicates: usize,
     /// `Some(e)`: the batch is stored, but processing the vault's unprocessed records after
-    /// the commit failed with `e`. They stay flagged unprocessed; the next ingest into this
-    /// vault while unlocked, or the next unlock, processes them.
+    /// the commit failed with `e`, and no event goes out. If the processing transaction
+    /// failed, the records stay flagged unprocessed and the next ingest into this vault while
+    /// unlocked, or the next unlock, processes them. If only the read of the quarantine count
+    /// after a committed processing step failed, the processing is done (flags cleared, index
+    /// rows written) but its events are not sent.
     pub deferred: Option<Error>,
 }
 
@@ -217,6 +220,14 @@ impl Core {
                 }
                 if h.vault_id != vault {
                     return Err(Error::Protocol("record of another vault".into()));
+                }
+                // The header fields are public, so a record need not come from `from_wire`:
+                // check the format and the first `seq` (1) here too.
+                if h.format != FORMAT {
+                    return Err(Error::Protocol("unsupported record format".into()));
+                }
+                if h.seq == 0 {
+                    return Err(Error::Protocol("record seq 0".into()));
                 }
                 if let Some(&seq) = forked.get(&h.author) {
                     return Err(Error::Forked {
@@ -696,6 +707,28 @@ mod tests {
         ));
         assert!(records_of(&f, small.entry_id).is_empty());
         assert!(records_of(&f, big.entry_id).is_empty());
+    }
+
+    #[test]
+    fn other_format_or_seq_zero_rejected_before_the_signature() {
+        let f = fixture();
+        let (a, b) = (login("a"), login("b"));
+        let good = theirs(&f, &a, 1, TEST_NOW_MS, None);
+        // The header fields are public, so a caller can build these without `from_wire`.
+        let mut format_2 = theirs(&f, &b, 2, TEST_NOW_MS, None);
+        format_2.header.format = 2;
+        assert!(matches!(
+            f.c.ingest_records(f.v, vec![good.clone(), format_2], false),
+            Err(Error::Protocol(m)) if m == "unsupported record format"
+        ));
+        let mut seq_0 = theirs(&f, &b, 2, TEST_NOW_MS, None);
+        seq_0.header.seq = 0;
+        assert!(matches!(
+            f.c.ingest_records(f.v, vec![good, seq_0], false),
+            Err(Error::Protocol(m)) if m == "record seq 0"
+        ));
+        assert!(records_of(&f, a.entry_id).is_empty());
+        assert!(records_of(&f, b.entry_id).is_empty());
     }
 
     #[test]
@@ -1319,6 +1352,39 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(f.c.vault().list().unwrap()[0].name, "Renamed");
+    }
+
+    #[test]
+    fn rename_reads_the_current_usable_metadata_record() {
+        let f = fixture();
+        let meta = records_of(&f, EntryId::VAULT_META).remove(0);
+        let original = meta.open(&f.vk).unwrap();
+        let EntryBody::VaultMeta(created) = &original.body else {
+            panic!("not vault metadata");
+        };
+        let created = (created.created_by, created.created_at);
+        // A newer metadata record that names vault-key generation 1: it opens under the key,
+        // but it is not usable. Left unprocessed, so it is still in `records`.
+        let mut other = original.clone();
+        let EntryBody::VaultMeta(m) = &mut other.body else {
+            unreachable!()
+        };
+        m.name = "Gen 1".into();
+        m.created_at = 1;
+        let unusable = raw_record(&f, &other, 1, TEST_NOW_MS + 1_000, 1, &f.vk);
+        failpoint::arm("process_entries");
+        let report = f.c.ingest_records(f.v, vec![unusable], false).unwrap();
+        assert!(report.deferred.is_some());
+        f.c.vault().rename(f.v, "Private").unwrap();
+        let newest = records_of(&f, EntryId::VAULT_META)
+            .into_iter()
+            .find(|r| r.header.author == f.c.peer_id() && r.header.seq > meta.header.seq)
+            .unwrap();
+        let EntryBody::VaultMeta(renamed) = newest.open(&f.vk).unwrap().body else {
+            panic!("not vault metadata");
+        };
+        assert_eq!(renamed.name, "Private");
+        assert_eq!((renamed.created_by, renamed.created_at), created);
     }
 
     #[test]

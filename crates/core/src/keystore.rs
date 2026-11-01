@@ -15,9 +15,22 @@ use crate::{Error, Result};
 #[derive(Clone, Default)]
 pub struct MemoryKeyStore {
     items: Arc<Mutex<HashMap<String, Zeroizing<Vec<u8>>>>>,
+    /// Accounts whose `get` fails (unit tests only).
+    #[cfg(test)]
+    failing_reads: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl MemoryKeyStore {
+    /// Makes every later `get` of `account` fail with `Error::KeyStore`, as a keychain read
+    /// can fail.
+    #[cfg(test)]
+    pub(crate) fn fail_reads_of(&self, account: &str) {
+        self.failing_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(account.to_owned());
+    }
+
     /// Every stored account name, sorted.
     pub fn accounts(&self) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -64,6 +77,15 @@ impl KeyStore {
     /// The secret stored for `account`, or `None` if there is none.
     pub fn get(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         match self {
+            #[cfg(test)]
+            KeyStore::Memory(m)
+                if m.failing_reads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(account) =>
+            {
+                Err(Error::KeyStore("injected read failure".into()))
+            }
             KeyStore::Memory(m) => Ok(m
                 .items
                 .lock()

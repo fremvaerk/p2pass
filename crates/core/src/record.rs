@@ -19,7 +19,7 @@ use crate::{EntryId, Error, PeerId, Result, VaultId, VaultKey};
 pub const RECORD_LIMIT: usize = 65_536;
 
 /// Record format version.
-const FORMAT: u8 = 1;
+pub(crate) const FORMAT: u8 = 1;
 
 /// The plaintext part of a record. Its canonical encoding is the AEAD AAD.
 #[derive(Clone, PartialEq, Eq, Debug)]

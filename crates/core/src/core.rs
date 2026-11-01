@@ -265,7 +265,8 @@ type StateGuard<'a> = RwLockWriteGuard<'a, Option<Arc<Unlocked>>>;
 
 impl Core {
     /// Opens the database, loads the device identity from the key store, and deletes a
-    /// biometric cache item of another key generation (§7).
+    /// biometric cache item of another key generation (§7; best effort, a key store error on
+    /// that optional item does not fail the open).
     ///
     /// The identity is created only when neither the key store nor the `devices` row has
     /// one. The identity is created here, before setup, so a transport can bind while the
@@ -281,7 +282,7 @@ impl Core {
         }
         let setup = store.device_setup()?;
         let hlc = HlcState::new(store.load_clock()?);
-        drop_stale_biometric_cache(&cfg.keystore, setup.as_ref().map(|s| s.key_generation))?;
+        drop_stale_biometric_cache(&cfg.keystore, setup.as_ref().map(|s| s.key_generation));
         let (lock_tx, _) = watch::channel(0);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         Ok(Core {
@@ -700,16 +701,20 @@ fn load_identity(keys: &KeyStore, stored: Option<PeerId>) -> Result<DeviceIdenti
 /// Deletes the biometric cache item unless it holds the local key of `key_generation`
 /// (§7 master-password change). A payload that does not parse is deleted too; before setup
 /// (`None`) every item is stale.
-fn drop_stale_biometric_cache(keys: &KeyStore, key_generation: Option<u64>) -> Result<()> {
-    let Some(item) = keys.get(BIOMETRIC_LOCAL_KEY)? else {
-        return Ok(());
+///
+/// Best effort: the item is optional, so a key store error never fails `Core::open`. An item
+/// that cannot be read is left as it is; the next open checks it again, and the biometric
+/// unlock (plan 1D) checks the generation before it uses the key. A failed delete is left
+/// for the next open too.
+fn drop_stale_biometric_cache(keys: &KeyStore, key_generation: Option<u64>) {
+    let Ok(Some(item)) = keys.get(BIOMETRIC_LOCAL_KEY) else {
+        return;
     };
     let current = from_canonical::<BiometricCachePayload>(&item)
         .is_ok_and(|p| Some(p.generation) == key_generation);
     if !current {
-        keys.delete(BIOMETRIC_LOCAL_KEY)?;
+        let _ = keys.delete(BIOMETRIC_LOCAL_KEY);
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1263,6 +1268,20 @@ mod tests {
             &*keys.get(BIOMETRIC_LOCAL_KEY).unwrap().unwrap(),
             &biometric_item(0)
         );
+    }
+
+    #[test]
+    fn biometric_item_read_failure_does_not_fail_open() {
+        let (dir, c, ks) = setup_core();
+        let peer = c.peer_id();
+        drop(c);
+        let keys = KeyStore::Memory(ks.clone());
+        keys.put(BIOMETRIC_LOCAL_KEY, &biometric_item(7)).unwrap();
+        ks.fail_reads_of(BIOMETRIC_LOCAL_KEY);
+        let c = open_in(dir.path(), &ks).unwrap();
+        assert_eq!(c.peer_id(), peer);
+        assert_eq!(c.lock_state(), LockState::Locked);
+        c.unlock(PW).unwrap();
     }
 
     #[test]

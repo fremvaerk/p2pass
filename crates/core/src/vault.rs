@@ -330,10 +330,11 @@ impl VaultApi<'_> {
             core.commit_write(u, |tx| {
                 let keys = u.vault_keys();
                 let vk = keys.get(&vault).ok_or(Error::NotFound)?;
-                let mut entry = Store::records_for_entry_tx(tx, vault, EntryId::VAULT_META)?
-                    .iter()
-                    .filter_map(|r| r.open(vk).ok())
-                    .find(|e| e.kind() == Kind::VaultMeta)
+                // The current record by the one rule (`open_current`), as `get` reads it.
+                let history = Store::records_for_entry_tx(tx, vault, EntryId::VAULT_META)?;
+                let mut entry = open_current(&history, vk)
+                    .map(|(_, e)| e)
+                    .filter(|e| e.kind() == Kind::VaultMeta)
                     .ok_or(Error::NotFound)?;
                 let EntryBody::VaultMeta(meta) = &mut entry.body else {
                     unreachable!("filtered on Kind::VaultMeta");

@@ -92,6 +92,16 @@ impl Store {
         Ok(out)
     }
 
+    /// Copies the write-ahead log into the database file and truncates the log
+    /// (`PRAGMA wal_checkpoint(TRUNCATE)`), so pages of a replaced generation do not stay in
+    /// the `-wal` file. A reader that holds an old snapshot keeps the log from shrinking; that is
+    /// the `Err` or a partial checkpoint, and callers treat it as best effort.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     // --- vaults and members ---
 
     /// Pins the genesis author of `vault`. Returns false if the vault is already known.

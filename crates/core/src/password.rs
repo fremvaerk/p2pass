@@ -115,6 +115,9 @@ impl Core {
         // Still under the store mutex, so no write sees the new generation with the old key.
         u.set_local_key(new_key, next);
         failpoint::hit("pw_after_commit")?;
+        // Best effort: the old generation's pages leave the `-wal` file now, not at the next
+        // automatic checkpoint. `secure_delete` already cleared them in the database file.
+        let _ = store.checkpoint();
         drop(store);
         drop(u);
         let _ = self.keystore().delete(BIOMETRIC_LOCAL_KEY);
@@ -260,6 +263,16 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn committed_change_truncates_the_wal() {
+        let f = fixture();
+        let wal = f.dir.path().join("p2pass.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        f.c.change_password(OLD, NEW).unwrap();
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        assert_intact(&f.c, f.v, f.e);
     }
 
     #[test]
