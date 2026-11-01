@@ -20,6 +20,7 @@ pub mod record;
 pub mod schema;
 mod settings;
 pub mod store;
+mod sync;
 #[cfg(test)]
 pub(crate) mod test_vectors;
 #[cfg(any(test, feature = "testutil"))]

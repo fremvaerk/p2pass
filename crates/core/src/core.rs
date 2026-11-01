@@ -559,8 +559,6 @@ impl Core {
     /// fails or rolls back sends nothing. Capacity `EVENT_CAPACITY`: a receiver that falls
     /// further behind gets `RecvError::Lagged`, and the sync session then re-sends its version
     /// vector. Records sent before this call are not seen.
-    // Plan 1B Task 4b: the sync session calls it.
-    #[allow(dead_code)]
     pub(crate) fn local_writes(&self) -> broadcast::Receiver<LocalWrite> {
         self.inner.local_writes.subscribe()
     }
@@ -570,8 +568,6 @@ impl Core {
     /// one vault. A write that a guard refuses writes nothing and does not stamp the clock. A
     /// write that passed its check before the guard existed still commits: the guard stops
     /// later writes only, so take it, then read the state it protects.
-    // Plan 1B Task 4b: the sync session calls it.
-    #[allow(dead_code)]
     pub(crate) fn block_writes(&self, vault: VaultId) -> WriteBlock {
         *self.write_blocks().entry(vault).or_default() += 1;
         WriteBlock {
@@ -604,8 +600,6 @@ impl Core {
     /// the highest version over the log and quarantine, in wire form. The second value counts
     /// records that did not decode (`Store::checkpoint_records`). Works while locked: it reads
     /// ciphertext only. An unknown vault gives an empty checkpoint.
-    // Plan 1B Task 4b: the sync session calls it.
-    #[allow(dead_code)]
     pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<(Vec<Record>, usize)> {
         self.store().checkpoint_records(vault)
     }
@@ -808,7 +802,7 @@ impl Core {
 
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
     /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`,
-    /// `search_before_mark_lost`).
+    /// `search_before_mark_lost`, `session_settled`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,

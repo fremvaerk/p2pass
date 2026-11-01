@@ -1,0 +1,2074 @@
+//! One vault sync session on one stream (§5, ADR 0012).
+//!
+//! Both ends run the same code; the caller has exchanged `Hello` and picked the vault. Steps,
+//! numbered as in plan 1B Task 4:
+//!
+//! 1. `Members` out. The peer's first frame must be `Members`; it is ingested
+//!    (`ingest_members`) before anything else.
+//! 2. `VersionVector` out. The peer's second frame must be its `VersionVector`.
+//! 3. On the peer's vector: the checkpoint if the peer is fresh, the own-author rule, the
+//!    backfill (step 4), then `Done` (step 5).
+//! 6. On the peer's `Done`: the completion check and `on_complete`.
+//! 7. Live phase: local writes of the vault go out as `Records`; received `Records` are
+//!    ingested; a received `VersionVector` (re-check) is answered with backfill.
+//! 8. After `recheck_after` with no frame in or out, `VersionVector` again.
+//!
+//! Structure. `tokio::io::split` gives a read half and a write half. The read half is in a
+//! `futures::stream::unfold` that keeps the frame being read in its own state, so dropping
+//! one `next()` in a `select!` never cuts a frame (`wire::read_msg` is not cancel-safe). The
+//! write half belongs to a writer that writes the frames of an unbounded queue in order.
+//! The main loop reads and processes frames and queues every frame it sends, so both sides
+//! always read while they write: two sides that backfill a lot at once cannot block each
+//! other on full stream buffers. The reader, the writer and the main loop run in the task
+//! that awaits `run_session`. Any error ends the session and drops the stream; nothing reads
+//! from or writes to a stream after a cancelled read or write.
+
+use std::collections::{BTreeMap, HashSet};
+use std::pin::pin;
+use std::time::Duration;
+
+use futures::StreamExt;
+use serde_bytes::ByteBuf;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
+
+use crate::core::{Core, CoreEvent, LocalWrite, WriteBlock};
+use crate::members::MemberRecord;
+use crate::record::Record;
+use crate::store::Store;
+use crate::transport::{PathKind, PathPolicy, Stream, TransportError};
+use crate::wire::{self, Msg};
+use crate::{Error, PeerId, Result, VaultId};
+
+/// Default of `SessionOpts::recheck_after` (SQ36).
+pub(crate) const RECHECK_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// The shortest re-check interval: a zero `recheck_after` would send vectors in a loop.
+const MIN_RECHECK: Duration = Duration::from_secs(1);
+
+/// The highest `seq` the store can hold (it stores `i64`).
+const MAX_SEQ: u64 = i64::MAX as u64;
+
+/// What a session reports when it returns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+// Plan 1B Task 5: the sync manager reads it.
+#[allow(dead_code)]
+pub(crate) struct SessionOutcome {
+    /// The `Done` exchange matched (step 6) and `on_complete` ran.
+    pub complete: bool,
+    /// An `IngestReport.deferred` was `Some`, or `records_from` / `checkpoint_records`
+    /// reported `undecodable > 0`, or `Store::members` skipped a row, or `version_vector`
+    /// skipped a malformed author, during the session. The session goes on; Task 5 counts
+    /// `!complete || degraded` as a failure for backoff only.
+    pub degraded: bool,
+}
+
+/// How a session runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SessionOpts {
+    /// Send the checkpoint to a fresh peer (step 3; optional for the sender, §5 amended).
+    pub send_checkpoint: bool,
+    /// Idle time before the vector is sent again (step 8). At least one second is used.
+    pub recheck_after: Duration,
+}
+
+impl Default for SessionOpts {
+    fn default() -> SessionOpts {
+        SessionOpts {
+            send_checkpoint: true,
+            recheck_after: RECHECK_AFTER,
+        }
+    }
+}
+
+/// Highest contiguous `seq` per author.
+type Vector = BTreeMap<PeerId, u64>;
+
+/// An item of the writer's queue.
+enum Out {
+    Frame(Msg),
+    /// Write nothing more: shut the write half down and end.
+    Close,
+}
+
+/// Why the main loop ended.
+enum End {
+    /// The stream ended (`Closed`): the session result is its outcome.
+    Closed,
+    /// An error; frames still queued are not sent.
+    Fail(Error),
+    /// An error after a last frame was queued (`Forked`): the writer sends the queue first.
+    FailAfterSend(Error),
+}
+
+impl End {
+    fn from_err(e: Error) -> End {
+        match e {
+            Error::Transport(TransportError::Closed) => End::Closed,
+            e => End::Fail(e),
+        }
+    }
+}
+
+fn protocol(why: &str) -> Error {
+    Error::Protocol(why.into())
+}
+
+fn relay_only() -> Error {
+    Error::Transport(TransportError::RelayOnly)
+}
+
+/// Runs one vault session (steps 1–8 above) after `Hello` was exchanged. Returns when the
+/// stream ends: `Ok` with the outcome when it closes (also before completion), `Err` for any
+/// other end (a protocol, ingest or transport error, a fork, a relayed path under
+/// `DirectOnly`). Both ends run the same code.
+///
+/// `path` starts at `stream.path()` (read before the split) and is updated by the manager
+/// from `TransportEvent::PathChanged` for this peer. With `DirectOnly`, a `Relayed` path ends
+/// the session with `Err(Transport(RelayOnly))`: it is checked before each frame read and
+/// write and watched while the session waits.
+///
+/// A write block (own-author rule) taken during the session lives until this returns.
+// Plan 1B Task 5: the sync manager runs it.
+#[allow(dead_code)]
+pub(crate) async fn run_session(
+    core: &Core,
+    stream: Box<dyn Stream>,
+    vault: VaultId,
+    policy: PathPolicy,
+    path: watch::Receiver<PathKind>,
+    opts: SessionOpts,
+    on_complete: impl FnOnce() + Send,
+) -> Result<SessionOutcome> {
+    // Subscribe before any store read. A local write publishes its records under the store
+    // mutex, after its commit, so each record is in a later store read or in this channel.
+    let local = core.local_writes();
+    let peer = stream.peer();
+    let direct_only = policy == PathPolicy::DirectOnly;
+    let (read_half, write_half) = tokio::io::split(stream);
+    let (queue, queued) = mpsc::unbounded_channel();
+    let mut session = Session {
+        core,
+        vault,
+        me: core.peer_id(),
+        peer,
+        opts,
+        out: queue,
+        local,
+        on_complete: Some(on_complete),
+        recheck_at: Instant::now(),
+        got_members: false,
+        got_vector: false,
+        sent_done: None,
+        got_done: false,
+        own_sent: 0,
+        own_block: None,
+        outcome: SessionOutcome::default(),
+    };
+    session.touch();
+    let path_now = path.clone();
+    let end = {
+        let mut main = pin!(session.run(frames(read_half), path.clone(), direct_only));
+        let mut writer = pin!(write_frames(write_half, queued, path, direct_only));
+        tokio::select! {
+            end = &mut main => match end {
+                End::FailAfterSend(e) => {
+                    // The main loop queued `Out::Close` after the last frame.
+                    let _ = writer.await;
+                    End::Fail(e)
+                }
+                end => end,
+            },
+            written = &mut writer => match written {
+                // The queue ends only after the main loop ends.
+                Ok(()) => End::Closed,
+                Err(e) => End::from_err(e),
+            },
+        }
+    };
+    match end {
+        // The other end may stop first and close the stream before this side sees the path
+        // change: under `DirectOnly` a stream that ends on a relayed path is `RelayOnly`.
+        End::Closed if direct_only && check_path(&path_now).is_err() => Err(relay_only()),
+        End::Closed => Ok(session.outcome),
+        End::Fail(e) | End::FailAfterSend(e) => Err(e),
+    }
+}
+
+/// The frames of `r`, read one after the other. The read in progress lives in the stream's
+/// state, so dropping a `next()` future does not lose part of a frame.
+fn frames<R>(r: R) -> impl futures::Stream<Item = Result<Msg>> + Send + Unpin
+where
+    R: AsyncRead + Send + Unpin,
+{
+    Box::pin(futures::stream::unfold(r, |mut r| async move {
+        let msg = wire::read_msg(&mut r).await;
+        Some((msg, r))
+    }))
+}
+
+/// Writes the queued frames in order until `Out::Close` (then shuts the write half down) or
+/// a write error.
+async fn write_frames<W>(
+    mut w: W,
+    mut queue: mpsc::UnboundedReceiver<Out>,
+    mut path: watch::Receiver<PathKind>,
+    direct_only: bool,
+) -> Result<()>
+where
+    W: AsyncWrite + Send + Unpin,
+{
+    while let Some(Out::Frame(msg)) = queue.recv().await {
+        if !direct_only {
+            wire::write_msg(&mut w, &msg).await?;
+            continue;
+        }
+        check_path(&path)?;
+        tokio::select! {
+            written = wire::write_msg(&mut w, &msg) => written?,
+            () = relayed(&mut path) => return Err(relay_only()),
+        }
+    }
+    // Best effort: the peer also sees the end when the session drops the stream.
+    let _ = w.shutdown().await;
+    Ok(())
+}
+
+fn check_path(path: &watch::Receiver<PathKind>) -> Result<()> {
+    if *path.borrow() == PathKind::Relayed {
+        return Err(relay_only());
+    }
+    Ok(())
+}
+
+/// Completes when the path becomes `Relayed`. Never completes once the manager drops the
+/// sender (no more path changes).
+async fn relayed(path: &mut watch::Receiver<PathKind>) {
+    loop {
+        if path.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if *path.borrow() == PathKind::Relayed {
+            return;
+        }
+    }
+}
+
+/// Strictly ascending peer ids (the wire form of a vector), else `Protocol`.
+fn parse_vector(pairs: Vec<(PeerId, u64)>) -> Result<Vector> {
+    if !pairs.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err(protocol("vector not in strictly ascending peer id order"));
+    }
+    Ok(pairs.into_iter().collect())
+}
+
+fn to_wire(v: &Vector) -> Vec<(PeerId, u64)> {
+    v.iter().map(|(a, m)| (*a, *m)).collect()
+}
+
+/// Without the forked authors and the zero marks (a zero mark and no mark are the same).
+fn comparable(v: &Vector, forked: &BTreeMap<PeerId, u64>) -> Vector {
+    v.iter()
+        .filter(|(a, m)| **m > 0 && !forked.contains_key(a))
+        .map(|(a, m)| (*a, *m))
+        .collect()
+}
+
+fn pointwise_max(a: &Vector, b: &Vector) -> Vector {
+    let mut out = a.clone();
+    for (author, mark) in b {
+        let m = out.entry(*author).or_default();
+        *m = (*m).max(*mark);
+    }
+    out
+}
+
+/// A fresh peer (step 3) holds at most the one record a join installs (its `VaultMeta`), so
+/// its marks sum to at most 1. A literal empty vector never occurs after `install_vault`.
+fn is_fresh(peer: &Vector) -> bool {
+    peer.values()
+        .try_fold(0u64, |sum, m| sum.checked_add(*m))
+        .is_some_and(|sum| sum <= 1)
+}
+
+/// What processing one frame asks of the main loop.
+enum Flow {
+    Go,
+    /// End with this error once the queued frames are sent.
+    FlushThenFail(Error),
+}
+
+/// The state of one session. Store reads take the store mutex for one call each; no store
+/// guard lives across an `.await` or across a call into the core.
+struct Session<'a, F> {
+    core: &'a Core,
+    vault: VaultId,
+    me: PeerId,
+    /// The device at the other end (`Stream::peer`).
+    peer: PeerId,
+    opts: SessionOpts,
+    out: mpsc::UnboundedSender<Out>,
+    local: broadcast::Receiver<LocalWrite>,
+    on_complete: Option<F>,
+    /// When step 8 sends the vector again.
+    recheck_at: Instant,
+    got_members: bool,
+    /// The peer's first vector arrived (steps 3 to 5 ran).
+    got_vector: bool,
+    /// The vector of the `Done` this side sent.
+    sent_done: Option<Vector>,
+    got_done: bool,
+    /// The highest own `seq` sent in a checkpoint or backfill. A local write at or below it
+    /// existed at that read and was sent then, so it is not pushed again.
+    own_sent: u64,
+    /// Own-author rule (SQ34): held from the moment it applies until `run_session` returns.
+    own_block: Option<WriteBlock>,
+    outcome: SessionOutcome,
+}
+
+impl<F: FnOnce() + Send> Session<'_, F> {
+    async fn run(
+        &mut self,
+        mut frames: impl futures::Stream<Item = Result<Msg>> + Unpin,
+        mut path: watch::Receiver<PathKind>,
+        direct_only: bool,
+    ) -> End {
+        if let Err(e) = self.open() {
+            return End::from_err(e);
+        }
+        let mut local_open = true;
+        loop {
+            if direct_only && let Err(e) = check_path(&path) {
+                return End::Fail(e);
+            }
+            let step = tokio::select! {
+                frame = frames.next() => match frame {
+                    Some(Ok(msg)) => {
+                        self.touch();
+                        self.on_frame(msg)
+                    }
+                    Some(Err(e)) => Err(e),
+                    None => Err(Error::Transport(TransportError::Closed)),
+                },
+                write = self.local.recv(), if local_open => match write {
+                    Ok(write) => self.push_local(Some(write)).map(|()| Flow::Go),
+                    // Records were lost from the channel: the step 8 path. The peer answers
+                    // with its own vector, and this side backfills what it lacks.
+                    Err(RecvError::Lagged(_)) => self.send_vector().map(|()| Flow::Go),
+                    Err(RecvError::Closed) => {
+                        local_open = false;
+                        Ok(Flow::Go)
+                    }
+                },
+                () = relayed(&mut path), if direct_only => Err(relay_only()),
+                () = tokio::time::sleep_until(self.recheck_at) => {
+                    self.send_vector().map(|()| Flow::Go)
+                }
+            };
+            match step {
+                Ok(Flow::Go) => {}
+                Ok(Flow::FlushThenFail(e)) => {
+                    let _ = self.out.send(Out::Close);
+                    return End::FailAfterSend(e);
+                }
+                Err(e) => return End::from_err(e),
+            }
+        }
+    }
+
+    /// Steps 1 and 2: `Members`, then the own vector.
+    fn open(&mut self) -> Result<()> {
+        let (members, skipped) = self.core.store().members(self.vault)?;
+        self.outcome.degraded |= skipped > 0;
+        let records = members.iter().map(|m| ByteBuf::from(m.to_wire())).collect();
+        self.send(Msg::Members { records });
+        self.send_vector()
+    }
+
+    fn on_frame(&mut self, msg: Msg) -> Result<Flow> {
+        match msg {
+            Msg::Members { records } => self.on_members(records)?,
+            _ if !self.got_members => return Err(protocol("the first frame is not Members")),
+            Msg::VersionVector { vector } => {
+                let peer = parse_vector(vector)?;
+                if !self.got_vector {
+                    self.on_first_vector(peer)?;
+                } else {
+                    self.on_recheck(peer)?;
+                }
+            }
+            _ if !self.got_vector => {
+                return Err(protocol("the second frame is not VersionVector"));
+            }
+            Msg::Records { items, checkpoint } => return self.on_records(items, checkpoint),
+            Msg::Done { vector } => self.on_done(parse_vector(vector)?)?,
+            Msg::Forked { author, seq } => return Err(self.on_forked(author, seq)),
+            Msg::Hello { .. }
+            | Msg::JoinRequest { .. }
+            | Msg::JoinAccepted { .. }
+            | Msg::JoinRejected
+            | Msg::JoinAck => return Err(protocol("unexpected message in a sync session")),
+        }
+        Ok(Flow::Go)
+    }
+
+    /// Step 1 on receipt. A later `Members` frame is ingested the same way.
+    fn on_members(&mut self, records: Vec<ByteBuf>) -> Result<()> {
+        let records = records
+            .iter()
+            .map(|b| MemberRecord::from_wire(b))
+            .collect::<Result<Vec<_>>>()
+            .map_err(|_| protocol("malformed member record"))?;
+        self.core.ingest_members(self.vault, records)?;
+        self.got_members = true;
+        Ok(())
+    }
+
+    /// Steps 3 to 5, once, on the peer's first vector.
+    fn on_first_vector(&mut self, peer: Vector) -> Result<()> {
+        let forked = self.forked()?;
+        let peer: Vector = peer
+            .into_iter()
+            .filter(|(a, _)| !forked.contains_key(a))
+            .collect();
+        self.got_vector = true;
+        self.own_author_rule(&peer)?;
+        let mut sent = HashSet::new();
+        if self.opts.send_checkpoint && is_fresh(&peer) {
+            let (records, undecodable) = self.core.checkpoint_records(self.vault)?;
+            self.outcome.degraded |= undecodable > 0;
+            let records: Vec<Record> = records
+                .into_iter()
+                .filter(|r| !forked.contains_key(&r.header.author))
+                .collect();
+            sent.extend(records.iter().map(|r| (r.header.author, r.header.seq)));
+            self.send_records(&records, true);
+        }
+        self.backfill(&peer, &sent)?;
+        // Step 5. The vector first, then the channel: every local write the vector holds was
+        // published before the read (under the store mutex), so it goes out before `Done`.
+        let own = self.vector()?;
+        self.push_local(None)?;
+        let done = comparable(&pointwise_max(&own, &peer), &forked);
+        self.send(Msg::Done {
+            vector: to_wire(&done),
+        });
+        self.sent_done = Some(done);
+        Ok(())
+    }
+
+    /// The own-author rule (§5 amended): the peer holds more of this device's records than
+    /// it does (a restore). The write block comes first, then the mark is read again: a write
+    /// that passed its block check before the guard holds the store mutex until it commits,
+    /// so the read after the guard is a barrier and no own write starts after it. The peer
+    /// sends this device's own records first (`backfill` puts the receiver's author first).
+    /// The guard lives until `run_session` returns. A write that committed before the guard
+    /// and took a `seq` the peer holds shows up as a fork of this device.
+    fn own_author_rule(&mut self, peer: &Vector) -> Result<()> {
+        if self.own_block.is_some() {
+            return Ok(());
+        }
+        let theirs = peer.get(&self.me).copied().unwrap_or(0);
+        if theirs <= self.own_mark()? {
+            return Ok(());
+        }
+        let block = self.core.block_writes(self.vault);
+        let _barrier = self.own_mark()?;
+        self.own_block = Some(block);
+        Ok(())
+    }
+
+    /// Step 4 (and the answer to a re-check): for every author this side holds, the records
+    /// from the peer's mark + 1 in `seq` order, the peer's own author first. `skip` holds the
+    /// records the checkpoint just sent.
+    fn backfill(&mut self, peer: &Vector, skip: &HashSet<(PeerId, u64)>) -> Result<()> {
+        let mut authors: Vec<PeerId> = self.vector()?.into_keys().collect();
+        // Stable: the peer, then the others in peer id order.
+        authors.sort_by_key(|a| *a != self.peer);
+        for author in authors {
+            let from = peer.get(&author).map_or(1, |m| m.saturating_add(1));
+            if from > MAX_SEQ {
+                continue;
+            }
+            let (records, undecodable) =
+                self.core.store().records_from(self.vault, author, from)?;
+            self.outcome.degraded |= undecodable > 0;
+            let records: Vec<Record> = records
+                .into_iter()
+                .filter(|r| !skip.contains(&(r.header.author, r.header.seq)))
+                .collect();
+            self.send_records(&records, false);
+        }
+        Ok(())
+    }
+
+    /// Step 8 on receipt: backfill what the peer lacks, and send the own vector when the
+    /// peer holds what this side lacks, so the peer backfills it. The backfill goes first, so
+    /// the peer has it when it reads the vector and does not answer again.
+    fn on_recheck(&mut self, peer: Vector) -> Result<()> {
+        let forked = self.forked()?;
+        let peer: Vector = peer
+            .into_iter()
+            .filter(|(a, _)| !forked.contains_key(a))
+            .collect();
+        self.own_author_rule(&peer)?;
+        self.backfill(&peer, &HashSet::new())?;
+        let own = self.vector()?;
+        if peer
+            .iter()
+            .any(|(a, m)| *m > own.get(a).copied().unwrap_or(0))
+        {
+            self.send(Msg::VersionVector {
+                vector: to_wire(&own),
+            });
+        }
+        Ok(())
+    }
+
+    /// Ingests a `Records` frame. Records of forked authors are dropped first (SQ40): ingest
+    /// refuses a whole batch that holds one. A fork found now is reported to the peer
+    /// (`Forked`, then close, SQ28); ingest has marked the author and sent `ForkDetected`.
+    fn on_records(&mut self, items: Vec<ByteBuf>, checkpoint: bool) -> Result<Flow> {
+        let mut records = items
+            .iter()
+            .map(|b| Record::from_wire(b))
+            .collect::<Result<Vec<_>>>()
+            .map_err(|_| protocol("malformed record"))?;
+        let forked = self.forked()?;
+        records.retain(|r| !forked.contains_key(&r.header.author));
+        if records.is_empty() {
+            return Ok(Flow::Go);
+        }
+        match self.core.ingest_records(self.vault, records, checkpoint) {
+            Ok(report) => {
+                self.outcome.degraded |= report.deferred.is_some();
+                Ok(Flow::Go)
+            }
+            Err(Error::Forked { author, seq }) => {
+                self.send(Msg::Forked { author, seq });
+                Ok(Flow::FlushThenFail(Error::Forked { author, seq }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Step 6. Every earlier frame of the peer is ingested by now (frames are processed in
+    /// order). Complete when the peer's `Done`, this side's `Done` and this side's vector are
+    /// equal, without forked authors (SQ23, SQ29).
+    fn on_done(&mut self, peer_done: Vector) -> Result<()> {
+        if self.got_done {
+            return Err(protocol("a second Done"));
+        }
+        self.got_done = true;
+        let sent = self
+            .sent_done
+            .clone()
+            .ok_or_else(|| protocol("Done before the vector exchange"))?;
+        let forked = self.forked()?;
+        let own = self.vector()?;
+        // Own-author rule: the peer backfilled before its Done, so it may not claim more of
+        // this device's records than this device holds now.
+        if !forked.contains_key(&self.me) {
+            let claimed = peer_done.get(&self.me).copied().unwrap_or(0);
+            if claimed > own.get(&self.me).copied().unwrap_or(0) {
+                return Err(protocol(
+                    "the peer claims records of this device that it did not send",
+                ));
+            }
+        }
+        let sent = comparable(&sent, &forked);
+        if comparable(&peer_done, &forked) == sent && sent == comparable(&own, &forked) {
+            self.outcome.complete = true;
+            if let Some(on_complete) = self.on_complete.take() {
+                on_complete();
+            }
+        }
+        self.core.test_hook("session_settled");
+        Ok(())
+    }
+
+    /// A received `Forked`: mark the author here too (records already held stay), tell the
+    /// UI, and end the session; the peer closes the stream after this frame.
+    fn on_forked(&mut self, author: PeerId, seq: u64) -> Error {
+        let vault = self.vault;
+        if let Err(e) = self
+            .core
+            .store()
+            .tx(|tx| Store::mark_forked(tx, vault, author, seq))
+        {
+            return e;
+        }
+        self.core
+            .broadcast(CoreEvent::ForkDetected { vault, author });
+        Error::Forked { author, seq }
+    }
+
+    /// Step 7: pushes the local writes of this vault that wait in the channel, `first` too.
+    /// A lag sends the vector instead (the step 8 path).
+    fn push_local(&mut self, first: Option<LocalWrite>) -> Result<()> {
+        let mut batch = Vec::new();
+        let mut lagged = false;
+        let mut next = first;
+        loop {
+            if let Some((vault, record)) = next.take()
+                && vault == self.vault
+                && !(record.header.author == self.me && record.header.seq <= self.own_sent)
+            {
+                batch.push(record);
+            }
+            match self.local.try_recv() {
+                Ok(write) => next = Some(write),
+                Err(TryRecvError::Lagged(_)) => lagged = true,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        // A forked own author is not exchanged any more (SQ40).
+        if !batch.is_empty() && !self.forked()?.contains_key(&self.me) {
+            self.send_records(&batch, false);
+        }
+        if lagged {
+            self.send_vector()?;
+        }
+        Ok(())
+    }
+
+    fn send_records(&mut self, records: &[Record], checkpoint: bool) {
+        for r in records.iter().filter(|r| r.header.author == self.me) {
+            self.own_sent = self.own_sent.max(r.header.seq);
+        }
+        for frame in wire::pack_records(records, checkpoint) {
+            self.send(frame);
+        }
+    }
+
+    fn send_vector(&mut self) -> Result<()> {
+        let vector = to_wire(&self.vector()?);
+        self.send(Msg::VersionVector { vector });
+        Ok(())
+    }
+
+    /// Queues a frame for the writer. The writer lives until the main loop ends, so the
+    /// queue never refuses.
+    fn send(&mut self, msg: Msg) {
+        let _ = self.out.send(Out::Frame(msg));
+        self.touch();
+    }
+
+    /// A frame went in or out: step 8 waits `recheck_after` from now.
+    fn touch(&mut self) {
+        self.recheck_at = Instant::now() + self.opts.recheck_after.max(MIN_RECHECK);
+    }
+
+    /// The own vector without forked authors (zero marks kept: such an author still has
+    /// out-of-order records to backfill).
+    fn vector(&mut self) -> Result<Vector> {
+        let (mut vector, malformed) = self.core.store().version_vector(self.vault)?;
+        self.outcome.degraded |= malformed > 0;
+        let forked = self.forked()?;
+        vector.retain(|a, _| !forked.contains_key(a));
+        Ok(vector)
+    }
+
+    fn forked(&self) -> Result<BTreeMap<PeerId, u64>> {
+        self.core.store().forked_authors(self.vault)
+    }
+
+    fn own_mark(&self) -> Result<u64> {
+        self.core.store().contiguous_mark(self.vault, self.me)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::future::Future;
+    use std::io;
+    use std::path::Path;
+    use std::pin::{Pin, pin};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::task::{Context, Poll, Waker, ready};
+
+    use serde_bytes::ByteBuf;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::sync::Notify;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::core::{CoreEvent, DEVICE_IDENTITY};
+    use crate::hlc::Hlc;
+    use crate::identity::DeviceIdentity;
+    use crate::keystore::{KeyStore, MemoryKeyStore};
+    use crate::members::{MemberRecord, Role};
+    use crate::model::{Entry, EntryBody, Login};
+    use crate::record::Record;
+    use crate::testutil::{
+        PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, identity_n,
+        insert_foreign_record, install_from, open_in, padded_entry, paired_cores, reopen,
+        second_member, vault_key,
+    };
+    use crate::transport::mem::MemNetwork;
+    use crate::transport::{Transport, TransportError, io_error};
+    use crate::wire::{self, Msg};
+    use crate::{EntryId, FolderFilter, PeerId, VaultKey, codec, failpoint};
+
+    /// Bound on every wait, so a broken session fails a test instead of hanging it.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    // --- fixtures ---
+
+    fn dirs<const N: usize>() -> [TempDir; N] {
+        std::array::from_fn(|_| tempfile::tempdir().unwrap())
+    }
+
+    fn login(title: &str) -> Entry {
+        Entry::new(EntryBody::Login(Login {
+            title: title.into(),
+            username: "user".into(),
+            password: "pw".into(),
+            urls: vec![],
+            totp_secret: None,
+            notes: String::new(),
+        }))
+    }
+
+    fn titled(e: &Entry, title: &str) -> Entry {
+        let mut e = e.clone();
+        let EntryBody::Login(b) = &mut e.body else {
+            panic!("not a login");
+        };
+        b.title = title.into();
+        e
+    }
+
+    fn hlc(counter: u32) -> Hlc {
+        Hlc {
+            wall_ms: TEST_NOW_MS,
+            counter,
+        }
+    }
+
+    /// The memory key store `core` was opened with, to reopen it after a restore.
+    fn keystore_of(core: &Core) -> MemoryKeyStore {
+        match core.keystore() {
+            KeyStore::Memory(m) => m.clone(),
+            #[allow(unreachable_patterns)]
+            _ => panic!("test cores use the memory key store"),
+        }
+    }
+
+    /// Every live entry of every vault `core` can read, by id.
+    fn state(core: &Core) -> BTreeMap<EntryId, Entry> {
+        let mut out = BTreeMap::new();
+        for v in core.vault().list().unwrap() {
+            for s in core.entry().list(v.id, FolderFilter::All).unwrap() {
+                out.insert(s.id, core.entry().get(v.id, s.id).unwrap());
+            }
+        }
+        out
+    }
+
+    /// Rows beyond the first per `(vault, author, seq)`, over `records_from` of every author in
+    /// `version_vector` (records and quarantine). The UNIQUE constraint keeps it at 0.
+    fn dup_count(core: &Core) -> usize {
+        let store = core.store();
+        let mut dups = 0;
+        for vault in store.vault_ids().unwrap() {
+            let (vector, _) = store.version_vector(vault).unwrap();
+            for author in vector.keys() {
+                let (recs, _) = store.records_from(vault, *author, 1).unwrap();
+                let seqs: BTreeSet<u64> = recs.iter().map(|r| r.header.seq).collect();
+                dups += recs.len() - seqs.len();
+            }
+        }
+        dups
+    }
+
+    fn marks(core: &Core, vault: VaultId) -> BTreeMap<PeerId, u64> {
+        core.store().version_vector(vault).unwrap().0
+    }
+
+    fn mark(core: &Core, vault: VaultId, author: PeerId) -> u64 {
+        core.store().contiguous_mark(vault, author).unwrap()
+    }
+
+    /// The one vault both cores hold (works while locked).
+    fn shared_vault(a: &Core, b: &Core) -> VaultId {
+        let theirs: BTreeSet<VaultId> = b.store().vault_ids().unwrap().into_iter().collect();
+        let shared: Vec<VaultId> = a
+            .store()
+            .vault_ids()
+            .unwrap()
+            .into_iter()
+            .filter(|v| theirs.contains(v))
+            .collect();
+        assert_eq!(shared.len(), 1, "the cores share one vault");
+        shared[0]
+    }
+
+    /// A fixed identity whose peer id sorts below `peer`.
+    fn identity_below(peer: PeerId) -> DeviceIdentity {
+        (1..=255u8)
+            .map(identity_n)
+            .find(|i| i.peer_id() < peer)
+            .expect("some fixed identity sorts below")
+    }
+
+    /// Lists `member` as a full member of `vault` on `core`, signed by `signer`.
+    fn add_member(core: &Core, vault: VaultId, member: &DeviceIdentity, signer: &Core) {
+        let record = MemberRecord::sign(
+            vault,
+            member.peer_id(),
+            member.enc_public(),
+            Role::Full,
+            signer.peek_stamp().unwrap(),
+            signer.identity(),
+        );
+        assert_eq!(core.ingest_members(vault, vec![record]).unwrap(), 1);
+    }
+
+    // --- one stream with a session on each end ---
+
+    /// The test's handle on one stream end: the frames this end wrote, frames to drop, and a
+    /// switch that closes the end (reads and writes fail `Closed`).
+    #[derive(Default)]
+    struct Tap {
+        state: Mutex<TapState>,
+    }
+
+    #[derive(Default)]
+    struct TapState {
+        closed: bool,
+        drop_frames: usize,
+        dropped: usize,
+        written: Vec<Msg>,
+        wakers: Vec<Waker>,
+    }
+
+    impl Tap {
+        fn state(&self) -> std::sync::MutexGuard<'_, TapState> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn close(&self) {
+            let wakers = {
+                let mut s = self.state();
+                s.closed = true;
+                std::mem::take(&mut s.wakers)
+            };
+            wakers.into_iter().for_each(Waker::wake);
+        }
+
+        /// The next frame this end writes never reaches the peer.
+        fn drop_next_frame(&self) {
+            self.state().drop_frames += 1;
+        }
+
+        fn dropped(&self) -> usize {
+            self.state().dropped
+        }
+
+        fn written(&self) -> Vec<Msg> {
+            self.state().written.clone()
+        }
+
+        /// Fails once closed; else keeps the waker of `cx`, so `close` wakes the task.
+        fn gate(&self, cx: &Context<'_>) -> io::Result<()> {
+            let mut s = self.state();
+            if s.closed {
+                return Err(io_error(TransportError::Closed));
+            }
+            if !s.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                s.wakers.push(cx.waker().clone());
+            }
+            Ok(())
+        }
+    }
+
+    /// A stream end behind a `Tap`. Writes are buffered and cut into frames at flush (a
+    /// session flushes after each frame), so a frame can be recorded or dropped whole.
+    struct TapStream {
+        inner: Box<dyn Stream>,
+        tap: Arc<Tap>,
+        pending: Vec<u8>,
+        outgoing: Vec<u8>,
+    }
+
+    impl TapStream {
+        fn take_frames(&mut self) {
+            while self.pending.len() >= 4 {
+                let len = u32::from_le_bytes(self.pending[..4].try_into().unwrap()) as usize;
+                if self.pending.len() < 4 + len {
+                    return;
+                }
+                let frame: Vec<u8> = self.pending.drain(..4 + len).collect();
+                let mut s = self.tap.state();
+                if s.drop_frames > 0 {
+                    s.drop_frames -= 1;
+                    s.dropped += 1;
+                    continue;
+                }
+                s.written.push(
+                    codec::from_canonical(&frame[4..]).expect("a session writes valid frames"),
+                );
+                drop(s);
+                self.outgoing.extend_from_slice(&frame);
+            }
+        }
+    }
+
+    impl AsyncRead for TapStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            this.tap.gate(cx)?;
+            Pin::new(&mut this.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for TapStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            this.tap.gate(cx)?;
+            this.pending.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            this.tap.gate(cx)?;
+            this.take_frames();
+            while !this.outgoing.is_empty() {
+                let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.outgoing))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                this.outgoing.drain(..n);
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(self.as_mut().poll_flush(cx))?;
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    impl Stream for TapStream {
+        fn peer(&self) -> PeerId {
+            self.inner.peer()
+        }
+
+        fn path(&self) -> PathKind {
+            self.inner.path()
+        }
+
+        fn export_keying_material(
+            &self,
+            label: &str,
+            context: &[u8],
+            out: &mut [u8],
+        ) -> crate::TResult<()> {
+            self.inner.export_keying_material(label, context, out)
+        }
+    }
+
+    async fn bounded<T>(what: &str, f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(WAIT, f)
+            .await
+            .unwrap_or_else(|_| panic!("timed out: {what}"))
+    }
+
+    /// Yields until `cond` holds (the session tasks run in between).
+    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..100_000 {
+            if cond() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    /// One end of a test stream and its session task.
+    struct Side {
+        tap: Arc<Tap>,
+        path: watch::Sender<PathKind>,
+        complete: Arc<Notify>,
+        settled: Arc<Notify>,
+        task: JoinHandle<Result<SessionOutcome>>,
+    }
+
+    /// Runs a session of `core` on `stream` in a task. `settled` fires when the session has
+    /// processed the peer's `Done`, complete or not (test hook `session_settled`).
+    fn spawn_side(
+        core: &Core,
+        stream: Box<dyn Stream>,
+        vault: VaultId,
+        policy: PathPolicy,
+        opts: SessionOpts,
+    ) -> Side {
+        let tap = Arc::new(Tap::default());
+        let (path, path_rx) = watch::channel(stream.path());
+        let settled = Arc::new(Notify::new());
+        let hook = settled.clone();
+        core.set_test_hook("session_settled", move |_| hook.notify_one());
+        let complete = Arc::new(Notify::new());
+        let on_complete = complete.clone();
+        let stream: Box<dyn Stream> = Box::new(TapStream {
+            inner: stream,
+            tap: tap.clone(),
+            pending: Vec::new(),
+            outgoing: Vec::new(),
+        });
+        let core = core.clone();
+        let task = tokio::spawn(async move {
+            run_session(&core, stream, vault, policy, path_rx, opts, move || {
+                on_complete.notify_one()
+            })
+            .await
+        });
+        Side {
+            tap,
+            path,
+            complete,
+            settled,
+            task,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Setup {
+        /// The policy A dials with.
+        dial: PathPolicy,
+        /// The policy both sessions run with.
+        policy: PathPolicy,
+        a: SessionOpts,
+        b: SessionOpts,
+    }
+
+    impl Default for Setup {
+        fn default() -> Setup {
+            Setup {
+                dial: PathPolicy::AllowRelay,
+                policy: PathPolicy::AllowRelay,
+                a: SessionOpts::default(),
+                b: SessionOpts::default(),
+            }
+        }
+    }
+
+    struct Pair {
+        a: Side,
+        b: Side,
+    }
+
+    /// One new stream from `a` to `b` on `net`, with a session on each end.
+    async fn start(net: &MemNetwork, a: &Core, b: &Core, setup: Setup) -> Pair {
+        let vault = shared_vault(a, b);
+        let (ta, tb) = (net.transport(a.peer_id()), net.transport(b.peer_id()));
+        let dialer = ta
+            .connect(b.peer_id(), None, setup.dial)
+            .await
+            .expect("A dials B");
+        let (from, accepted) = tb.accept().await.expect("B accepts");
+        assert_eq!(from, a.peer_id());
+        Pair {
+            a: spawn_side(a, dialer, vault, setup.policy, setup.a),
+            b: spawn_side(b, accepted, vault, setup.policy, setup.b),
+        }
+    }
+
+    impl Pair {
+        fn taps(&self) -> [Arc<Tap>; 2] {
+            [self.a.tap.clone(), self.b.tap.clone()]
+        }
+
+        async fn completed(&self) {
+            bounded("both sessions complete", async {
+                self.a.complete.notified().await;
+                self.b.complete.notified().await;
+            })
+            .await
+        }
+
+        async fn settled(&self) {
+            bounded("both sessions settle", async {
+                self.a.settled.notified().await;
+                self.b.settled.notified().await;
+            })
+            .await
+        }
+
+        async fn join(self) -> [Result<SessionOutcome>; 2] {
+            bounded("both sessions end", async {
+                [
+                    self.a.task.await.expect("session A"),
+                    self.b.task.await.expect("session B"),
+                ]
+            })
+            .await
+        }
+
+        /// Closes both ends of the stream and waits for both sessions.
+        async fn close(self) -> [Result<SessionOutcome>; 2] {
+            self.a.tap.close();
+            self.b.tap.close();
+            self.join().await
+        }
+
+        /// Waits until both sessions have processed the peer's `Done` (then closes the stream)
+        /// or both have ended, and returns their results.
+        async fn finish(self) -> [Result<SessionOutcome>; 2] {
+            let Pair { a, b } = self;
+            let (tap_a, tap_b) = (a.tap, b.tap);
+            let (settled_a, settled_b) = (a.settled, b.settled);
+            let (task_a, task_b) = (a.task, b.task);
+            let mut joined = pin!(async {
+                [
+                    task_a.await.expect("session A"),
+                    task_b.await.expect("session B"),
+                ]
+            });
+            bounded("the sessions settle or end", async {
+                tokio::select! {
+                    out = &mut joined => out,
+                    () = async { settled_a.notified().await; settled_b.notified().await } => {
+                        tap_a.close();
+                        tap_b.close();
+                        joined.await
+                    }
+                }
+            })
+            .await
+        }
+    }
+
+    async fn sync_with(
+        net: &MemNetwork,
+        a: &Core,
+        b: &Core,
+        setup: Setup,
+    ) -> Result<(SessionOutcome, SessionOutcome)> {
+        let [oa, ob] = start(net, a, b, setup).await.finish().await;
+        Ok((oa?, ob?))
+    }
+
+    /// One stream from `a` to `b` on `net`, `run_session` on both ends, joined. The stream is
+    /// closed once both sessions processed the other's `Done`.
+    async fn sync_once(
+        net: &MemNetwork,
+        a: &Core,
+        b: &Core,
+    ) -> Result<(SessionOutcome, SessionOutcome)> {
+        sync_with(net, a, b, Setup::default()).await
+    }
+
+    // --- frames ---
+
+    fn kind(m: &Msg) -> &'static str {
+        match m {
+            Msg::Hello { .. } => "Hello",
+            Msg::Members { .. } => "Members",
+            Msg::VersionVector { .. } => "VersionVector",
+            Msg::Records { .. } => "Records",
+            Msg::Done { .. } => "Done",
+            Msg::JoinRequest { .. } => "JoinRequest",
+            Msg::JoinAccepted { .. } => "JoinAccepted",
+            Msg::JoinRejected => "JoinRejected",
+            Msg::JoinAck => "JoinAck",
+            Msg::Forked { .. } => "Forked",
+        }
+    }
+
+    fn kinds(tap: &Tap) -> Vec<&'static str> {
+        tap.written().iter().map(kind).collect()
+    }
+
+    /// The kinds of the frames `tap` wrote after its `Done`.
+    fn kinds_after_done(tap: &Tap) -> Vec<&'static str> {
+        let all = kinds(tap);
+        let done = all.iter().position(|k| *k == "Done").expect("a Done frame");
+        all[done + 1..].to_vec()
+    }
+
+    fn ids(items: &[ByteBuf]) -> Vec<(PeerId, u64)> {
+        items
+            .iter()
+            .map(|b| {
+                let r = Record::from_wire(b).unwrap();
+                (r.header.author, r.header.seq)
+            })
+            .collect()
+    }
+
+    /// `(checkpoint, [(author, seq)])` of each `Records` frame `tap` wrote, in order.
+    fn records_frames(tap: &Tap) -> Vec<(bool, Vec<(PeerId, u64)>)> {
+        tap.written()
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Records { items, checkpoint } => Some((*checkpoint, ids(items))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn members_of(core: &Core, vault: VaultId) -> Msg {
+        let (members, _) = core.store().members(vault).unwrap();
+        Msg::Members {
+            records: members.iter().map(|m| ByteBuf::from(m.to_wire())).collect(),
+        }
+    }
+
+    fn records_msg(recs: &[&Record]) -> Msg {
+        Msg::Records {
+            items: recs.iter().map(|r| ByteBuf::from(r.to_wire())).collect(),
+            checkpoint: false,
+        }
+    }
+
+    /// A hand-driven peer: one stream end the test reads and writes frame by frame.
+    struct Raw(Box<dyn Stream>);
+
+    impl Raw {
+        async fn send(&mut self, m: Msg) {
+            wire::write_msg(&mut self.0, &m)
+                .await
+                .expect("the raw peer writes");
+        }
+
+        async fn recv(&mut self) -> Result<Msg> {
+            bounded("a frame", wire::read_msg(&mut self.0)).await
+        }
+
+        async fn recv_ok(&mut self) -> Msg {
+            self.recv().await.expect("a frame from the session")
+        }
+
+        /// Reads the session's `Members` and `VersionVector`; returns the vector.
+        async fn opening(&mut self) -> Vec<(PeerId, u64)> {
+            assert!(matches!(self.recv_ok().await, Msg::Members { .. }));
+            let Msg::VersionVector { vector } = self.recv_ok().await else {
+                panic!("the second frame is not VersionVector");
+            };
+            vector
+        }
+
+        /// Reads frames until the stream ends: the frames and the error that ended it.
+        async fn rest(&mut self) -> (Vec<Msg>, Error) {
+            let mut frames = Vec::new();
+            loop {
+                match self.recv().await {
+                    Ok(m) => frames.push(m),
+                    Err(e) => return (frames, e),
+                }
+            }
+        }
+    }
+
+    struct RawSession {
+        raw: Raw,
+        task: JoinHandle<Result<SessionOutcome>>,
+        complete: Arc<Notify>,
+    }
+
+    /// A session of `core` on one end of a new stream, a `Raw` peer with id `raw_id` on the
+    /// other.
+    async fn start_raw(
+        net: &MemNetwork,
+        raw_id: PeerId,
+        core: &Core,
+        vault: VaultId,
+    ) -> RawSession {
+        let (traw, tcore) = (net.transport(raw_id), net.transport(core.peer_id()));
+        let raw = traw
+            .connect(core.peer_id(), None, PathPolicy::AllowRelay)
+            .await
+            .expect("the raw peer dials");
+        let (from, stream) = tcore.accept().await.expect("the core accepts");
+        assert_eq!(from, raw_id);
+        let side = spawn_side(
+            core,
+            stream,
+            vault,
+            PathPolicy::AllowRelay,
+            SessionOpts::default(),
+        );
+        RawSession {
+            raw: Raw(raw),
+            task: side.task,
+            complete: side.complete,
+        }
+    }
+
+    // --- the session ---
+
+    #[tokio::test]
+    async fn version_vector_exchange_and_backfill_both_ways() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        for i in 0..3 {
+            a.entry().save(vault, &login(&format!("a{i}"))).unwrap();
+        }
+        for i in 0..2 {
+            b.entry().save(vault, &login(&format!("b{i}"))).unwrap();
+        }
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(oa.complete && ob.complete, "{oa:?} {ob:?}");
+        assert!(!oa.degraded && !ob.degraded, "{oa:?} {ob:?}");
+        assert_eq!(state(&a).len(), 5);
+        assert_eq!(state(&a), state(&b));
+        let want = BTreeMap::from([(a.peer_id(), 4), (b.peer_id(), 2)]);
+        assert_eq!(marks(&a, vault), want);
+        assert_eq!(marks(&b, vault), want);
+        assert_eq!((dup_count(&a), dup_count(&b)), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn fresh_joiner_gets_checkpoint_then_backfill() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // A: seq 1 VaultMeta, 2..=4 three entries, 5 and 6 two edits of the first one.
+        let first = login("first");
+        a.entry().save(vault, &first).unwrap();
+        a.entry().save(vault, &login("second")).unwrap();
+        a.entry().save(vault, &login("third")).unwrap();
+        a.entry().save(vault, &titled(&first, "first v2")).unwrap();
+        a.entry().save(vault, &titled(&first, "first v3")).unwrap();
+        // B holds only the VaultMeta record its install stored.
+        assert_eq!(marks(&b, vault), BTreeMap::from([(a.peer_id(), 1)]));
+
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        let [tap_a, tap_b] = pair.taps();
+        let [oa, ob] = pair.finish().await;
+        let (oa, ob) = (oa.unwrap(), ob.unwrap());
+        assert!(oa.complete && ob.complete, "{oa:?} {ob:?}");
+
+        // A sent the checkpoint (the highest record per entry) first, then the backfill of
+        // the rest; B sent no records.
+        let me = a.peer_id();
+        let frames = records_frames(&tap_a);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        let (checkpoint, cp) = &frames[0];
+        assert!(checkpoint);
+        let cp: BTreeSet<(PeerId, u64)> = cp.iter().copied().collect();
+        assert_eq!(cp, BTreeSet::from([(me, 1), (me, 3), (me, 4), (me, 6)]));
+        assert_eq!(frames[1], (false, vec![(me, 2), (me, 5)]));
+        assert!(records_frames(&tap_b).is_empty());
+        assert_eq!(
+            kinds(&tap_a),
+            ["Members", "VersionVector", "Records", "Records", "Done"]
+        );
+
+        assert_eq!(state(&b).len(), 3);
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(marks(&b, vault), marks(&a, vault));
+        assert_eq!(mark(&b, vault, me), 6);
+    }
+
+    #[tokio::test]
+    async fn interrupted_checkpoint_then_backfill_converges() {
+        let [da, db] = dirs();
+        let (a, b, _) = paired_cores(da.path(), db.path());
+        let vault = shared_vault(&a, &b);
+        let net = MemNetwork::new();
+        // Ten records of about 4 KiB: one checkpoint frame of about 40 KiB.
+        for _ in 0..10 {
+            a.entry()
+                .save(vault, &padded_entry(EntryId::random(), 4_000))
+                .unwrap();
+        }
+        net.cut_after_bytes(a.peer_id(), b.peer_id(), 20_000); // session 1 dies mid-checkpoint
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        let [tap_a, _] = pair.taps();
+        let [_, ob] = pair.finish().await;
+        // B, the receiver, never completes. A may: it holds every record, and B's Done can
+        // reach it before the cut.
+        if let Ok(ob) = ob {
+            assert!(!ob.complete, "{ob:?}");
+        }
+        assert_eq!(kinds(&tap_a).last(), Some(&"Records"));
+        assert!(records_frames(&tap_a)[0].0, "the cut hit the checkpoint");
+        assert_ne!(state(&a), state(&b));
+
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap(); // session 2
+        assert!(oa.complete && ob.complete, "{oa:?} {ob:?}");
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(marks(&b, vault), marks(&a, vault));
+        assert_eq!(dup_count(&b), 0);
+    }
+
+    #[tokio::test]
+    async fn duplicate_delivery_is_idempotent() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        for i in 0..4 {
+            a.entry().save(vault, &login(&format!("e{i}"))).unwrap();
+        }
+        // B holds A's seq 3 and 5 already (out of order): the session sends them again.
+        let me = a.peer_id();
+        let (held, _) = a.store().records_from(vault, me, 1).unwrap();
+        insert_foreign_record(&b, vault, &held[2]);
+        insert_foreign_record(&b, vault, &held[4]);
+        assert_eq!(mark(&b, vault, me), 1);
+
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        let [tap_a, _] = pair.taps();
+        let [oa, ob] = pair.finish().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        let sent: Vec<(PeerId, u64)> = records_frames(&tap_a)
+            .into_iter()
+            .flat_map(|(_, ids)| ids)
+            .collect();
+        assert!(
+            sent.contains(&(me, 3)) && sent.contains(&(me, 5)),
+            "{sent:?}"
+        );
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(marks(&b, vault), marks(&a, vault));
+        assert_eq!(dup_count(&b), 0);
+
+        // A second session finds nothing to send and changes nothing.
+        let before = state(&b);
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(oa.complete && ob.complete);
+        assert_eq!(state(&b), before);
+        assert_eq!(dup_count(&b), 0);
+    }
+
+    #[tokio::test]
+    async fn quarantined_record_is_forwarded_and_mark_advances() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // A holds D's seq 1, 2 and 4 in records and 3 in quarantine (sealed under a wrong key).
+        let d = second_member(&a, vault);
+        let vk = vault_key(&a, vault);
+        let wrong = VaultKey::from_bytes([9; 32]);
+        for seq in 1..=4u64 {
+            let key = if seq == 3 { &wrong } else { &vk };
+            let r = foreign_record(&d, vault, &login("d"), hlc(seq as u32), seq, None, key);
+            insert_foreign_record(&a, vault, &r);
+        }
+        let quarantined = |c: &Core| -> Vec<(PeerId, u64)> {
+            let q = c.store().quarantined(vault).unwrap();
+            q.into_iter().map(|(p, s, _)| (p, s)).collect()
+        };
+        assert_eq!(quarantined(&a), [(d.peer_id(), 3)]);
+        assert_eq!(mark(&a, vault, d.peer_id()), 4);
+        assert_eq!(mark(&b, vault, d.peer_id()), 0);
+
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(oa.complete && ob.complete, "{oa:?} {ob:?}");
+        assert_eq!(mark(&b, vault, d.peer_id()), 4); // SQ11
+        assert_eq!(quarantined(&b), [(d.peer_id(), 3)]);
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[tokio::test]
+    async fn out_of_order_records_do_not_advance_mark_until_gap_filled() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        for i in 0..3 {
+            a.entry().save(vault, &login(&format!("e{i}"))).unwrap();
+        }
+        let me = a.peer_id();
+        let (recs, _) = a.store().records_from(vault, me, 1).unwrap();
+        // A hand-driven A sends seq 3 and 4 first, then 2.
+        let mut s = start_raw(&net, me, &b, vault).await;
+        assert_eq!(s.raw.opening().await, [(me, 1)]);
+        s.raw.send(members_of(&a, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vec![(me, 4)],
+            })
+            .await;
+        s.raw.send(records_msg(&[&recs[2], &recs[3]])).await;
+        wait_until("B stores seq 3 and 4", || {
+            b.store().records_from(vault, me, 3).unwrap().0.len() == 2
+        })
+        .await;
+        assert_eq!(mark(&b, vault, me), 1);
+        s.raw.send(records_msg(&[&recs[1]])).await;
+        wait_until("the gap is filled", || mark(&b, vault, me) == 4).await;
+        s.raw
+            .send(Msg::Done {
+                vector: vec![(me, 4)],
+            })
+            .await;
+        bounded("B completes", s.complete.notified()).await;
+        drop(s.raw);
+        let ob = bounded("B ends", s.task).await.unwrap().unwrap();
+        assert!(ob.complete && !ob.degraded, "{ob:?}");
+        assert_eq!(state(&b), state(&a));
+    }
+
+    #[tokio::test]
+    async fn concurrent_edits_converge_to_same_winner() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let x = login("x");
+        a.entry().save(vault, &x).unwrap();
+        sync_once(&net, &a, &b).await.unwrap();
+        assert_eq!(b.entry().get(vault, x.entry_id).unwrap().body, x.body);
+        // Both edit X offline.
+        a.entry().save(vault, &titled(&x, "edit on a")).unwrap();
+        b.entry().save(vault, &titled(&x, "edit on b")).unwrap();
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(oa.complete && ob.complete);
+        let (on_a, on_b) = (
+            a.entry().get(vault, x.entry_id).unwrap(),
+            b.entry().get(vault, x.entry_id).unwrap(),
+        );
+        assert_eq!(on_a, on_b);
+        assert!([titled(&x, "edit on a").body, titled(&x, "edit on b").body].contains(&on_a.body));
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[tokio::test]
+    async fn live_push_after_done() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        pair.completed().await;
+        let id = a.entry().save(vault, &login("live")).unwrap();
+        wait_until("B gets the push", || b.entry().get(vault, id).is_ok()).await;
+        let [tap_a, _] = pair.taps();
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        // One Records frame after Done, with that record only: a push, no new exchange.
+        assert_eq!(kinds_after_done(&tap_a), ["Records"]);
+        let frames = records_frames(&tap_a);
+        assert_eq!(frames.last().unwrap(), &(false, vec![(a.peer_id(), 2)]));
+    }
+
+    #[tokio::test]
+    async fn lagged_local_writes_resend_version_vector() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        pair.completed().await;
+        // No await in this loop, so the session tasks do not run: more than EVENT_CAPACITY (64)
+        // records wait in the local-write channel and the session's receiver lags.
+        for i in 0..100 {
+            a.entry().save(vault, &login(&format!("w{i}"))).unwrap();
+        }
+        let me = a.peer_id();
+        wait_until("B has every write", || mark(&b, vault, me) == 101).await;
+        let [tap_a, tap_b] = pair.taps();
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        assert_eq!(state(&a), state(&b));
+        // A re-sent its vector after Done; B answered with its own and A backfilled.
+        assert!(kinds_after_done(&tap_a).contains(&"VersionVector"));
+        assert!(kinds_after_done(&tap_b).contains(&"VersionVector"));
+    }
+
+    #[tokio::test]
+    async fn receiver_converges_by_backfill_only_when_sender_skips_checkpoint() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let first = login("first");
+        a.entry().save(vault, &first).unwrap();
+        a.entry().save(vault, &login("second")).unwrap();
+        a.entry().save(vault, &titled(&first, "first v2")).unwrap();
+        let setup = Setup {
+            a: SessionOpts {
+                send_checkpoint: false,
+                ..SessionOpts::default()
+            },
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, setup).await;
+        let [tap_a, _] = pair.taps();
+        let [oa, ob] = pair.finish().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        let me = a.peer_id();
+        assert_eq!(
+            records_frames(&tap_a),
+            [(false, vec![(me, 2), (me, 3), (me, 4)])]
+        );
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(marks(&b, vault), marks(&a, vault));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recheck_after_five_idle_minutes_backfills_a_lost_push() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        pair.completed().await;
+        let [tap_a, tap_b] = pair.taps();
+        tap_a.drop_next_frame(); // the next frame A writes is the push: it is lost
+        let id = a.entry().save(vault, &login("lost")).unwrap();
+        wait_until("A pushed", || tap_a.dropped() == 1).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(b.entry().get(vault, id).is_err(), "the push was lost");
+
+        // After 5 idle minutes both sides send their vector again; A backfills the record.
+        tokio::time::sleep(RECHECK_AFTER).await;
+        assert!(b.entry().get(vault, id).is_ok());
+        assert!(kinds_after_done(&tap_b).contains(&"VersionVector"));
+        assert!(
+            records_frames(&tap_a)
+                .last()
+                .unwrap()
+                .1
+                .contains(&(a.peer_id(), 2))
+        );
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    /// A copy of the database in `dir`, taken while the core is open (`VACUUM INTO`).
+    fn snapshot(dir: &Path, to: &Path) {
+        rusqlite::Connection::open(dir.join("p2pass.db"))
+            .unwrap()
+            .execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+            .unwrap();
+    }
+
+    /// Puts the copy `from` back as the database in `dir` (the core is closed).
+    fn restore(dir: &Path, from: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("p2pass.db{suffix}")));
+        }
+        std::fs::copy(from, dir.join("p2pass.db")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn own_author_rule_after_restore() {
+        let [da, db, backup] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let ks = keystore_of(&a);
+        let me = a.peer_id();
+        a.entry().save(vault, &login("two")).unwrap();
+        a.entry().save(vault, &login("three")).unwrap();
+        // The backup holds A's store at seq 3. `VACUUM INTO` gives one consistent file while
+        // the core is open, with no WAL or SHM file to copy.
+        let copy = backup.path().join("p2pass.db");
+        snapshot(da.path(), &copy);
+        let four = a.entry().save(vault, &login("four")).unwrap();
+        let five = a.entry().save(vault, &login("five")).unwrap();
+        sync_once(&net, &a, &b).await.unwrap();
+        assert_eq!(mark(&b, vault, me), 5);
+        // B also holds records of D, whose peer id sorts below A's: B's backfill to A has two
+        // authors, and A's own must come first.
+        let d = identity_below(me);
+        add_member(&b, vault, &d, &a);
+        let vk = vault_key(&b, vault);
+        for seq in 1..=2u64 {
+            let r = foreign_record(&d, vault, &login("d"), hlc(seq as u32), seq, None, &vk);
+            insert_foreign_record(&b, vault, &r);
+        }
+
+        // Restore: close A, put the copy back, reopen with the same key store.
+        drop(a);
+        restore(da.path(), &copy);
+        let a = reopen(da.path(), &ks);
+        a.unlock(PAIRED_PASSWORD).unwrap();
+        assert_eq!(mark(&a, vault, me), 3);
+        assert!(a.entry().get(vault, four).is_err());
+
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        pair.settled().await;
+        assert!(matches!(
+            a.entry().save(vault, &login("during")),
+            Err(Error::OwnHistoryBehind)
+        ));
+        let [_, tap_b] = pair.taps();
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        let frames = records_frames(&tap_b);
+        assert_eq!(frames[0], (false, vec![(me, 4), (me, 5)]), "{frames:?}");
+        assert_eq!(frames[1], (false, vec![(d.peer_id(), 1), (d.peer_id(), 2)]));
+        assert_eq!(a.store().peek_next_seq(vault, me).unwrap(), 6);
+        assert!(a.entry().get(vault, four).is_ok() && a.entry().get(vault, five).is_ok());
+        // The block ended with the session.
+        let six = a.entry().save(vault, &login("six")).unwrap();
+        let rec = a.store().records_for_entry(vault, six).unwrap().remove(0);
+        assert_eq!(rec.header.seq, 6);
+    }
+
+    #[tokio::test]
+    async fn peer_claiming_more_of_my_records_than_it_sends_is_protocol_error() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let me = a.peer_id();
+        a.entry().save(vault, &login("two")).unwrap();
+        a.entry().save(vault, &login("three")).unwrap();
+        let mut s = start_raw(&net, b.peer_id(), &a, vault).await;
+        assert_eq!(s.raw.opening().await, [(me, 3)]);
+        // The peer claims A's seq 4 and 5 but never sends them.
+        s.raw.send(members_of(&b, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vec![(me, 5)],
+            })
+            .await;
+        wait_until("A blocks its writes", || a.is_write_blocked(vault)).await;
+        assert!(matches!(
+            a.entry().save(vault, &login("blocked")),
+            Err(Error::OwnHistoryBehind)
+        ));
+        s.raw
+            .send(Msg::Done {
+                vector: vec![(me, 5)],
+            })
+            .await;
+        let r = bounded("A ends", s.task).await.unwrap();
+        assert!(matches!(r, Err(Error::Protocol(_))), "{r:?}");
+        let (_, end) = s.raw.rest().await;
+        assert!(
+            matches!(end, Error::Transport(TransportError::Closed)),
+            "{end:?}"
+        );
+        assert!(!a.is_write_blocked(vault));
+        a.entry().save(vault, &login("after")).unwrap();
+    }
+
+    /// B, C and C' with C's identity on C', all members of A's vault. C wrote X and C' wrote Y,
+    /// both as C's seq 1. B got X from C while a session with C' was open; C' then pushed Y,
+    /// B answered `Forked`, and both sessions ended.
+    struct ForkedVault {
+        _dirs: [TempDir; 4],
+        net: MemNetwork,
+        a: Core,
+        b: Core,
+        c: Core,
+        c2: Core,
+        vault: VaultId,
+    }
+
+    async fn forked_vault() -> ForkedVault {
+        let dirs: [TempDir; 4] = dirs();
+        let (a, b, vault) = paired_cores(dirs[0].path(), dirs[1].path());
+        let net = MemNetwork::new();
+        let (c, _, _) = core_in(dirs[2].path());
+        let ks2 = MemoryKeyStore::default();
+        KeyStore::Memory(ks2.clone())
+            .put(DEVICE_IDENTITY, &c.identity().to_bytes())
+            .unwrap();
+        let c2 = open_in(dirs[3].path(), &ks2).unwrap();
+        assert_eq!(c.peer_id(), c2.peer_id());
+        for core in [&c, &c2] {
+            core.setup(PAIRED_PASSWORD).unwrap();
+        }
+        add_peer_member(&a, &c, vault);
+        install_from(&a, &c, vault).unwrap();
+        install_from(&a, &c2, vault).unwrap();
+        let author = c.peer_id();
+
+        let live = start(&net, &b, &c2, Setup::default()).await;
+        live.completed().await;
+        // B gets X (C's seq 1) from C in a second session.
+        let x = c.entry().save(vault, &login("on c")).unwrap();
+        let (ob, oc) = sync_once(&net, &b, &c).await.unwrap();
+        assert!(ob.complete && oc.complete);
+        assert!(b.entry().get(vault, x).is_ok());
+        // C' writes Y as C's seq 1 and pushes it on the open session.
+        let mut events_b = b.events();
+        let mut events_c2 = c2.events();
+        c2.entry().save(vault, &login("on c prime")).unwrap();
+        let [_, tap_c2] = live.taps();
+        let [rb, rc2] = live.join().await;
+        assert!(
+            matches!(rb, Err(Error::Forked { author: f, seq: 1 }) if f == author),
+            "{rb:?}"
+        );
+        assert!(
+            matches!(rc2, Err(Error::Forked { author: f, seq: 1 }) if f == author),
+            "{rc2:?}"
+        );
+        assert_eq!(kinds_after_done(&tap_c2), ["Records"]);
+        for (core, events) in [(&b, &mut events_b), (&c2, &mut events_c2)] {
+            assert_eq!(
+                core.store().forked_authors(vault).unwrap(),
+                BTreeMap::from([(author, 1)])
+            );
+            let fork = std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
+                matches!(e, CoreEvent::ForkDetected { vault: v, author: f } if v == vault && f == author)
+            });
+            assert!(fork, "ForkDetected");
+        }
+        // Records already held stay.
+        assert!(b.entry().get(vault, x).is_ok());
+        ForkedVault {
+            _dirs: dirs,
+            net,
+            a,
+            b,
+            c,
+            c2,
+            vault,
+        }
+    }
+
+    #[tokio::test]
+    async fn forked_author_reported_and_excluded_from_done() {
+        let f = forked_vault().await;
+        let author = f.c.peer_id();
+        // B sent Forked{C, 1} on the closed session (checked in `forked_vault`); the next
+        // session completes: the forked author is left out of the vectors and of Done.
+        let pair = start(&f.net, &f.b, &f.c2, Setup::default()).await;
+        let [tap_b, tap_c2] = pair.taps();
+        let [ob, oc2] = pair.finish().await;
+        assert!(ob.unwrap().complete && oc2.unwrap().complete);
+        for tap in [&tap_b, &tap_c2] {
+            for m in tap.written() {
+                if let Msg::VersionVector { vector } | Msg::Done { vector } = &m {
+                    assert!(vector.iter().all(|(p, _)| *p != author), "{vector:?}");
+                }
+                if let Msg::Records { items, .. } = &m {
+                    assert!(ids(items).iter().all(|(p, _)| *p != author));
+                }
+            }
+        }
+        let _ = &f.a;
+    }
+
+    #[tokio::test]
+    async fn forked_author_records_are_dropped_before_ingest_in_the_next_session() {
+        let f = forked_vault().await;
+        let (vault, author) = (f.vault, f.c.peer_id());
+        assert_eq!(mark(&f.b, vault, author), 1);
+        let vk = vault_key(&f.a, vault);
+        let seq2 = foreign_record(f.c.identity(), vault, &login("c two"), hlc(9), 2, None, &vk);
+        // A hand-driven C' sends C's seq 2 to B.
+        let mut s = start_raw(&f.net, author, &f.b, vault).await;
+        let vector = s.raw.opening().await;
+        assert!(vector.iter().all(|(p, _)| *p != author), "{vector:?}");
+        s.raw.send(members_of(&f.c2, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vector.clone(),
+            })
+            .await;
+        s.raw.send(records_msg(&[&seq2])).await;
+        s.raw
+            .send(Msg::Done {
+                vector: vector.clone(),
+            })
+            .await;
+        bounded("B completes", s.complete.notified()).await;
+        // Every frame B sent up to its Done leaves C out.
+        loop {
+            let m = s.raw.recv_ok().await;
+            if let Msg::Records { items, .. } = &m {
+                assert!(ids(items).iter().all(|(p, _)| *p != author));
+            }
+            if let Msg::Done { vector } = &m {
+                assert!(vector.iter().all(|(p, _)| *p != author));
+                break;
+            }
+        }
+        drop(s.raw);
+        let ob = bounded("B ends", s.task).await.unwrap().unwrap();
+        assert!(ob.complete, "{ob:?}");
+        // The record never reached ingest: no Forked error, and B's mark for C stays 1.
+        assert_eq!(mark(&f.b, vault, author), 1);
+        assert!(
+            f.b.store()
+                .records_from(vault, author, 2)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn degraded_when_ingest_defers_processing() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        a.entry().save(vault, &login("one")).unwrap();
+        a.entry().save(vault, &login("two")).unwrap();
+        // Thread-local: the sessions run on this thread (current-thread runtime). Only B
+        // ingests (A lacks nothing), so B's first ingest hits it.
+        failpoint::arm("process_entries");
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(ob.degraded && ob.complete && !oa.degraded, "{oa:?} {ob:?}");
+        assert!(oa.complete);
+        // The records are stored (the marks advanced); the next processing step shows them.
+        assert_eq!(marks(&b, vault), marks(&a, vault));
+        b.lock();
+        b.unlock(PAIRED_PASSWORD).unwrap();
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[tokio::test]
+    async fn degraded_when_backfill_row_is_undecodable() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        a.entry().save(vault, &login("two")).unwrap();
+        a.entry().save(vault, &login("three")).unwrap();
+        let damaged = rusqlite::Connection::open(da.path().join("p2pass.db"))
+            .unwrap()
+            .execute("UPDATE records SET wire = x'00' WHERE seq = 2", [])
+            .unwrap();
+        assert_eq!(damaged, 1);
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(oa.degraded && !ob.complete, "{oa:?} {ob:?}");
+        assert_eq!(mark(&b, vault, a.peer_id()), 1);
+    }
+
+    #[tokio::test]
+    async fn degraded_when_a_member_row_is_damaged() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let d = second_member(&a, vault);
+        let damaged = rusqlite::Connection::open(da.path().join("p2pass.db"))
+            .unwrap()
+            .execute(
+                "UPDATE members SET wire = x'00' WHERE member = ?1",
+                [d.peer_id().0.to_vec()],
+            )
+            .unwrap();
+        assert_eq!(damaged, 1);
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(oa.degraded && !ob.degraded, "{oa:?} {ob:?}");
+        assert!(oa.complete && ob.complete);
+    }
+
+    #[tokio::test]
+    async fn unknown_author_closes_session() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let stranger = identity_n(0x5a);
+        let vk = vault_key(&a, vault);
+        let r = foreign_record(&stranger, vault, &login("s"), hlc(1), 1, None, &vk);
+        let mut s = start_raw(&net, a.peer_id(), &b, vault).await;
+        let vector = s.raw.opening().await;
+        s.raw.send(members_of(&a, vault)).await;
+        s.raw.send(Msg::VersionVector { vector }).await;
+        s.raw.send(records_msg(&[&r])).await;
+        let res = bounded("B ends", s.task).await.unwrap();
+        assert!(matches!(res, Err(Error::UnknownAuthor)), "{res:?}");
+        let (_, end) = s.raw.rest().await;
+        assert!(
+            matches!(end, Error::Transport(TransportError::Closed)),
+            "{end:?}"
+        );
+        assert_eq!(mark(&b, vault, stranger.peer_id()), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_signature_closes_session() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let id = a.entry().save(vault, &login("signed")).unwrap();
+        let mut r = a.store().records_for_entry(vault, id).unwrap().remove(0);
+        r.sig[0] ^= 0x01;
+        let mut s = start_raw(&net, a.peer_id(), &b, vault).await;
+        let vector = s.raw.opening().await;
+        s.raw.send(members_of(&a, vault)).await;
+        s.raw.send(Msg::VersionVector { vector }).await;
+        s.raw.send(records_msg(&[&r])).await;
+        let res = bounded("B ends", s.task).await.unwrap();
+        assert!(matches!(res, Err(Error::InvalidSignature)), "{res:?}");
+        let (_, end) = s.raw.rest().await;
+        assert!(
+            matches!(end, Error::Transport(TransportError::Closed)),
+            "{end:?}"
+        );
+        assert!(b.store().records_for_entry(vault, id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsorted_version_vector_is_protocol_error() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let (lo, hi) = if a.peer_id() < b.peer_id() {
+            (a.peer_id(), b.peer_id())
+        } else {
+            (b.peer_id(), a.peer_id())
+        };
+        // Out of order, then a repeated author: neither is strictly ascending.
+        for vector in [vec![(hi, 1), (lo, 1)], vec![(lo, 1), (lo, 1)]] {
+            let mut s = start_raw(&net, a.peer_id(), &b, vault).await;
+            s.raw.opening().await;
+            s.raw.send(members_of(&a, vault)).await;
+            s.raw.send(Msg::VersionVector { vector }).await;
+            let res = bounded("B ends", s.task).await.unwrap();
+            assert!(matches!(res, Err(Error::Protocol(_))), "{res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_device_syncs_and_indexes_on_unlock() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let id = a.entry().save(vault, &login("one")).unwrap();
+        a.entry().save(vault, &login("two")).unwrap();
+        b.lock();
+        let (oa, ob) = sync_once(&net, &a, &b).await.unwrap();
+        assert!(oa.complete && ob.complete, "{oa:?} {ob:?}");
+        assert_eq!(mark(&b, vault, a.peer_id()), 3);
+        assert!(b.entry().get(vault, id).is_err()); // locked
+        b.unlock(PAIRED_PASSWORD).unwrap();
+        assert!(b.entry().get(vault, id).is_ok()); // ADR 0009
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[tokio::test]
+    async fn direct_only_session_stops_on_relayed_path() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let direct = Setup {
+            dial: PathPolicy::DirectOnly,
+            policy: PathPolicy::DirectOnly,
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, direct).await;
+        pair.completed().await;
+        // The path becomes relayed; the manager tells both sessions.
+        net.set_path(a.peer_id(), b.peer_id(), PathKind::Relayed);
+        pair.a.path.send_replace(PathKind::Relayed);
+        pair.b.path.send_replace(PathKind::Relayed);
+        let id = a.entry().save(vault, &login("not sent")).unwrap();
+        let relay_only = |r: &Result<SessionOutcome>| {
+            matches!(r, Err(Error::Transport(TransportError::RelayOnly)))
+        };
+        let [ra, rb] = pair.join().await;
+        assert!(relay_only(&ra) && relay_only(&rb), "{ra:?} {rb:?}");
+        assert!(b.entry().get(vault, id).is_err());
+
+        // A session that starts on a relayed path stops before it writes a frame.
+        let relayed = Setup {
+            policy: PathPolicy::DirectOnly,
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, relayed).await;
+        let [tap_a, tap_b] = pair.taps();
+        let [ra, rb] = pair.join().await;
+        assert!(relay_only(&ra) && relay_only(&rb), "{ra:?} {rb:?}");
+        assert!(tap_a.written().is_empty() && tap_b.written().is_empty());
+    }
+}

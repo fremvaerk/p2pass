@@ -152,8 +152,6 @@ impl Core {
     /// `Error::InvalidMember` for a record of another vault and `Error::InvalidSignature` for a
     /// bad signature (nothing of the batch is stored then): a stored forgery would take the
     /// `(vault, member, added_by)` slot of the real record.
-    // Plan 1B: the sync session calls it.
-    #[allow(dead_code)]
     pub(crate) fn ingest_members(&self, vault: VaultId, recs: Vec<MemberRecord>) -> Result<usize> {
         let mut store = self.store();
         let genesis = store.vault_genesis(vault)?.ok_or(Error::NotFound)?;
