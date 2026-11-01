@@ -326,7 +326,7 @@ Run in 1D Task 13 on two Apple Silicon Macs ("A" and "B"). Each line maps to a p
    - **(a)** You create an Apple Development signing identity: a free Apple ID "Personal Team" in Xcode (enough for local dev builds), or the paid Apple Developer Program (needed anyway for Developer ID distribution and notarization). Then Task 12 signs a dev build and proves the Keychain path (enrol, Touch ID unlock, reboot invalidation, generation check, lock cancels the prompt).
    - **(b)** No identity now. 1D ships password unlock first, and Task 12 stays blocked on (a). The §13 phrase "lock/unlock with Touch ID" is then not met. The plan does not offer a weaker substitute (for example an LAContext-only gate around a key in memory), because that does not meet ADR 0010.
    - Side effect in both cases: device keys and `topic_key`s use generic passwords in the login keychain (works unsigned). Unsigned or ad-hoc-signed dev builds change identity on each rebuild, so macOS asks "p2pass wants to use … in your keychain" after a rebuild. A stable signing identity from (a) removes most of these prompts.
-   - Needed from you for (a): the Team ID, and approval of the bundle id `dev.p2pass.desktop` (SQ16).
+   - Needed from you for (a): the Team ID, approval of the bundle id `dev.p2pass.desktop` (SQ16), and a macOS development provisioning profile for that bundle id with the Keychain Sharing capability (Xcode makes it; `keychain-access-groups` is a restricted entitlement on macOS and needs it).
 
 ## Spec questions
 
