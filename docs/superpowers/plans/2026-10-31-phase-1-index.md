@@ -326,7 +326,7 @@ Run in 1D Task 13 on two Apple Silicon Macs ("A" and "B"). Each line maps to a p
    - **(a)** You create an Apple Development signing identity: a free Apple ID "Personal Team" in Xcode (enough for local dev builds), or the paid Apple Developer Program (needed anyway for Developer ID distribution and notarization). Then Task 12 signs a dev build and proves the Keychain path (enrol, Touch ID unlock, reboot invalidation, generation check, lock cancels the prompt).
    - **(b)** No identity now. 1D ships password unlock first, and Task 12 stays blocked on (a). The §13 phrase "lock/unlock with Touch ID" is then not met. The plan does not offer a weaker substitute (for example an LAContext-only gate around a key in memory), because that does not meet ADR 0010.
    - Side effect in both cases: device keys and `topic_key`s use generic passwords in the login keychain (works unsigned). Unsigned or ad-hoc-signed dev builds change identity on each rebuild, so macOS asks "p2pass wants to use … in your keychain" after a rebuild. A stable signing identity from (a) removes most of these prompts.
-   - Needed from you for (a): the Team ID, approval of the bundle id `dev.p2pass.desktop` (SQ16), and a macOS development provisioning profile for that bundle id with the Keychain Sharing capability (Xcode makes it; `keychain-access-groups` is a restricted entitlement on macOS and needs it).
+   - Known: Team ID `FKCZ69Z8U6`, identity `Apple Development: anatolii.lapytskyi@gmail.com (MMF5SA93UV)`, bundle id `dk.fremvaerk.p2pass.desktop` (SQ16). Needed from you for (a): a macOS development provisioning profile for that bundle id with the Keychain Sharing capability (Xcode makes it; `keychain-access-groups` is a restricted entitlement on macOS and needs it).
 
 ## Spec questions
 
@@ -347,7 +347,7 @@ Each item names the choice the plans make. The spec and ADRs are not edited.
 - **SQ13 (§5 step 7)** Plans keep a session open after both `Done`s (a "live" phase) so local writes can be pushed on it.
 - **SQ14 (ADR 0019)** Passphrase mode needs a word list. Plans use the EFF large word list (7,776 words, CC BY 3.0 US) with an attribution file.
 - **SQ15 (§8)** Clipboard lifetime is unspecified. Plans clear a copied secret after 90 s, and on lock, if the clipboard still holds it. No "concealed" pasteboard marker in phase 1.
-- **SQ16 (§9.1)** The desktop bundle id is a placeholder in the spec. Plans use `dev.p2pass.desktop`.
+- **SQ16 (§9.1)** The desktop bundle id is a placeholder in the spec. Plans use `dk.fremvaerk.p2pass.desktop` (user's choice, 2026-11-01).
 - **SQ17 (§7)** "Idle" for auto-lock is undefined. Plans use system-wide user idle time (`CGEventSourceSecondsSinceLastEventType`).
 - **SQ18 (§6)** Invite string: `P2PASS1:` + RFC 4648 base32 without padding (uppercase fits QR alphanumeric mode).
 - **SQ19 (§6)** "Every await … wrapped in a timeout": plans use 30 s for each network step and 2 min for the confirm dialog.

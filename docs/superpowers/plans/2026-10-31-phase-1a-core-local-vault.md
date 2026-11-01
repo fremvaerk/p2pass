@@ -407,7 +407,7 @@ proptest! { #[test] fn validation_is_permutation_invariant(seed in any::<u64>())
 #[test] fn clock_persists() {}
 #[test] fn memory_keystore_roundtrip_and_delete() {}
 #[cfg(target_os = "macos")] #[test] #[ignore = "touches the login keychain"]
-fn keychain_roundtrip() { /* service "dev.p2pass.test", put/get/delete */ }
+fn keychain_roundtrip() { /* service "dk.fremvaerk.p2pass.test", put/get/delete */ }
 ```
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core store keystore`; then `cargo test -p p2pass-core keychain_roundtrip -- --ignored` on a Mac (Expected: PASS; macOS may ask for keychain access once).
