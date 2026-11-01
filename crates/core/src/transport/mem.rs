@@ -213,7 +213,8 @@ impl MemNetwork {
     /// The next stream opened between `a` and `b` fails `Closed` once `n` bytes have been written
     /// to it, counted over both directions together. The write that crosses the limit is cut short
     /// at the limit. The bytes written before the cut are still delivered. After that, the reads
-    /// of the stream fail `Closed` (not end of file). The limit is used up by that stream:
+    /// of the stream fail `Closed` (not end of file). Every byte before the cut is delivered, also when
+    /// the reader's task has used up its tokio cooperative budget. The limit is used up by that stream:
     /// the stream after it has none. A `connect` that fails does not use it up.
     pub fn cut_after_bytes(&self, a: PeerId, b: PeerId, n: usize) {
         lock(&self.state).link_mut(a, b).pending_cut = Some(n);
@@ -254,13 +255,17 @@ impl MemTransport {
         OsRng.fill_bytes(&mut conn_secret);
         let conn = Arc::new(Conn {
             secret: conn_secret,
-            cut: Mutex::new(cut),
+            flow: Mutex::new(Flow {
+                left: cut,
+                unread: [0; 2],
+            }),
         });
         let (dialer_io, accepter_io) = tokio::io::duplex(PIPE_CAPACITY);
-        let end = |io, local, remote, id, direct_only| MemStream {
+        let end = |io, side, local, remote, id, direct_only| MemStream {
             net: self.net.clone(),
             conn: conn.clone(),
             io,
+            side,
             local,
             remote,
             id,
@@ -270,12 +275,13 @@ impl MemTransport {
         };
         let dialer = end(
             dialer_io,
+            0,
             self.peer,
             peer,
             dialer_id,
             policy == PathPolicy::DirectOnly,
         );
-        let accepter = end(accepter_io, peer, self.peer, accepter_id, false);
+        let accepter = end(accepter_io, 1, peer, self.peer, accepter_id, false);
         // The accepting end is dropped after the lock is released if the queue refuses it
         // (its `Drop` takes the same lock). The queue lives as long as the network, so it does not.
         let queued = net.peers[&peer].accept_tx.send((self.peer, accepter));
@@ -372,13 +378,22 @@ impl Transport for MemTransport {
 struct Conn {
     /// The secret of the "TLS session" behind `export_keying_material`.
     secret: [u8; 32],
+    flow: Mutex<Flow>,
+}
+
+/// The byte accounting of one connection. It sits under one lock, and a write holds that lock
+/// while its bytes enter the pipe, so the counts always agree with the pipes.
+struct Flow {
     /// Bytes that may still be written, both directions together. `Some(0)`: cut. `None`: no limit.
-    cut: Mutex<Option<usize>>,
+    left: Option<usize>,
+    /// Bytes written to the pipe of each direction and not read yet. The index is the side of the
+    /// writer (0 dialer, 1 accepter).
+    unread: [usize; 2],
 }
 
 impl Conn {
     fn is_cut(&self) -> bool {
-        *lock(&self.cut) == Some(0)
+        lock(&self.flow).left == Some(0)
     }
 }
 
@@ -387,6 +402,8 @@ pub struct MemStream {
     net: Arc<Mutex<NetState>>,
     conn: Arc<Conn>,
     io: DuplexStream,
+    /// 0 for the dialer end, 1 for the accepting end.
+    side: usize,
     local: PeerId,
     remote: PeerId,
     /// Identifies this end in the waker table of the link.
@@ -470,15 +487,25 @@ impl AsyncRead for MemStream {
         if let Err(e) = this.check_link(cx, Dir::Read) {
             return Poll::Ready(Err(e));
         }
-        if !this.conn.is_cut() || buf.remaining() == 0 {
-            return Pin::new(&mut this.io).poll_read(cx, buf);
-        }
-        // Cut: hand out what was written before the cut, then fail. Never wait, never end of file.
         let before = buf.filled().len();
-        match Pin::new(&mut this.io).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) if buf.filled().len() > before => Poll::Ready(Ok(())),
-            _ => Poll::Ready(Err(io_error(TransportError::Closed))),
+        let result = Pin::new(&mut this.io).poll_read(cx, buf);
+        let got = buf.filled().len() - before;
+        let mut flow = lock(&this.conn.flow);
+        if got > 0 {
+            flow.unread[1 - this.side] -= got;
+            return result;
         }
+        if buf.remaining() == 0 || flow.left != Some(0) || matches!(result, Poll::Ready(Err(_))) {
+            return result;
+        }
+        // Cut. The pipe may refuse to hand out bytes it holds: `Pending` without an empty
+        // pipe is the tokio cooperative budget, which is used up per task, not per stream. Keep
+        // that `Pending` (the budget wakes the task) until every byte before the cut is read.
+        // Then fail, never wait and never end of file.
+        if result.is_pending() && flow.unread[1 - this.side] > 0 {
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(io_error(TransportError::Closed)))
     }
 }
 
@@ -492,19 +519,22 @@ impl AsyncWrite for MemStream {
         if let Err(e) = this.check_link(cx, Dir::Write) {
             return Poll::Ready(Err(e));
         }
-        // The cut lock stays held while the bytes enter the pipe: the count and the pipe agree.
-        let mut cut = lock(&this.conn.cut);
-        let limit = match *cut {
+        // The lock stays held while the bytes enter the pipe: the counts and the pipe agree.
+        let mut flow = lock(&this.conn.flow);
+        let limit = match flow.left {
             Some(0) => return Poll::Ready(Err(io_error(TransportError::Closed))),
             Some(left) => left.min(data.len()),
             None => data.len(),
         };
         let result = Pin::new(&mut this.io).poll_write(cx, &data[..limit]);
-        if let (Poll::Ready(Ok(n)), Some(left)) = (&result, cut.as_mut()) {
-            *left -= n;
-            if *left == 0 {
-                drop(cut);
-                this.wake_link();
+        if let Poll::Ready(Ok(n)) = &result {
+            flow.unread[this.side] += n;
+            if let Some(left) = flow.left.as_mut() {
+                *left -= n;
+                if *left == 0 {
+                    drop(flow);
+                    this.wake_link();
+                }
             }
         }
         result
@@ -968,6 +998,81 @@ mod tests {
         assert_eq!(classify(&err), TransportError::Closed);
         let err = accepted.read(&mut [0u8; 1]).await.unwrap_err();
         assert_eq!(classify(&err), TransportError::Closed);
+    }
+
+    /// The bytes `0, 1, 2, ..` (wrapping), `n` of them.
+    fn pattern(n: usize) -> Vec<u8> {
+        (0..n).map(|i| i as u8).collect()
+    }
+
+    /// Reads one byte at a time until the stream fails. One `read` is one unit of the tokio
+    /// cooperative budget, so 300 reads in one task use the budget up more than twice.
+    async fn drain_by_byte(s: &mut Box<dyn Stream>) -> (Vec<u8>, TransportError) {
+        let mut got = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            match s.read(&mut byte).await {
+                Ok(1) => got.push(byte[0]),
+                Ok(n) => panic!("read returned {n} bytes: end of file before the cut error"),
+                Err(e) => return (got, classify(&e)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_delivers_every_byte_before_the_cut_when_the_budget_is_used_up() {
+        let p = pair();
+        p.net.cut_after_bytes(p.a, p.b, 300);
+        let (mut dialer, mut accepted) = open(&p, PathPolicy::AllowRelay).await;
+        let sent = pattern(300);
+        dialer.write_all(&sent).await.unwrap();
+        // All 300 bytes are in the pipe and the cut is reached. Read them in one task.
+        let (got, err) = drain_by_byte(&mut accepted).await;
+        assert_eq!(got, sent);
+        assert_eq!(err, TransportError::Closed);
+        // The dialer end sees the cut too, with nothing to deliver.
+        let (got, err) = drain_by_byte(&mut dialer).await;
+        assert!(got.is_empty());
+        assert_eq!(err, TransportError::Closed);
+    }
+
+    #[tokio::test]
+    async fn cut_delivers_every_byte_when_writer_and_reader_share_one_task() {
+        let p = pair();
+        p.net.cut_after_bytes(p.a, p.b, 300);
+        let (mut dialer, mut accepted) = open(&p, PathPolicy::AllowRelay).await;
+        let sent = pattern(300);
+        // The writer reaches the cut in its first poll. The reader of the same task then
+        // reads one byte at a time, and the budget runs out in the middle of that.
+        let writer = async {
+            let err = dialer.write_all(&pattern(400)).await.unwrap_err();
+            classify(&err)
+        };
+        let (write_err, (got, err)) = tokio::join!(writer, drain_by_byte(&mut accepted));
+        assert_eq!(write_err, TransportError::Closed);
+        assert_eq!(got, sent);
+        assert_eq!(err, TransportError::Closed);
+    }
+
+    #[tokio::test]
+    async fn cut_counts_exactly_when_the_budget_is_used_up_on_the_write_side() {
+        let p = pair();
+        p.net.cut_after_bytes(p.a, p.b, 300);
+        let (mut dialer, mut accepted) = open(&p, PathPolicy::AllowRelay).await;
+        let mut written = Vec::new();
+        for byte in pattern(400) {
+            match dialer.write_all(&[byte]).await {
+                Ok(()) => written.push(byte),
+                Err(e) => {
+                    assert_eq!(classify(&e), TransportError::Closed);
+                    break;
+                }
+            }
+        }
+        assert_eq!(written, pattern(300));
+        let (got, err) = drain_by_byte(&mut accepted).await;
+        assert_eq!(got, written);
+        assert_eq!(err, TransportError::Closed);
     }
 
     #[tokio::test]
