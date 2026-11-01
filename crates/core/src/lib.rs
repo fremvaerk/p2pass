@@ -27,6 +27,7 @@ pub mod testutil;
 pub mod totp;
 pub mod transport;
 mod vault;
+pub mod wire;
 
 pub use crate::core::{Core, CoreConfig, CoreEvent, LockState};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
