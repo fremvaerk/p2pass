@@ -5,9 +5,11 @@
 //! `search`, which show titles and names, never field values (ADR 0023).
 
 use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 use crate::core::{Core, CoreEvent};
 use crate::crypto::VaultKey;
+use crate::failpoint;
 use crate::index::IndexRow;
 use crate::lww::{self, LostVersions};
 use crate::model::{Entry, Kind};
@@ -30,6 +32,24 @@ pub enum FolderFilter {
     NoFolder,
     /// Entries in this folder.
     Folder(EntryId),
+}
+
+/// What `folders` shows of one folder: its name and how many live entries it holds.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FolderSummary {
+    pub id: EntryId,
+    pub name: String,
+    /// Live entries of the vault that resolve into this folder (folders are not counted).
+    pub entry_count: usize,
+}
+
+impl std::fmt::Debug for FolderSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FolderSummary")
+            .field("id", &self.id)
+            .field("entry_count", &self.entry_count)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a list or a search shows of one entry: names, never field values.
@@ -83,6 +103,16 @@ impl EntrySummary {
 /// or folders.
 fn shown(row: &IndexRow) -> bool {
     !row.deleted && !matches!(row.kind, Kind::VaultMeta | Kind::Folder)
+}
+
+/// The ids of the live folders of `vault`. An entry is in a folder only if its `folder` is in
+/// this set (§4.3); the set is computed at list time, so an entry that synced before its
+/// folder moves in when the folder arrives.
+fn live_folders(rows: &[IndexRow], vault: VaultId) -> HashSet<EntryId> {
+    rows.iter()
+        .filter(|r| r.vault == vault && r.kind == Kind::Folder && !r.deleted)
+        .map(|r| r.entry_id)
+        .collect()
 }
 
 /// Sorts by title (case-insensitive), then vault, then id.
@@ -171,21 +201,58 @@ impl EntryApi<'_> {
             if !u.vault_keys().contains_key(&vault) {
                 return Err(Error::NotFound);
             }
-            let mut list: Vec<EntrySummary> = u
-                .index()
+            let index = u.index();
+            let folders = live_folders(index.rows(), vault);
+            let in_folder = |r: &IndexRow| r.folder.filter(|f| folders.contains(f));
+            let mut list: Vec<EntrySummary> = index
                 .rows()
                 .iter()
                 .filter(|r| r.vault == vault && shown(r))
                 .filter(|r| match filter {
                     FolderFilter::All => true,
-                    FolderFilter::NoFolder => r.folder.is_none(),
-                    FolderFilter::Folder(f) => r.folder == Some(f),
+                    FolderFilter::NoFolder => in_folder(r).is_none(),
+                    FolderFilter::Folder(f) => in_folder(r) == Some(f),
                 })
                 .map(EntrySummary::of)
                 .collect();
+            drop(index);
             sort_summaries(&mut list);
             mark_lost(core, &mut list)?;
             Ok(list)
+        })
+    }
+
+    /// The live folders of `vault` with the number of live entries in each, from the
+    /// in-memory index, sorted by name (case-insensitive), then id. `Error::NotFound` for a
+    /// vault this session cannot read.
+    pub fn folders(&self, vault: VaultId) -> Result<Vec<FolderSummary>> {
+        self.core.with_unlocked(|u| {
+            if !u.vault_keys().contains_key(&vault) {
+                return Err(Error::NotFound);
+            }
+            let index = u.index();
+            let ids = live_folders(index.rows(), vault);
+            let mut counts: HashMap<EntryId, usize> = HashMap::new();
+            for f in index
+                .rows()
+                .iter()
+                .filter(|r| r.vault == vault && shown(r))
+                .filter_map(|r| r.folder.filter(|f| ids.contains(f)))
+            {
+                *counts.entry(f).or_default() += 1;
+            }
+            let mut out: Vec<FolderSummary> = index
+                .rows()
+                .iter()
+                .filter(|r| r.vault == vault && ids.contains(&r.entry_id))
+                .map(|r| FolderSummary {
+                    id: r.entry_id,
+                    name: r.title.to_string(),
+                    entry_count: counts.get(&r.entry_id).copied().unwrap_or(0),
+                })
+                .collect();
+            out.sort_by_cached_key(|s| (s.name.to_lowercase(), s.id));
+            Ok(out)
         })
     }
 
@@ -279,6 +346,46 @@ impl EntryApi<'_> {
             })?;
             core.broadcast(CoreEvent::EntriesChanged { vault });
             Ok(())
+        })
+    }
+
+    /// Moves `entry` from `from` to `to` (§4.3): a new entry with a fresh id in `to`, every
+    /// field kept except `folder` (none: folders do not cross vaults) and `updated_at` (now),
+    /// and a tombstone of the source in `from`. One transaction writes both records, so a
+    /// failure in either leaves both vaults as they were. Returns the new id. `Error::Schema`
+    /// when the vaults are the same, `Error::NotFound` for a missing, deleted or metadata
+    /// source or a vault this session cannot read, `Error::TooLarge` from the write path.
+    pub fn move_to_vault(&self, from: VaultId, entry: EntryId, to: VaultId) -> Result<EntryId> {
+        if from == to {
+            return Err(Error::Schema("source and target vault are the same".into()));
+        }
+        let core = self.core;
+        core.with_unlocked(|u| {
+            let new_id = core.commit_writes(u, |tx| {
+                let keys = u.vault_keys();
+                let from_key = keys.get(&from).ok_or(Error::NotFound)?;
+                let to_key = keys.get(&to).ok_or(Error::NotFound)?;
+                let history = Store::records_for_entry_tx(tx, from, entry)?;
+                let source = open_current(&history, from_key)
+                    .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
+                    .ok_or(Error::NotFound)?;
+                let now = core.now_ms();
+                let mut copy = source.clone();
+                copy.entry_id = EntryId::random();
+                copy.folder = None;
+                copy.updated_at = now;
+                let (_, copy_row) = core.write_entry_record_with(tx, u, to, to_key, &copy)?;
+                failpoint::hit("move_between_writes")?;
+                let mut tombstone = source;
+                tombstone.deleted = true;
+                tombstone.updated_at = now;
+                let (_, tomb_row) =
+                    core.write_entry_record_with(tx, u, from, from_key, &tombstone)?;
+                Ok((copy.entry_id, vec![copy_row, tomb_row]))
+            })?;
+            core.broadcast(CoreEvent::EntriesChanged { vault: from });
+            core.broadcast(CoreEvent::EntriesChanged { vault: to });
+            Ok(new_id)
         })
     }
 
@@ -1128,5 +1235,297 @@ mod tests {
         let newest = &store_at(&f).records_for_entry(v, id).unwrap()[0];
         assert_eq!(newest.header.base, Some((other.peer_id(), 1)));
         assert_eq!(c.entry().get(v, id).unwrap().body.title(), "merged");
+    }
+
+    fn folder(name: &str) -> Entry {
+        Entry::new(EntryBody::Folder(Folder { name: name.into() }))
+    }
+
+    fn login_in(title: &str, folder: EntryId) -> Entry {
+        let mut e = login(title);
+        e.folder = Some(folder);
+        e
+    }
+
+    fn titles_in(f: &Fixture, v: VaultId, filter: FolderFilter) -> Vec<String> {
+        hits(f.c.entry().list(v, filter))
+    }
+
+    #[test]
+    fn deleting_folder_keeps_items_under_no_folder() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let fid = c.entry().save(v, &folder("Work")).unwrap();
+        let item = c.entry().save(v, &login_in("kept", fid)).unwrap();
+        assert_eq!(titles_in(&f, v, FolderFilter::Folder(fid)), ["kept"]);
+        let records_before = store_at(&f).records_for_entry(v, item).unwrap().len();
+        c.entry().delete(v, fid).unwrap();
+        assert!(titles_in(&f, v, FolderFilter::Folder(fid)).is_empty());
+        assert_eq!(titles_in(&f, v, FolderFilter::NoFolder), ["kept"]);
+        assert_eq!(titles_in(&f, v, FolderFilter::All), ["kept"]);
+        assert!(c.entry().folders(v).unwrap().is_empty());
+        // The folder got one tombstone; the item was not rewritten and keeps its folder id.
+        assert_eq!(store_at(&f).records_for_entry(v, fid).unwrap().len(), 2);
+        assert_eq!(
+            store_at(&f).records_for_entry(v, item).unwrap().len(),
+            records_before
+        );
+        assert_eq!(c.entry().get(v, item).unwrap().folder, Some(fid));
+    }
+
+    #[test]
+    fn item_before_its_folder_shows_no_folder_then_folder() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let fresh = folder("Late");
+        c.entry()
+            .save(v, &login_in("early", fresh.entry_id))
+            .unwrap();
+        assert_eq!(titles_in(&f, v, FolderFilter::NoFolder), ["early"]);
+        assert!(titles_in(&f, v, FolderFilter::Folder(fresh.entry_id)).is_empty());
+        c.entry().save(v, &fresh).unwrap();
+        assert_eq!(
+            titles_in(&f, v, FolderFilter::Folder(fresh.entry_id)),
+            ["early"]
+        );
+        assert!(titles_in(&f, v, FolderFilter::NoFolder).is_empty());
+        let folders = c.entry().folders(v).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].entry_count, 1);
+    }
+
+    #[test]
+    fn folder_id_from_other_vault_not_resolved() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let other = c.vault().create("Other").unwrap();
+        let fid = c.entry().save(other, &folder("Elsewhere")).unwrap();
+        c.entry().save(v, &login_in("here", fid)).unwrap();
+        assert_eq!(titles_in(&f, v, FolderFilter::NoFolder), ["here"]);
+        assert!(titles_in(&f, v, FolderFilter::Folder(fid)).is_empty());
+        assert_eq!(c.entry().folders(other).unwrap()[0].entry_count, 0);
+        assert!(c.entry().folders(v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn folder_id_pointing_to_login_not_resolved() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let target = c.entry().save(v, &login("not a folder")).unwrap();
+        c.entry().save(v, &login_in("child", target)).unwrap();
+        assert!(titles_in(&f, v, FolderFilter::Folder(target)).is_empty());
+        let mut no_folder = titles_in(&f, v, FolderFilter::NoFolder);
+        no_folder.sort();
+        assert_eq!(no_folder, ["child", "not a folder"]);
+        assert!(c.entry().folders(v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn same_name_folders_both_exist() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let a = c.entry().save(v, &folder("Work")).unwrap();
+        let b = c.entry().save(v, &folder("work")).unwrap();
+        let z = c.entry().save(v, &folder("Alpha")).unwrap();
+        c.entry().save(v, &login_in("one", a)).unwrap();
+        c.entry().save(v, &login_in("two", a)).unwrap();
+        c.entry().save(v, &login_in("three", b)).unwrap();
+        let folders = c.entry().folders(v).unwrap();
+        assert_eq!(folders.len(), 3);
+        assert_eq!(folders[0].id, z);
+        assert_eq!(folders[0].name, "Alpha");
+        // Equal names (ignoring case) sort by id.
+        let mut ids = [a, b];
+        ids.sort();
+        assert_eq!([folders[1].id, folders[2].id], ids);
+        let count = |id| folders.iter().find(|s| s.id == id).unwrap().entry_count;
+        assert_eq!((count(a), count(b), count(z)), (2, 1, 0));
+        // Folders are not entries in a list.
+        assert_eq!(titles_in(&f, v, FolderFilter::All).len(), 3);
+    }
+
+    #[test]
+    fn folders_count_only_live_entries_of_the_folder() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let fid = c.entry().save(v, &folder("Work")).unwrap();
+        c.entry().save(v, &login_in("live", fid)).unwrap();
+        let gone = c.entry().save(v, &login_in("gone", fid)).unwrap();
+        c.entry().delete(v, gone).unwrap();
+        assert_eq!(c.entry().folders(v).unwrap()[0].entry_count, 1);
+        let nowhere = VaultId([9; 32]);
+        assert!(matches!(c.entry().folders(nowhere), Err(Error::NotFound)));
+        c.lock();
+        assert!(matches!(c.entry().folders(v), Err(Error::Locked)));
+    }
+
+    #[test]
+    fn save_with_no_folder_clears_dangling() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let id = c.entry().save(v, &login_in("x", EntryId([5; 16]))).unwrap();
+        assert_eq!(c.entry().get(v, id).unwrap().folder, Some(EntryId([5; 16])));
+        let mut e = c.entry().get(v, id).unwrap();
+        e.folder = None;
+        c.entry().save(v, &e).unwrap();
+        assert_eq!(c.entry().get(v, id).unwrap().folder, None);
+        assert_eq!(titles_in(&f, v, FolderFilter::NoFolder), ["x"]);
+    }
+
+    #[test]
+    fn move_to_vault_new_entry_id_and_tombstone() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let fid = c.entry().save(a, &folder("Work")).unwrap();
+        let id = c.entry().save(a, &login_in("moving", fid)).unwrap();
+        let before = c.entry().get(a, id).unwrap();
+        f.now.store(TEST_NOW_MS + 5_000, Ordering::SeqCst);
+        let mut ev = c.events();
+        let new = c.entry().move_to_vault(a, id, b).unwrap();
+        assert_ne!(new, id);
+        assert!(matches!(c.entry().get(a, id), Err(Error::NotFound)));
+        let moved = c.entry().get(b, new).unwrap();
+        assert_eq!(moved.folder, None);
+        assert_eq!(moved.body, before.body);
+        assert_eq!(moved.created_at, before.created_at);
+        assert_eq!(moved.updated_at, TEST_NOW_MS + 5_000);
+        assert!(!moved.deleted);
+        assert!(listed(&f).is_empty());
+        assert_eq!(
+            c.entry().list(b, FolderFilter::NoFolder).unwrap()[0].id,
+            new
+        );
+        // The target record starts a chain; the tombstone's base is the source record.
+        let target = &store_at(&f).records_for_entry(b, new).unwrap();
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0].header.base, None);
+        let source = store_at(&f).records_for_entry(a, id).unwrap();
+        assert_eq!(source.len(), 2);
+        let newest = source.iter().max_by_key(|r| r.header.seq).unwrap();
+        let oldest = source.iter().min_by_key(|r| r.header.seq).unwrap();
+        assert_eq!(
+            newest.header.base,
+            Some((oldest.header.author, oldest.header.seq))
+        );
+        // One event per vault, after the commit.
+        let mut seen = Vec::new();
+        while let Ok(CoreEvent::EntriesChanged { vault }) = ev.try_recv() {
+            seen.push(vault);
+        }
+        seen.sort();
+        let mut want = [a, b];
+        want.sort();
+        assert_eq!(seen, want);
+        // Survives a restart.
+        c.lock();
+        c.unlock(PW).unwrap();
+        assert!(matches!(c.entry().get(a, id), Err(Error::NotFound)));
+        assert_eq!(c.entry().get(b, new).unwrap().body, before.body);
+    }
+
+    #[test]
+    fn move_to_vault_crash_between_writes_exposes_neither() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let id = c.entry().save(a, &login("stay")).unwrap();
+        let rows_a = store_at(&f).records_for_entry(a, id).unwrap().len();
+        let clock = store_at(&f).load_clock().unwrap();
+        crate::failpoint::arm("move_between_writes");
+        assert!(c.entry().move_to_vault(a, id, b).is_err());
+        assert!(c.entry().get(a, id).is_ok());
+        assert_eq!(c.entry().list(b, FolderFilter::All).unwrap().len(), 0);
+        assert_eq!(c.entry().list(a, FolderFilter::All).unwrap().len(), 1);
+        assert_eq!(store_at(&f).records_for_entry(a, id).unwrap().len(), rows_a);
+        assert_eq!(store_at(&f).load_clock().unwrap(), clock);
+        // After a restart the disk shows the same.
+        c.lock();
+        c.unlock(PW).unwrap();
+        assert!(c.entry().get(a, id).is_ok());
+        assert_eq!(c.entry().list(b, FolderFilter::All).unwrap().len(), 0);
+        // The failpoint fired once; the move works now.
+        assert!(c.entry().move_to_vault(a, id, b).is_ok());
+    }
+
+    #[test]
+    fn move_to_vault_refusals_write_nothing() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let id = c.entry().save(a, &login("x")).unwrap();
+        assert!(matches!(
+            c.entry().move_to_vault(a, id, a),
+            Err(Error::Schema(m)) if m == "source and target vault are the same"
+        ));
+        assert!(matches!(
+            c.entry().move_to_vault(a, EntryId([3; 16]), b),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            c.entry().move_to_vault(a, EntryId::VAULT_META, b),
+            Err(Error::NotFound | Error::Schema(_))
+        ));
+        assert!(matches!(
+            c.entry().move_to_vault(a, id, VaultId([9; 32])),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            c.entry().move_to_vault(VaultId([9; 32]), id, b),
+            Err(Error::NotFound)
+        ));
+        c.entry().delete(a, id).unwrap();
+        assert!(matches!(
+            c.entry().move_to_vault(a, id, b),
+            Err(Error::NotFound)
+        ));
+        assert!(c.entry().list(b, FolderFilter::All).unwrap().is_empty());
+        c.lock();
+        assert!(matches!(
+            c.entry().move_to_vault(a, id, b),
+            Err(Error::Locked)
+        ));
+    }
+
+    #[test]
+    fn move_to_vault_refused_second_write_rolls_back_the_first() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        // A first record at the limit has no base; the tombstone has one and is larger, so
+        // the target write passes and the tombstone write fails.
+        let mut e = secret_with_bytes(1_000);
+        grow_to_wire_size(&f, &mut e, RECORD_LIMIT);
+        let id = c.entry().save(a, &e).unwrap();
+        let before = store_at(&f).records_for_entry(a, id).unwrap().len();
+        assert!(matches!(
+            c.entry().move_to_vault(a, id, b),
+            Err(Error::TooLarge { .. })
+        ));
+        assert!(c.entry().get(a, id).is_ok());
+        assert!(c.entry().list(b, FolderFilter::All).unwrap().is_empty());
+        assert_eq!(store_at(&f).records_for_entry(a, id).unwrap().len(), before);
+        assert_eq!(listed(&f).len(), 1);
+    }
+
+    #[test]
+    fn passkey_move_keeps_credential_id_and_key() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let pk = Entry::new(EntryBody::Passkey(Passkey {
+            rp_id: "example.com".into(),
+            rp_name: "Example".into(),
+            user_handle: vec![1, 2, 3],
+            user_name: "ala".into(),
+            credential_id: vec![4, 5, 6],
+            private_key: vec![7; 40],
+            created_at: 5,
+        }));
+        let id = c.entry().save(a, &pk).unwrap();
+        let new = c.entry().move_to_vault(a, id, b).unwrap();
+        assert_eq!(c.entry().get(b, new).unwrap().body, pk.body);
+        assert!(matches!(c.entry().get(a, id), Err(Error::NotFound)));
+        assert_eq!(c.search("example.com").unwrap().len(), 1);
     }
 }

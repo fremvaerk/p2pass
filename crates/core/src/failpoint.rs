@@ -25,8 +25,6 @@ pub fn arm(name: &'static str) {
 }
 
 /// `Err(Error::Storage("failpoint"))` once if `name` is armed on this thread, else `Ok`.
-// First callers: Tasks 15, 16 and 17.
-#[allow(dead_code)]
 pub(crate) fn hit(name: &str) -> Result<()> {
     #[cfg(any(test, feature = "testutil"))]
     if ARMED.with(|armed| armed.borrow_mut().remove(name)) {

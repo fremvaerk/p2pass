@@ -26,7 +26,7 @@ mod vault;
 
 pub use crate::core::{Core, CoreConfig, CoreEvent, LockState};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
-pub use entry::{EntryApi, EntrySummary, FolderFilter};
+pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
 pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};

@@ -149,13 +149,26 @@ impl Core {
         u: &Unlocked,
         f: impl FnOnce(&Transaction) -> Result<(R, IndexRow)>,
     ) -> Result<R> {
+        self.commit_writes(u, |tx| f(tx).map(|(out, row)| (out, vec![row])))
+    }
+
+    /// `commit_write` for a transaction that writes several records: `f` returns the index
+    /// rows of all of them, and none reaches the in-memory index unless the commit succeeds.
+    pub(crate) fn commit_writes<R>(
+        &self,
+        u: &Unlocked,
+        f: impl FnOnce(&Transaction) -> Result<(R, Vec<IndexRow>)>,
+    ) -> Result<R> {
         self.test_hook("write_before_store");
         let mut store = self.store();
         if !self.is_live(u) {
             return Err(Error::Locked);
         }
-        let (out, row) = store.tx(f)?;
-        u.index_mut().upsert(row);
+        let (out, rows) = store.tx(f)?;
+        let mut index = u.index_mut();
+        for row in rows {
+            index.upsert(row);
+        }
         Ok(out)
     }
 
