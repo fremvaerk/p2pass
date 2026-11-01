@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Transaction;
 
 use crate::core::{Core, CoreEvent, Unlocked};
-use crate::crypto::{self, VaultKey};
+use crate::crypto::{self, TopicKey, VaultKey};
 use crate::entry::open_current;
 use crate::hlc::Hlc;
 use crate::index::{IndexRow, seal_row};
@@ -117,6 +117,10 @@ impl Core {
         vk: &VaultKey,
         entry: &Entry,
     ) -> Result<(Record, IndexRow)> {
+        // First, so a refused write stamps nothing and stores nothing (SQ34).
+        if self.is_write_blocked(vault) {
+            return Err(Error::OwnHistoryBehind);
+        }
         let me = self.peer_id();
         let hlc = self.stamp(tx)?;
         let seq = Store::next_seq(tx, vault, me)?;
@@ -136,6 +140,8 @@ impl Core {
             record.version(),
             &blob,
         )?;
+        // For `commit_writes`, which sends it once the transaction commits.
+        self.local_buffer().push((vault, record.clone()));
         Ok((record, row))
     }
 
@@ -155,6 +161,10 @@ impl Core {
 
     /// `commit_write` for a transaction that writes several records: `f` returns the index
     /// rows of all of them, and none reaches the in-memory index unless the commit succeeds.
+    ///
+    /// The records `f` creates through `write_entry_record_with` go to `local_writes` after the
+    /// commit, still under the store lock, so receivers see them in commit order. A failed or
+    /// rolled back transaction sends none of them.
     pub(crate) fn commit_writes<R>(
         &self,
         u: &Unlocked,
@@ -165,11 +175,18 @@ impl Core {
         if !self.is_live(u) {
             return Err(Error::Locked);
         }
-        let (out, rows) = store.tx(f)?;
-        let mut index = u.index_mut();
-        for row in rows {
-            index.upsert(row);
+        // The store mutex is held until the end, so the buffer is ours.
+        self.local_buffer().clear();
+        let committed = store.tx(f);
+        let written = std::mem::take(&mut *self.local_buffer());
+        let (out, rows) = committed?;
+        {
+            let mut index = u.index_mut();
+            for row in rows {
+                index.upsert(row);
+            }
         }
+        self.publish_local_writes(written);
         Ok(out)
     }
 
@@ -186,6 +203,56 @@ impl Core {
             let keys = u.vault_keys();
             let vk = keys.get(&vault).ok_or(Error::NotFound)?;
             self.write_entry_record_with(tx, u, vault, vk, entry)
+        })
+    }
+
+    /// Installs `vault` on this device after a join, or in a test: the one commit of a vault
+    /// that another device created. Needs the unlocked state (`Error::Locked` otherwise, nothing
+    /// stored). In this order, which `process_entries` needs (it skips a vault without a key):
+    ///
+    /// 1. One transaction (`commit_writes`): the `vaults` row with `genesis` (an existing row
+    ///    is fine), the vault key wrapped under the local key (replacing an earlier value), and
+    ///    every record of `members`. No index rows.
+    /// 2. The vault key joins the unlocked state.
+    /// 3. The topic key goes to the key store.
+    /// 4. `ingest_records` stores `vault_meta` and processes it, so the vault is listed with
+    ///    its name. A processing failure (`IngestReport::deferred`) is returned as the error
+    ///    here: `Ok` means the vault is listed and readable.
+    ///
+    /// Every step can run again, so a call that failed in step 3 or 4 is repeated with the same
+    /// arguments. The caller checked `members`: they are stored as given. `vault_meta` must be
+    /// the record of an author in `members`; `ingest_records` refuses it otherwise.
+    // Plan 1B Task 7: the joiner calls it. Tests use it through `testutil::paired_cores`.
+    #[allow(dead_code)]
+    pub(crate) fn install_vault(
+        &self,
+        vault: VaultId,
+        genesis: PeerId,
+        vault_key: Box<VaultKey>,
+        topic_key: &TopicKey,
+        members: Vec<MemberRecord>,
+        vault_meta: Record,
+    ) -> Result<()> {
+        self.with_unlocked(|u| {
+            self.commit_writes(u, |tx| {
+                Store::insert_vault(tx, vault, genesis)?;
+                let wrapped = crypto::wrap_vault_key(&u.local_key(), vault, &vault_key);
+                Store::put_wrapped_key(tx, vault, u.generations().0, &wrapped)?;
+                for member in &members {
+                    Store::insert_member(tx, member)?;
+                }
+                Ok(((), Vec::new()))
+            })?;
+            u.add_vault_key(vault, vault_key);
+            self.keystore()
+                .put(&topic_key_account(vault), topic_key.as_bytes())?;
+            match self
+                .ingest_records(vault, vec![vault_meta], false)?
+                .deferred
+            {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         })
     }
 
@@ -403,7 +470,7 @@ mod tests {
     use super::*;
     use crate::keystore::{KeyStore, MemoryKeyStore};
     use crate::model::{Folder, Login};
-    use crate::testutil::{core_in, reopen};
+    use crate::testutil::{add_peer_member, core_in, install_from, reopen, vault_key};
 
     const PW: &str = "correct horse";
 
@@ -437,6 +504,105 @@ mod tests {
             totp_secret: None,
             notes: String::new(),
         }))
+    }
+
+    /// A second set-up core that `host` already lists as a member of `vault`.
+    fn joiner(host: &Core, vault: VaultId) -> (tempfile::TempDir, Core, MemoryKeyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, ks, _) = core_in(dir.path());
+        b.setup(PW).unwrap();
+        add_peer_member(host, &b, vault);
+        (dir, b, ks)
+    }
+
+    #[test]
+    fn install_vault_makes_the_vault_listed_and_readable_after_it_returns() {
+        let (da, a, _) = setup();
+        let v = a.vault().create("Shared").unwrap();
+        let (db, b, ks_b) = joiner(&a, v);
+
+        // Locked: the call needs the unlocked state and stores nothing.
+        b.lock();
+        assert!(matches!(install_from(&a, &b, v), Err(Error::Locked)));
+        assert_eq!(store_at(db.path()).vault_genesis(v).unwrap(), None);
+        b.unlock(PW).unwrap();
+
+        let mut events = b.events();
+        install_from(&a, &b, v).unwrap();
+        // Listed with the name of the VaultMeta record, and both devices are members.
+        let list = b.vault().list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].id, list[0].name.as_str()), (v, "Shared"));
+        let peers: BTreeSet<PeerId> = b
+            .vault()
+            .members(v)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.peer)
+            .collect();
+        assert_eq!(peers, BTreeSet::from([a.peer_id(), b.peer_id()]));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, CoreEvent::VaultsChanged))
+        );
+        // The vault key is in the unlocked state: a record of A opens on B.
+        let id = a.entry().save(v, &login("from a")).unwrap();
+        let record = store_at(da.path())
+            .records_for_entry(v, id)
+            .unwrap()
+            .remove(0);
+        b.ingest_records(v, vec![record], false).unwrap();
+        assert!(matches!(
+            b.entry().get(v, id).unwrap().body,
+            EntryBody::Login(l) if l.title == "from a"
+        ));
+        // The topic key is in the key store.
+        let topic = KeyStore::Memory(ks_b)
+            .get(&topic_key_account(v))
+            .unwrap()
+            .expect("topic key item");
+        let expected = crypto::topic_key(&vault_key(&a, v));
+        assert_eq!(topic.as_slice(), expected.as_bytes().as_slice());
+        // The wrapped key and the index row are on disk: a restart shows the same.
+        b.lock();
+        b.unlock(PW).unwrap();
+        assert_eq!(names(b.vault().list()), ["Shared"]);
+        assert!(b.entry().get(v, id).is_ok());
+    }
+
+    #[test]
+    fn install_vault_tolerates_an_existing_vaults_row() {
+        let (_da, a, _) = setup();
+        let v = a.vault().create("Shared").unwrap();
+        let (db, b, _) = joiner(&a, v);
+        // The row of an earlier, interrupted install.
+        assert!(
+            b.store()
+                .tx(|tx| Store::insert_vault(tx, v, a.peer_id()))
+                .unwrap()
+        );
+        install_from(&a, &b, v).unwrap();
+        assert_eq!(names(b.vault().list()), ["Shared"]);
+        // Installing again changes nothing and fails nothing.
+        install_from(&a, &b, v).unwrap();
+        assert_eq!(names(b.vault().list()), ["Shared"]);
+        let s = store_at(db.path());
+        assert_eq!(s.vault_ids().unwrap(), [v]);
+        assert_eq!(s.vault_genesis(v).unwrap(), Some(a.peer_id()));
+        assert_eq!(s.members(v).unwrap().0.len(), 2);
+        assert_eq!(s.wrapped_keys(0).unwrap().len(), 1);
+        assert_eq!(
+            s.records_for_entry(v, EntryId::VAULT_META).unwrap().len(),
+            1
+        );
+
+        // An install whose last step fails leaves the row; the repeat finishes the job.
+        let (dc, c, _) = joiner(&a, v);
+        crate::failpoint::arm("process_entries");
+        assert!(install_from(&a, &c, v).is_err());
+        assert_eq!(store_at(dc.path()).vault_ids().unwrap(), [v]);
+        install_from(&a, &c, v).unwrap();
+        assert_eq!(names(c.vault().list()), ["Shared"]);
     }
 
     #[test]

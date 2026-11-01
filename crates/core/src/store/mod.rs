@@ -402,6 +402,47 @@ impl Store {
         Ok((records, undecodable))
     }
 
+    /// The checkpoint of `vault` (§5 step 3): per entry, the record with the highest version
+    /// `(wall_ms, counter, author)` over `records` and `quarantine`, then the highest `seq`,
+    /// in entry id order. A quarantined record can be the highest, and is sent like the others
+    /// (SQ11). The scan reads header columns only; only the winning rows' `wire` is read. The
+    /// second value counts winning rows whose wire bytes do not decode (damage): the entry is
+    /// left out of the checkpoint and the backfill covers it. A damaged row that does not win
+    /// is not read and not counted.
+    pub fn checkpoint_records(&self, vault: VaultId) -> Result<(Vec<Record>, usize)> {
+        let mut stmt = self.conn.prepare(
+            "WITH heads(quarantined, entry_id, wall_ms, counter, author, seq) AS (
+                 SELECT 0, entry_id, wall_ms, counter, author, seq FROM records
+                     WHERE vault_id = ?1
+                 UNION ALL
+                 SELECT 1, entry_id, wall_ms, counter, author, seq FROM quarantine
+                     WHERE vault_id = ?1),
+             best(quarantined, entry_id, author, seq, rank) AS (
+                 SELECT quarantined, entry_id, author, seq,
+                        ROW_NUMBER() OVER (PARTITION BY entry_id
+                            ORDER BY wall_ms DESC, counter DESC, author DESC, seq DESC)
+                 FROM heads)
+             SELECT COALESCE(r.wire, q.wire)
+             FROM best
+             LEFT JOIN records r ON best.quarantined = 0 AND r.vault_id = ?1
+                                AND r.author = best.author AND r.seq = best.seq
+             LEFT JOIN quarantine q ON best.quarantined = 1 AND q.vault_id = ?1
+                                   AND q.author = best.author AND q.seq = best.seq
+             WHERE best.rank = 1
+             ORDER BY best.entry_id",
+        )?;
+        let rows = stmt.query_map([vault.0], |r| r.get::<_, Option<Vec<u8>>>(0))?;
+        let mut records = Vec::new();
+        let mut undecodable = 0;
+        for wire in rows {
+            match wire?.as_deref().map(Record::from_wire) {
+                Some(Ok(r)) => records.push(r),
+                _ => undecodable += 1,
+            }
+        }
+        Ok((records, undecodable))
+    }
+
     /// Every version of `entry` in the log (not quarantine), highest version first:
     /// `(wall_ms, counter, author)` descending.
     pub fn records_for_entry(&self, vault: VaultId, entry: EntryId) -> Result<Vec<Record>> {

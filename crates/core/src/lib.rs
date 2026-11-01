@@ -92,6 +92,10 @@ pub enum Error {
     Transport(#[from] TransportError),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// A sync session is ingesting records of this device that it lost (a restore, §5): a
+    /// write now would reuse a `seq` that the other devices hold.
+    #[error("your other devices have newer records of this device; try again in a moment")]
+    OwnHistoryBehind,
     #[error("storage error: {0}")]
     Storage(String),
     #[error("key store error: {0}")]

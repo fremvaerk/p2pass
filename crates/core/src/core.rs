@@ -22,6 +22,7 @@ use crate::hlc::{Clock, Hlc, HlcState};
 use crate::identity::DeviceIdentity;
 use crate::index::{Index, open_row};
 use crate::keystore::KeyStore;
+use crate::record::Record;
 use crate::store::{DeviceSetup, Store};
 use crate::{EntryId, Error, PeerId, Result, VaultId};
 
@@ -95,10 +96,12 @@ pub(crate) struct BiometricCachePayload {
 /// `vault_keys`, `index` and `local_key` change while unlocked (a new vault, every write, a
 /// master-password change), so they sit behind their own locks. Lock order: the store
 /// mutex, then a short read of the core state (`Core::is_live`), then these locks, then the
-/// hlc mutex and the `diagnostics` mutex, which are leaves (taken last, nothing taken while
-/// one is held). `lock()` and
-/// `install` never take the store while they hold the state lock, so a state read under the
-/// store mutex cannot deadlock. Never take the store mutex while holding one of these locks,
+/// leaves: the hlc mutex, the `diagnostics` mutex, the local-write buffer and the write-block
+/// counters (`Inner::local_buffer`, `Inner::write_blocks`). A leaf is taken last and nothing
+/// is taken while one is held. A write takes the buffer and the counters under the store
+/// mutex; a `WriteBlock` takes the counters alone. `lock()` and `install` never take the
+/// store while they hold the state lock, so a state read under the store mutex cannot
+/// deadlock. Never take the store mutex while holding one of these locks,
 /// and never take one of them twice on one thread (a waiting writer makes a second `read`
 /// block).
 ///
@@ -262,6 +265,27 @@ pub struct Core {
     inner: Arc<Inner>,
 }
 
+/// A counted guard from `Core::block_writes`: writes to its vault return
+/// `Error::OwnHistoryBehind` while any guard of the vault lives. Dropping it releases one.
+/// Not `Clone`: take another guard from the core instead, so the count stays right.
+#[must_use = "the vault is writable again as soon as the guard drops"]
+pub(crate) struct WriteBlock {
+    core: Core,
+    vault: VaultId,
+}
+
+impl Drop for WriteBlock {
+    fn drop(&mut self) {
+        let mut blocks = self.core.write_blocks();
+        if let Some(count) = blocks.get_mut(&self.vault) {
+            *count -= 1;
+            if *count == 0 {
+                blocks.remove(&self.vault);
+            }
+        }
+    }
+}
+
 /// A test-only action at a named point in the lifecycle code.
 #[cfg(test)]
 type TestHook = Arc<dyn Fn(&Core) + Send + Sync>;
@@ -284,13 +308,27 @@ struct Inner {
     /// Carries `epoch`; async secret calls wait on it (§7 (b)).
     lock_tx: watch::Sender<u64>,
     events: broadcast::Sender<CoreEvent>,
+    /// Every record a local write creates, sent after the commit (`Core::local_writes`).
+    local_writes: broadcast::Sender<LocalWrite>,
+    /// The records of the commit that runs now, in write order (`write_entry_record_with`
+    /// fills it, `commit_writes` empties it). Used only with the store mutex held, so one commit
+    /// at a time. A leaf lock (see `Unlocked`).
+    local_buffer: Mutex<Vec<LocalWrite>>,
+    /// How many `WriteBlock` guards live per vault (`Core::block_writes`). A vault with no
+    /// guard has no entry. A leaf lock (see `Unlocked`).
+    write_blocks: Mutex<HashMap<VaultId, usize>>,
     #[cfg(test)]
     hooks: Mutex<HashMap<&'static str, TestHook>>,
 }
 
+/// A record created by a local write, with the vault it belongs to.
+pub(crate) type LocalWrite = (VaultId, Record);
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Core>();
+    // A sync session holds a guard across `.await`.
+    assert_send_sync::<WriteBlock>();
 };
 
 type StateGuard<'a> = RwLockWriteGuard<'a, Option<Arc<Unlocked>>>;
@@ -317,6 +355,7 @@ impl Core {
         drop_stale_biometric_cache(&cfg.keystore, setup.as_ref().map(|s| s.key_generation));
         let (lock_tx, _) = watch::channel(0);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (local_writes, _) = broadcast::channel(EVENT_CAPACITY);
         Ok(Core {
             inner: Arc::new(Inner {
                 cfg,
@@ -329,6 +368,9 @@ impl Core {
                 lock_requests: AtomicU64::new(0),
                 lock_tx,
                 events,
+                local_writes,
+                local_buffer: Mutex::default(),
+                write_blocks: Mutex::default(),
                 #[cfg(test)]
                 hooks: Mutex::default(),
             }),
@@ -509,6 +551,71 @@ impl Core {
     /// A new subscription to core events. Events sent before this call are not seen.
     pub fn events(&self) -> broadcast::Receiver<CoreEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// A new subscription to the records that local writes create: every record `save`,
+    /// `delete`, `move_to_vault`, `rename` and `create` store, with its vault, sent after the
+    /// commit and in commit order (a move sends its two records in write order). A write that
+    /// fails or rolls back sends nothing. Capacity `EVENT_CAPACITY`: a receiver that falls
+    /// further behind gets `RecvError::Lagged`, and the sync session then re-sends its version
+    /// vector. Records sent before this call are not seen.
+    // Plan 1B Task 4b: the sync session calls it.
+    #[allow(dead_code)]
+    pub(crate) fn local_writes(&self) -> broadcast::Receiver<LocalWrite> {
+        self.inner.local_writes.subscribe()
+    }
+
+    /// Makes writes to `vault` return `Error::OwnHistoryBehind` until the returned guard (and
+    /// every other guard of this vault) drops. Guards are counted, so two sessions can hold
+    /// one vault. A write that a guard refuses writes nothing and does not stamp the clock. A
+    /// write that passed its check before the guard existed still commits: the guard stops
+    /// later writes only, so take it, then read the state it protects.
+    // Plan 1B Task 4b: the sync session calls it.
+    #[allow(dead_code)]
+    pub(crate) fn block_writes(&self, vault: VaultId) -> WriteBlock {
+        *self.write_blocks().entry(vault).or_default() += 1;
+        WriteBlock {
+            core: self.clone(),
+            vault,
+        }
+    }
+
+    /// Whether a `WriteBlock` of `vault` lives. Takes a leaf lock for one lookup.
+    pub(crate) fn is_write_blocked(&self, vault: VaultId) -> bool {
+        self.write_blocks().contains_key(&vault)
+    }
+
+    fn write_blocks(&self) -> MutexGuard<'_, HashMap<VaultId, usize>> {
+        self.inner
+            .write_blocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The local-write buffer. A leaf lock. Callers hold the store mutex.
+    pub(crate) fn local_buffer(&self) -> MutexGuard<'_, Vec<LocalWrite>> {
+        self.inner
+            .local_buffer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The checkpoint of `vault` for a peer with no records (§5 step 3): per entry the record of
+    /// the highest version over the log and quarantine, in wire form. The second value counts
+    /// records that did not decode (`Store::checkpoint_records`). Works while locked: it reads
+    /// ciphertext only. An unknown vault gives an empty checkpoint.
+    // Plan 1B Task 4b: the sync session calls it.
+    #[allow(dead_code)]
+    pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<(Vec<Record>, usize)> {
+        self.store().checkpoint_records(vault)
+    }
+
+    /// Sends committed local writes to every `local_writes` receiver. No receiver is not an
+    /// error. Synchronous, so a caller may hold the store mutex and keep commit order.
+    pub(crate) fn publish_local_writes(&self, writes: Vec<LocalWrite>) {
+        for write in writes {
+            let _ = self.inner.local_writes.send(write);
+        }
     }
 
     /// Runs `f` on the unlocked secrets. Returns `Error::Locked` if the core is locked, or

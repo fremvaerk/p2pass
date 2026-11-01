@@ -1691,6 +1691,170 @@ mod tests {
         assert!(c.entry().list(b, FolderFilter::All).unwrap().is_empty());
     }
 
+    fn refused(result: Result<()>) {
+        assert!(
+            matches!(result, Err(Error::OwnHistoryBehind)),
+            "expected OwnHistoryBehind, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn write_block_refuses_save_delete_rename_and_move_to_vault_in_both_vaults() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let in_a = c.entry().save(a, &login("in a")).unwrap();
+        let in_b = c.entry().save(b, &login("in b")).unwrap();
+        let state = || {
+            let s = store_at(&f);
+            (
+                s.contiguous_mark(a, c.peer_id()).unwrap(),
+                s.contiguous_mark(b, c.peer_id()).unwrap(),
+                s.load_clock().unwrap(),
+            )
+        };
+        let before = state();
+        let mut published = c.local_writes();
+
+        // `a` is blocked.
+        let guard = c.block_writes(a);
+        let stamp = c.peek_stamp().unwrap();
+        refused(c.entry().save(a, &login("new")).map(drop));
+        refused(
+            c.entry()
+                .save(a, &c.entry().get(a, in_a).unwrap())
+                .map(drop),
+        );
+        refused(c.entry().delete(a, in_a));
+        refused(c.vault().rename(a, "renamed"));
+        // A refusal is checked before the clock is stamped.
+        assert_eq!(c.peek_stamp().unwrap(), stamp);
+        // The blocked vault is the source (the tombstone is refused after the copy was
+        // written) and the target (the copy is refused first).
+        refused(c.entry().move_to_vault(a, in_a, b).map(drop));
+        refused(c.entry().move_to_vault(b, in_b, a).map(drop));
+        assert_eq!(state(), before);
+        assert_eq!(c.entry().list(b, FolderFilter::All).unwrap().len(), 1);
+        // A vault without a guard takes writes.
+        c.entry().save(b, &login("fine")).unwrap();
+        drop(guard);
+        let before = state();
+
+        // `b` is blocked: the same four refusals, with the two vaults swapped.
+        let guard = c.block_writes(b);
+        refused(c.entry().save(b, &login("new")).map(drop));
+        refused(c.entry().delete(b, in_b));
+        refused(c.vault().rename(b, "renamed"));
+        refused(c.entry().move_to_vault(a, in_a, b).map(drop));
+        refused(c.entry().move_to_vault(b, in_b, a).map(drop));
+        assert_eq!(state(), before);
+        assert_eq!(c.entry().list(a, FolderFilter::All).unwrap().len(), 1);
+        c.entry().save(a, &login("fine")).unwrap();
+        drop(guard);
+
+        // The refusals published nothing: only the two saves above did.
+        let seen: Vec<VaultId> = std::iter::from_fn(|| published.try_recv().ok())
+            .map(|(vault, _)| vault)
+            .collect();
+        assert_eq!(seen, [b, a]);
+        // Nothing stays blocked.
+        c.entry().delete(a, in_a).unwrap();
+        c.entry().move_to_vault(b, in_b, a).unwrap();
+        c.vault().rename(a, "renamed").unwrap();
+    }
+
+    #[test]
+    fn write_block_guards_are_counted_and_release_on_drop() {
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let first = c.block_writes(a);
+        let second = c.block_writes(a);
+        let other = c.block_writes(b);
+        refused(c.entry().save(a, &login("x")).map(drop));
+        drop(first);
+        refused(c.entry().save(a, &login("x")).map(drop));
+        drop(second);
+        c.entry().save(a, &login("x")).unwrap();
+        // The guard of `b` never blocked `a`, and still blocks `b`.
+        refused(c.entry().save(b, &login("x")).map(drop));
+        drop(other);
+        c.entry().save(b, &login("x")).unwrap();
+        // A guard outlives the handle it came from.
+        let guard = c.clone().block_writes(a);
+        refused(c.entry().save(a, &login("x")).map(drop));
+        drop(guard);
+        c.entry().save(a, &login("x")).unwrap();
+    }
+
+    #[test]
+    fn local_writes_publish_every_record_after_commit() {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let mut rx = c.local_writes();
+
+        let id = c.entry().save(a, &login("one")).unwrap();
+        let (vault, record) = rx.try_recv().unwrap();
+        assert_eq!(vault, a);
+        assert_eq!(
+            (record.header.entry_id, record.header.author),
+            (id, c.peer_id())
+        );
+        // The published record is the stored one.
+        assert_eq!(store_at(&f).records_for_entry(a, id).unwrap(), [record]);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // A move writes two records, one per vault: the copy in the target first.
+        let moved = c.entry().move_to_vault(a, id, b).unwrap();
+        let (copy_vault, copy) = rx.try_recv().unwrap();
+        let (tomb_vault, tomb) = rx.try_recv().unwrap();
+        assert_eq!((copy_vault, copy.header.entry_id), (b, moved));
+        assert_eq!((tomb_vault, tomb.header.entry_id), (a, id));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // Delete, rename and create go through the same path.
+        c.entry().delete(b, moved).unwrap();
+        assert_eq!(rx.try_recv().unwrap().0, b);
+        c.vault().rename(a, "renamed").unwrap();
+        let (vault, meta) = rx.try_recv().unwrap();
+        assert_eq!((vault, meta.header.entry_id), (a, EntryId::VAULT_META));
+        let created = c.vault().create("New").unwrap();
+        let (vault, meta) = rx.try_recv().unwrap();
+        assert_eq!(
+            (vault, meta.header.entry_id),
+            (created, EntryId::VAULT_META)
+        );
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // Every receiver gets its own copy.
+        let mut late = c.local_writes();
+        c.entry().save(a, &login("two")).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), late.try_recv().unwrap());
+    }
+
+    #[test]
+    fn local_writes_send_nothing_on_rollback() {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let f = fixture();
+        let (c, a) = (&f.c, f.v);
+        let b = c.vault().create("Other").unwrap();
+        let id = c.entry().save(a, &login("stay")).unwrap();
+        let mut rx = c.local_writes();
+        crate::failpoint::arm("move_after_tombstone");
+        assert!(c.entry().move_to_vault(a, id, b).is_err());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        // The two records of the failed commit are gone from the buffer too: the next
+        // commit publishes only its own record.
+        let next = c.entry().save(a, &login("next")).unwrap();
+        let (vault, record) = rx.try_recv().unwrap();
+        assert_eq!((vault, record.header.entry_id), (a, next));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
     #[test]
     fn move_to_vault_refuses_a_folder() {
         let f = fixture();

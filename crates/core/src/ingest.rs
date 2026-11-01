@@ -197,8 +197,6 @@ impl Core {
     /// the records stay flagged for the next processing. `checkpoint` (§5 step 4) changes
     /// nothing here: checkpoint and backfill records are stored alike, and the contiguous
     /// marks come from `seq` alone.
-    // Plan 1B: the sync session calls it.
-    #[allow(dead_code)]
     pub(crate) fn ingest_records(
         &self,
         vault: VaultId,

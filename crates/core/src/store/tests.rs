@@ -5,7 +5,7 @@ use crate::hlc::Hlc;
 use crate::identity::DeviceIdentity;
 use crate::model::{Entry, EntryBody, Secret};
 use crate::record::{HeaderFields, Record, seal};
-use crate::testutil::{test_entry_id, test_identity, test_vault_id, test_vault_key};
+use crate::testutil::{identity_n, test_entry_id, test_identity, test_vault_id, test_vault_key};
 use crate::{EntryId, Error, PeerId, VaultId};
 
 fn open() -> (tempfile::TempDir, Store) {
@@ -391,6 +391,93 @@ fn records_from_skips_and_counts_undecodable_rows() {
     let (records, undecodable) = s.records_from(test_vault_id(), author(), 1).unwrap();
     assert_eq!(seqs(&records), [1, 4]);
     assert_eq!(undecodable, 2);
+}
+
+/// `(entry, author, seq)` of each checkpoint record, in output order.
+fn picked(s: &Store, vault: VaultId) -> Vec<(EntryId, PeerId, u64)> {
+    let (records, _) = s.checkpoint_records(vault).unwrap();
+    records
+        .iter()
+        .map(|r| (r.header.entry_id, r.header.author, r.header.seq))
+        .collect()
+}
+
+#[test]
+fn checkpoint_records_pick_highest_version_per_entry_over_records_and_quarantine() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    let (one, two) = (identity_n(1), identity_n(2));
+    let (p1, p2) = (one.peer_id(), two.peer_id());
+    let ids: Vec<EntryId> = (1..=5).map(|n| EntryId([n; 16])).collect();
+    let at = |entry: usize, id: &DeviceIdentity, seq, wall, counter| {
+        rec_by(v, ids[entry], id, seq, wall, counter)
+    };
+    // Entry 0: the newest version is in the log, an older one in quarantine.
+    add(&mut s, &at(0, &one, 1, 1000, 0));
+    add(&mut s, &at(0, &one, 2, 2000, 0));
+    quarantine(&mut s, &at(0, &two, 1, 1500, 0));
+    // Entry 1: the newest version is in quarantine.
+    add(&mut s, &at(1, &one, 3, 500, 0));
+    let newest_quarantined = at(1, &two, 2, 600, 0);
+    quarantine(&mut s, &newest_quarantined);
+    // Entry 2: same wall time, the higher counter wins.
+    add(&mut s, &at(2, &one, 4, 3000, 0));
+    add(&mut s, &at(2, &two, 3, 3000, 1));
+    // Entry 3: same wall time and counter, the higher author wins.
+    add(&mut s, &at(3, &one, 5, 4000, 7));
+    add(&mut s, &at(3, &two, 4, 4000, 7));
+    // Entry 4: a single record.
+    add(&mut s, &at(4, &two, 5, 10, 0));
+    // Another vault's records never show.
+    let other = VaultId([9; 32]);
+    add(&mut s, &rec_by(other, ids[0], &one, 1, 9999, 0));
+
+    let top3 = if p1 > p2 { (p1, 5) } else { (p2, 4) };
+    assert_eq!(
+        picked(&s, v),
+        [
+            (ids[0], p1, 2),
+            (ids[1], p2, 2),
+            (ids[2], p2, 3),
+            (ids[3], top3.0, top3.1),
+            (ids[4], p2, 5),
+        ]
+    );
+    let (records, undecodable) = s.checkpoint_records(v).unwrap();
+    assert_eq!(undecodable, 0);
+    // The wire form: each record is the stored one, quarantined or not.
+    assert_eq!(records[1], newest_quarantined);
+    assert_eq!(picked(&s, other), [(ids[0], p1, 1)]);
+    assert!(picked(&s, VaultId([8; 32])).is_empty());
+}
+
+#[test]
+fn checkpoint_records_count_undecodable_rows() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    let id = test_identity();
+    let ids: Vec<EntryId> = (1..=4).map(|n| EntryId([n; 16])).collect();
+    // Entry 0: damaged newest version in the log. Entry 1: damaged newest version in
+    // quarantine. Entry 2: damaged older version, which is never read. Entry 3: intact.
+    add(&mut s, &rec_by(v, ids[0], &id, 1, 100, 0));
+    add(&mut s, &rec_by(v, ids[1], &id, 2, 200, 0));
+    quarantine(&mut s, &rec_by(v, ids[1], &id, 3, 300, 0));
+    add(&mut s, &rec_by(v, ids[2], &id, 4, 400, 0));
+    add(&mut s, &rec_by(v, ids[2], &id, 5, 500, 0));
+    add(&mut s, &rec_by(v, ids[3], &id, 6, 600, 0));
+    s.conn
+        .execute("UPDATE records SET wire = x'00' WHERE seq IN (1, 4)", [])
+        .unwrap();
+    s.conn
+        .execute("UPDATE quarantine SET wire = x'ff' WHERE seq = 3", [])
+        .unwrap();
+    let (records, undecodable) = s.checkpoint_records(v).unwrap();
+    assert_eq!(undecodable, 2);
+    let got: Vec<(EntryId, u64)> = records
+        .iter()
+        .map(|r| (r.header.entry_id, r.header.seq))
+        .collect();
+    assert_eq!(got, [(ids[2], 5), (ids[3], 6)]);
 }
 
 #[test]

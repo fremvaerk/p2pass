@@ -244,6 +244,67 @@ pub fn insert_foreign_record(core: &Core, vault: VaultId, record: &Record) {
     assert_eq!(report.stored, 1, "the foreign record is new");
 }
 
+/// The master password of the cores `paired_cores` returns.
+pub const PAIRED_PASSWORD: &str = "paired password";
+
+/// Lists `joiner` as a full member of `vault` on `host`: a member record signed by the
+/// identity of `host` goes through `ingest_members`, as it would arrive from a peer.
+pub(crate) fn add_peer_member(host: &Core, joiner: &Core, vault: VaultId) {
+    let hlc = host.peek_stamp().expect("clock has room");
+    let record = MemberRecord::sign(
+        vault,
+        joiner.peer_id(),
+        joiner.identity().enc_public(),
+        Role::Full,
+        hlc,
+        host.identity(),
+    );
+    let added = host
+        .ingest_members(vault, vec![record])
+        .expect("member record is stored");
+    assert_eq!(added, 1, "the member is valid");
+}
+
+/// What a join hands over: installs `vault` of `host` on `joiner` with the vault key, the
+/// topic key, every member record of `host` and the current `VaultMeta` record (`install_vault`).
+pub(crate) fn install_from(host: &Core, joiner: &Core, vault: VaultId) -> crate::Result<()> {
+    let key = vault_key(host, vault);
+    let topic_key = crate::crypto::topic_key(&key);
+    let genesis = host
+        .store()
+        .vault_genesis(vault)
+        .expect("genesis loads")
+        .expect("the host knows the vault");
+    let (members, damaged) = host.store().members(vault).expect("members load");
+    assert_eq!(damaged, 0, "no damaged member row");
+    let meta = host
+        .store()
+        .records_for_entry(vault, EntryId::VAULT_META)
+        .expect("vault meta loads")
+        .into_iter()
+        .next()
+        .expect("the vault has a VaultMeta record");
+    joiner.install_vault(vault, genesis, Box::new(key), &topic_key, members, meta)
+}
+
+/// Two set-up, unlocked cores in `dir_a` and `dir_b` (each with `core_in`, password
+/// `PAIRED_PASSWORD`) that share one vault: A created it, signed a member record for B, and B
+/// installed the vault with A's member chain, vault key, topic key and `VaultMeta` record. B
+/// has nothing else of A's: records A writes later reach B only through a sync session.
+pub fn paired_cores(dir_a: &Path, dir_b: &Path) -> (Core, Core, VaultId) {
+    let (a, _, _) = core_in(dir_a);
+    let (b, _, _) = core_in(dir_b);
+    a.setup(PAIRED_PASSWORD).expect("core A sets up");
+    b.setup(PAIRED_PASSWORD).expect("core B sets up");
+    let vault = a
+        .vault()
+        .create("paired vault")
+        .expect("A creates the vault");
+    add_peer_member(&a, &b, vault);
+    install_from(&a, &b, vault).expect("B installs the vault");
+    (a, b, vault)
+}
+
 /// A `biometric-local-key` item for the local key of `generation`, with a dummy key.
 pub fn biometric_item(generation: u64) -> Vec<u8> {
     to_canonical(&BiometricCachePayload {
@@ -252,4 +313,57 @@ pub fn biometric_item(generation: u64) -> Vec<u8> {
         local_key: vec![0x42; 32],
     })
     .expect("payload encodes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{EntryBody, Login};
+
+    #[test]
+    fn paired_cores_share_one_vault_and_both_are_unlocked() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        assert_ne!(a.peer_id(), b.peer_id());
+        assert_eq!(a.lock_state(), crate::LockState::Unlocked);
+        assert_eq!(b.lock_state(), crate::LockState::Unlocked);
+        // B lists the vault by the name of A's VaultMeta record.
+        let (list_a, list_b) = (a.vault().list().unwrap(), b.vault().list().unwrap());
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_b[0].id, vault);
+        assert_eq!(list_b[0].name, list_a[0].name);
+        assert!(!list_b[0].name.is_empty());
+        // Both are members on both sides.
+        for core in [&a, &b] {
+            let mut peers: Vec<_> = core
+                .vault()
+                .members(vault)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.peer)
+                .collect();
+            peers.sort();
+            let mut want = [a.peer_id(), b.peer_id()];
+            want.sort();
+            assert_eq!(peers, want);
+        }
+        // B has the vault key: a record of A opens on B, and the state survives a lock.
+        let entry = Entry::new(EntryBody::Login(Login {
+            title: "from a".into(),
+            username: String::new(),
+            password: String::new(),
+            urls: vec![],
+            totp_secret: None,
+            notes: String::new(),
+        }));
+        let id = a.entry().save(vault, &entry).unwrap();
+        assert!(b.entry().get(vault, id).is_err());
+        let record = a.store().records_for_entry(vault, id).unwrap().remove(0);
+        insert_foreign_record(&b, vault, &record);
+        assert!(b.entry().get(vault, id).is_ok());
+        b.lock();
+        b.unlock(PAIRED_PASSWORD).unwrap();
+        assert_eq!(b.vault().list().unwrap()[0].name, list_a[0].name);
+        assert!(b.entry().get(vault, id).is_ok());
+    }
 }
