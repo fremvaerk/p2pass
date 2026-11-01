@@ -1,0 +1,242 @@
+//! Canonical (deterministic) CBOR, RFC 8949 §4.2.1.
+//!
+//! Record headers are AEAD AAD and signed bytes, so one logical value must have exactly one
+//! encoding. Encoding sorts map keys by their encoded bytes; decoding refuses anything that
+//! does not re-encode to the same bytes.
+
+use ciborium::Value;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::{Error, Result};
+
+/// Builds a map with unsigned-integer keys. Order does not matter: `encode_value` sorts.
+// First non-test caller is the record module (Task 7); drop this attribute then.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn int_map(entries: Vec<(u64, Value)>) -> Value {
+    Value::Map(
+        entries
+            .into_iter()
+            .map(|(k, v)| (Value::Integer(k.into()), v))
+            .collect(),
+    )
+}
+
+/// Encodes a `Value` canonically: definite lengths, minimal integers, map keys sorted
+/// recursively by the bytes of their own encoding.
+pub fn encode_value(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Writing into a Vec cannot fail and `sorted` leaves nothing ciborium refuses to encode.
+    ciborium::into_writer(&sorted(v), &mut out).expect("CBOR encoding into a Vec cannot fail");
+    out
+}
+
+fn sorted(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        Value::Tag(tag, inner) => Value::Tag(*tag, Box::new(sorted(inner))),
+        Value::Map(entries) => {
+            let mut keyed: Vec<(Vec<u8>, Value, Value)> = entries
+                .iter()
+                .map(|(k, val)| {
+                    let k = sorted(k);
+                    let mut bytes = Vec::new();
+                    ciborium::into_writer(&k, &mut bytes)
+                        .expect("CBOR encoding into a Vec cannot fail");
+                    (bytes, k, sorted(val))
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Map(keyed.into_iter().map(|(_, k, val)| (k, val)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// True if any map, at any depth, holds the same key twice.
+fn has_duplicate_keys(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().any(has_duplicate_keys),
+        Value::Tag(_, inner) => has_duplicate_keys(inner),
+        Value::Map(entries) => {
+            let mut keys: Vec<Vec<u8>> = entries.iter().map(|(k, _)| encode_value(k)).collect();
+            keys.sort();
+            keys.windows(2).any(|w| w[0] == w[1])
+                || entries
+                    .iter()
+                    .any(|(k, val)| has_duplicate_keys(k) || has_duplicate_keys(val))
+        }
+        _ => false,
+    }
+}
+
+/// Serializes any `Serialize` type to canonical CBOR.
+pub fn to_canonical<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    let value = Value::serialized(v).map_err(|e| Error::Schema(format!("CBOR encode: {e}")))?;
+    Ok(encode_value(&value))
+}
+
+/// Parses canonical CBOR. Input that is not byte-for-byte what `encode_value` would produce
+/// (unsorted keys, non-minimal integers, indefinite lengths, duplicate keys) is refused,
+/// as are trailing bytes.
+pub fn from_canonical<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
+    let mut rest = b;
+    let value: Value =
+        ciborium::from_reader(&mut rest).map_err(|e| Error::Schema(format!("CBOR decode: {e}")))?;
+    if !rest.is_empty() {
+        return Err(Error::Schema("trailing bytes after CBOR item".into()));
+    }
+    if has_duplicate_keys(&value) || encode_value(&value) != b {
+        return Err(Error::Schema("non-canonical CBOR".into()));
+    }
+    value
+        .deserialized()
+        .map_err(|e| Error::Schema(format!("CBOR schema: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_vectors::{hex_field, vectors};
+    use serde::Deserialize;
+
+    fn bstr(path: &str) -> Value {
+        Value::Bytes(hex_field(path))
+    }
+
+    /// The record header exactly as the record module will hand-build it.
+    fn header_value_for_vector() -> Value {
+        let inputs = &vectors()["inputs"];
+        let num = |k: &str| Value::Integer(inputs[k].as_u64().unwrap().into());
+        int_map(vec![
+            (1, Value::Integer(1u64.into())),
+            (2, bstr("inputs.vault_id")),
+            (3, bstr("inputs.entry_id")),
+            (4, bstr("inputs.author")),
+            (5, num("seq")),
+            (
+                6,
+                Value::Array(vec![num("hlc_wall_ms"), num("hlc_counter")]),
+            ),
+            (7, bstr("inputs.nonce")),
+        ])
+    }
+
+    #[test]
+    fn header_matches_cbor2_canonical() {
+        let v = vectors();
+        let h = header_value_for_vector();
+        assert_eq!(hex::encode(encode_value(&h)), v["record_header_cbor"]);
+    }
+
+    #[test]
+    fn header_entry_order_does_not_matter() {
+        let Value::Map(mut entries) = header_value_for_vector() else {
+            unreachable!()
+        };
+        entries.reverse();
+        assert_eq!(
+            encode_value(&Value::Map(entries)),
+            encode_value(&header_value_for_vector())
+        );
+    }
+
+    #[test]
+    fn map_keys_sorted_and_minimal_ints() {
+        #[derive(Serialize)]
+        struct S {
+            zz: u8,
+            a: u64,
+        }
+        let b = to_canonical(&S { zz: 1, a: 23 }).unwrap();
+        assert_eq!(hex::encode(b), "a2616117627a7a01"); // {"a": 23, "zz": 1}
+    }
+
+    #[test]
+    fn nested_maps_are_sorted_too() {
+        let inner = Value::Map(vec![
+            (Value::Text("b".into()), Value::Integer(1.into())),
+            (Value::Text("a".into()), Value::Integer(2.into())),
+        ]);
+        let outer = Value::Map(vec![(Value::Text("k".into()), inner)]);
+        // {"k": {"a": 2, "b": 1}}
+        assert_eq!(hex::encode(encode_value(&outer)), "a1616ba2616102616201");
+    }
+
+    #[derive(Serialize, Deserialize, PartialEq, Debug)]
+    struct S {
+        zz: u8,
+        a: u64,
+    }
+
+    #[test]
+    fn non_canonical_input_rejected() {
+        // {"zz":1,"a":23} with keys out of order
+        let b = hex::decode("a2627a7a01616117").unwrap();
+        let err = from_canonical::<S>(&b).unwrap_err();
+        assert!(matches!(err, Error::Schema(m) if m == "non-canonical CBOR"));
+    }
+
+    #[test]
+    fn round_trip() {
+        let s = S { zz: 1, a: 23 };
+        assert_eq!(from_canonical::<S>(&to_canonical(&s).unwrap()).unwrap(), s);
+    }
+
+    #[test]
+    fn rejects_non_minimal_integer() {
+        // {"a": 23} with 23 encoded as 0x18 0x17
+        let b = hex::decode("a161611817").unwrap();
+        assert!(from_canonical::<std::collections::BTreeMap<String, u64>>(&b).is_err());
+    }
+
+    #[test]
+    fn rejects_indefinite_length() {
+        // indefinite-length map {_ "a": 23}
+        let b = hex::decode("bf616117ff").unwrap();
+        assert!(from_canonical::<std::collections::BTreeMap<String, u64>>(&b).is_err());
+        // indefinite-length array [_ 1]
+        let b = hex::decode("9f01ff").unwrap();
+        assert!(from_canonical::<Vec<u8>>(&b).is_err());
+    }
+
+    #[test]
+    fn rejects_trailing_bytes() {
+        let mut b = to_canonical(&S { zz: 1, a: 23 }).unwrap();
+        b.push(0x00);
+        assert!(from_canonical::<S>(&b).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_keys() {
+        // {"a": 1, "a": 2}
+        let b = hex::decode("a2616101616102").unwrap();
+        let err = from_canonical::<Value>(&b).unwrap_err();
+        assert!(matches!(err, Error::Schema(m) if m == "non-canonical CBOR"));
+    }
+
+    #[test]
+    fn rejects_truncated_input() {
+        assert!(from_canonical::<S>(&hex::decode("a2616117").unwrap()).is_err());
+        assert!(from_canonical::<S>(&[]).is_err());
+    }
+
+    #[test]
+    fn byte_arrays_use_byte_strings() {
+        #[derive(Serialize)]
+        struct B {
+            #[serde(with = "serde_bytes")]
+            k: [u8; 3],
+        }
+        let b = to_canonical(&B { k: [1, 2, 3] }).unwrap();
+        assert_eq!(hex::encode(b), "a1616b43010203");
+    }
+
+    #[test]
+    fn header_decodes_back_as_canonical() {
+        let v = vectors();
+        let bytes = hex::decode(v["record_header_cbor"].as_str().unwrap()).unwrap();
+        let value: Value = from_canonical(&bytes).unwrap();
+        assert_eq!(encode_value(&value), bytes);
+    }
+}
