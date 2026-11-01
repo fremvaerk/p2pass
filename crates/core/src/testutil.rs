@@ -86,7 +86,7 @@ fn record_with_wire_size(n: usize) -> Record {
             pad + (n - size)
         } else {
             pad.checked_sub(size - n)
-                .expect("wire size {n} is not reachable")
+                .unwrap_or_else(|| panic!("wire size {n} is not reachable"))
         };
     }
     panic!("wire size {n} is not reachable");

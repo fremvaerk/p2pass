@@ -80,8 +80,12 @@ fn write_cbor(v: &Value) -> Zeroizing<Vec<u8>> {
 /// Encodes a `Value` canonically: definite lengths, minimal integers, map keys sorted
 /// recursively by the bytes of their own encoding.
 pub fn encode_value(v: &Value) -> Zeroizing<Vec<u8>> {
-    // A hand-built map with a repeated key would encode to bytes `from_canonical` refuses.
-    debug_assert!(!has_duplicate_keys(v), "map with a duplicate key");
+    // A hand-built map with a repeated or composite key would encode to bytes `from_canonical`
+    // refuses. One linear pass: the helpers never recurse into keys.
+    debug_assert!(
+        has_scalar_keys_only(v) && !has_duplicate_keys(v),
+        "map with a duplicate or composite key"
+    );
     let tree = ValueGuard(sorted(v));
     write_cbor(&tree.0)
 }
@@ -106,19 +110,32 @@ fn sorted(v: &Value) -> Value {
     }
 }
 
-/// True if any map, at any depth, holds the same key twice.
+/// True if every map key, at any depth, is an integer, text string or byte string. p2pass never
+/// uses composite keys, and refusing them keeps every helper below linear in the input size.
+fn has_scalar_keys_only(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().all(has_scalar_keys_only),
+        Value::Tag(_, inner) => has_scalar_keys_only(inner),
+        Value::Map(entries) => entries.iter().all(|(k, val)| {
+            matches!(k, Value::Integer(_) | Value::Text(_) | Value::Bytes(_))
+                && has_scalar_keys_only(val)
+        }),
+        _ => true,
+    }
+}
+
+/// True if any map, at any depth, holds the same key twice. Keys must be scalars
+/// (`has_scalar_keys_only`); it never recurses into a key.
 fn has_duplicate_keys(v: &Value) -> bool {
     match v {
         Value::Array(items) => items.iter().any(has_duplicate_keys),
         Value::Tag(_, inner) => has_duplicate_keys(inner),
         Value::Map(entries) => {
             let mut keys: Vec<Zeroizing<Vec<u8>>> =
-                entries.iter().map(|(k, _)| encode_value(k)).collect();
+                entries.iter().map(|(k, _)| write_cbor(k)).collect();
             keys.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
             keys.windows(2).any(|w| w[0] == w[1])
-                || entries
-                    .iter()
-                    .any(|(k, val)| has_duplicate_keys(k) || has_duplicate_keys(val))
+                || entries.iter().any(|(_, val)| has_duplicate_keys(val))
         }
         _ => false,
     }
@@ -150,7 +167,11 @@ pub fn from_canonical<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
     if !rest.is_empty() {
         return Err(Error::Schema("trailing bytes after CBOR item".into()));
     }
-    if has_duplicate_keys(&value.0) || encode_value(&value.0).as_slice() != b {
+    // Order matters: the key check comes first so the later passes never see a composite key.
+    if !has_scalar_keys_only(&value.0)
+        || has_duplicate_keys(&value.0)
+        || encode_value(&value.0).as_slice() != b
+    {
         return Err(Error::Schema("non-canonical CBOR".into()));
     }
     value
@@ -189,9 +210,19 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "duplicate key")]
+    #[should_panic(expected = "duplicate or composite key")]
     fn encoding_a_map_with_duplicate_keys_panics_in_debug() {
         encode_value(&int_map(vec![(1, Value::Null), (1, Value::Null)]));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "duplicate or composite key")]
+    fn encoding_a_map_with_a_composite_key_panics_in_debug() {
+        encode_value(&Value::Map(vec![(
+            Value::Array(vec![Value::Null]),
+            Value::Null,
+        )]));
     }
 
     #[test]
@@ -338,6 +369,43 @@ mod tests {
         let b = hex::decode("a2616101616102").unwrap();
         let err = from_canonical::<Value>(&b).unwrap_err();
         assert!(matches!(err, Error::Schema(m) if m == "non-canonical CBOR"));
+    }
+
+    /// `d` nested single-entry maps used as keys: `{{{0: null}: null}: null}`.
+    fn nested_map_key_input(d: usize) -> Vec<u8> {
+        let mut b = vec![0xa1; d];
+        b.push(0x00);
+        b.extend(std::iter::repeat_n(0xf6, d));
+        b
+    }
+
+    #[test]
+    fn nested_map_keys_are_refused_quickly() {
+        let input = nested_map_key_input(64);
+        let start = std::time::Instant::now();
+        let err = from_canonical::<Value>(&input).unwrap_err();
+        assert!(matches!(err, Error::Schema(m) if m == "non-canonical CBOR"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn composite_map_keys_are_refused() {
+        // {[1]: 2}, {{1: 2}: 3}, {null: 1}, {1.5: 1}, {true: 1}
+        for hex in ["a18101 02", "a1a1010203", "a1f601", "a1f93e0001", "a1f501"] {
+            let b = hex::decode(hex.replace(' ', "")).unwrap();
+            let err = from_canonical::<Value>(&b).unwrap_err();
+            assert!(
+                matches!(err, Error::Schema(m) if m == "non-canonical CBOR"),
+                "{hex}"
+            );
+        }
+        // Scalar keys of the three allowed kinds still decode.
+        for hex in ["a10102", "a1616102", "a1410102"] {
+            assert!(
+                from_canonical::<Value>(&hex::decode(hex).unwrap()).is_ok(),
+                "{hex}"
+            );
+        }
     }
 
     #[test]

@@ -518,6 +518,8 @@ mod tests {
             .collect()
     }
 
+    type HeaderEdit<'a> = &'a dyn Fn(&mut Vec<(u64, Value)>);
+
     fn is_schema<T>(r: crate::Result<T>) -> bool {
         matches!(r, Err(Error::Schema(_)))
     }
@@ -609,6 +611,112 @@ mod tests {
         let mut trailing = r.to_wire();
         trailing.push(0);
         assert!(is_schema(Record::from_wire(&trailing)));
+    }
+
+    #[test]
+    fn from_wire_rejects_more_malformed_records() {
+        let r = sample_record();
+        let ct = Value::Bytes(r.ciphertext.clone());
+        let sig = Value::Bytes(r.sig.to_vec());
+        let with = |edit: HeaderEdit| {
+            let mut h = header_value(&r);
+            edit(&mut h);
+            wire_of(int_map(h), ct.clone(), sig.clone())
+        };
+        // wrong-length entry_id and author
+        assert!(is_schema(Record::from_wire(&with(&|h| {
+            h[2].1 = Value::Bytes(vec![0; 15]);
+        }))));
+        assert!(is_schema(Record::from_wire(&with(&|h| {
+            h[3].1 = Value::Bytes(vec![0; 33]);
+        }))));
+        // Tag-wrapped fields
+        assert!(is_schema(Record::from_wire(&with(&|h| {
+            h[0].1 = Value::Tag(0, Box::new(Value::Integer(1u8.into())));
+        }))));
+        assert!(is_schema(Record::from_wire(&with(&|h| {
+            h[4].1 = Value::Tag(1, Box::new(h[4].1.clone()));
+        }))));
+        let tagged = encode_value(&Value::Tag(9, Box::new(Value::Bytes(Vec::new()))));
+        assert!(is_schema(Record::from_wire(&tagged)));
+        // negative map keys, in the header and at the top level
+        assert!(is_schema(Record::from_wire(&with(&|h| {
+            h.pop();
+            h.push((7, Value::Null));
+        }))));
+        let mut header = header_value(&r);
+        header.pop();
+        let mut entries: Vec<(Value, Value)> = header
+            .into_iter()
+            .map(|(k, v)| (Value::Integer(k.into()), v))
+            .collect();
+        entries.push((
+            Value::Integer((-1i8).into()),
+            Value::Bytes(r.header.nonce.to_vec()),
+        ));
+        let neg_header = encode_value(&Value::Map(entries));
+        let mut wire = vec![0xa3, 0x01];
+        wire.extend_from_slice(&neg_header);
+        wire.push(0x02);
+        wire.extend_from_slice(&encode_value(&ct));
+        wire.push(0x03);
+        wire.extend_from_slice(&encode_value(&sig));
+        assert!(is_schema(Record::from_wire(&wire)));
+        let neg_top = encode_value(&Value::Map(vec![
+            (Value::Integer(1u8.into()), r.header.to_value()),
+            (Value::Integer(2u8.into()), ct.clone()),
+            (Value::Integer((-1i8).into()), sig.clone()),
+        ]));
+        assert!(is_schema(Record::from_wire(&neg_top)));
+    }
+
+    /// Top-level record bytes from already-encoded pieces, keys in the given order.
+    fn raw_wire(parts: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut out = vec![0xa0 + u8::try_from(parts.len()).unwrap()];
+        for (key, bytes) in parts {
+            out.push(*key);
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn from_wire_rejects_non_canonical_records() {
+        let r = sample_record();
+        let header = r.header.canonical();
+        let ct = encode_value(&Value::Bytes(r.ciphertext.clone()));
+        let sig = encode_value(&Value::Bytes(r.sig.to_vec()));
+        // control: in order
+        let ok = raw_wire(&[(1, &header), (2, &ct), (3, &sig)]);
+        assert_eq!(ok, r.to_wire());
+        assert!(Record::from_wire(&ok).is_ok());
+        // top-level keys out of order
+        assert!(is_schema(Record::from_wire(&raw_wire(&[
+            (2, &ct),
+            (1, &header),
+            (3, &sig)
+        ]))));
+        // seq (key 5, value 3) written as the non-minimal 0x18 0x03
+        assert_eq!(header[91..93], [0x05, 0x03]);
+        let mut loose = header[..92].to_vec();
+        loose.extend_from_slice(&[0x18, 0x03]);
+        loose.extend_from_slice(&header[93..]);
+        assert_eq!(loose[91..94], [0x05, 0x18, 0x03]);
+        assert!(is_schema(Record::from_wire(&raw_wire(&[
+            (1, &loose),
+            (2, &ct),
+            (3, &sig)
+        ]))));
+    }
+
+    #[test]
+    fn nested_map_key_input_is_refused_quickly() {
+        let mut input = vec![0xa1; 64];
+        input.push(0x00);
+        input.extend(std::iter::repeat_n(0xf6, 64));
+        let start = std::time::Instant::now();
+        assert!(is_schema(Record::from_wire(&input)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
