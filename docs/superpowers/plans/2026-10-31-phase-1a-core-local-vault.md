@@ -21,16 +21,20 @@
 - Argon2id: m=64 MiB, t=3, p=4, salt 16 bytes, output 32 bytes on desktop (§4.1). Tests use `KdfParams::TEST`.
 - Record ≤ 65,536 bytes as serialized (§4.4). Title / vault / folder name ≤ 512 UTF-8 bytes; `Secret` field name ≤ 128 bytes (§4.3).
 - HLC: reject `wall_ms` more than 3,600,000 ms ahead of local now; `counter` overflow is an error (§4.4).
+- Record header (§4.4, amended 2026-11-01): `vault_key_gen: u32` (v1 writes 0) and `base: Option<(PeerId, u64)>` are inside the canonical header, so inside the AEAD AAD and the signed bytes; `format` stays 1.
+- `records` is unique on `(vault_id, author, seq)` and stores a BLAKE3 `record_hash` of the wire bytes; identical bytes are a silent duplicate, different bytes mark the author forked (§5, amended 2026-11-01).
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass after every task.
 - Conventional commits; no AI co-author or "Generated with" line.
 
 ## Review Focus
 
-1. **Wrong password, many tries** — `unlock` with a wrong password returns `WrongPassword`, never panics, never changes stored state, works with zero vaults (SQ9). Test: Task 11 `wrong_password_with_zero_vaults`.
-2. **Edit an entry until it is just over the limit** — `save` refuses at 65,537 bytes with `TooLarge { size: 65537, limit: 65536 }` and the stored entry is the previous version. Test: Task 13 `save_over_limit_keeps_previous_version`.
+1. **Wrong password, many tries** — `unlock` with a wrong password returns `WrongPassword`, never panics, never changes stored state, works with zero vaults (SQ9). Test: Task 12 `wrong_password_with_zero_vaults`.
+2. **Edit an entry until it is just over the limit** — `save` refuses at 65,537 bytes with `TooLarge { size: 65537, limit: 65536 }` and the stored entry is the previous version. Test: Task 14 `save_over_limit_keeps_previous_version`.
 3. **Non-ASCII names at the byte limit** — a title of 170 × "ж"+"ab" (342 bytes) passes; a 513-byte title made of multi-byte characters fails; limits count UTF-8 bytes, not chars. Test: Task 5 `name_limits_count_utf8_bytes`.
 4. **System clock set backwards between runs** — after a restart with `now` 1 hour earlier, the next stamp is still greater than the last stored one. Test: Task 6 `restart_with_clock_moved_back_stays_monotonic`.
-5. **Lock while reading** — a `get` that races `lock()` returns `Locked`, and after lock the in-memory index and keys are zeroized (no entry title is reachable). Test: Task 11 `lock_fails_in_flight_secret_call`.
+5. **Lock while reading** — a `get` that races `lock()` returns `Locked`, and after lock the in-memory index and keys are zeroized (no entry title is reachable). Test: Task 12 `lock_fails_in_flight_secret_call`.
+6. **One device identity on two Macs (Migration Assistant, then both in use)** — a second record with the same `(vault_id, author, seq)` and different bytes marks the author forked, is not stored, and later records from that author are refused. Test: Task 16 `different_bytes_same_seq_marks_author_forked`.
+7. **Two devices edit the same entry offline** — after both records arrive, the entry reports a lost version; saving or dismissing clears it until a new lost version appears. Test: Task 14 `parallel_edit_shows_lost_version_until_save_or_dismiss`.
 
 ---
 
@@ -49,7 +53,7 @@ crates/core/src/identity.rs        # DeviceIdentity (Ed25519 + X25519)
 crates/core/src/model.rs           # Entry, EntryBody, per-kind structs
 crates/core/src/schema.rs          # validation (strict), name limits
 crates/core/src/hlc.rs             # Clock, Hlc
-crates/core/src/record.rs          # RecordHeader, Record, seal/verify/open, size limit
+crates/core/src/record.rs          # RecordHeader (+ vault_key_gen, base), Record, seal/verify/open, size limit, record_hash
 crates/core/src/members.rs         # MemberRecord, chain validation
 crates/core/src/lww.rs             # version order, current-state selection
 crates/core/src/store/mod.rs       # Store: SQL access
@@ -274,6 +278,7 @@ fn non_canonical_input_rejected() {
 
 **Interfaces:**
 - Produces: `Clock` (index), `Clock::now_ms(&self) -> u64`; `#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)] pub struct Hlc { pub wall_ms: u64, pub counter: u32 }`; `pub struct HlcState { last: Hlc }` with `pub fn stamp(&mut self, now: u64) -> Result<Hlc>` (`ClockCounterOverflow` at `u32::MAX`), `pub fn observe(&mut self, h: Hlc)`, `pub fn check_not_ahead(h: Hlc, now: u64) -> Result<()>` (`ClockTooFarAhead` if `h.wall_ms > now + 3_600_000`). Persistence is by the caller (Store, Task 9) after every stamp/observe.
+- As built (rulings during execution): `observe(&mut self, h: Hlc, now: u64) -> Result<()>` does the 1 h drift check itself; `HlcState` is `Clone` only (no `Copy`); `Hlc` decodes only a 2-element array.
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -358,6 +363,7 @@ fn non_canonical_input_rejected() {
 
 **Interfaces:**
 - Produces: `pub enum Role { Full, Storage }` (CBOR u8 0/1; v1 creates only `Full`); `pub struct MemberRecord { pub vault_id: VaultId, pub member: PeerId, pub enc_key: [u8;32], pub role: Role, pub added_by: PeerId, pub hlc: Hlc, pub sig: [u8;64] }`; `MemberRecord::sign(body…, signer: &DeviceIdentity) -> MemberRecord`; `to_wire / from_wire`; `pub fn valid_members(vault: VaultId, records: &[MemberRecord]) -> Vec<&MemberRecord>` (fixed point: start from the genesis record, add any record whose `added_by` is valid and whose signature verifies; repeat until no change).
+- As built (ruling during execution): `pub fn valid_members<'a>(vault: VaultId, genesis: &PeerId, records: &'a [MemberRecord]) -> Vec<&'a MemberRecord>` — the genesis author is pinned locally (`vaults` table, Task 9) because `VaultMeta.created_by` is encrypted while locked; plus `valid_peers(..) -> BTreeSet<PeerId>` and `self_signed_count(vault, records) -> usize` (1B join rejects a chain with ≠ 1 self-signed record).
 - Genesis rule (§4.2): exactly one self-signed record (`member == added_by`) is the genesis; a vault's genesis is the self-signed record whose `member` equals `VaultMeta.created_by`. Any other self-signed record is invalid.
 
 - [ ] **Step 1: Write the failing tests**:
@@ -394,6 +400,7 @@ proptest! { #[test] fn validation_is_permutation_invariant(seed in any::<u64>())
   - `settings(key TEXT PRIMARY KEY, value TEXT)`; `vault_settings(vault_id BLOB PRIMARY KEY, allow_relay INTEGER NOT NULL DEFAULT 0)` (SQ5)
   - Phase 2 adds `clients` in migration 2; nothing here.
 - `pub struct Store { conn: rusqlite::Connection }` with: `open(path) -> Result<Store>`, `tx<R>(&mut self, f: impl FnOnce(&Transaction) -> Result<R>) -> Result<R>`, `insert_record(tx, &Record) -> Result<bool>` (false = duplicate, dropped silently §5), `next_seq(tx, vault, author) -> Result<u64>`, `contiguous_mark(vault, author) -> Result<u64>` (counts `records ∪ quarantine`, SQ11), `version_vector(vault) -> Result<BTreeMap<PeerId, u64>>`, `records_from(vault, author, from_seq) -> Result<Vec<Record>>` (reads `records ∪ quarantine` by `seq`, SQ11), `records_for_entry(vault, entry) -> Result<Vec<Record>>` (highest version first), `load_clock / save_clock`.
+- As built: write functions are associated functions taking the transaction (`Store::insert_record(tx, &r)`, `insert_quarantine`, `insert_member`, `insert_vault(tx, vault, genesis)`, `next_seq`, `save_clock`); reads take `&self`; table `vaults(vault_id, genesis)` added. Task 10 changes `insert_record`'s return type to `InsertOutcome`.
 - `pub enum KeyStore` (index). Methods: `get(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>>`, `put(&self, account: &str, secret: &[u8]) -> Result<()>`, `delete(&self, account: &str) -> Result<()>`. Accounts: `"device-identity"`, `"topic-key/<vault hex>"`, `"biometric-local-key"` (1D replaces the last one's backend with the biometric item). `Keychain { service }` uses `security_framework::passwords::{get_generic_password, set_generic_password, delete_generic_password}` (file-based login keychain). `InsecureFile(dir)` writes one file per account (mode 0600) and exists only with feature `test-keystore`; `p2pass-desktop` must never enable it.
 
 - [ ] **Step 1: Write the failing tests**:
@@ -413,13 +420,69 @@ fn keychain_roundtrip() { /* service "dk.fremvaerk.p2pass.test", put/get/delete 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core store keystore`; then `cargo test -p p2pass-core keychain_roundtrip -- --ignored` on a Mac (Expected: PASS; macOS may ask for keychain access once).
 - [ ] **Step 5: Commit** `git commit -m "feat(core): SQLite record store and key store"`
 
-### Task 10: LWW current state
+### Task 10: Header rework — `vault_key_gen`, `base`, `record_hash`, forked authors (added 2026-11-01)
+
+The spec amendment of 2026-11-01 (any-sync review; §4.4, §4.5, §5; ADR 0004, 0012, 0021) changes code that Tasks 2, 7 and 9 already committed. This task reworks it before anything builds on it. The record format stays `format = 1` (nothing has shipped), and the store schema stays migration 1 (no database exists yet).
+
+**Files:**
+- Modify: `crates/core/src/record.rs`, `crates/core/src/store/schema.sql`, `crates/core/src/store/mod.rs`, `crates/core/src/store/tests.rs`, `crates/core/src/keystore.rs` (doc comment only), `crates/core/src/testutil.rs`, `crates/core/src/lib.rs`, `crates/core/Cargo.toml` (`blake3 = "1"`)
+- Modify: `crates/core/tests/vectors/gen_vectors.py`, then regenerate `crates/core/tests/vectors/v1.json`
+
+**Interfaces:**
+- Consumes: Task 3 `codec::int_map`; Task 7 `RecordHeader`, `seal_raw`, `Record::{to_wire, from_wire, verify_sig, open, version, wire_len}`, `map_values`, `as_bytes`, `as_u64`; Task 9 `Store::{insert_record, insert_quarantine, records_from, records_for_entry}`.
+- Produces:
+  - `RecordHeader` gains `pub vault_key_gen: u32` and `pub base: Option<(PeerId, u64)>`. Canonical header keys (SQ26): `8: vault_key_gen` (uint), `9: base` (CBOR `null`, or the array `[author bstr(32), seq uint]`). Keys 1–7 unchanged. `from_wire` requires exactly keys 1–9 (strict, as now); `vault_key_gen` must fit u32.
+  - `pub struct HeaderFields { pub vault_id: VaultId, pub entry_id: EntryId, pub seq: u64, pub hlc: Hlc, pub vault_key_gen: u32, pub base: Option<(PeerId, u64)> }`
+  - `pub fn seal(h: HeaderFields, entry: &Entry, vk: &VaultKey, id: &DeviceIdentity) -> Result<Record>` (replaces the 7-argument form; author = `id.peer_id()`, `format = 1`, random nonce).
+  - `impl Record { pub fn record_hash(&self) -> [u8; 32] }` = BLAKE3 of `to_wire()`.
+  - `schema.sql`: `records` and `quarantine` gain `record_hash BLOB NOT NULL`, `vault_key_gen INTEGER NOT NULL`, `base_author BLOB`, `base_seq INTEGER`; `UNIQUE (vault_id, author, seq)` stays (SQ22). `peers` gains `forked_at_seq INTEGER` (NULL = not forked; SQ30). New table `dismissed_lost(vault_id BLOB, entry_id BLOB, author BLOB, seq INTEGER, PRIMARY KEY (vault_id, entry_id, author, seq))` for Task 14.
+  - `pub enum InsertOutcome { Inserted, Duplicate, Conflict { existing_hash: [u8; 32] } }`; `Store::insert_record(tx, &Record) -> Result<InsertOutcome>` and `Store::insert_quarantine(tx, &Record, reason: &str) -> Result<InsertOutcome>` (both look in `records` and `quarantine`).
+  - `Store::mark_forked(tx: &Transaction, vault: VaultId, author: PeerId, seq: u64) -> Result<()>` (upsert into `peers`, keeps the lowest `seq`); `Store::forked_authors(&self, vault: VaultId) -> Result<BTreeMap<PeerId, u64>>`.
+  - `Error::Forked { author: PeerId, seq: u64 }` (new variant; index "Core API").
+  - `keystore.rs` doc comment (SQ33, Open decision 2): the `Keychain` variant uses generic passwords in the file-based login keychain, which has no accessibility classes and is copied by Migration Assistant and restored by Time Machine (the migratable default); `kSecAttrAccessibleAfterFirstUnlock` / `ThisDeviceOnly` exist only in the data-protection keychain. No behaviour change.
+
+- [ ] **Step 1: Extend and re-run the independent vector generator.** In `gen_vectors.py`, add header keys `8: 0` and `9: [inviter_id, 7]` to `record_header_cbor`, add a second header `record_header_cbor_no_base` with `9: None`, and recompute `record_ciphertext` / `record_sig` over the new header. Run `/tmp/p2pass-vectors-venv/bin/python crates/core/tests/vectors/gen_vectors.py > crates/core/tests/vectors/v1.json` (create the venv as in `README.md` if it is gone). **Never edit `v1.json` by hand to match the Rust code**: the vectors are only worth something because a second implementation made them. Expected: `git diff v1.json` changes only the header/record values, the new key, and `sealed_box.ciphertext`.
+- [ ] **Step 2: Write the failing tests**:
+
+```rust
+// record.rs
+#[test] fn record_matches_vector() { /* as before, with base = Some((inviter_id, 7)), vault_key_gen = 0 */ }
+#[test] fn header_without_base_matches_vector() { /* canonical() == v["record_header_cbor_no_base"] */ }
+#[test] fn tamper_vault_key_gen_or_base_breaks_sig_and_aead() {
+    let mut r = sample_record(); r.header.vault_key_gen = 1;
+    assert!(matches!(r.verify_sig(), Err(Error::InvalidSignature))); assert!(matches!(r.open(&vk), Err(Error::Crypto)));
+    let mut r = sample_record(); r.header.base = None; /* same two asserts */
+}
+#[test] fn from_wire_requires_keys_8_and_9() { /* header with keys 1–7 only → Err(Schema); base with 3 elements → Err(Schema) */ }
+#[test] fn record_hash_is_blake3_of_wire() { assert_eq!(r.record_hash(), *blake3::hash(&r.to_wire()).as_bytes()); }
+// store/tests.rs
+#[test] fn insert_outcomes() {
+    // same record twice → Inserted, Duplicate; other bytes with the same (vault, author, seq) → Conflict{existing_hash}
+    // the conflicting record is not stored
+}
+#[test] fn conflict_detected_against_quarantine_too() {}
+#[test] fn mark_forked_keeps_lowest_seq() { /* mark 5 then 3 → forked_authors == {author: 3} */ }
+#[test] fn header_columns_stored() { /* vault_key_gen, base_author, base_seq round-trip through records_for_entry */ }
+```
+
+Update the existing record and store tests to the new `seal(HeaderFields { .. }, ..)` and `InsertOutcome`; keep every existing assertion.
+
+- [ ] **Step 3: Run** `cargo test -p p2pass-core record store` — Expected: FAIL (new fields and types missing).
+- [ ] **Step 4: Implement** the interfaces above.
+- [ ] **Step 5: Run** `scripts/check.sh` — Expected: PASS, including the regenerated vector tests.
+- [ ] **Step 6: Commit** `git commit -m "feat(core): record header vault_key_gen and base, record_hash fork store"`
+
+### Task 11: LWW current state
 
 **Files:**
 - Create: `crates/core/src/lww.rs`
 
 **Interfaces:**
 - Produces: `pub fn current<'a>(records: &'a [Record], usable: impl Fn(&Record) -> bool) -> Option<&'a Record>` — highest `version()` among usable records (§4.4 "Current state"); `pub fn merge_heads(a: &HeadMap, b: &HeadMap) -> HeadMap` where `HeadMap = BTreeMap<(VaultId, EntryId), (u64, u32, PeerId)>`, used only to state the merge properties.
+- Produces (§4.4 amended 2026-11-01, ADR 0004 amendment), headers only, no decryption:
+  - `pub fn parallel_edits(records: &[Record]) -> Vec<Vec<(PeerId, u64)>>` — groups of ≥ 2 records of one entry with the same `base`.
+  - `pub enum LostVersions { None, Incomplete, Lost(Vec<(PeerId, u64)>) }`
+  - `pub fn lost_versions(records: &[Record], usable: impl Fn(&Record) -> bool) -> LostVersions` — walks the `base` chain from the current record; a usable record that is neither current nor on that chain is lost; `Incomplete` if the chain names a record that is not in `records` (no warning until backfill completes).
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -434,23 +497,32 @@ proptest! {
     // delete at (100,0,A); edit at (90,0,B) → deleted. Edit at (101,0,B) → live (undelete, §4.4).
 }
 #[test] fn unusable_highest_falls_back_to_next() {}
+#[test] fn same_base_is_parallel_edit() { /* v1 base v0, v2 base v0 → one group [v1, v2] */ }
+#[test] fn lost_version_found_off_the_chain() {
+    // A: v1 (base v0). B: v2 (base v0), v3 (base v2). LWW current = v3; base chain v3→v2→v0; v1 is Lost
+    assert_eq!(lost_versions(&recs, |_| true), LostVersions::Lost(vec![v1_id]));
+}
+#[test] fn linear_history_has_no_lost_version() {}
+#[test] fn missing_base_record_is_incomplete() {}
+#[test] fn unusable_record_is_never_reported_lost() {}
 ```
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core lww`.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): per-entry LWW selection with property tests"`
 
-### Task 11: Core — open, setup, unlock, lock
+### Task 12: Core — open, setup, unlock, lock
 
 **Files:**
-- Create: `crates/core/src/core.rs`, `crates/core/src/index.rs`, `crates/core/src/failpoint.rs`, `crates/core/src/testutil.rs`
+- Create: `crates/core/src/core.rs`, `crates/core/src/index.rs`, `crates/core/src/failpoint.rs`
+- Modify: `crates/core/src/testutil.rs` (created in Task 7)
 
 **Interfaces:**
-- Consumes: Tasks 4, 6, 9.
+- Consumes: Tasks 4, 6, 9, 10.
 - Produces: `Core::open`, `peer_id`, `lock_state`, `setup`, `unlock`, `lock`, `events` (index "Core API"); `CoreConfig`, `LockState`, `CoreEvent::{Locked, Unlocked}`.
 - `Core::open` creates and stores the `DeviceIdentity` in the KeyStore when missing (before setup, so the transport can bind; §7 lists key creation after the password, and the order has no security effect). It then runs the biometric generation check: a `biometric-local-key` item whose stored generation ≠ `devices.key_generation` is deleted (§7). The item payload is canonical CBOR `{ "generation": u64, "boot_session": u64, "local_key": bstr }` (1D adds the boot check).
 - `pub fn transport_secret_key(&self) -> Zeroizing<[u8;32]>` — the Ed25519 seed for a `Transport` implementation only (§3.1 Identity: one key for transport and records). Not used by UI code.
 - Lock model: `Inner { state: RwLock<Option<Unlocked>>, epoch: AtomicU64, lock_tx: tokio::sync::watch::Sender<u64> }`. `Unlocked { local_key, vault_keys: HashMap<VaultId, VaultKey>, index: Index }`, all `ZeroizeOnDrop`. `lock()` takes the write lock, drops `Unlocked` (zeroizes), bumps `epoch`, sends on `lock_tx`, broadcasts `CoreEvent::Locked`. `pub(crate) fn with_unlocked<R>(&self, f: impl FnOnce(&Unlocked) -> Result<R>) -> Result<R>` reads `epoch` before and after `f`; if it changed it drops the result and returns `Locked`. Async secret-returning calls `select!` on `lock_rx.changed()` → `Locked` (§7 (b)).
-- `index.rs`: `pub struct Index { rows: Vec<IndexRow> }` (plain vector, chosen over in-memory FTS: phase-1 vaults are small; Task 18 measures 10,000 entries), `IndexRow { vault, entry_id, kind, title, username, urls, rp_id, folder, field_names, deleted, version }` with `Zeroizing` strings. Row blob on disk = `aead_seal(local_key, nonce, canonical(row), AAD = "p2pass/index/v1" || vault_id || entry_id)` stored as `nonce || ct`.
+- `index.rs`: `pub struct Index { rows: Vec<IndexRow> }` (plain vector, chosen over in-memory FTS: phase-1 vaults are small; Task 19 measures 10,000 entries), `IndexRow { vault, entry_id, kind, title, username, urls, rp_id, folder, field_names, deleted, version }` with `Zeroizing` strings. Row blob on disk = `aead_seal(local_key, nonce, canonical(row), AAD = "p2pass/index/v1" || vault_id || entry_id)` stored as `nonce || ct`.
 - `failpoint.rs`: `#[cfg(any(test, feature = "testutil"))] pub fn arm(name: &'static str)`; `pub(crate) fn hit(name: &str) -> Result<()>` returns `Err(Error::Storage("failpoint"))` once when armed, no-op otherwise and in release builds.
 
 - [ ] **Step 1: Write the failing tests** (`core.rs`, using `testutil::core_in(tempdir)` = `KdfParams::TEST`, `KeyStore::Memory`, `Clock::Manual`):
@@ -484,20 +556,22 @@ proptest! {
 ```
 
 - [ ] **Step 2: Run** `cargo test -p p2pass-core core::` — Expected: FAIL.
-- [ ] **Step 3: Implement** `Core` per the interfaces. `setup` writes salt (16 random bytes), `KdfParams`, `password_check`, `key_generation = 0`, `index_generation = 0`, and broadcasts `Unlocked`. `unlock` = Argon2id → `verify_password_check` → unwrap all `wrapped_keys` of the current generation → decrypt index rows → `ingest::process_on_unlock` (Task 15; a stub that does nothing until then).
+- [ ] **Step 3: Implement** `Core` per the interfaces. `setup` writes salt (16 random bytes), `KdfParams`, `password_check`, `key_generation = 0`, `index_generation = 0`, and broadcasts `Unlocked`. `unlock` = Argon2id → `verify_password_check` → unwrap all `wrapped_keys` of the current generation → decrypt index rows → `ingest::process_on_unlock` (Task 16; a stub that does nothing until then).
 - [ ] **Step 4: Run** — Expected: PASS.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): open, setup, unlock and lock with zeroization"`
 
-### Task 12: Vaults — create, list, rename, members, relay setting
+### Task 13: Vaults — create, list, rename, members, relay setting
 
 **Files:**
 - Create: `crates/core/src/vault.rs`, `crates/core/src/settings.rs`
 
 **Interfaces:**
-- Consumes: Tasks 7, 8, 9, 11.
-- Produces: `VaultApi::{list, create, rename, members, quarantine_count, allow_relay, set_allow_relay}`, `SettingsApi::{auto_lock_minutes, set_auto_lock_minutes}` (index). Also `pub(crate) fn write_entry_record(&self, tx, vault, &Entry) -> Result<Record>` (stamp HLC, persist clock, `next_seq`, seal, size check, insert, update the index row) — the one write path used by Tasks 12–14.
-- `create(name)` (§6 Create), in one transaction: random `vault_id`, `vault_key`; `topic_key = crypto::topic_key(vk)`; genesis `MemberRecord { member = added_by = self, role: Full }`; `VaultMeta { name, created_by: self, created_at: now }` record with `entry_id = EntryId::VAULT_META`; `wrapped_keys` row. After commit: `keystore.put("topic-key/<hex>", topic_key)`; broadcast `VaultsChanged`. (Joining the topic is `Node`'s job, 1B.)
-- `members` returns valid members (Task 8) with `name` from `peers.name` (SQ4) and `is_self`.
+- Consumes: Tasks 7, 8, 9, 10, 12.
+- Produces: `VaultApi::{list, create, rename, members, quarantine_count, allow_relay, set_allow_relay}`, `SettingsApi::{auto_lock_minutes, set_auto_lock_minutes}` (index). Also `pub(crate) fn write_entry_record(&self, tx, vault, &Entry) -> Result<Record>` (stamp HLC, persist clock, `next_seq`, seal, size check, insert, update the index row) — the one write path used by Tasks 13–15.
+- `create(name)` (§6 Create), in one transaction: random `vault_id`, `vault_key`; `topic_key = crypto::topic_key(vk)`; `Store::insert_vault(tx, vault_id, self)` (pins the genesis author, ruling during Task 8); genesis `MemberRecord { member = added_by = self, role: Full }`; `VaultMeta { name, created_by: self, created_at: now }` record with `entry_id = EntryId::VAULT_META`, `vault_key_gen = 0`, `base = None` (or the current VaultMeta record on rename); `wrapped_keys` row. After commit: `keystore.put("topic-key/<hex>", topic_key)`; broadcast `VaultsChanged`. (Joining the topic is `Node`'s job, 1B.)
+- `list` fills `VaultSummary.forked` from `Store::forked_authors(vault)` (empty until Task 16 can mark one).
+- `members` returns `members::valid_members(vault, &genesis, &records)` (genesis from `Store::vault_genesis`) with `name` from `peers.name` (SQ4) and `is_self`.
+- `write_entry_record` sets `base` = `(author, seq)` of the entry's current record (`None` for a new entry) and `vault_key_gen = 0`; it calls the Task 10 `seal(HeaderFields { .. }, ..)` and `Store::insert_record(tx, &r)`.
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -516,16 +590,17 @@ proptest! {
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core vault settings`.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): vault genesis, list, rename and settings"`
 
-### Task 13: Entries — CRUD, size, search
+### Task 14: Entries — CRUD, size, search
 
 **Files:**
 - Create: `crates/core/src/entry.rs`
 
 **Interfaces:**
-- Consumes: Task 12 `write_entry_record`.
+- Consumes: Task 13 `write_entry_record`.
 - Produces: `EntryApi::{list, get, measure, save, delete}` and `Core::search` (index).
 - `save` sets `updated_at = now` (and `created_at` when the entry is new), runs `schema::validate`, refuses `Kind::VaultMeta` (only `VaultApi` writes it), builds the full record and refuses above 65,536 bytes with `TooLarge`. `measure` builds the same record without storing it and returns `wire_len`. `delete` writes a tombstone: the current entry with `deleted = true`. `get` decrypts the current record (not the index) and returns `NotFound` for a tombstone.
 - `search(query)`: case-insensitive substring over title, username, urls, rp_id and `Secret` field names in all vaults' index rows; never over values (ADR 0023).
+- Lost-version warning (§4.4, §8, SQ27): `EntrySummary.lost_version: bool` is true when `lww::lost_versions` returns `Lost(ids)` and `ids` is not a subset of the entry's dismissed set. `pub fn dismiss_lost_versions(&self, vault: VaultId, entry: EntryId) -> Result<()>` stores the current lost ids in the device-local table `dismissed_lost(vault_id, entry_id, author, seq)` (created in Task 10). `save` of that entry also dismisses the lost ids it saw. A new lost record shows the warning again.
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -558,19 +633,24 @@ proptest! {
 #[test] fn index_blob_on_disk_has_no_plaintext() {
     // save Login titled "CANARY-7f3a"; read the SQLite file bytes; assert no "CANARY-7f3a"
 }
+#[test] fn save_sets_base_to_current_record() { /* first save base None; second save base == (self, seq of first) */ }
+#[test] fn parallel_edit_shows_lost_version_until_save_or_dismiss() {
+    // second member writes v2 on the same base as local v1' (testutil::foreign_record with base) →
+    // lost_version true; dismiss → false; another foreign record on that base → true again; save → false
+}
 ```
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core entry`.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): entry CRUD, record size check and search"`
 
-### Task 14: Folders and move to vault
+### Task 15: Folders and move to vault
 
 **Files:**
 - Modify: `crates/core/src/entry.rs`
 
 **Interfaces:**
 - Produces: `EntryApi::{folders, move_to_vault}`; `list(vault, FolderFilter)` with resolution: an entry is in folder F only if `F` is a non-deleted `Folder` in the same vault; otherwise it shows under `NoFolder` (§4.3). Deleting a folder writes one tombstone and rewrites no entries. Saving an entry with `folder = None` clears a dangling id.
-- `move_to_vault(from, id, to)`: one SQLite transaction writes a new entry in `to` (fresh `EntryId::random()`, all fields kept incl. Passkey `credential_id` and key, `folder = None`) and a tombstone of `id` in `from`; `failpoint::hit("move_between_writes")` sits between the two inserts. Peers see the records only after commit (1B pushes after commit).
+- `move_to_vault(from, id, to)`: one SQLite transaction writes a new entry in `to` (fresh `EntryId::random()`, all fields kept incl. Passkey `credential_id` and key, `folder = None`, `base = None`) and a tombstone of `id` in `from` (`base` = the source's current record); `failpoint::hit("move_between_writes")` sits between the two inserts. Peers see the records only after commit (1B pushes after commit).
 
 - [ ] **Step 1: Write the failing tests** (§12 folder and move items):
 
@@ -596,12 +676,12 @@ proptest! {
 #[test] fn passkey_move_keeps_credential_id_and_key() {}
 ```
 
-(The two concurrent cases of §12 — concurrent folder delete + item move, and a higher-stamped source edit after a move — need a second author and are in Task 15.)
+(The two concurrent cases of §12 — concurrent folder delete + item move, and a higher-stamped source edit after a move — need a second author and are in Task 16.)
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core folder move_to_vault`.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): one-level folders and move to vault (ADR 0022)"`
 
-### Task 15: Ingest, quarantine, unlock processing, index generations
+### Task 16: Ingest, quarantine, unlock processing, index generations
 
 **Files:**
 - Create: `crates/core/src/ingest.rs`
@@ -610,9 +690,10 @@ proptest! {
 **Interfaces:**
 - Produces (used by 1B sync):
   - `pub(crate) fn ingest_members(&self, vault: VaultId, recs: Vec<MemberRecord>) -> Result<usize>` — stores records, re-validates the chain (order-independent), returns the number of newly valid members.
-  - `pub(crate) fn ingest_records(&self, vault: VaultId, recs: Vec<Record>, checkpoint: bool) -> Result<IngestReport>` — per record: size ≤ limit, `verify_sig`, author is a valid member now (`UnknownAuthor` otherwise), `check_not_ahead` (`ClockTooFarAhead`), `hlc.observe` + persist, `insert_record` (duplicates dropped). Any error aborts the batch with that error (the session closes, §5). When unlocked, the touched entries are processed at once (below); when locked, only stored (ADR 0009).
+  - `pub(crate) fn ingest_records(&self, vault: VaultId, recs: Vec<Record>, checkpoint: bool) -> Result<IngestReport>` — per record: size ≤ limit, author not forked in this vault (`Error::Forked { author, seq }` otherwise), `verify_sig`, author is a valid member now (`UnknownAuthor` otherwise; members via `valid_members(vault, &genesis, ..)`), `hlc.observe(h, now)` (returns `ClockTooFarAhead`) + persist, `Store::insert_record(tx, &r)`: `Inserted` → stored, `Duplicate` (same `record_hash`) → dropped silently, `Conflict` (same `(vault_id, author, seq)`, different hash) → `Store::mark_forked(tx, vault, author, seq)`, emit `CoreEvent::ForkDetected { vault, author }`, and abort the batch with `Error::Forked { author, seq }` (1B sends a `Forked` frame and closes). Any error aborts the batch with that error (the session closes, §5). When unlocked, the touched entries are processed at once (below); when locked, only stored (ADR 0009).
   - `pub struct IngestReport { pub stored: usize, pub duplicates: usize }`
-  - `pub(crate) fn process_on_unlock(&self) -> Result<()>` — for every entry whose highest record version is above its index row's version: open records from the highest down; a record that verifies but fails decrypt or schema moves to `quarantine` with a reason; the first usable one becomes the index row. Broadcasts `QuarantineChanged`.
+  - `pub(crate) fn process_on_unlock(&self) -> Result<()>` — for every entry whose highest record version is above its index row's version: open records from the highest down; a record whose `vault_key_gen` names a vault-key generation this device does not hold moves to `quarantine` with reason `QuarantineReason::UnknownVaultKey`; a record that fails decrypt or schema moves there with `QuarantineReason::DecryptOrParse`; the first usable one becomes the index row. Broadcasts `QuarantineChanged`.
+  - `pub enum QuarantineReason { DecryptOrParse, UnknownVaultKey }` stored as those exact strings in `quarantine.reason` (SQ35; never an error text).
   - `pub(crate) fn rebuild_index(&self) -> Result<()>` — writes all rows tagged `index_generation + 1`, then flips `devices.index_generation` and deletes old rows in one transaction; `failpoint::hit("rebuild_before_flip")` before the flip.
   - `testutil::second_member(core, vault) -> DeviceIdentity` — makes a second identity a valid member (member record signed by `core`'s identity) and returns it; `testutil::foreign_record(id, vault, entry, hlc, seq, &vk) -> Record`; `testutil::vault_key(core, vault) -> VaultKey` (test-only reach-in).
 
@@ -637,12 +718,18 @@ proptest! {
     c.rebuild_index_for_test().unwrap(); assert_eq!(all_titles(&c), expected);
 }
 #[test] fn hlc_observes_ingested_stamp() { /* ingest (now+10_000, 3) → next local stamp > it */ }
+#[test] fn identical_bytes_same_seq_is_silent_duplicate() {}
+#[test] fn different_bytes_same_seq_marks_author_forked() {
+    // second member signs two different records with seq 1 → first stored; second → Err(Forked{author, seq: 1}),
+    // ForkDetected event, Store::forked_authors(vault) == {author: 1}; a later seq-2 record from author → Err(Forked)
+}
+#[test] fn unknown_vault_key_gen_quarantined_with_own_reason() { /* record with vault_key_gen = 1 → reason "UnknownVaultKey" */ }
 ```
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core ingest`.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): record ingest, quarantine and index generations"`
 
-### Task 16: Master-password change
+### Task 17: Master-password change
 
 **Files:**
 - Create: `crates/core/src/password.rs`
@@ -670,7 +757,7 @@ proptest! {
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core password`.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): master-password change as a generation switch"`
 
-### Task 17: Password generator and TOTP
+### Task 18: Password generator and TOTP
 
 **Files:**
 - Create: `crates/core/src/generator.rs`, `crates/core/src/totp.rs`, `crates/core/assets/eff_large_wordlist.txt`, `crates/core/assets/EFF-WORDLIST-LICENSE`
@@ -697,7 +784,7 @@ proptest! {
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-core generator totp`.
 - [ ] **Step 5: Commit** `git commit -m "feat(core): password generator and TOTP"`
 
-### Task 18: Phase-1A acceptance — single-device vault end to end
+### Task 19: Phase-1A acceptance — single-device vault end to end
 
 **Files:**
 - Create: `crates/core/tests/local_vault.rs`
@@ -714,5 +801,6 @@ proptest! {
 
 ## Self-review notes (for the executor)
 
-- §12 core items covered here: KATs (Tasks 2–4, 7), signing (7), membership chain (8), HLC (6), LWW properties (10), folders (14, 15), move to vault (14, 15), quarantine (15), lock zeroization + in-flight cancel (11), password-change crash points (16), index generations (15), `Secret` schema (5), record limit 65,536 / 65,537 (7). The sync items and "two 40 KiB records in one `Records` frame" are in 1B.
+- §12 core items covered here: KATs (Tasks 2–4, 7, regenerated in 10), signing (7), membership chain (8), HLC (6), header rework + fork store (10), LWW properties + parallel edits (11), folders (15, 16), move to vault (15, 16), quarantine incl. `UnknownVaultKey` (16), fork detection (16), lock zeroization + in-flight cancel (12), password-change crash points (17), index generations (16), `Secret` schema (5), record limit 65,536 / 65,537 (7). The sync items and "two 40 KiB records in one `Records` frame" are in 1B.
+- Renumbered 2026-11-01: the old Tasks 10–18 are now Tasks 11–19; Task 10 is new (any-sync review). Tasks 1–9 were already executed when the amendment came.
 - §4.5 `clients` table: phase 2.

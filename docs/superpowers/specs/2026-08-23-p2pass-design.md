@@ -1,6 +1,6 @@
 # p2pass — Design Spec
 
-Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders, 2026-10-31 `Secret` kind and CLI, 2026-10-31 Slint UI, 2026-10-31 license and UI gate results)
+Date: 2026-08-23 (revised 2026-09-20 after external review, 2026-10-31 folders, 2026-10-31 `Secret` kind and CLI, 2026-10-31 Slint UI, 2026-10-31 license and UI gate results, 2026-11-01 comparison with Anytype any-sync)
 Status: approved design, pre-implementation
 Source brief: `docs/project.md`
 
@@ -159,12 +159,38 @@ for vaults with the opt-in toggle on. The join handshake (§6) runs under the
 vault's policy; for a vault that does not exist yet on the joiner, the
 joiner's default policy (`DirectOnly`) applies.
 
+**macOS Local Network permission** (added 2026-11-01). From macOS 15, local
+network privacy applies per app: mDNS (multicast), outgoing connections and
+UDP sends to LAN addresses need the user's Local Network permission (Apple
+TN3179). The desktop app's `Info.plist` carries `NSLocalNetworkUsageDescription`.
+`NSBonjourServices` is only for the Bonjour APIs (net-iroh does its own mDNS
+over sockets), and the multicast entitlement is not required on macOS
+(TN3179). Command-line tools run from Terminal are allowed automatically, so a
+test run from Terminal does not prove the signed app. net-iroh detects a
+denial (Network framework path status `localNetworkDenied`) and reports
+"LAN blocked"; the desktop then shows "LAN sync is blocked by macOS settings"
+with the path System Settings → Privacy & Security → Local Network. Internet
+paths keep working.
+
+**Limits on remote input** (added 2026-11-01). Addresses from an invite, an
+address hint or a discovery record are remote input: net-iroh takes at most
+2 relay URLs and at most 8 direct addresses per peer and drops the rest, and
+it accepts at most 4 in-flight inbound connections per source address.
+
 ## 4. Data model
 
 ### 4.1 Identity and keys
 
 - **Device signing key**: Ed25519 keypair generated on first run, stored in the
-  OS keychain, accessible while the app is locked (needed for sync).
+  OS keychain, accessible while the app is locked (needed for sync). Keychain
+  class (added 2026-11-01, default pending the user's decision):
+  `kSecAttrAccessibleAfterFirstUnlock`, not synchronizable, **not**
+  `ThisDeviceOnly`, so that Migration Assistant and a one-device Time Machine
+  restore keep the identity (intent, not yet verified). A clone that runs on
+  two Macs is caught by fork detection (§5). The alternative,
+  `ThisDeviceOnly`, stops clones but makes a restored device lose its identity,
+  and v1 has no export to move a vault to a new identity. The biometric cache
+  item below stays `ThisDeviceOnly`.
 - **Device encryption key**: an independent X25519 keypair generated alongside
   it (no Ed25519→X25519 conversion), published in the device's member records.
   Stored like the signing key.
@@ -220,7 +246,8 @@ Member record (plaintext, signed):
   holds `topic_key` and never the vault key — it replicates and forwards
   signed ciphertext it cannot read (a "blind peer" in PearPass terms, e.g. an
   always-on home server), solving the "both devices must be online at once"
-  gap without trusting anyone with secrets.
+  gap without trusting anyone with secrets. It matters most from phase 3: an
+  iOS app in the background cannot keep a sync session open.
 
 ### 4.3 Entries
 
@@ -336,6 +363,8 @@ Record {
     seq:       u64            // per-author, contiguous from 1, never reused
     hlc:       (wall_ms: u64, counter: u32)
     nonce:     [u8;24]        // random per record
+    vault_key_gen: u32        // generation of the vault key that encrypts this record; v1 writes 0
+    base:      Option<(PeerId, u64)>  // (author, seq) of the record that was current when the edit started; None only for an entry's first record
   }
   ciphertext: Vec<u8>         // XChaCha20-Poly1305(vault_key, nonce, plaintext, AAD = canonical(header))
   sig:        [u8;64]         // Ed25519(author, canonical(header) || ciphertext)
@@ -345,7 +374,27 @@ plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
 
 - **Canonical encoding**: deterministic CBOR (RFC 8949 §4.2.1) of the header
   map with fixed key order. The same bytes are used as AEAD AAD and as the
-  signed message, so no field can be altered without breaking both.
+  signed message, so no field can be altered without breaking both. This
+  includes `vault_key_gen` and `base`. The format stays `format = 1`: nothing
+  has shipped.
+- **Vault-key generation** (added 2026-11-01, from any-sync's `readKeyId`):
+  every record names the vault-key generation that encrypts it. v1 has one
+  generation (0); rotation (ADR 0008) adds more, and topics follow the key
+  (ADR 0021). A record whose `vault_key_gen` names a key this device does not
+  hold goes to `quarantine` with its own reason, `UnknownVaultKey`, separate
+  from "decrypt or parse failed".
+- **Base version and parallel edits** (added 2026-11-01): `base` is the
+  `(author, seq)` of the record that was current on the writing device when
+  the edit started. It is in the plaintext header because merge compares
+  plaintext headers only (ADR 0004). Two records of one entry with the same
+  `base` are a **parallel edit** (any fork in the base tree has two children
+  of one node). LWW still picks the current record; nothing merges in v1.
+  The entry shows a **lost-version warning** when a usable record of the
+  entry exists that is neither the current record nor on the current
+  record's `base` chain (example: A writes v1 on base v0; B writes v2 on base
+  v0, then v3 on base v2; LWW picks v3, and v1 lost). While a base record on
+  the chain has not been received yet, no warning is shown until backfill
+  completes. A per-field merge that uses `base` is a later feature.
 - **Version order** for LWW is `(hlc.wall_ms, hlc.counter, author bytes)`.
   `seq` is *not* part of the order; it exists for transfer bookkeeping (§5).
 - **HLC rules** (per device, one clock for all vaults, persisted in
@@ -365,9 +414,10 @@ plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
   presented to users as "newest always wins".
 - **Current state** of an entry = the highest-version record that is
   *usable* (decrypts and parses). A record that verifies (signature,
-  membership) but fails decryption or schema validation on unlock is moved to
-  `quarantine`, the next-highest usable record becomes current, and the UI
-  shows a per-vault warning. Older usable records are retained (history is
+  membership) but fails decryption or schema validation on unlock, or names an
+  unknown `vault_key_gen`, is moved to `quarantine` (reason `DecryptOrParse`
+  or `UnknownVaultKey`), the next-highest usable record becomes current, and
+  the UI shows a per-vault warning. Older usable records are retained (history is
   free; UI for it is deferred).
 - **Tombstones**: a delete is a stamped record with `deleted = true`. Records
   already seen cannot resurrect anything (they are already ordered). A
@@ -389,10 +439,10 @@ plaintext = canonical CBOR of { format: 1, kind, entry: Entry }
 |---|---|---|
 | `devices` | own peer id, salt, Argon2 params, `clock` (last HLC), `key_generation` | plaintext (no secrets) |
 | `wrapped_keys` | vault_id → wrapped vault key, `key_generation` | wrapped (§4.1) |
-| `records` | all records, ciphertext; unique on `(author, seq)` | encrypted by vault key |
+| `records` | all records, ciphertext, BLAKE3 `record_hash` of the wire bytes; unique on `(vault_id, author, seq)` (`seq` counts per author per vault) | encrypted by vault key |
 | `quarantine` | records that verified but did not decrypt/parse | encrypted by vault key |
 | `members` | member records | signed, plaintext PeerIds |
-| `peers` | known peer ids + last-seen addr hints per vault, backoff state | plaintext (ids only) |
+| `peers` | known peer ids + last-seen addr hints per vault, backoff state, `forked` flag (§5) | plaintext (ids only) |
 | `entry_index` | one row per entry: `entry_id`, `vault_id`, encrypted blob of {kind, title, username, urls, rp_id, folder, field names} (a `Folder` row's title is its name; field names only for `Secret`, values are never indexed), `index_generation` | per-row XChaCha20-Poly1305 under local key |
 | `clients` | connected apps (§9.1): client id, client kind (`Browser` \| `Cli`), label, token hash, allowed vault ids | token hashed (BLAKE3) |
 
@@ -417,7 +467,31 @@ VersionVector = { author PeerId → highest contiguous seq held }
 
 Records received out of order (checkpoint mode, below) are stored but do not
 advance the contiguous mark until the gap is filled; `records` is unique on
-`(author, seq)`, so duplicates are dropped silently.
+`(vault_id, author, seq)`, so a duplicate with **identical bytes** (same
+`record_hash`) is dropped silently.
+
+**Forked author** (added 2026-11-01). p2pass names a record by
+`(author, seq)`, not by its hash, so two different records can share a name
+when one device identity runs on two computers (Migration Assistant to a new
+Mac while the old one stays in use, or a Time Machine restore that reuses
+`seq` numbers). A record whose `(vault_id, author, seq)` is already held with
+a **different** `record_hash` is not dropped: the receiver marks that author
+`forked` for that vault (device-local, in `peers`), refuses every further
+record from that author, tells the other side with a `Forked { author, seq }`
+frame before it closes the stream, and shows a per-vault warning: "This
+device identity is in use on two computers. Remove p2pass data on one of them
+and pair it again." A forked author is left out of the `Done` comparison
+(step 6), so the vault shows the fork warning, not "syncing". Re-signing a
+device's own colliding records with new `seq` values is a later design item.
+
+**Own-author rule** (added 2026-11-01). If a peer's `VersionVector` has a
+higher mark for **my own** author than I hold, my store is older than the
+vault (a restore). I backfill my own records first, move my next `seq` above
+that mark, and refuse local writes to that vault until this finishes. The
+write block ends when that session ends, with or without success. A peer
+whose `Done` mark for my author is higher than what it backfilled is a
+protocol error (close the stream; a failed session for backoff). Writes made
+before that first sync can still collide; fork detection catches them.
 
 **Session** (one QUIC stream per shared vault):
 
@@ -429,18 +503,25 @@ advance the contiguous mark until the gap is filled; `records` is unique on
    vault, i.e. a fresh joiner): sender streams the current (highest usable)
    record for every entry plus all tombstones, marked `Checkpoint`. The
    receiver stores them as out-of-order records and immediately materialises
-   a usable vault.
+   a usable vault. The checkpoint is **optional for the sender** (added
+   2026-11-01): a future `Storage` member cannot decrypt, so it cannot pick
+   the highest usable record. The receiver must converge by backfill alone.
 5. **Backfill phase**: for each author, sender streams records from the
    receiver's contiguous mark upwards in `seq` order; out-of-order records
    already held are skipped by the unique index and the contiguous mark
    advances over them.
 6. `Done { vector }` from each side once it has nothing more to send. A sync is
-   **complete** when both `Done` vectors are equal. An interrupted session
+   **complete** when both `Done` vectors are equal, leaving out forked
+   authors. An interrupted session
    leaves the store consistent: the contiguous marks reflect exactly what is
    held, and the next session resumes from them (a partially received
    checkpoint is simply completed by backfill).
 7. Local writes are pushed immediately (`Records`) on every open session for
    that vault.
+8. **Periodic re-check** (added 2026-11-01; any-sync re-runs head sync every
+   20 s as a safety net for lost pushes): on an open session, each side sends
+   `VersionVector` again after 5 minutes without traffic; a difference starts
+   backfill. This is allowed after `Done`.
 
 **Triggers and retry**: app start, unlock, transport connectivity/discovery
 events, local write. Additionally, per peer: a failed connection attempt or a
@@ -451,7 +532,7 @@ every known peer that is currently reachable.
 
 **Wire format**: length-prefixed (u32 LE, ≤ 256 KiB per frame) deterministic
 CBOR. Message types: `Hello`, `Members`, `VersionVector`, `Records{items,
-checkpoint: bool}`, `Done`. Any malformed frame, oversize frame, invalid
+checkpoint: bool}`, `Done`, `Forked{author, seq}`. Any malformed frame, oversize frame, invalid
 signature, or unknown author closes the stream (and counts as a failed
 session for backoff).
 
@@ -595,6 +676,12 @@ Screens (phase 1):
 - Join-confirm dialog with SAS code (modal, can appear while app is in
   background → system notification brings it forward)
 - Vault warning banner when `quarantine` is non-empty
+- Per-vault warning for a forked device identity (§5), and the per-entry
+  lost-version warning for a parallel edit (§4.4): "Another version of this
+  item was saved on another device at the same time. It is stored but not
+  shown." (v1 has no history screen.)
+- "LAN sync is blocked by macOS settings" with the path System Settings →
+  Privacy & Security → Local Network (§3.1)
 
 ## 9. Connected apps: Chrome extension and CLI (apps/extension, apps/native-host, apps/cli)
 
@@ -1091,13 +1178,19 @@ docs/
   checkpoint then backfill converges, duplicate delivery, out-of-order
   delivery, simulated partitions; quarantine fallback; lock zeroization and
   in-flight call cancellation; master-password change crash points (kill
-  between each step, restart, assert state); index rebuild generations.
+  between each step, restart, assert state); index rebuild generations;
+  (2026-11-01) parallel-edit detection and the lost-version warning, forked
+  author on a `record_hash` mismatch, the own-author rule after a restore,
+  `UnknownVaultKey` quarantine, the 5-minute re-check, and convergence by
+  backfill alone when the sender skips the checkpoint.
 - **net-iroh**: integration tests — two endpoints on localhost: create +
   invite + join + sync with the relay disabled; SAS derivation matches on both
   ends; and, with a local iroh relay running and direct paths blocked
   (firewalled UDP), `DirectOnly` refuses to sync and `AllowRelay` syncs — the
   relay's traffic log shows only ciphertext frames. Path-change during a
-  session under `DirectOnly` closes the stream.
+  session under `DirectOnly` closes the stream. (2026-11-01) The remote-input
+  caps (2 relay URLs, 8 direct addresses, 4 in-flight inbound connections per
+  source) hold.
 - **desktop**: Rust-level tests of the UI-facing API against a temp SQLite,
   plus `Window::take_snapshot()` screenshot tests; manual checklist for
   Touch ID (including cancel), reboot invalidation, QR scan, join-confirm
@@ -1105,7 +1198,10 @@ docs/
   (Ukrainian and Japanese: composition text inline, candidate window near
   the field), typing / paste / selection / the reveal button in the
   password field, and a VoiceOver smoke test (ADR 0025 gate items moved
-  here).
+  here); (2026-11-01) Local Network permission allowed and denied on the
+  signed app (on macOS before 27.2 the permission cannot be reset, so test
+  "denied" on a second macOS user account or in a VM), and a migration or
+  restore of the device key to a second user account or a VM.
 - **iOS app** (phase 3): before the work starts, VoiceOver on iOS (ADR 0025
   gate); manual checklist for touch navigation, scrolling, keyboard
   avoidance, Face ID match, and the desktop text-input items above.
@@ -1235,3 +1331,16 @@ Each phase gets its own implementation plan.
   ADR 0025). ADR 0025 gate results: macOS VoiceOver pass, iOS VoiceOver not
   tested (now required before phase-3 iOS app work), the other gate checks
   not run and moved to the test checklists: §10, §11, §12.
+- 2026-11-01: comparison with Anytype any-sync. Adopted: `vault_key_gen` in
+  every record header (§4.4, from `readKeyId`); `base` in every record header
+  with parallel-edit detection and a lost-version warning (§4.4, ADR 0004);
+  forked-author detection with `record_hash`, the own-author rule after a
+  restore, and the keychain class for device keys (§4.1, §4.5, §5, ADR 0012);
+  a periodic `VersionVector` re-check (§5); an optional checkpoint for the
+  sender and the phase-3 note on `Storage` members (§4.2, §5); the macOS
+  Local Network permission (§3.1, §8); limits on remote input (§3.1); notes
+  for the revocation design (ADR 0008). Not adopted: the hash-range diff
+  `ldiff` (the per-author version vector is exact, one number per device),
+  consensus and coordinator nodes (they need servers; ADR 0001, 0002), and a
+  per-object DAG with a CRDT (ADR 0004 reasons still hold; `base` gives the
+  detection part).

@@ -29,6 +29,8 @@
 3. **A copied password left on the clipboard** — cleared after 90 s, and on lock, but only if the clipboard still holds the value p2pass put there (SQ15). Test: Task 6 `clipboard_cleared_after_90s_and_on_lock_if_unchanged`.
 4. **A join request while the user edits an entry or the app is in the background** — the confirm dialog comes to the front and is not lost; a second request queues behind it. Test: Task 9 `join_confirm_preempts_and_queues`.
 5. **512-byte names, emoji, right-to-left text in sidebar and list** — text elides, rows keep their height, nothing overlaps. Test: Task 5 snapshot `long_names_elide`.
+6. **The user clicks "Don't Allow" on the macOS Local Network alert** — the app still syncs over the internet and shows "LAN sync is blocked by macOS settings" with the System Settings path, not a generic error. Test: Task 5 `lan_blocked_banner_shows_settings_path`; manual D9.
+7. **Two devices edited the same item offline** — the item shows the lost-version notice; "Dismiss" or a save clears it. Test: Task 6 `lost_version_notice_dismiss_and_save`.
 
 ---
 
@@ -83,7 +85,7 @@ docs/testing/desktop-manual.md              # §12 manual checklist + §13 accep
   - `runtime.rs`: `pub struct Rt { handle: tokio::runtime::Handle }` started on a thread named `p2pass-rt` (multi-thread runtime, 2 workers) after `AppWindow::new()` (prototype finding: `invoke_from_event_loop` needs the backend); `pub fn spawn_ui<R: Send + 'static>(&self, w: slint::Weak<AppWindow>, fut: impl Future<Output = R> + Send + 'static, done: impl FnOnce(AppWindow, R) + Send + 'static)`.
   - `ui/theme.slint`: `export global Theme` with the canvas palette (prototype `Theme` values: `accent` `#0E7C66` / dark `#3CCBA8`, greys, `warning-bg`/`warning-text`), `dark` follows `Palette.color-scheme`.
   - `main.rs`: create the data directory (0700), take `app.lock` with `fs2`/`flock` (second instance: focus the first by `NSRunningApplication` activate and exit 0), open `Core` (`KeyStore::Keychain { service: "dk.fremvaerk.p2pass.desktop" }`, `KdfParams::DESKTOP`, `Clock::System`, `device_name` from `platform::device_name()` = `NSHost.currentHost.localizedName`), show the window.
-  - `bundle/make-app.sh [--sign "<identity>"]`: `cargo build --release -p p2pass-desktop`, assemble `target/p2pass.app` with `Info.plist` (`CFBundleIdentifier dk.fremvaerk.p2pass.desktop`, `NSCameraUsageDescription "p2pass uses the camera to scan a vault invite QR code."`, `LSMinimumSystemVersion 13.0`); with `--sign "<identity>" --profile <path>`, copy the profile to `Contents/embedded.provisionprofile`, then `codesign --force --options runtime --entitlements bundle/p2pass.entitlements --sign "<identity>"`. `keychain-access-groups` is a restricted entitlement on macOS: without an embedded profile that authorizes it, the app does not launch or gets `errSecMissingEntitlement` (-34018) (Apple TN3125).
+  - `bundle/make-app.sh [--sign "<identity>"]`: `cargo build --release -p p2pass-desktop`, assemble `target/p2pass.app` with `Info.plist` (`CFBundleIdentifier dk.fremvaerk.p2pass.desktop`, `NSCameraUsageDescription "p2pass uses the camera to scan a vault invite QR code."`, `NSLocalNetworkUsageDescription "p2pass finds and syncs with your other devices on this network."`, `LSMinimumSystemVersion 13.0`; no `NSBonjourServices` — net-iroh does not use the Bonjour APIs — and no multicast entitlement, which macOS does not require (Apple TN3179)); with `--sign "<identity>" --profile <path>`, copy the profile to `Contents/embedded.provisionprofile`, then `codesign --force --options runtime --entitlements bundle/p2pass.entitlements --sign "<identity>"`. `keychain-access-groups` is a restricted entitlement on macOS: without an embedded profile that authorizes it, the app does not launch or gets `errSecMissingEntitlement` (-34018) (Apple TN3125).
   - `tests/snapshots.rs` (`[[test]] harness = false`, runs on the main thread because winit needs it): `fn snapshot(name: &str, setup: impl FnOnce(&AppWindow))` renders at 1100×700, scale 2, light and dark, compares with `tests/snapshots/<name>-{light,dark}.png` (pass if ≥ 99.5 % of pixels differ by ≤ 8 per channel); `P2PASS_UPDATE_SNAPSHOTS=1` rewrites the goldens.
   - `scripts/check.sh` adds: `cargo tree -p p2pass-desktop -e features --edges normal | grep -E 'test-keystore|mem-transport|testutil' && exit 1 || true`.
 
@@ -170,18 +172,21 @@ Snapshots: `onboarding`, `lock`, `lock-wrong-password`.
 - Produces view models: `SidebarRow { key: RowKey, label: String, count: usize, depth: u8 }` with `RowKey::{Vault(VaultId), Folder(VaultId, EntryId), NoFolder(VaultId), Kind(Kind)}`; `EntryRow { vault, id, kind, title, subtitle }` (subtitle = username, `rp_id`, or `Secret` field names); `VaultStatusVm { text: String, warning: bool, show_relay_toggle: bool, allow_relay: bool }`.
 - Layout (§8): three panes — sidebar (each vault with its folders and "No folder"; a "Kinds" section filtering the list by kind), entry list, detail. ⌘K focuses search; search spans all vaults and folders (`core.search`). Create vault (name dialog). Per-vault status line: "In sync", "Syncing…", "No other device online", or "*device* reachable only via relay — sync paused" with the toggle "Allow relayed sync (still end-to-end encrypted)" (§2, §8). A warning banner when `quarantine_count > 0`: "Some items in *vault* could not be read on this device." (§8).
 - Text elides at the right; titles use `overflow: elide`.
+- Warnings added 2026-11-01 (§3.1, §5, §8): a per-vault fork banner when `VaultSummary.forked` is non-empty: "This device identity is in use on two computers. Remove p2pass data on one of them and pair it again." (names the device); a window-level banner while `node.lan_blocked()` / `CoreEvent::LanBlocked { blocked: true }`: "LAN sync is blocked by macOS settings. Allow p2pass in System Settings → Privacy & Security → Local Network." with a button that opens `x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork` (SQ32).
 
 - [ ] **Step 1: Write the failing tests**:
 
 ```rust
 #[tokio::test] async fn sidebar_lists_vaults_folders_and_no_folder() {}
+#[tokio::test] async fn fork_banner_names_device() {}
+#[tokio::test] async fn lan_blocked_banner_shows_settings_path() {}
 #[tokio::test] async fn kind_filter_and_folder_filter_combine() {}
 #[tokio::test] async fn search_spans_vaults_and_clears_selection() {}
 #[tokio::test] async fn paused_status_names_device_and_shows_toggle() {}
 #[tokio::test] async fn quarantine_banner_appears() {}
 ```
 
-Snapshots: `main-empty`, `main-two-vaults`, `main-paused`, `long_names_elide` (512-byte title, emoji, Arabic text).
+Snapshots: `main-empty`, `main-two-vaults`, `main-paused`, `main-forked`, `main-lan-blocked`, `long_names_elide` (512-byte title, emoji, Arabic text).
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-desktop`.
 - [ ] **Step 5: Commit** `git commit -m "feat(desktop): three-pane main window with search and sync status"`
@@ -195,6 +200,7 @@ Snapshots: `main-empty`, `main-two-vaults`, `main-paused`, `long_names_elide` (5
 - Produces: `DetailVm { title, kind, rows: Vec<FieldRow>, folder_name: Option<String> }`, `FieldRow { label, value: String /* masked "••••••" when concealed */, concealed: bool, copyable: bool, multiline: bool }`; `EditForm` per kind (one struct per kind, fields as `String`); `AppController::{select_entry, reveal(field), hide, copy(field), new_entry(kind), edit_entry, save_edit, cancel_edit, delete_entry, generate(mode)}`.
 - Concealed fields (password, cvv, card number, private key, TOTP secret) show only after a click (§8); `reveal` calls `entry().get()` and keeps the value only in `UiState.revealed`; selection change, hide and lock drop it. Copy writes with arboard, starts a 90 s timer, and clears the clipboard then — and on lock — only if it still holds the copied value (SQ15). Login detail shows the current TOTP code and seconds left (`p2pass_core::totp::code`, 1 s `slint::Timer`).
 - Passkey (SQ12): detail shows `rp_id`, `rp_name`, `user_name`, created date; edit allows `rp_name` and `user_name`; delete; no "New Passkey" in the new-item menu.
+- Lost-version notice (§4.4, §8, SQ27): when `EntrySummary.lost_version`, the detail shows "Another version of this item was saved on another device at the same time. It is stored but not shown." with a "Dismiss" button (`entry().dismiss_lost_versions`); the list row shows a small warning mark.
 - Generator panel in the Login edit form: length 4–128 (default 20), lower / upper / digits / symbols, passphrase mode (words 3–20, separator), "Use" fills the password field.
 - Edit forms refuse a title over 512 bytes with an inline message (§4.3).
 
@@ -211,7 +217,9 @@ Snapshots: `main-empty`, `main-two-vaults`, `main-paused`, `long_names_elide` (5
 #[tokio::test] async fn title_over_512_bytes_refused_in_form() {}
 ```
 
-Snapshots: `detail-login`, `detail-login-revealed`, `edit-login-generator`, `detail-card`, `detail-identity`.
+Snapshots: `detail-login`, `detail-login-revealed`, `edit-login-generator`, `detail-card`, `detail-identity`, `detail-lost-version`.
+
+Add to the test list: `#[tokio::test] async fn lost_version_notice_dismiss_and_save() {}` (two controllers on a `MemNetwork`, partitioned edits of one Login, heal → notice; Dismiss → gone; new parallel edit → back; save → gone).
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-desktop`.
 - [ ] **Step 5: Commit** `git commit -m "feat(desktop): entry detail and edit, generator, clipboard, TOTP"`
@@ -348,7 +356,7 @@ Snapshots: `invite-sheet`, `join-confirm`, `join-waiting`, `settings-devices`.
 - Produces: `BiometricApi::{status, enroll, disable, unlock}`, `BiometricStatus` (index). Internals:
 
 ```rust
-pub(crate) struct CachePayload { generation: u64, boot_session: u64, local_key: [u8; 32] } // canonical CBOR (1A Task 11)
+pub(crate) struct CachePayload { generation: u64, boot_session: u64, local_key: [u8; 32] } // canonical CBOR (1A Task 12)
 pub(crate) enum Verdict { Use, DeleteAndRequirePassword }
 pub(crate) fn check_cache(p: &CachePayload, key_generation: u64, boot_session: u64) -> Verdict;
 pub(crate) fn boot_session() -> u64;   // sysctl kern.boottime (tv_sec * 1_000_000 + tv_usec)
@@ -357,7 +365,7 @@ pub(crate) enum Prompt { LocalAuthentication(Retained<LAContext>), #[cfg(test)] 
 
 - Keychain item (§4.1): generic password, service `dk.fremvaerk.p2pass.desktop`, account `biometric-local-key`, `kSecUseDataProtectionKeychain = true`, `kSecAttrAccessGroup = "<TeamID>.dk.fremvaerk.p2pass.desktop"`, access control `SecAccessControlCreateWithFlags(kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, kSecAccessControlBiometryCurrentSet)`. `KeyStore`'s `"biometric-local-key"` account maps to this item on macOS; `MemoryKeyStore` keeps the 1A behaviour for tests.
 - `unlock()`: one objc2 `LAContext` per attempt (SQ8; no robius-authentication, because `invalidate()` must reach the context that shows the prompt). `evaluatePolicy(DeviceOwnerAuthenticationWithBiometrics, "unlock p2pass")`; the reply runs on a LocalAuthentication queue and completes a oneshot. On success: `SecItemCopyMatching` with `kSecUseAuthenticationContext = ctx` (no second prompt) → payload → `check_cache` with `devices.key_generation` and `boot_session()` → `Use`: unlock with the local key; `DeleteAndRequirePassword`: delete the item, return `BiometricInvalidated`. The future also `select!`s on the core's lock channel: `lock()` calls `ctx.invalidate()` (reply `LAError.appCancel`, -9) and the call returns `BiometricCancelled` (§7, ADR 0025). OS lockout or `errSecItemNotFound` (biometry set changed) → `BiometricInvalidated` → password.
-- `enroll()` (needs `Unlocked`): delete any old item, add a new one with the current generation and boot session. `status()`: `Unavailable` if `canEvaluatePolicy` fails or the item cannot be added (`errSecMissingEntitlement` -34018: unsigned build), `Enrolled` if the item exists, else `NotEnrolled`. `change_password` already deletes the item (1A Task 16); the controller then offers re-enrolment.
+- `enroll()` (needs `Unlocked`): delete any old item, add a new one with the current generation and boot session. `status()`: `Unavailable` if `canEvaluatePolicy` fails or the item cannot be added (`errSecMissingEntitlement` -34018: unsigned build), `Enrolled` if the item exists, else `NotEnrolled`. `change_password` already deletes the item (1A Task 17); the controller then offers re-enrolment.
 - UI: onboarding offers "Use Touch ID to unlock" after setup when `status() == NotEnrolled`; the lock screen shows "Unlock with Touch ID" when `Enrolled` and starts it once on app activation; Settings has a Touch ID switch.
 - `p2pass.entitlements`: `com.apple.application-identifier = "<TeamID>.dk.fremvaerk.p2pass.desktop"`, `com.apple.developer.team-identifier = "<TeamID>"`, `keychain-access-groups = ["<TeamID>.dk.fremvaerk.p2pass.desktop"]`; `make-app.sh --sign` substitutes the Team ID. The values must match the provisioning profile (the Xcode-generated macOS development profile for `dk.fremvaerk.p2pass.desktop` with the Keychain Sharing capability; a free Personal Team profile can expire after a few days — regenerate it in Xcode).
 
@@ -386,7 +394,7 @@ pub(crate) enum Prompt { LocalAuthentication(Retained<LAContext>), #[cfg(test)] 
 - Create / Modify: `docs/testing/desktop-manual.md`
 
 - [ ] **Step 1: Measure and record** (ADR 0025 asks for Skia numbers): release binary size (`stat -f %z`), first-frame time, RSS after 30 s on the main window (`ps -o rss=`).
-- [ ] **Step 2: Run the §12 desktop manual checklist** and record pass / fail with date, macOS version and build: D1 Touch ID incl. cancel (Task 12, or "blocked" under fork b); D2 reboot invalidation; D3 QR scan; D4 join-confirm incl. disconnect-after-admit (quit the joiner right after Allow → the no-ack message); D5 auto-lock and sleep; D6 IME — Ukrainian `пароль` and Japanese `ぱすわーど` → Space: composition inline, candidate window near the field; D7 typing, paste, selection, reveal button in the password field; D8 VoiceOver smoke test (lock screen, sidebar, list, detail, Copy / Show buttons, join-confirm dialog; a password field must not be read aloud).
+- [ ] **Step 2: Run the §12 desktop manual checklist** and record pass / fail with date, macOS version and build: D1 Touch ID incl. cancel (Task 12, or "blocked" under fork b); D2 reboot invalidation; D3 QR scan; D4 join-confirm incl. disconnect-after-admit (quit the joiner right after Allow → the no-ack message); D5 auto-lock and sleep; D6 IME — Ukrainian `пароль` and Japanese `ぱすわーど` → Space: composition inline, candidate window near the field; D7 typing, paste, selection, reveal button in the password field; D8 VoiceOver smoke test (lock screen, sidebar, list, detail, Copy / Show buttons, join-confirm dialog; a password field must not be read aloud); D9 Local Network permission on the **signed** app (Terminal runs do not count, TN3179): first launch → the macOS alert names p2pass with the `NSLocalNetworkUsageDescription` text; "Allow" → LAN sync works with the router uplink unplugged; "Don't Allow" → the LAN-blocked banner appears and internet sync still works. Caution: on macOS 27.2 and later, reset the decision with the remove (−) button in System Settings → Privacy & Security → Local Network (TN3179, updated 2026-10-06); on earlier macOS the decision cannot be reset, so test "denied" on a second macOS user account or in a VM; D10 device-key migration (Open decision 2): migrate or restore the device to a second macOS user account or a VM (Migration Assistant or a Time Machine restore); confirm the device key is readable and the `PeerId` is unchanged; if not, the user reconsiders decision 2; D11 forked identity: run the restored copy and the original against one vault → the fork banner appears on the third device and nothing loops in "syncing".
 - [ ] **Step 3: Run the index "Phase-1 end-to-end acceptance checklist"** on Macs A and B, every row, incl. internet-direct (B on a phone hotspot), LAN, and relay-only (`scripts/block-udp.sh on` on B). Record each row with its evidence (screenshot path or log line).
 - [ ] **Step 4: Run** `scripts/check.sh` — Expected: PASS.
 - [ ] **Step 5: Commit** `git commit -m "test(desktop): phase 1 acceptance record"`. If any row fails, open a follow-up task in this plan instead of marking phase 1 done.
