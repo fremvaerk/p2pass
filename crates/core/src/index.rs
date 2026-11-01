@@ -8,7 +8,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::codec::{from_canonical, to_canonical_zeroizing};
 use crate::crypto::{LocalKey, aead_open, aead_seal, random_nonce};
-use crate::model::{Kind, required_option};
+use crate::model::{Entry, EntryBody, Kind, required_option};
 use crate::{EntryId, Error, PeerId, Result, VaultId};
 
 /// AAD prefix of an index row; the vault id and entry id follow.
@@ -38,6 +38,18 @@ impl Index {
         self.rows.push(row);
     }
 
+    /// Replaces the row of `(row.vault, row.entry_id)`, or adds it.
+    pub(crate) fn upsert(&mut self, row: IndexRow) {
+        match self
+            .rows
+            .iter_mut()
+            .find(|r| r.vault == row.vault && r.entry_id == row.entry_id)
+        {
+            Some(old) => *old = row,
+            None => self.rows.push(row),
+        }
+    }
+
     pub(crate) fn rows(&self) -> &[IndexRow] {
         &self.rows
     }
@@ -59,6 +71,43 @@ pub struct IndexRow {
     pub deleted: bool,
     /// `(wall_ms, counter, author)` of the record this row shows (the `lww::HeadMap` order).
     pub version: (u64, u32, PeerId),
+}
+
+impl IndexRow {
+    /// The row that shows `entry` at `version`. `username` and `urls` come from a `Login`,
+    /// `rp_id` from a `Passkey`, `field_names` from a `Secret` (names only, never values).
+    pub(crate) fn from_entry(vault: VaultId, entry: &Entry, version: (u64, u32, PeerId)) -> Self {
+        let z = |s: &str| Zeroizing::new(s.to_owned());
+        let (username, urls, rp_id, field_names) = match &entry.body {
+            EntryBody::Login(b) => (
+                Some(z(&b.username)),
+                b.urls.iter().map(|u| z(u)).collect(),
+                None,
+                vec![],
+            ),
+            EntryBody::Passkey(b) => (None, vec![], Some(z(&b.rp_id)), vec![]),
+            EntryBody::Secret(b) => (
+                None,
+                vec![],
+                None,
+                b.fields.iter().map(|f| z(&f.name)).collect(),
+            ),
+            _ => (None, vec![], None, vec![]),
+        };
+        IndexRow {
+            vault,
+            entry_id: entry.entry_id,
+            kind: entry.kind(),
+            title: z(entry.body.title()),
+            username,
+            urls,
+            rp_id,
+            folder: entry.folder,
+            field_names,
+            deleted: entry.deleted,
+            version,
+        }
+    }
 }
 
 impl std::fmt::Debug for IndexRow {
@@ -120,8 +169,6 @@ fn row_aad(vault: VaultId, entry: EntryId) -> Vec<u8> {
 
 /// `nonce(24) || XChaCha20-Poly1305(local_key, nonce, canonical(row),
 /// "p2pass/index/v1" || vault_id || entry_id)` with a fresh random nonce.
-// First caller: Task 13 (`write_entry_record`).
-#[allow(dead_code)]
 pub(crate) fn seal_row(lk: &LocalKey, row: &IndexRow) -> Result<Vec<u8>> {
     let pt = to_canonical_zeroizing(&RowOut {
         kind: row.kind.as_u8(),
@@ -297,6 +344,48 @@ mod tests {
         let text = format!("{:?}", row());
         assert!(!text.contains("CANARY"), "{text}");
         assert!(!text.contains("example.com"), "{text}");
+    }
+
+    #[test]
+    fn upsert_replaces_row_of_same_entry() {
+        let mut index = Index::default();
+        index.upsert(row());
+        let mut newer = row();
+        newer.title = Zeroizing::new("newer".into());
+        index.upsert(newer.clone());
+        let mut other = row();
+        other.entry_id = EntryId([7; 16]);
+        index.upsert(other.clone());
+        assert_eq!(index.rows(), [newer, other]);
+    }
+
+    #[test]
+    fn row_from_secret_has_field_names_not_values() {
+        use crate::model::{Secret, SecretField, SecretValue};
+        let entry = Entry::new(EntryBody::Secret(Secret {
+            title: "aws-prod".into(),
+            fields: vec![SecretField {
+                name: "access_key_id".into(),
+                value: SecretValue::Text("CANARY-value".into()),
+                concealed: true,
+            }],
+            notes: "CANARY-notes".into(),
+            confirm_on_use: false,
+        }));
+        let v = (1, 2, PeerId([3; 32]));
+        let r = IndexRow::from_entry(VaultId([1; 32]), &entry, v);
+        assert_eq!(
+            (r.kind, r.title.as_str(), r.version),
+            (Kind::Secret, "aws-prod", v)
+        );
+        assert_eq!(r.field_names, [Zeroizing::new("access_key_id".to_string())]);
+        assert!(r.username.is_none() && r.urls.is_empty() && r.rp_id.is_none());
+        // No field value or note reaches the row, in memory or sealed.
+        let blob = seal_row(&lk(), &r).unwrap();
+        let back = open_row(&lk(), r.vault, r.entry_id, &blob).unwrap();
+        assert_eq!(back, r);
+        let shown = [&r.title, &r.field_names[0]];
+        assert!(shown.iter().all(|s| !s.contains("CANARY")));
     }
 
     #[test]

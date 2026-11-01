@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rand::RngCore;
 use rand::rngs::OsRng;
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -17,7 +18,7 @@ use crate::crypto::{
     KdfParams, LocalKey, VaultKey, derive_local_key, password_check, unwrap_vault_key,
     verify_password_check,
 };
-use crate::hlc::Clock;
+use crate::hlc::{Clock, Hlc, HlcState};
 use crate::identity::DeviceIdentity;
 use crate::index::{Index, open_row};
 use crate::keystore::KeyStore;
@@ -54,6 +55,8 @@ pub enum LockState {
 pub enum CoreEvent {
     Locked,
     Unlocked,
+    /// The vault list changed: a vault was created or renamed, or its relay setting changed.
+    VaultsChanged,
 }
 
 /// The payload of the `biometric-local-key` item: canonical CBOR
@@ -70,24 +73,71 @@ pub(crate) struct BiometricCachePayload {
 
 /// The secrets of an unlocked core: the local key, the vault keys of the current key
 /// generation and the decrypted index (§7 (a)). Every part zeroizes on its own drop
-/// (`LocalKey`, `VaultKey` and the `Zeroizing` strings of `IndexRow`), so dropping an
-/// `Unlocked` zeroizes it all.
-// Readers arrive in Tasks 13–16 (vault and entry calls, search, unlock processing).
-#[allow(dead_code)]
+/// (`LocalKey`, `VaultKey` and the `Zeroizing` strings of `IndexRow`; the locks drop their
+/// contents), so dropping an `Unlocked` zeroizes it all.
+///
+/// `vault_keys` and `index` change while unlocked (a new vault, every write), so they sit
+/// behind their own locks. Lock order: the store mutex, then the hlc mutex or these locks.
+/// Never take the store mutex while holding one of these locks, and never take one of them
+/// twice on one thread (a waiting writer makes a second `read` block).
 pub(crate) struct Unlocked {
     pub(crate) local_key: LocalKey,
-    pub(crate) vault_keys: HashMap<VaultId, VaultKey>,
-    pub(crate) index: Index,
+    vault_keys: RwLock<HashMap<VaultId, VaultKey>>,
+    index: RwLock<Index>,
+    /// `(key_generation, index_generation)` of the stored setup: the generations of the
+    /// wrapped keys and index rows this session reads and writes.
+    pub(crate) generations: (u64, u64),
     /// Index rows that did not decrypt at unlock and are not in `index`.
+    // Read by the unlock processing (Task 16).
+    #[allow(dead_code)]
     pub(crate) index_skipped: usize,
     /// Vaults whose wrapped key did not unwrap with the right password (damage). They have
     /// no entry in `vault_keys`.
     unreadable_vaults: Vec<VaultId>,
 }
 
-// Readers arrive with the vault list (Task 13).
-#[allow(dead_code)]
 impl Unlocked {
+    fn new(
+        local_key: LocalKey,
+        vault_keys: HashMap<VaultId, VaultKey>,
+        index: Index,
+        generations: (u64, u64),
+        index_skipped: usize,
+        unreadable_vaults: Vec<VaultId>,
+    ) -> Unlocked {
+        Unlocked {
+            local_key,
+            vault_keys: RwLock::new(vault_keys),
+            index: RwLock::new(index),
+            generations,
+            index_skipped,
+            unreadable_vaults,
+        }
+    }
+
+    pub(crate) fn vault_keys(&self) -> RwLockReadGuard<'_, HashMap<VaultId, VaultKey>> {
+        self.vault_keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn add_vault_key(&self, vault: VaultId, key: VaultKey) {
+        self.vault_keys
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vault, key);
+    }
+
+    pub(crate) fn index(&self) -> RwLockReadGuard<'_, Index> {
+        self.index.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn index_mut(&self) -> RwLockWriteGuard<'_, Index> {
+        self.index.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Read by the unlock processing and the vault damage warning (Task 16).
+    #[allow(dead_code)]
     pub(crate) fn unreadable_vaults(&self) -> &[VaultId] {
         &self.unreadable_vaults
     }
@@ -118,6 +168,8 @@ type TestHook = Arc<dyn Fn(&Core) + Send + Sync>;
 struct Inner {
     cfg: CoreConfig,
     store: Mutex<Store>,
+    /// The device clock (§4.4). Taken only inside a store transaction, after the store mutex.
+    hlc: Mutex<HlcState>,
     identity: DeviceIdentity,
     /// True once the devices row has a salt. Cached so `lock_state` never reads SQLite.
     set_up: AtomicBool,
@@ -158,6 +210,7 @@ impl Core {
             store.tx(|tx| Store::set_peer_id(tx, identity.peer_id()))?;
         }
         let setup = store.device_setup()?;
+        let hlc = HlcState::new(store.load_clock()?);
         drop_stale_biometric_cache(&cfg.keystore, setup.as_ref().map(|s| s.key_generation))?;
         let (lock_tx, _) = watch::channel(0);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -165,6 +218,7 @@ impl Core {
             inner: Arc::new(Inner {
                 cfg,
                 store: Mutex::new(store),
+                hlc: Mutex::new(hlc),
                 identity,
                 set_up: AtomicBool::new(setup.is_some()),
                 state: RwLock::new(None),
@@ -234,13 +288,14 @@ impl Core {
             return Err(Error::AlreadySetUp);
         }
         self.inner.set_up.store(true, Ordering::SeqCst);
-        let unlocked = Unlocked {
+        let unlocked = Unlocked::new(
             local_key,
-            vault_keys: HashMap::new(),
-            index: Index::default(),
-            index_skipped: 0,
-            unreadable_vaults: Vec::new(),
-        };
+            HashMap::new(),
+            Index::default(),
+            (setup.key_generation, setup.index_generation),
+            0,
+            Vec::new(),
+        );
         self.install(unlocked, requests, true).map(drop)
     }
 
@@ -286,13 +341,14 @@ impl Core {
                 Err(_) => index_skipped += 1,
             }
         }
-        let unlocked = Unlocked {
+        let unlocked = Unlocked::new(
             local_key,
             vault_keys,
             index,
+            (setup.key_generation, setup.index_generation),
             index_skipped,
             unreadable_vaults,
-        };
+        );
         let Some(ours) = self.install(unlocked, requests, false)? else {
             return Ok(());
         };
@@ -343,9 +399,8 @@ impl Core {
     }
 
     /// Runs `f` on the unlocked secrets. Returns `Error::Locked` if the core is locked, or
-    /// if a lock happened while `f` ran (the result of `f` is dropped).
-    // Callers arrive in Tasks 13–16.
-    #[allow(dead_code)]
+    /// if a lock happened while `f` ran (the result of `f` is dropped). A store write `f`
+    /// committed stays committed.
     pub(crate) fn with_unlocked<R>(&self, f: impl FnOnce(&Unlocked) -> Result<R>) -> Result<R> {
         // Read the epoch before the state: a lock in between then shows as a changed epoch.
         let epoch = self.inner.epoch.load(Ordering::SeqCst);
@@ -430,16 +485,47 @@ impl Core {
         Ok(Some(unlocked))
     }
 
-    fn store(&self) -> MutexGuard<'_, Store> {
+    pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
         self.inner
             .store
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn keystore(&self) -> &KeyStore {
+        &self.inner.cfg.keystore
+    }
+
+    pub(crate) fn identity(&self) -> &DeviceIdentity {
+        &self.inner.identity
+    }
+
+    /// The name this device gives itself (`CoreConfig::device_name`).
+    pub(crate) fn device_name(&self) -> &str {
+        &self.inner.cfg.device_name
+    }
+
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.inner.cfg.clock.now_ms()
+    }
+
+    /// Stamps a local write (§4.4) and stores the clock in `tx`, so the stored clock is
+    /// never behind a committed stamp. If `tx` rolls back, the clock in memory stays ahead
+    /// of the stored one; later stamps are still greater than every committed stamp.
+    pub(crate) fn stamp(&self, tx: &Transaction) -> Result<Hlc> {
+        let mut hlc = self
+            .inner
+            .hlc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let stamp = hlc.stamp(self.now_ms())?;
+        Store::save_clock(tx, stamp)?;
+        Ok(stamp)
+    }
+
     /// Sends to every subscriber. No subscriber is not an error. Synchronous, so it is safe
     /// inside the state write section.
-    fn broadcast(&self, event: CoreEvent) {
+    pub(crate) fn broadcast(&self, event: CoreEvent) {
         let _ = self.inner.events.send(event);
     }
 
@@ -585,7 +671,7 @@ mod tests {
             .unwrap();
         c.lock();
         c.unlock(PW).unwrap();
-        assert_eq!(c.with_unlocked(|u| Ok(u.index.len())).unwrap(), 1);
+        assert_eq!(c.with_unlocked(|u| Ok(u.index().len())).unwrap(), 1);
     }
 
     /// Every event received so far.
@@ -598,6 +684,7 @@ mod tests {
         events.last().map(|e| match e {
             CoreEvent::Locked => LockState::Locked,
             CoreEvent::Unlocked => LockState::Unlocked,
+            CoreEvent::VaultsChanged => panic!("unexpected VaultsChanged"),
         })
     }
 
@@ -809,7 +896,7 @@ mod tests {
                 c.with_unlocked(|u| {
                     b1.wait();
                     b2.wait();
-                    Ok(u.index.len())
+                    Ok(u.index().len())
                 })
             })
         };
@@ -893,10 +980,10 @@ mod tests {
         let c = reopen(dir.path(), &ks);
         c.unlock(PW).unwrap();
         c.with_unlocked(|u| {
-            assert_eq!(u.vault_keys.len(), 1);
-            assert_eq!(u.vault_keys[&vault].as_bytes(), &[9; 32]);
+            assert_eq!(u.vault_keys().len(), 1);
+            assert_eq!(u.vault_keys()[&vault].as_bytes(), &[9; 32]);
             assert!(u.unreadable_vaults().is_empty());
-            assert_eq!(u.index.rows(), [row(good)]);
+            assert_eq!(u.index().rows(), [row(good)]);
             assert_eq!(u.index_skipped, 1);
             assert_eq!(u.local_key.as_bytes(), lk.as_bytes());
             Ok(())
@@ -920,7 +1007,7 @@ mod tests {
         c.unlock(PW).unwrap();
         assert_eq!(c.lock_state(), LockState::Unlocked);
         c.with_unlocked(|u| {
-            assert_eq!(u.vault_keys.keys().collect::<Vec<_>>(), [&good]);
+            assert_eq!(u.vault_keys().keys().collect::<Vec<_>>(), [&good]);
             assert_eq!(u.unreadable_vaults(), [damaged]);
             Ok(())
         })

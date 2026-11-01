@@ -1,0 +1,728 @@
+//! Vaults (§4.2, §6 Create): genesis, list, rename, members and the relay setting. Also the
+//! one write path for entry records (`write_entry_record`) that every later save uses.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::Transaction;
+
+use crate::core::{Core, CoreEvent, Unlocked};
+use crate::crypto::{self, VaultKey};
+use crate::index::{IndexRow, seal_row};
+use crate::lww;
+use crate::members::{MemberRecord, Role, valid_members};
+use crate::model::{Entry, EntryBody, Kind, VaultMeta};
+use crate::record::{HeaderFields, Record, seal};
+use crate::schema::NAME_LIMIT;
+use crate::store::{InsertOutcome, Store};
+use crate::{EntryId, Error, PeerId, Result, VaultId};
+
+/// Vault calls; `Core::vault()`.
+pub struct VaultApi<'a> {
+    core: &'a Core,
+}
+
+/// One readable vault, as the vault list shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VaultSummary {
+    pub id: VaultId,
+    pub name: String,
+    /// Live entries that are not folders.
+    pub entry_count: usize,
+    pub quarantined: usize,
+    pub allow_relay: bool,
+    /// Device identities seen on two computers (§5).
+    pub forked: Vec<MemberInfo>,
+}
+
+impl std::fmt::Debug for VaultSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultSummary")
+            .field("id", &self.id)
+            .field("entry_count", &self.entry_count)
+            .field("quarantined", &self.quarantined)
+            .field("allow_relay", &self.allow_relay)
+            .field("forked", &self.forked)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A vault member. `name` is the device name this device knows for the peer (`peers.name`,
+/// SQ4); for this device it is `CoreConfig::device_name`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MemberInfo {
+    pub peer: PeerId,
+    pub name: Option<String>,
+    pub is_self: bool,
+}
+
+/// The key store account of a vault's topic key (§4.5).
+fn topic_key_account(vault: VaultId) -> String {
+    format!("topic-key/{}", vault.to_hex())
+}
+
+/// A vault name is 1 to `NAME_LIMIT` UTF-8 bytes (§4.3).
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::Schema("vault name is empty".into()));
+    }
+    if name.len() > NAME_LIMIT {
+        return Err(Error::Schema(format!(
+            "vault name is {} bytes, limit is {NAME_LIMIT}",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
+impl Core {
+    pub fn vault(&self) -> VaultApi<'_> {
+        VaultApi { core: self }
+    }
+
+    /// The one write path for an entry record (§4.4), inside `tx`: stamps the clock and
+    /// stores it, takes the next own `seq`, sets `base` to the entry's current record,
+    /// seals (validation and the 65,536-byte limit), stores the record and its encrypted
+    /// index row. The caller commits `tx` and then updates the in-memory index
+    /// (`write_entry` does both). `Error::NotFound` without the vault key.
+    // First caller outside tests: the entry save of Task 14.
+    #[allow(dead_code)]
+    pub(crate) fn write_entry_record(
+        &self,
+        tx: &Transaction,
+        u: &Unlocked,
+        vault: VaultId,
+        entry: &Entry,
+    ) -> Result<Record> {
+        let keys = u.vault_keys();
+        let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+        self.write_entry_record_with(tx, u, vault, vk, entry)
+    }
+
+    /// `write_entry_record` with the vault key given: `create` writes before its key is in
+    /// the unlocked state.
+    fn write_entry_record_with(
+        &self,
+        tx: &Transaction,
+        u: &Unlocked,
+        vault: VaultId,
+        vk: &VaultKey,
+        entry: &Entry,
+    ) -> Result<Record> {
+        let me = self.peer_id();
+        let hlc = self.stamp(tx)?;
+        let seq = Store::next_seq(tx, vault, me)?;
+        let history = Store::records_for_entry_tx(tx, vault, entry.entry_id)?;
+        // Every stored record counts as usable until unlock processing quarantines (Task 16).
+        let base = lww::current(&history, |_| true).map(|r| (r.header.author, r.header.seq));
+        let header = HeaderFields {
+            vault_id: vault,
+            entry_id: entry.entry_id,
+            seq,
+            hlc,
+            vault_key_gen: 0,
+            base,
+        };
+        let record = seal(header, entry, vk, self.identity())?;
+        if Store::insert_record(tx, &record)? != InsertOutcome::Inserted {
+            return Err(Error::Storage("own record conflicts".into()));
+        }
+        let row = IndexRow::from_entry(vault, entry, record.version());
+        let blob = seal_row(&u.local_key, &row)?;
+        Store::put_index_row(
+            tx,
+            vault,
+            entry.entry_id,
+            u.generations,
+            record.version(),
+            &blob,
+        )?;
+        Ok(record)
+    }
+
+    /// Writes `entry` to `vault` in its own transaction, commits, and updates the in-memory
+    /// index under the same store lock, so index updates apply in commit order.
+    // First caller outside tests: the entry save of Task 14.
+    #[allow(dead_code)]
+    pub(crate) fn write_entry(
+        &self,
+        u: &Unlocked,
+        vault: VaultId,
+        entry: &Entry,
+    ) -> Result<Record> {
+        let mut store = self.store();
+        let record = store.tx(|tx| self.write_entry_record(tx, u, vault, entry))?;
+        u.index_mut()
+            .upsert(IndexRow::from_entry(vault, entry, record.version()));
+        Ok(record)
+    }
+
+    fn member_info(&self, peer: PeerId, names: &BTreeMap<PeerId, String>) -> MemberInfo {
+        let is_self = peer == self.peer_id();
+        let name = names
+            .get(&peer)
+            .cloned()
+            .or_else(|| is_self.then(|| self.device_name().to_owned()));
+        MemberInfo {
+            peer,
+            name,
+            is_self,
+        }
+    }
+}
+
+impl VaultApi<'_> {
+    /// Every vault this session can read, sorted by name, then id. A vault without a
+    /// `VaultMeta` index row shows an empty name.
+    pub fn list(&self) -> Result<Vec<VaultSummary>> {
+        let core = self.core;
+        core.with_unlocked(|u| {
+            let ids: Vec<VaultId> = u.vault_keys().keys().copied().collect();
+            let shown: Vec<(VaultId, String, usize)> = {
+                let index = u.index();
+                ids.into_iter()
+                    .map(|id| {
+                        let rows = index.rows().iter().filter(|r| r.vault == id);
+                        let name = rows
+                            .clone()
+                            .find(|r| {
+                                r.entry_id == EntryId::VAULT_META && r.kind == Kind::VaultMeta
+                            })
+                            .map(|r| r.title.to_string())
+                            .unwrap_or_default();
+                        let count = rows
+                            .filter(|r| {
+                                !r.deleted && !matches!(r.kind, Kind::VaultMeta | Kind::Folder)
+                            })
+                            .count();
+                        (id, name, count)
+                    })
+                    .collect()
+            };
+            let store = core.store();
+            let mut out = Vec::with_capacity(shown.len());
+            for (id, name, entry_count) in shown {
+                let forked = store.forked_authors(id)?;
+                let names = if forked.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    store.peer_names(id)?
+                };
+                out.push(VaultSummary {
+                    id,
+                    name,
+                    entry_count,
+                    quarantined: store.quarantine_count(id)?,
+                    allow_relay: store.allow_relay(id)?,
+                    forked: forked
+                        .into_keys()
+                        .map(|p| core.member_info(p, &names))
+                        .collect(),
+                });
+            }
+            drop(store);
+            out.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            Ok(out)
+        })
+    }
+
+    /// Creates a vault (§6 Create) in one transaction: the pinned genesis author, the
+    /// self-signed genesis member record, the `VaultMeta` record and the wrapped vault key.
+    /// The topic key goes to the key store before the commit and is deleted again if the
+    /// commit fails. Then the key joins the unlocked state and `VaultsChanged` goes out.
+    ///
+    /// A `lock()` while this runs returns `Error::Locked`; a vault already committed stays
+    /// and shows after the next unlock.
+    pub fn create(&self, name: &str) -> Result<VaultId> {
+        check_name(name)?;
+        let core = self.core;
+        core.with_unlocked(|u| {
+            let vault = VaultId::random();
+            let vk = VaultKey::generate();
+            let topic_key = crypto::topic_key(&vk);
+            let account = topic_key_account(vault);
+            let me = core.peer_id();
+            let now = core.now_ms();
+            let entry = Entry {
+                entry_id: EntryId::VAULT_META,
+                folder: None,
+                created_at: now,
+                updated_at: now,
+                deleted: false,
+                body: EntryBody::VaultMeta(VaultMeta {
+                    name: name.to_owned(),
+                    created_by: me,
+                    created_at: now,
+                }),
+            };
+            let mut store = core.store();
+            let mut key_stored = false;
+            let written = store.tx(|tx| {
+                if !Store::insert_vault(tx, vault, me)? {
+                    return Err(Error::Storage("vault id already in use".into()));
+                }
+                let id = core.identity();
+                let hlc = core.stamp(tx)?;
+                let genesis = MemberRecord::sign(vault, me, id.enc_public(), Role::Full, hlc, id);
+                Store::insert_member(tx, &genesis)?;
+                let wrapped = crypto::wrap_vault_key(&u.local_key, vault, &vk);
+                Store::put_wrapped_key(tx, vault, u.generations.0, &wrapped)?;
+                let record = core.write_entry_record_with(tx, u, vault, &vk, &entry)?;
+                core.keystore().put(&account, topic_key.as_bytes())?;
+                key_stored = true;
+                crate::failpoint::hit("create_vault_commit")?;
+                Ok(record)
+            });
+            let record = match written {
+                Ok(record) => record,
+                Err(e) => {
+                    if key_stored {
+                        // The commit error is the one to report; a stale item is harmless.
+                        let _ = core.keystore().delete(&account);
+                    }
+                    return Err(e);
+                }
+            };
+            u.add_vault_key(vault, vk);
+            u.index_mut()
+                .upsert(IndexRow::from_entry(vault, &entry, record.version()));
+            drop(store);
+            core.broadcast(CoreEvent::VaultsChanged);
+            Ok(vault)
+        })
+    }
+
+    /// Writes a new `VaultMeta` record with `name`; its `base` is the previous one. The
+    /// creator and creation time stay. `Error::NotFound` for a vault this session cannot
+    /// read.
+    pub fn rename(&self, vault: VaultId, name: &str) -> Result<()> {
+        check_name(name)?;
+        let core = self.core;
+        core.with_unlocked(|u| {
+            let mut store = core.store();
+            let (record, entry) = store.tx(|tx| {
+                let keys = u.vault_keys();
+                let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+                let mut entry = Store::records_for_entry_tx(tx, vault, EntryId::VAULT_META)?
+                    .iter()
+                    .filter_map(|r| r.open(vk).ok())
+                    .find(|e| e.kind() == Kind::VaultMeta)
+                    .ok_or(Error::NotFound)?;
+                let EntryBody::VaultMeta(meta) = &mut entry.body else {
+                    unreachable!("filtered on Kind::VaultMeta");
+                };
+                meta.name = name.to_owned();
+                entry.updated_at = core.now_ms();
+                let record = core.write_entry_record_with(tx, u, vault, vk, &entry)?;
+                Ok((record, entry))
+            })?;
+            u.index_mut()
+                .upsert(IndexRow::from_entry(vault, &entry, record.version()));
+            drop(store);
+            core.broadcast(CoreEvent::VaultsChanged);
+            Ok(())
+        })
+    }
+
+    /// The valid members of `vault` (§4.2), once per peer. Member records are plaintext, so
+    /// this works while locked.
+    pub fn members(&self, vault: VaultId) -> Result<Vec<MemberInfo>> {
+        let (genesis, records, names) = {
+            let store = self.core.store();
+            let genesis = store.vault_genesis(vault)?.ok_or(Error::NotFound)?;
+            (genesis, store.members(vault)?, store.peer_names(vault)?)
+        };
+        let mut seen = BTreeSet::new();
+        Ok(valid_members(vault, &genesis, &records)
+            .into_iter()
+            .filter(|r| seen.insert(r.member))
+            .map(|r| self.core.member_info(r.member, &names))
+            .collect())
+    }
+
+    /// How many records of `vault` are in quarantine. Works while locked.
+    pub fn quarantine_count(&self, vault: VaultId) -> Result<usize> {
+        let store = self.core.store();
+        known(&store, vault)?;
+        store.quarantine_count(vault)
+    }
+
+    /// Whether `vault` may use relays (SQ5); off by default. Works while locked.
+    pub fn allow_relay(&self, vault: VaultId) -> Result<bool> {
+        let store = self.core.store();
+        known(&store, vault)?;
+        store.allow_relay(vault)
+    }
+
+    /// Sets the relay opt-in of `vault` and broadcasts `VaultsChanged`. Works while locked.
+    pub fn set_allow_relay(&self, vault: VaultId, allow: bool) -> Result<()> {
+        {
+            let mut store = self.core.store();
+            known(&store, vault)?;
+            store.tx(|tx| Store::set_allow_relay(tx, vault, allow))?;
+        }
+        self.core.broadcast(CoreEvent::VaultsChanged);
+        Ok(())
+    }
+}
+
+/// `Error::NotFound` unless `vault` is created or joined on this device.
+fn known(store: &Store, vault: VaultId) -> Result<()> {
+    store.vault_genesis(vault)?.map(drop).ok_or(Error::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::keystore::{KeyStore, MemoryKeyStore};
+    use crate::model::{Folder, Login};
+    use crate::testutil::{core_in, reopen};
+
+    const PW: &str = "correct horse";
+
+    fn setup() -> (tempfile::TempDir, Core, MemoryKeyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, ks, _) = core_in(dir.path());
+        c.setup(PW).unwrap();
+        (dir, c, ks)
+    }
+
+    fn store_at(dir: &Path) -> Store {
+        Store::open(&dir.join("p2pass.db")).unwrap()
+    }
+
+    fn names(list: Result<Vec<VaultSummary>>) -> Vec<String> {
+        list.unwrap().into_iter().map(|v| v.name).collect()
+    }
+
+    fn meta_records(dir: &Path, v: VaultId) -> Vec<Record> {
+        store_at(dir)
+            .records_for_entry(v, EntryId::VAULT_META)
+            .unwrap()
+    }
+
+    fn login(title: &str) -> Entry {
+        Entry::new(EntryBody::Login(Login {
+            title: title.into(),
+            username: "u".into(),
+            password: "p".into(),
+            urls: vec![],
+            totp_secret: None,
+            notes: String::new(),
+        }))
+    }
+
+    #[test]
+    fn create_vault_lists_with_name() {
+        let (_dir, c, _) = setup();
+        let v = c.vault().create("Personal").unwrap();
+        assert_eq!(names(c.vault().list()), ["Personal"]);
+        let list = c.vault().list().unwrap();
+        assert_eq!(list[0].id, v);
+        assert_eq!(list[0].entry_count, 0);
+        assert_eq!(list[0].quarantined, 0);
+        assert!(!list[0].allow_relay);
+        assert!(list[0].forked.is_empty());
+    }
+
+    #[test]
+    fn list_sorted_by_name_then_id() {
+        let (_dir, c, _) = setup();
+        c.vault().create("b").unwrap();
+        let a1 = c.vault().create("a").unwrap();
+        let a2 = c.vault().create("a").unwrap();
+        let list = c.vault().list().unwrap();
+        let got: Vec<_> = list.iter().map(|v| (v.name.as_str(), v.id)).collect();
+        let (lo, hi) = if a1 < a2 { (a1, a2) } else { (a2, a1) };
+        assert_eq!(got[..2], [("a", lo), ("a", hi)]);
+        assert_eq!(got[2].0, "b");
+    }
+
+    #[test]
+    fn create_requires_unlocked() {
+        let (_dir, c, _) = setup();
+        c.lock();
+        assert!(matches!(c.vault().create("x"), Err(Error::Locked)));
+        assert!(matches!(c.vault().list(), Err(Error::Locked)));
+    }
+
+    #[test]
+    fn genesis_member_is_self_only() {
+        let (dir, c, _) = setup();
+        let v = c.vault().create("Personal").unwrap();
+        let members = c.vault().members(v).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].peer, c.peer_id());
+        assert!(members[0].is_self);
+        assert_eq!(members[0].name.as_deref(), Some("test device"));
+        let stored = store_at(dir.path()).members(v).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].member, stored[0].added_by);
+        assert_eq!(stored[0].role, crate::members::Role::Full);
+        assert_eq!(
+            store_at(dir.path()).vault_genesis(v).unwrap(),
+            Some(c.peer_id())
+        );
+        // Members are plaintext: readable while locked.
+        c.lock();
+        assert_eq!(c.vault().members(v).unwrap().len(), 1);
+        assert!(matches!(
+            c.vault().members(VaultId([9; 32])),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn topic_key_stored_in_keystore() {
+        let (_dir, c, ks) = setup();
+        let v = c.vault().create("Personal").unwrap();
+        let item = KeyStore::Memory(ks)
+            .get(&format!("topic-key/{}", v.to_hex()))
+            .unwrap()
+            .expect("topic key item");
+        assert_eq!(item.len(), 32);
+        let expected = c
+            .with_unlocked(|u| Ok(crypto::topic_key(&u.vault_keys()[&v]).as_bytes().to_vec()))
+            .unwrap();
+        assert_eq!(item.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn rename_writes_new_vault_meta_record() {
+        let (dir, c, _) = setup();
+        let v = c.vault().create("Personal").unwrap();
+        c.vault().rename(v, "Private").unwrap();
+        assert_eq!(names(c.vault().list()), ["Private"]);
+        let recs = meta_records(dir.path(), v);
+        assert_eq!(recs.len(), 2);
+        // Highest version first.
+        let (new, old) = (&recs[0].header, &recs[1].header);
+        let me = c.peer_id();
+        assert_eq!((old.author, old.seq, old.base), (me, 1, None));
+        assert_eq!((new.author, new.seq, new.base), (me, 2, Some((me, 1))));
+        assert_eq!((old.vault_key_gen, new.vault_key_gen), (0, 0));
+        assert!(new.hlc > old.hlc);
+        // The renamed record keeps the creator and creation time.
+        let vk = c
+            .with_unlocked(|u| Ok(u.vault_keys()[&v].as_bytes().to_owned()))
+            .unwrap();
+        let vk = VaultKey::from_bytes(vk);
+        let (a, b) = (recs[1].open(&vk).unwrap(), recs[0].open(&vk).unwrap());
+        let (EntryBody::VaultMeta(a), EntryBody::VaultMeta(b)) = (&a.body, &b.body) else {
+            panic!("not vault meta");
+        };
+        assert_eq!(
+            (b.name.as_str(), b.created_by, b.created_at),
+            ("Private", me, a.created_at)
+        );
+        assert!(matches!(
+            c.vault().rename(VaultId([9; 32]), "x"),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn vault_name_limit() {
+        let (_dir, c, _) = setup();
+        assert!(matches!(
+            c.vault().create(&"a".repeat(513)),
+            Err(Error::Schema(_))
+        ));
+        assert!(matches!(c.vault().create(""), Err(Error::Schema(_))));
+        // Limits count UTF-8 bytes: 257 × "ж" is 514 bytes.
+        assert!(matches!(
+            c.vault().create(&"ж".repeat(257)),
+            Err(Error::Schema(_))
+        ));
+        let v = c.vault().create(&"ж".repeat(256)).unwrap();
+        assert!(matches!(c.vault().rename(v, ""), Err(Error::Schema(_))));
+        assert!(matches!(
+            c.vault().rename(v, &"a".repeat(513)),
+            Err(Error::Schema(_))
+        ));
+        c.vault().create(&"a".repeat(512)).unwrap();
+        assert_eq!(c.vault().list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn relay_toggle_default_off_and_persists() {
+        let (dir, c, ks) = setup();
+        let v = c.vault().create("Personal").unwrap();
+        assert!(!c.vault().allow_relay(v).unwrap());
+        c.vault().set_allow_relay(v, true).unwrap();
+        assert!(c.vault().allow_relay(v).unwrap());
+        assert!(c.vault().list().unwrap()[0].allow_relay);
+        drop(c);
+        // Plaintext setting: readable and writable while locked.
+        let c = reopen(dir.path(), &ks);
+        assert!(c.vault().allow_relay(v).unwrap());
+        c.vault().set_allow_relay(v, false).unwrap();
+        assert!(!c.vault().allow_relay(v).unwrap());
+        let unknown = VaultId([9; 32]);
+        assert!(matches!(
+            c.vault().allow_relay(unknown),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            c.vault().set_allow_relay(unknown, true),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn vault_list_survives_lock_unlock() {
+        let (dir, c, ks) = setup();
+        let v = c.vault().create("Personal").unwrap();
+        c.vault().rename(v, "Private").unwrap();
+        c.lock();
+        c.unlock(PW).unwrap();
+        assert_eq!(names(c.vault().list()), ["Private"]);
+        drop(c);
+        let c = reopen(dir.path(), &ks);
+        c.unlock(PW).unwrap();
+        assert_eq!(names(c.vault().list()), ["Private"]);
+        c.with_unlocked(|u| {
+            assert_eq!(u.index_skipped, 0);
+            assert_eq!(u.index().len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_create_leaves_nothing_behind() {
+        let (dir, c, ks) = setup();
+        let mut ev = c.events();
+        crate::failpoint::arm("create_vault_commit");
+        assert!(matches!(c.vault().create("x"), Err(Error::Storage(_))));
+        assert_eq!(ks.accounts(), ["device-identity"]);
+        let store = store_at(dir.path());
+        assert!(store.vault_ids().unwrap().is_empty());
+        assert!(store.wrapped_keys(0).unwrap().is_empty());
+        assert!(store.index_rows(0, 0).unwrap().is_empty());
+        assert!(c.vault().list().unwrap().is_empty());
+        c.with_unlocked(|u| {
+            assert!(u.vault_keys().is_empty());
+            assert!(u.index().is_empty());
+            Ok(())
+        })
+        .unwrap();
+        assert!(ev.try_recv().is_err());
+        c.vault().create("y").unwrap();
+        assert_eq!(names(c.vault().list()), ["y"]);
+    }
+
+    #[test]
+    fn create_rename_and_relay_broadcast_vaults_changed() {
+        let (_dir, c, _) = setup();
+        let mut ev = c.events();
+        let v = c.vault().create("a").unwrap();
+        assert!(matches!(ev.try_recv().unwrap(), CoreEvent::VaultsChanged));
+        c.vault().rename(v, "b").unwrap();
+        assert!(matches!(ev.try_recv().unwrap(), CoreEvent::VaultsChanged));
+        c.vault().set_allow_relay(v, true).unwrap();
+        assert!(matches!(ev.try_recv().unwrap(), CoreEvent::VaultsChanged));
+        assert!(ev.try_recv().is_err());
+    }
+
+    #[test]
+    fn every_write_persists_the_clock() {
+        let (dir, c, _) = setup();
+        let v = c.vault().create("a").unwrap();
+        let store = store_at(dir.path());
+        let member_hlc = store.members(v).unwrap()[0].hlc;
+        let meta_hlc = meta_records(dir.path(), v)[0].header.hlc;
+        assert!(meta_hlc > member_hlc);
+        assert_eq!(store.load_clock().unwrap(), meta_hlc);
+        c.vault().rename(v, "b").unwrap();
+        assert_eq!(
+            store.load_clock().unwrap(),
+            meta_records(dir.path(), v)[0].header.hlc
+        );
+    }
+
+    #[test]
+    fn list_counts_live_user_entries_only() {
+        let (_dir, c, _) = setup();
+        let v = c.vault().create("a").unwrap();
+        c.with_unlocked(|u| {
+            c.write_entry(u, v, &login("one"))?;
+            c.write_entry(
+                u,
+                v,
+                &Entry::new(EntryBody::Folder(Folder { name: "f".into() })),
+            )?;
+            let mut gone = login("two");
+            c.write_entry(u, v, &gone)?;
+            gone.deleted = true;
+            c.write_entry(u, v, &gone)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(c.vault().list().unwrap()[0].entry_count, 1);
+    }
+
+    #[test]
+    fn write_sets_base_to_current_record_and_updates_index() {
+        let (dir, c, _) = setup();
+        let v = c.vault().create("a").unwrap();
+        let mut e = login("one");
+        let (r1, r2) = c
+            .with_unlocked(|u| {
+                let r1 = c.write_entry(u, v, &e)?;
+                e.body = login("two").body;
+                let r2 = c.write_entry(u, v, &e)?;
+                Ok((r1, r2))
+            })
+            .unwrap();
+        // seq 1 is the VaultMeta record.
+        assert_eq!((r1.header.seq, r1.header.base), (2, None));
+        assert_eq!((r2.header.seq, r2.header.base), (3, Some((c.peer_id(), 2))));
+        let titles = c
+            .with_unlocked(|u| {
+                Ok(u.index()
+                    .rows()
+                    .iter()
+                    .filter(|r| r.entry_id == e.entry_id)
+                    .map(|r| (r.title.to_string(), r.version))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+        assert_eq!(titles, [("two".to_string(), r2.version())]);
+        assert_eq!(store_at(dir.path()).index_rows(0, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn write_without_vault_key_is_not_found() {
+        let (_dir, c, _) = setup();
+        let res = c.with_unlocked(|u| c.write_entry(u, VaultId([9; 32]), &login("x")));
+        assert!(matches!(res, Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn list_reports_forked_authors() {
+        let (dir, c, _) = setup();
+        let v = c.vault().create("a").unwrap();
+        let other = PeerId([7; 32]);
+        store_at(dir.path())
+            .tx(|tx| Store::mark_forked(tx, v, other, 4))
+            .unwrap();
+        let forked = &c.vault().list().unwrap()[0].forked;
+        assert_eq!(forked.len(), 1);
+        assert_eq!(forked[0].peer, other);
+        assert!(!forked[0].is_self);
+    }
+
+    #[test]
+    fn quarantine_count_starts_at_zero() {
+        let (_dir, c, _) = setup();
+        let v = c.vault().create("a").unwrap();
+        c.lock();
+        assert_eq!(c.vault().quarantine_count(v).unwrap(), 0);
+        assert!(matches!(
+            c.vault().quarantine_count(VaultId([9; 32])),
+            Err(Error::NotFound)
+        ));
+    }
+}

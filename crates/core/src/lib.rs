@@ -15,17 +15,21 @@ pub mod members;
 pub mod model;
 pub mod record;
 pub mod schema;
+mod settings;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod test_vectors;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
+mod vault;
 
 pub use crate::core::{Core, CoreConfig, CoreEvent, LockState};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
 pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
+pub use settings::SettingsApi;
+pub use vault::{MemberInfo, VaultApi, VaultSummary};
 
 /// Result type used across the crate.
 pub type Result<T> = std::result::Result<T, Error>;

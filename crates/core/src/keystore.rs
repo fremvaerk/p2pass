@@ -17,6 +17,21 @@ pub struct MemoryKeyStore {
     items: Arc<Mutex<HashMap<String, Zeroizing<Vec<u8>>>>>,
 }
 
+impl MemoryKeyStore {
+    /// Every stored account name, sorted.
+    pub fn accounts(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+}
+
 /// Where secrets live. Platform variants are enum variants (§3).
 pub enum KeyStore {
     /// Tests.

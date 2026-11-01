@@ -252,12 +252,85 @@ impl Store {
     /// Every version of `entry` in the log (not quarantine), highest version first:
     /// `(wall_ms, counter, author)` descending.
     pub fn records_for_entry(&self, vault: VaultId, entry: EntryId) -> Result<Vec<Record>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT wire FROM records WHERE vault_id = ?1 AND entry_id = ?2
-             ORDER BY wall_ms DESC, counter DESC, author DESC",
+        records_for_entry(&self.conn, vault, entry)
+    }
+
+    /// `records_for_entry` inside a transaction.
+    pub fn records_for_entry_tx(
+        tx: &Transaction,
+        vault: VaultId,
+        entry: EntryId,
+    ) -> Result<Vec<Record>> {
+        records_for_entry(tx, vault, entry)
+    }
+
+    /// How many records of `vault` are in quarantine.
+    pub fn quarantine_count(&self, vault: VaultId) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM quarantine WHERE vault_id = ?1",
+            [vault.0],
+            |r| r.get(0),
         )?;
-        let rows = stmt.query_map(params![vault.0, entry.0], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|w| Record::from_wire(&w?)).collect()
+        usize::try_from(n).map_err(|_| corrupt())
+    }
+
+    // --- peers and settings ---
+
+    /// The device names known for the peers of `vault` (`peers.name`, SQ4).
+    pub fn peer_names(&self, vault: VaultId) -> Result<BTreeMap<PeerId, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT peer_id, name FROM peers WHERE vault_id = ?1 AND name IS NOT NULL")?;
+        let rows = stmt.query_map([vault.0], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (peer, name) = row?;
+            Ok((peer_id(peer)?, name))
+        })
+        .collect()
+    }
+
+    /// Whether `vault` may use relays (SQ5). Off unless set.
+    pub fn allow_relay(&self, vault: VaultId) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT allow_relay FROM vault_settings WHERE vault_id = ?1",
+                [vault.0],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn set_allow_relay(tx: &Transaction, vault: VaultId, allow: bool) -> Result<()> {
+        tx.execute(
+            "INSERT INTO vault_settings (vault_id, allow_relay) VALUES (?1, ?2)
+             ON CONFLICT (vault_id) DO UPDATE SET allow_relay = ?2",
+            params![vault.0, allow],
+        )?;
+        Ok(())
+    }
+
+    /// The device setting `key`, if set.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_setting(tx: &Transaction, key: &str, value: &str) -> Result<()> {
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     // --- clock ---
@@ -589,6 +662,15 @@ fn insert_row(
         )?,
     };
     Ok(InsertOutcome::Inserted)
+}
+
+fn records_for_entry(conn: &Connection, vault: VaultId, entry: EntryId) -> Result<Vec<Record>> {
+    let mut stmt = conn.prepare(
+        "SELECT wire FROM records WHERE vault_id = ?1 AND entry_id = ?2
+         ORDER BY wall_ms DESC, counter DESC, author DESC",
+    )?;
+    let rows = stmt.query_map(params![vault.0, entry.0], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|w| Record::from_wire(&w?)).collect()
 }
 
 /// Gap query over `records ∪ quarantine`: the smallest `seq` with no successor is the end of
