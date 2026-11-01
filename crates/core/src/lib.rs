@@ -4,6 +4,8 @@ pub mod codec;
 pub mod crypto;
 pub mod identity;
 mod ids;
+pub mod model;
+pub mod schema;
 #[cfg(test)]
 pub(crate) mod test_vectors;
 

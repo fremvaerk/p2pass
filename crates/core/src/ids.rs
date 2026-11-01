@@ -4,6 +4,8 @@ use std::fmt;
 
 use rand::RngCore;
 use rand::rngs::OsRng;
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Error, Result};
 
@@ -39,6 +41,31 @@ macro_rules! id_type {
                 let mut bytes = [0u8; $len];
                 decode_lower_hex(s, &mut bytes)?;
                 Ok(Self(bytes))
+            }
+        }
+
+        /// A CBOR byte string of exactly the right length. Anything else is refused.
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                s.serialize_bytes(&self.0)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                struct V;
+                impl Visitor<'_> for V {
+                    type Value = $name;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        write!(f, "a byte string of {} bytes", $len)
+                    }
+                    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> std::result::Result<$name, E> {
+                        <[u8; $len]>::try_from(v)
+                            .map($name)
+                            .map_err(|_| E::invalid_length(v.len(), &self))
+                    }
+                }
+                d.deserialize_bytes(V)
             }
         }
 
@@ -99,5 +126,16 @@ mod tests {
         assert!(EntryId::from_hex(&"AB".repeat(16)).is_err()); // uppercase refused (§9.7 uses lowercase)
         assert_eq!(EntryId::VAULT_META.0, [0u8; 16]);
         assert_ne!(EntryId::random(), EntryId::random());
+    }
+
+    #[test]
+    fn ids_are_cbor_byte_strings_of_exact_length() {
+        use crate::codec::{from_canonical, to_canonical};
+        let e = EntryId([3; 16]);
+        let enc = to_canonical(&e).unwrap();
+        assert_eq!(enc[0], 0x50); // bstr(16)
+        assert_eq!(from_canonical::<EntryId>(&enc).unwrap(), e);
+        assert!(from_canonical::<EntryId>(&to_canonical(&PeerId([3; 32])).unwrap()).is_err());
+        assert!(from_canonical::<EntryId>(&to_canonical(&vec![3u8; 16]).unwrap()).is_err()); // array
     }
 }
