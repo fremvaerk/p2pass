@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{Error, Result};
@@ -54,13 +55,38 @@ impl Serialize for Hlc {
 
 impl<'de> Deserialize<'de> for Hlc {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let (wall_ms, counter) = <(u64, u32)>::deserialize(d)?;
-        Ok(Hlc { wall_ms, counter })
+        struct HlcVisitor;
+
+        impl<'de> Visitor<'de> for HlcVisitor {
+            type Value = Hlc;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a 2-element array [wall_ms, counter]")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Hlc, A::Error> {
+                let wall_ms = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let counter = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(3, &self));
+                }
+                Ok(Hlc { wall_ms, counter })
+            }
+        }
+
+        d.deserialize_tuple(2, HlcVisitor)
     }
 }
 
 /// The device clock state: the last timestamp issued or observed.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct HlcState {
     last: Hlc,
 }
@@ -90,13 +116,16 @@ impl HlcState {
         Ok(self.last)
     }
 
-    /// Merge the timestamp of a received record.
-    pub fn observe(&mut self, h: Hlc) {
+    /// Merge the timestamp of a received record. A record more than one hour
+    /// ahead of `now` is rejected and the state is unchanged.
+    pub fn observe(&mut self, h: Hlc, now: u64) -> Result<()> {
+        Self::check_not_ahead(h, now)?;
         if h.wall_ms > self.last.wall_ms {
             self.last = h;
         } else if h.wall_ms == self.last.wall_ms {
             self.last.counter = self.last.counter.max(h.counter);
         }
+        Ok(())
     }
 
     /// Reject a record more than one hour ahead of local `now`.
@@ -150,10 +179,14 @@ mod tests {
             wall_ms: 100,
             counter: 1,
         });
-        s.observe(Hlc {
-            wall_ms: 100,
-            counter: 9,
-        });
+        s.observe(
+            Hlc {
+                wall_ms: 100,
+                counter: 9,
+            },
+            100,
+        )
+        .unwrap();
         assert_eq!(
             s.last(),
             Hlc {
@@ -161,10 +194,14 @@ mod tests {
                 counter: 9
             }
         );
-        s.observe(Hlc {
-            wall_ms: 150,
-            counter: 2,
-        });
+        s.observe(
+            Hlc {
+                wall_ms: 150,
+                counter: 2,
+            },
+            100,
+        )
+        .unwrap();
         assert_eq!(
             s.last(),
             Hlc {
@@ -172,10 +209,14 @@ mod tests {
                 counter: 2
             }
         );
-        s.observe(Hlc {
-            wall_ms: 120,
-            counter: 99,
-        });
+        s.observe(
+            Hlc {
+                wall_ms: 120,
+                counter: 99,
+            },
+            100,
+        )
+        .unwrap();
         assert_eq!(
             s.last(),
             Hlc {
@@ -183,6 +224,28 @@ mod tests {
                 counter: 2
             }
         );
+    }
+
+    #[test]
+    fn observe_rejects_too_far_ahead_and_keeps_state() {
+        let last = Hlc {
+            wall_ms: 100,
+            counter: 1,
+        };
+        let mut s = HlcState::new(last);
+        let far = Hlc {
+            wall_ms: 3_600_001,
+            counter: 0,
+        };
+        assert!(matches!(s.observe(far, 0), Err(Error::ClockTooFarAhead)));
+        assert_eq!(s.last(), last);
+        // Exactly at the bound is accepted.
+        let edge = Hlc {
+            wall_ms: 3_600_000,
+            counter: 0,
+        };
+        s.observe(edge, 0).unwrap();
+        assert_eq!(s.last(), edge);
     }
 
     #[test]
@@ -293,6 +356,14 @@ mod tests {
         assert_eq!(from_canonical::<Hlc>(&bytes).unwrap(), h);
         let tuple: (u64, u32) = from_canonical(&bytes).unwrap();
         assert_eq!(tuple, (1_700_000_000_000, 3));
+    }
+
+    #[test]
+    fn deserialize_rejects_wrong_array_length() {
+        let short = to_canonical(&(1u64,)).unwrap();
+        assert!(from_canonical::<Hlc>(&short).is_err());
+        let long = to_canonical(&(1u64, 2u32, 3u32)).unwrap();
+        assert!(from_canonical::<Hlc>(&long).is_err());
     }
 
     #[test]
