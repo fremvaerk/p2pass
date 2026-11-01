@@ -569,6 +569,7 @@ proptest! {
 - Consumes: Tasks 7, 8, 9, 10, 12.
 - Produces: `VaultApi::{list, create, rename, members, quarantine_count, allow_relay, set_allow_relay}`, `SettingsApi::{auto_lock_minutes, set_auto_lock_minutes}` (index). Also `pub(crate) fn write_entry_record(&self, tx, vault, &Entry) -> Result<Record>` (stamp HLC, persist clock, `next_seq`, seal, size check, insert, update the index row) — the one write path used by Tasks 13–15.
 - `create(name)` (§6 Create), in one transaction: random `vault_id`, `vault_key`; `topic_key = crypto::topic_key(vk)`; `Store::insert_vault(tx, vault_id, self)` (pins the genesis author, ruling during Task 8); genesis `MemberRecord { member = added_by = self, role: Full }`; `VaultMeta { name, created_by: self, created_at: now }` record with `entry_id = EntryId::VAULT_META`, `vault_key_gen = 0`, `base = None` (or the current VaultMeta record on rename); `wrapped_keys` row. After commit: `keystore.put("topic-key/<hex>", topic_key)`; broadcast `VaultsChanged`. (Joining the topic is `Node`'s job, 1B.)
+- `list` fills `VaultSummary.forked` from `Store::forked_authors(vault)` (empty until Task 16 can mark one).
 - `members` returns `members::valid_members(vault, &genesis, &records)` (genesis from `Store::vault_genesis`) with `name` from `peers.name` (SQ4) and `is_self`.
 - `write_entry_record` sets `base` = `(author, seq)` of the entry's current record (`None` for a new entry) and `vault_key_gen = 0`; it calls the Task 10 `seal(HeaderFields { .. }, ..)` and `Store::insert_record(tx, &r)`.
 
@@ -599,7 +600,7 @@ proptest! {
 - Produces: `EntryApi::{list, get, measure, save, delete}` and `Core::search` (index).
 - `save` sets `updated_at = now` (and `created_at` when the entry is new), runs `schema::validate`, refuses `Kind::VaultMeta` (only `VaultApi` writes it), builds the full record and refuses above 65,536 bytes with `TooLarge`. `measure` builds the same record without storing it and returns `wire_len`. `delete` writes a tombstone: the current entry with `deleted = true`. `get` decrypts the current record (not the index) and returns `NotFound` for a tombstone.
 - `search(query)`: case-insensitive substring over title, username, urls, rp_id and `Secret` field names in all vaults' index rows; never over values (ADR 0023).
-- Lost-version warning (§4.4, §8, SQ27): `EntrySummary.lost_version: bool` is true when `lww::lost_versions` returns `Lost(ids)` and `ids` is not a subset of the entry's dismissed set. `pub fn dismiss_lost_versions(&self, vault: VaultId, entry: EntryId) -> Result<()>` stores the current lost ids in a device-local table `dismissed_lost(vault_id, entry_id, author, seq)` (added to migration 1 — nothing has shipped). `save` of that entry also dismisses the lost ids it saw. A new lost record shows the warning again.
+- Lost-version warning (§4.4, §8, SQ27): `EntrySummary.lost_version: bool` is true when `lww::lost_versions` returns `Lost(ids)` and `ids` is not a subset of the entry's dismissed set. `pub fn dismiss_lost_versions(&self, vault: VaultId, entry: EntryId) -> Result<()>` stores the current lost ids in the device-local table `dismissed_lost(vault_id, entry_id, author, seq)` (created in Task 10). `save` of that entry also dismisses the lost ids it saw. A new lost record shows the warning again.
 
 - [ ] **Step 1: Write the failing tests**:
 
