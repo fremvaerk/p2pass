@@ -16,7 +16,8 @@
 - "`core` has no UI or iroh dependency. It is unit-testable with an in-memory `Transport`." (§3)
 - No abstraction beyond `Transport` and the entry-type enum (§3). `MemTransport` is behind feature `mem-transport` (and `cfg(test)`), never in a release build of the desktop.
 - Frame: u32 little-endian length prefix, ≤ 262,144 bytes (256 KiB) per frame, deterministic CBOR (§5). Record ≤ 65,536 bytes (§4.4).
-- Message types: `Hello`, `Members`, `VersionVector`, `Records{items, checkpoint: bool}`, `Done` (§5) + `JoinRequest`, `JoinAccepted`, `JoinRejected`, `JoinAck` (§6).
+- Message types: `Hello`, `Members`, `VersionVector`, `Records{items, checkpoint: bool}`, `Done`, `Forked{author, seq}` (§5, amended 2026-11-01) + `JoinRequest`, `JoinAccepted`, `JoinRejected`, `JoinAck` (§6).
+- §5 amendments (2026-11-01, any-sync review): a forked author is left out of the `Done` comparison; own-author rule after a restore; `VersionVector` re-sent after 5 minutes without traffic; the checkpoint is optional for the sender and the receiver must converge by backfill alone.
 - Any malformed frame, oversize frame, invalid signature, or unknown author closes the stream and counts as a failed session (§5).
 - Backoff per peer: 1 s → 5 min, jittered, reset on success, stored in `peers` (§5).
 - Invite: single use, burned on any failure, 10 min by a local timer, confirm dialog timeout 2 min, every network await ≤ 30 s (§6, SQ19).
@@ -30,6 +31,8 @@
 3. **A device that left the vault (or never joined) dials in** — a `Hello` for a topic the responder does not hold, or from a peer that is not a valid member, gets no member records and no records. Test: Task 5 `non_member_hello_gets_nothing`.
 4. **Hole-punch lost during a session** — a `DirectOnly` session whose path becomes relayed stops at once, status becomes `Paused` naming that device, and turning on "Allow relayed sync" on both devices resumes it. Test: Task 5 `path_change_to_relay_pauses_then_opt_in_resumes`.
 5. **Inviter locks or walks away during the confirm dialog** — after 2 minutes, or on lock, the joiner gets `JoinRejected`, the invite is burned, and `JoinConfirmClosed` closes the dialog. Test: Task 7 `confirm_timeout_and_lock_reject_and_burn`.
+6. **Mac restored from an older Time Machine backup** — the peer holds more of my own records than I do; I backfill them first, my next `seq` moves above the peer's mark, and local writes to that vault are refused until the session ends. Test: Task 4 `own_author_rule_after_restore`.
+7. **Same device identity running on two Macs** — the receiver sends `Forked`, closes the stream, shows the fork warning, and the vault is not stuck in "syncing" (forked author left out of `Done`). Test: Task 4 `forked_author_reported_and_excluded_from_done`.
 
 ---
 
@@ -135,6 +138,7 @@ pub enum Msg {
     JoinAccepted { members: Vec<ByteBuf>, vault_meta_record: ByteBuf, sealed: ByteBuf },
     JoinRejected,
     JoinAck,
+    Forked { author: PeerId, seq: u64 },                           // sent before closing (§5, SQ28)
 }
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()>;   // refuses > FRAME_LIMIT
 pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg>;              // checks length before allocating
@@ -180,7 +184,8 @@ pub(crate) struct SessionOutcome { pub complete: bool }
 /// session cannot call `path()` itself.
 pub(crate) async fn run_session(core: &Core, stream: Box<dyn Stream>, vault: VaultId,
     policy: PathPolicy, path: tokio::sync::watch::Receiver<PathKind>,
-    on_complete: impl FnOnce() + Send) -> Result<SessionOutcome>;
+    opts: SessionOpts, on_complete: impl FnOnce() + Send) -> Result<SessionOutcome>;
+pub(crate) struct SessionOpts { pub send_checkpoint: bool /* default true */, pub recheck_after: std::time::Duration /* 5 min */ }
 /// Local writes, sent after commit (1A write path and move_to_vault publish here).
 pub(crate) fn local_writes(&self) -> tokio::sync::broadcast::Receiver<(VaultId, Record)>; // on Core
 pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<Vec<Record>>; // highest version per entry over records ∪ quarantine, works while locked
@@ -189,11 +194,14 @@ pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<Vec<Record>>; 
 - Session algorithm (both sides symmetric, reader and writer halves via `tokio::io::split`):
   1. Send `Members` (all member records of the vault); on receipt `ingest_members` before anything else.
   2. Send own `VersionVector`; receive the peer's.
-  3. If the peer's vector is empty: send `checkpoint_records` as `Records { checkpoint: true }`.
+  3. If the peer's vector is empty and `opts.send_checkpoint`: send `checkpoint_records` as `Records { checkpoint: true }` (optional for the sender, §5 amended).
+  3a. Own-author rule (§5 amended): if the peer's mark for **my own** author is higher than mine, set the vault's write block (`Core::block_writes(vault)`; `EntryApi::save`/`delete` and `VaultApi::rename` return `Error::OwnHistoryBehind` meanwhile, SQ34), ingest my own records first, then raise my next `seq` above the peer's mark. The block ends when this session ends, with or without success. If the peer's `Done` mark for my author is above what it backfilled → protocol error (close; failed session).
   4. Backfill: for each author in own vector, send `records_from(author, peer_mark + 1)` in `seq` order (`pack_records`).
   5. Send `Done { vector }` with `vector` = pointwise max of own and peer vector at that moment (SQ23).
-  6. On the peer's `Done`: after every earlier frame is ingested, the session is **complete** when the peer's `Done.vector` == own `Done.vector` == own current vector. Call `on_complete`.
+  6. On the peer's `Done`: after every earlier frame is ingested, the session is **complete** when the peer's `Done.vector` == own `Done.vector` == own current vector, comparing only authors that are not in `Store::forked_authors(vault)` (SQ29). Call `on_complete`.
   7. Live phase (SQ13): forward `local_writes` for this vault as `Records { checkpoint: false }`; ingest received `Records`. Ends on stream close or error.
+  8. Re-check (SQ36): after `opts.recheck_after` with no frame sent or received, send `VersionVector` again; a peer receiving one compares it with its own and backfills the difference. Allowed after `Done`.
+  - Fork (SQ28): when `ingest_records` returns `Error::Forked { author, seq }`, send `Forked { author, seq }`, then close. A received `Forked { author, seq }` makes the receiver mark that author forked too (`Store::mark_forked`) and emit `CoreEvent::ForkDetected`; records already held stay.
   - With `policy == DirectOnly`, check `*path.borrow()` before each frame read and write and `select!` on `path.changed()` while waiting; `Relayed` → return `Err(Transport(RelayOnly))`.
   - Ingest errors (`UnknownAuthor`, `InvalidSignature`, `TooLarge`, `ClockTooFarAhead`, malformed frame) end the session with that error.
 - `testutil::paired_cores(net) -> (Core, Core, VaultId)` — two unlocked cores sharing one vault without the join protocol (A creates; B gets the member record signed by A and the wrapped vault key + topic key). Used until Task 7 exists, and by tests that are not about joining.
@@ -216,6 +224,20 @@ pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<Vec<Record>>; 
 #[tokio::test] async fn out_of_order_records_do_not_advance_mark_until_gap_filled() {}
 #[tokio::test] async fn concurrent_edits_converge_to_same_winner() { /* both edit entry X offline; sync; get() equal on both */ }
 #[tokio::test] async fn live_push_after_done() { /* session open; A saves; B sees it without a new session */ }
+#[tokio::test] async fn receiver_converges_by_backfill_only_when_sender_skips_checkpoint() { /* opts.send_checkpoint = false; fresh B ends equal */ }
+#[tokio::test(start_paused = true)] async fn recheck_after_five_idle_minutes_backfills_a_lost_push() {
+    // drop one live Records frame (cut the push), advance 5 min → VersionVector re-sent → B gets the record
+}
+#[tokio::test] async fn own_author_rule_after_restore() {
+    // A's store copied at seq 3, A writes to seq 5, store rolled back to the copy (restore);
+    // session with B: A receives its own 4..5 first, save() during the session → Err(OwnHistoryBehind),
+    // after the session A's next seq == 6
+}
+#[tokio::test] async fn peer_claiming_more_of_my_records_than_it_sends_is_protocol_error() {}
+#[tokio::test] async fn forked_author_reported_and_excluded_from_done() {
+    // C's identity cloned onto C' ; both write seq 1 with different bytes; B gets C's, then C' sends its seq 1 →
+    // B sends Forked{C,1}, closes; both sides mark C forked; next session completes (forked author ignored in Done)
+}
 #[tokio::test] async fn unknown_author_closes_session() {}
 #[tokio::test] async fn invalid_signature_closes_session() {}
 #[tokio::test] async fn locked_device_syncs_and_indexes_on_unlock() { /* B locked during session; after unlock get() works (ADR 0009) */ }
@@ -235,7 +257,8 @@ pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<Vec<Record>>; 
 - Produces: `Node::{start, core, sync_status, sync_now, shutdown}` (index); `CoreEvent::SyncStatus`.
 - Accept loop: read the first frame with a 30 s timeout. `JoinRequest` → `join::handle_join_request` (Task 7). `Hello { vaults: [t], device_name }` → find the vault whose topic is `t` (topics come from the KeyStore, so this works while locked); if none, or `stream.peer()` is not a valid member of it, reply `Hello { vaults: [] }` and close. Otherwise store `device_name` in `peers.name` (SQ4), check `stream.path()` against the vault's own policy (`Relayed` + not allowed → mark the peer relay-only and close, SQ5), reply `Hello`, create a `watch` channel seeded with `stream.path()` that the manager updates from `TransportEvent::PathChanged` for this peer, and `run_session`. The dialing side does the same.
 - Scheduler: for every vault with a topic key, `transport.join_topic(topic)` on start. Dial each valid member ≠ self that has no open session and whose `next_attempt` has passed, with the `peers.addr_hint` and the vault's policy (`AllowRelay` if `allow_relay`). Triggers (§5): start, `CoreEvent::Unlocked`, `TransportEvent::*`, a local write for a vault with no open session, `sync_now`, `set_allow_relay`. Backoff: `delay = min(300_000, 1_000 × 2^failures) ms × uniform(0.5, 1.0)`; failure = connect error or a session that ends without being complete; reset on a complete session.
-- Status per vault (`SyncStatus`, index): `Paused { relay_only }` if any member is relay-only under `DirectOnly`; else `Syncing` while any session is before completion; else `InSync` if every member reachable now has completed a session; else `NoPeers`. Emit `SyncStatus` on change.
+- Status per vault (`SyncStatus`, index): `Paused { relay_only }` if any member is relay-only under `DirectOnly`; else `Syncing` while any session is before completion; else `InSync` if every member reachable now has completed a session; else `NoPeers`. Emit `SyncStatus` on change. The fork warning is separate state: `VaultSummary.forked: Vec<MemberInfo>` (from `Store::forked_authors`) and `CoreEvent::ForkDetected { vault, author }`; a forked author does not keep a vault in `Syncing`.
+- LAN blocked (1C): the manager forwards `TransportEvent::LanBlocked { blocked }` as `CoreEvent::LanBlocked { blocked }` and keeps the last value in `Node::lan_blocked() -> bool`. `MemTransport` gets `MemNetwork::set_lan_blocked(peer, bool)` for tests.
 
 - [ ] **Step 1: Write the failing tests** (`tokio::time::pause()` where timing matters):
 
@@ -250,6 +273,7 @@ pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<Vec<Record>>; 
 #[tokio::test] async fn opt_in_on_one_side_only_stays_paused() {}          // SQ5: both must allow
 #[tokio::test] async fn path_change_to_relay_pauses_then_opt_in_resumes() {}
 #[tokio::test] async fn in_sync_only_after_complete_session_with_every_reachable_peer() {}
+#[tokio::test] async fn lan_blocked_event_forwarded() {}
 #[tokio::test] async fn sync_continues_while_locked() {}
 ```
 
@@ -300,7 +324,7 @@ pub(crate) struct PendingInvite { secret: Zeroizing<[u8;32]>, vault: VaultId, st
 **Interfaces:**
 - Consumes: Tasks 3, 5, 6; 1A `crypto::{hmac256, hkdf32, seal_to, open_sealed, topic_key}`, `members::valid_members`, `Record::verify_sig/open`.
 - Produces: `InviteApi::{accept, confirm}`, `JoinSession::{sas, vault_id, finish}`, `Sas` (Display `"123 456"`), `JoinRequestId`, events `JoinConfirm`, `JoinConfirmClosed`, `JoinAdmittedNoAck` (index); `pub fn proof(secret, inviter: PeerId, joiner: PeerId) -> [u8;32]`; `pub fn sas(secret, ekm: &[u8;32], inviter, joiner) -> Sas`.
-- Joiner (`accept(code)`, needs `Unlocked`): decode → `connect(inviter, first hint, DirectOnly)` (§3.1: a vault not yet on the joiner uses the default policy) → send `JoinRequest { vault_id, proof, enc_key, device_name }` → SAS from `ekm` → return `JoinSession`. `finish()`: wait ≤ 2 min 30 s for `JoinAccepted`/`JoinRejected`; validate: every member record valid by chain rules **and** the inviter is in the chain (§4.2); `open_sealed` → `vault_key || topic_key`; `topic_key == crypto::topic_key(vault_key)`; `vault_meta_record` verifies, its author is a member, it opens; then one transaction: wrapped key, member records, VaultMeta record; `keystore.put(topic)`; send `JoinAck`; `join_topic`; schedule sync. Any failure → `Err(JoinRejected)` (transport errors keep their own `Transport(..)` error so the UI can say "reachable only via relay").
+- Joiner (`accept(code)`, needs `Unlocked`): decode → `connect(inviter, first hint, DirectOnly)` (§3.1: a vault not yet on the joiner uses the default policy) → send `JoinRequest { vault_id, proof, enc_key, device_name }` → SAS from `ekm` → return `JoinSession`. `finish()`: wait ≤ 2 min 30 s for `JoinAccepted`/`JoinRejected`; validate: `members::self_signed_count(vault, chain) == 1` (that record's `member` is the genesis author), every member record valid by `valid_members(vault, &genesis, chain)` **and** the inviter is in the valid set (§4.2); `open_sealed` → `vault_key || topic_key`; `topic_key == crypto::topic_key(vault_key)`; `vault_meta_record` verifies, its author is a member, it opens; then one transaction: `Store::insert_vault(tx, vault, genesis)` (pins the genesis), wrapped key, member records, VaultMeta record; `keystore.put(topic)`; send `JoinAck`; `join_topic`; schedule sync. Any failure → `Err(JoinRejected)` (transport errors keep their own `Transport(..)` error so the UI can say "reachable only via relay").
 - Inviter (`handle_join_request`): look up the vault's pending invite; under a mutex move `Pending → Claimed` (else `JoinRejected`); expired, wrong vault, or proof mismatch (constant-time compare) → burn + `JoinRejected` + close. Derive SAS; emit `JoinConfirm { request, device_name, vault_name, sas }`; wait ≤ 2 min for `confirm(request, allow)`, racing `lock` and stream close. Decline / timeout / lock / close → burn, `JoinRejected`, `JoinConfirmClosed`. Allow → one transaction: member record `{ member: joiner, enc_key, role: Full, added_by: self }` + state `Admitted`; then send `JoinAccepted { members: full chain, vault_meta_record: current VaultMeta record, sealed: seal_to(enc_key, vault_key || topic_key) }`; wait ≤ 30 s for `JoinAck` → `Completed`; otherwise emit `JoinAdmittedNoAck { device_name, vault_name }` (§6 step 6). Store `device_name` in `peers.name`.
 
 - [ ] **Step 1: Write the failing tests** (two `Node`s on a `MemNetwork`; a helper task answers `JoinConfirm` events):
@@ -322,6 +346,7 @@ pub(crate) struct PendingInvite { secret: Zeroizing<[u8;32]>, vault: VaultId, st
 #[tokio::test(start_paused = true)] async fn expired_invite_rejected() {}
 #[tokio::test] async fn rejection_is_identical_for_all_causes() { /* wrong proof, burned, expired → same Err(JoinRejected), same wire frame */ }
 #[tokio::test] async fn chain_without_inviter_rejected_by_joiner() {}
+#[tokio::test] async fn chain_with_two_self_signed_records_rejected_by_joiner() {}
 #[tokio::test] async fn drop_after_admit_emits_no_ack_event_and_membership_stands() {}
 #[tokio::test] async fn rejoin_creates_second_member_record_harmlessly() {}
 #[tokio::test] async fn joiner_on_relay_only_path_gets_relay_only() {}
@@ -358,7 +383,7 @@ pub(crate) struct PendingInvite { secret: Zeroizing<[u8;32]>, vault: VaultId, st
 **Interfaces:**
 - Consumes: public API + `MemNetwork` only.
 
-- [ ] **Step 1: Write the test** `two_cores_pair_and_converge`: A sets up, creates "Shared" with one entry of every user kind (incl. a `Secret` with text and 20 KiB bytes fields and a folder); B sets up; invite → accept → codes equal → confirm → finish; B lists "Shared" with every entry equal to A's. Then B edits a Login, A deletes the Card, both edit the Secret offline (partition), heal → both `get()` the same Secret; `SyncStatus` is `InSync` on both. Then `set_path(a, b, Relayed)` → both `Paused`; `set_allow_relay(true)` on A only → still `Paused`; on B too → `InSync` and a new edit crosses. Finally B leaves; A's edits no longer reach B.
+- [ ] **Step 1: Write the test** `two_cores_pair_and_converge`: A sets up, creates "Shared" with one entry of every user kind (incl. a `Secret` with text and 20 KiB bytes fields and a folder); B sets up; invite → accept → codes equal → confirm → finish; B lists "Shared" with every entry equal to A's. Then B edits a Login, A deletes the Card, both edit the Secret offline (partition), heal → both `get()` the same Secret; `SyncStatus` is `InSync` on both. Then `set_path(a, b, Relayed)` → both `Paused`; `set_allow_relay(true)` on A only → still `Paused`; on B too → `InSync` and a new edit crosses. Then A and B edit one Login offline and heal → both report `lost_version` on it (§4.4 amended). Finally B leaves; A's edits no longer reach B.
 - [ ] **Step 2: Run** `scripts/check.sh` with `cargo test -p p2pass-core --features mem-transport --test two_cores` — Expected: PASS.
 - [ ] **Step 3: Commit** `git commit -m "test(core): phase 1b two-core pairing and sync acceptance"`
 
