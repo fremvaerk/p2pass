@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod hlc;
 pub mod identity;
 mod ids;
+pub mod members;
 pub mod model;
 pub mod record;
 pub mod schema;

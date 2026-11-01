@@ -34,7 +34,7 @@ pub struct RecordHeader {
 }
 
 /// The error for every malformed record. It never quotes the bytes.
-fn malformed() -> Error {
+pub(crate) fn malformed() -> Error {
     Error::Schema("malformed record".into())
 }
 
@@ -93,7 +93,7 @@ impl RecordHeader {
 }
 
 /// The values of a map whose integer keys are exactly `keys`, in the order of `keys`.
-fn map_values<const N: usize>(v: &Value, keys: [u64; N]) -> Result<[&Value; N]> {
+pub(crate) fn map_values<const N: usize>(v: &Value, keys: [u64; N]) -> Result<[&Value; N]> {
     let Value::Map(entries) = v else {
         return Err(malformed());
     };
@@ -118,7 +118,7 @@ fn map_values<const N: usize>(v: &Value, keys: [u64; N]) -> Result<[&Value; N]> 
     Ok(out)
 }
 
-fn as_u64(v: &Value) -> Result<u64> {
+pub(crate) fn as_u64(v: &Value) -> Result<u64> {
     match v {
         Value::Integer(i) => u64::try_from(*i).map_err(|_| malformed()),
         _ => Err(malformed()),
@@ -126,7 +126,7 @@ fn as_u64(v: &Value) -> Result<u64> {
 }
 
 /// A byte string of exactly `N` bytes.
-fn as_bytes<const N: usize>(v: &Value) -> Result<[u8; N]> {
+pub(crate) fn as_bytes<const N: usize>(v: &Value) -> Result<[u8; N]> {
     match v {
         Value::Bytes(b) => b.as_slice().try_into().map_err(|_| malformed()),
         _ => Err(malformed()),
