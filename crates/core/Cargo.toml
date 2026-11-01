@@ -7,7 +7,8 @@ rust-version.workspace = true
 
 [features]
 test-keystore = []
-testutil = []
+mem-transport = []
+testutil = ["mem-transport"]
 
 [dependencies]
 # Crypto crates share the rand_core 0.6 generation: crypto_box 0.9 (the newest

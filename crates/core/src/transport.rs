@@ -7,6 +7,9 @@ use std::future::Future;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(test, feature = "mem-transport"))]
+pub mod mem;
+
 // Defined in ids.rs (`id_type!`: bstr serde, Display, to_hex/from_hex), re-exported here and at the crate root.
 //   PeerId: Copy, Eq, Hash, Ord. Ed25519 public key (§3.1 Identity).
 //   Topic:  Copy, Eq, Hash, no Ord. HMAC-SHA256(topic_key, "p2pass/topic/v1").
