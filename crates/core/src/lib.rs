@@ -6,9 +6,12 @@ pub mod hlc;
 pub mod identity;
 mod ids;
 pub mod model;
+pub mod record;
 pub mod schema;
 #[cfg(test)]
 pub(crate) mod test_vectors;
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil;
 
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
 pub use hlc::{Clock, Hlc};

@@ -12,8 +12,6 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{Error, Result};
 
 /// Builds a map with unsigned-integer keys. Order does not matter: `encode_value` sorts.
-// First non-test caller is the record module (Task 7); drop this attribute then.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn int_map(entries: Vec<(u64, Value)>) -> Value {
     Value::Map(
         entries
@@ -82,6 +80,8 @@ fn write_cbor(v: &Value) -> Zeroizing<Vec<u8>> {
 /// Encodes a `Value` canonically: definite lengths, minimal integers, map keys sorted
 /// recursively by the bytes of their own encoding.
 pub fn encode_value(v: &Value) -> Zeroizing<Vec<u8>> {
+    // A hand-built map with a repeated key would encode to bytes `from_canonical` refuses.
+    debug_assert!(!has_duplicate_keys(v), "map with a duplicate key");
     let tree = ValueGuard(sorted(v));
     write_cbor(&tree.0)
 }
@@ -185,6 +185,13 @@ mod tests {
             ),
             (7, bstr("inputs.nonce")),
         ])
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "duplicate key")]
+    fn encoding_a_map_with_duplicate_keys_panics_in_debug() {
+        encode_value(&int_map(vec![(1, Value::Null), (1, Value::Null)]));
     }
 
     #[test]

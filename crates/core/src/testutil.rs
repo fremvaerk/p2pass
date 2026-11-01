@@ -1,0 +1,107 @@
+//! Fixtures shared by tests in this crate and, behind the `testutil` feature, by other crates.
+
+use crate::crypto::random_nonce;
+use crate::hlc::Hlc;
+use crate::identity::DeviceIdentity;
+use crate::model::{Entry, EntryBody, Secret, SecretField, SecretValue};
+use crate::record::{RECORD_LIMIT, Record, RecordHeader, seal_unchecked};
+use crate::schema::encode_plaintext;
+use crate::{EntryId, VaultId, VaultKey};
+
+/// A fixed device identity for tests.
+pub fn test_identity() -> DeviceIdentity {
+    DeviceIdentity::from_bytes(&[0x11; 64]).expect("64 bytes is a valid identity")
+}
+
+/// A fixed vault key for tests.
+pub fn test_vault_key() -> VaultKey {
+    VaultKey::from_bytes([0x22; 32])
+}
+
+/// A fixed vault id for tests.
+pub fn test_vault_id() -> VaultId {
+    VaultId([0x33; 32])
+}
+
+/// The entry id used by the size helpers.
+pub fn test_entry_id() -> EntryId {
+    EntryId([0x44; 16])
+}
+
+/// A `Secret` entry whose one concealed bytes field holds `pad_len` bytes.
+pub fn padded_entry(entry_id: EntryId, pad_len: usize) -> Entry {
+    Entry {
+        entry_id,
+        folder: None,
+        created_at: 1,
+        updated_at: 1,
+        deleted: false,
+        body: EntryBody::Secret(Secret {
+            title: "padded".into(),
+            fields: vec![SecretField {
+                name: "pad".into(),
+                value: SecretValue::Bytes(vec![0xAB; pad_len]),
+                concealed: true,
+            }],
+            notes: String::new(),
+            confirm_on_use: false,
+        }),
+    }
+}
+
+/// Seals a padded entry with the fixed fixtures and no size check.
+fn unchecked_record(pad_len: usize) -> Record {
+    let id = test_identity();
+    let header = RecordHeader {
+        format: 1,
+        vault_id: test_vault_id(),
+        entry_id: test_entry_id(),
+        author: id.peer_id(),
+        seq: 1,
+        hlc: Hlc {
+            wall_ms: 1_700_000_000_000,
+            counter: 0,
+        },
+        nonce: random_nonce(),
+    };
+    let plaintext =
+        encode_plaintext(&padded_entry(test_entry_id(), pad_len)).expect("padded entry encodes");
+    seal_unchecked(header, &plaintext, &test_vault_key(), &id)
+}
+
+/// Finds the padding length that gives a record of exactly `n` wire bytes. The wire size grows
+/// by one per padding byte, apart from small jumps where a CBOR length head grows (at 256
+/// bytes), so this is exact for every `n` the tests use (near 64 KiB).
+fn record_with_wire_size(n: usize) -> Record {
+    let base = unchecked_record(0).wire_len();
+    assert!(n >= base, "no record is smaller than {base} bytes");
+    let mut pad = n - base;
+    for _ in 0..8 {
+        let record = unchecked_record(pad);
+        let size = record.wire_len();
+        if size == n {
+            return record;
+        }
+        pad = if size < n {
+            pad + (n - size)
+        } else {
+            pad.checked_sub(size - n)
+                .expect("wire size {n} is not reachable")
+        };
+    }
+    panic!("wire size {n} is not reachable");
+}
+
+/// A sealed record whose `wire_len()` is exactly `n`. `n` must not exceed `RECORD_LIMIT`.
+pub fn record_of_wire_size(n: usize) -> Record {
+    assert!(
+        n <= RECORD_LIMIT,
+        "use record_of_wire_size_unchecked above the limit"
+    );
+    record_with_wire_size(n)
+}
+
+/// Wire bytes of a record of exactly `n` bytes, built without `seal`'s size check.
+pub fn record_of_wire_size_unchecked(n: usize) -> Vec<u8> {
+    record_with_wire_size(n).to_wire()
+}
