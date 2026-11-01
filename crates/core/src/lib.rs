@@ -5,10 +5,12 @@ pub mod crypto;
 pub mod hlc;
 pub mod identity;
 mod ids;
+pub mod keystore;
 pub mod members;
 pub mod model;
 pub mod record;
 pub mod schema;
+pub mod store;
 #[cfg(test)]
 pub(crate) mod test_vectors;
 #[cfg(any(test, feature = "testutil"))]
