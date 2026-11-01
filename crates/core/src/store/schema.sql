@@ -30,7 +30,9 @@ CREATE TABLE wrapped_keys (
 -- `seq` is per author per vault (SQ22). `record_hash` is the BLAKE3 of `wire`: identical bytes
 -- are a duplicate, different bytes under one (vault_id, author, seq) mark the author forked (§5).
 -- `vault_key_gen`, `base_author` and `base_seq` mirror the signed header (§4.4); `base_*` are
--- NULL for the first record of an entry.
+-- NULL for the first record of an entry. `unprocessed` is 1 for a record from another device
+-- that was not opened yet (ingest sets it; processing clears it or moves the record to
+-- quarantine); local writes store 0.
 CREATE TABLE records (
     vault_id BLOB,
     entry_id BLOB,
@@ -43,9 +45,11 @@ CREATE TABLE records (
     vault_key_gen INTEGER NOT NULL,
     base_author BLOB,
     base_seq INTEGER,
+    unprocessed INTEGER NOT NULL DEFAULT 0,
     UNIQUE (vault_id, author, seq)
 );
 CREATE INDEX records_by_entry ON records (vault_id, entry_id);
+CREATE INDEX records_unprocessed ON records (vault_id, entry_id) WHERE unprocessed = 1;
 
 CREATE TABLE quarantine (
     vault_id BLOB,

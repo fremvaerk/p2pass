@@ -152,6 +152,40 @@ impl Store {
         insert_row(tx, "records", r, None)
     }
 
+    /// `insert_record` for a record from another device: an `Inserted` record is flagged
+    /// unprocessed until `mark_processed` (or a move to quarantine) in a later processing step.
+    pub fn insert_ingested(tx: &Transaction, r: &Record) -> Result<InsertOutcome> {
+        let outcome = insert_row(tx, "records", r, None)?;
+        if outcome == InsertOutcome::Inserted {
+            let h = &r.header;
+            tx.execute(
+                "UPDATE records SET unprocessed = 1 WHERE vault_id = ?1 AND author = ?2 AND seq = ?3",
+                params![h.vault_id.0, h.author.0, to_i64(h.seq)?],
+            )?;
+        }
+        Ok(outcome)
+    }
+
+    /// Clears the unprocessed flag of every record of `entry`.
+    pub fn mark_processed(tx: &Transaction, vault: VaultId, entry: EntryId) -> Result<()> {
+        tx.execute(
+            "UPDATE records SET unprocessed = 0
+             WHERE vault_id = ?1 AND entry_id = ?2 AND unprocessed = 1",
+            params![vault.0, entry.0],
+        )?;
+        Ok(())
+    }
+
+    /// The entries of `vault` with at least one unprocessed record.
+    pub fn unprocessed_entries(&self, vault: VaultId) -> Result<BTreeSet<EntryId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT entry_id FROM records WHERE vault_id = ?1 AND unprocessed = 1",
+        )?;
+        let rows = stmt.query_map([vault.0], |r| r.get::<_, Vec<u8>>(0))?;
+        rows.map(|e| Ok(EntryId(e?.try_into().map_err(|_| corrupt())?)))
+            .collect()
+    }
+
     /// Stores a record that failed validation, with the reason. It still counts toward the
     /// contiguous mark and is still forwarded (SQ11). Outcomes as for `insert_record`.
     pub fn insert_quarantine(tx: &Transaction, r: &Record, reason: &str) -> Result<InsertOutcome> {

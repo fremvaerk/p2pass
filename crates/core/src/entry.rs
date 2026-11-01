@@ -209,7 +209,8 @@ fn sort_summaries(list: &mut [EntrySummary]) {
 }
 
 /// The current record of `history` and its entry (§4.4): the highest record in the
-/// `lww::current` order (`version`, then `seq`) that opens and decodes.
+/// `lww::current` order (`version`, then `seq`) that is usable (`ingest::usable`: held
+/// vault-key generation, opens, decodes and validates).
 ///
 /// This is the one rule for "current" that `get`, `delete`, `move_to_vault` and the `base` of
 /// every write (`next_header_fields`, so `save` and `measure`) use, over the same `records`
@@ -224,7 +225,7 @@ pub(crate) fn open_current<'a>(
     order.sort_by_key(|r| Reverse((r.version(), r.header.seq)));
     order
         .into_iter()
-        .find_map(|r| r.open(vk).ok().map(|e| (r, e)))
+        .find_map(|r| crate::ingest::usable(r, vk).ok().map(|e| (r, e)))
 }
 
 /// `entry` as the next record carries it: `updated_at` is now, and so is `created_at` for an

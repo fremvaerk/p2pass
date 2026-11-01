@@ -2,24 +2,28 @@
 //! generations (§4.5).
 //!
 //! Records from other devices arrive through `ingest_records`, locked or unlocked: they are
-//! checked (size, forked author, signature, membership, clock) and stored, never decrypted.
-//! While unlocked, the entries they touch are processed at once; while locked, unlock does it.
+//! checked (size, forked author, signature, membership, clock) and stored, never decrypted,
+//! and flagged `unprocessed`. While unlocked, the entries with unprocessed records are
+//! processed at once; while locked, unlock does it. Local writes are never flagged.
 //!
-//! **Processing an entry** opens every record of the entry in `records`. A record whose
-//! `vault_key_gen` this device does not hold moves to `quarantine` with reason
-//! `UnknownVaultKey`; one that fails to decrypt or decode (`Record::open`: AEAD, strict
-//! decode, `validate` with the id/kind coupling, header vs plaintext `entry_id`) moves there
-//! with `DecryptOrParse`. So after processing, `records` holds only usable records of the
-//! entry, and every "current" computation (`entry::open_current`: `get`, `delete`, `move`,
-//! the `base` of a write) and every lost-version check sees the same usable rows. The highest
-//! of them becomes the entry's index row if its version is above the in-memory row's (or there
-//! is no row). Records of a vault this session has no key for are not processed.
+//! **Usable** (`usable`, the one rule): the record names the vault-key generation this device
+//! holds, and `Record::open` succeeds (AEAD, strict decode, `validate` with the id/kind
+//! coupling, header vs plaintext `entry_id`).
+//!
+//! **Processing an entry** checks every record of the entry in `records`. A record that names
+//! another vault-key generation moves to `quarantine` with reason `UnknownVaultKey`; one that
+//! does not open moves there with `DecryptOrParse`; the unprocessed flags of the entry are
+//! cleared. So after processing, `records` holds only usable records of the entry, and every
+//! "current" computation (`entry::open_current`: `get`, `delete`, `move`, the `base` of a
+//! write) and every lost-version check sees the same usable rows. The highest of them becomes
+//! the entry's index row if its version is above the in-memory row's (or there is no row).
+//! Records of a vault this session has no key for are not processed and stay flagged.
 //!
 //! Index rows and the in-memory index change only under the store mutex of a live session
 //! (`Core::is_live`), as in `commit_write`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::Transaction;
 
@@ -55,20 +59,36 @@ impl QuarantineReason {
     }
 }
 
-/// What `ingest_records` stored.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+/// The one usability rule (§4.4 current state): `r` names the vault-key generation this
+/// device holds and opens under `vk` (`Record::open`: decrypt, strict decode, `validate`,
+/// header vs plaintext `entry_id`). `Err` is the quarantine reason of an unusable record.
+/// `entry::open_current` and processing both use it.
+pub(crate) fn usable(r: &Record, vk: &VaultKey) -> std::result::Result<Entry, QuarantineReason> {
+    if r.header.vault_key_gen != HELD_VAULT_KEY_GEN {
+        return Err(QuarantineReason::UnknownVaultKey);
+    }
+    r.open(vk).map_err(|_| QuarantineReason::DecryptOrParse)
+}
+
+/// What `ingest_records` did with a batch that passed every check and was stored.
+#[derive(Default, Debug)]
 pub struct IngestReport {
     /// New records stored.
     pub stored: usize,
     /// Records already held with the same bytes, dropped silently.
     pub duplicates: usize,
+    /// `Some(e)`: the batch is stored, but processing the vault's unprocessed records after
+    /// the commit failed with `e`. They stay flagged unprocessed; the next ingest into this
+    /// vault while unlocked, or the next unlock, processes them.
+    pub deferred: Option<Error>,
 }
 
 /// The current record of one processed entry: its version and entry.
 type Current = Option<((u64, u32, PeerId), Entry)>;
 
 /// Processes one entry in `tx` (see the module docs): moves every record that is not usable
-/// to quarantine and returns the highest usable one, with the number of records moved.
+/// to quarantine, clears the entry's unprocessed flags, and returns the highest usable record
+/// with the number of records moved.
 fn process_entry(
     tx: &Transaction,
     vault: VaultId,
@@ -81,24 +101,19 @@ fn process_entry(
     let mut current = None;
     let mut moved = 0;
     for r in &history {
-        let reason = if r.header.vault_key_gen != HELD_VAULT_KEY_GEN {
-            Some(QuarantineReason::UnknownVaultKey)
-        } else {
-            match r.open(vk) {
-                Ok(e) => {
-                    if current.is_none() {
-                        current = Some((r.version(), e));
-                    }
-                    None
+        match usable(r, vk) {
+            Ok(e) => {
+                if current.is_none() {
+                    current = Some((r.version(), e));
                 }
-                Err(_) => Some(QuarantineReason::DecryptOrParse),
             }
-        };
-        if let Some(reason) = reason {
-            quarantine(tx, r, reason)?;
-            moved += 1;
+            Err(reason) => {
+                quarantine(tx, r, reason)?;
+                moved += 1;
+            }
         }
     }
+    Store::mark_processed(tx, vault, entry)?;
     Ok((current, moved))
 }
 
@@ -157,19 +172,24 @@ impl Core {
     /// (`Forked` with the `seq` the author forked at), signature (`InvalidSignature`), author a
     /// valid member now (`UnknownAuthor`; `NotFound` for an unknown vault), stamp at most one
     /// hour ahead (`ClockTooFarAhead`; the shared clock observes the stamp and is stored),
-    /// then stored: new bytes count as `stored`, the same bytes under a held
-    /// `(author, seq)` as `duplicates`.
+    /// then stored and flagged unprocessed: new bytes count as `stored`, the same bytes under a
+    /// held `(author, seq)` as `duplicates`.
     ///
-    /// The batch is one transaction: any error stores nothing of it. Different bytes under a
-    /// held `(author, seq)` mean the author's identity runs on two computers (§5): the batch
-    /// rolls back, the author is marked forked at that `seq` in its own transaction,
-    /// `ForkDetected` goes out, and the call returns `Error::Forked { author, seq }`.
+    /// `Err` always means nothing of the batch was stored: the checks and the inserts are one
+    /// transaction, and any error rolls it back. Different bytes under a held `(author, seq)`
+    /// mean the author's identity runs on two computers (§5): the batch rolls back, the author
+    /// is marked forked at that `seq` in its own transaction, `ForkDetected` goes out, and the
+    /// call returns `Error::Forked { author, seq }`.
     ///
-    /// While unlocked, the touched entries are processed at once under the same store lock
-    /// (`QuarantineChanged` if records moved to quarantine, then `EntriesChanged`); while
-    /// locked they are only stored and unlock processes them (ADR 0009). `checkpoint` (§5
-    /// step 4) changes nothing here: checkpoint and backfill records are stored alike, and the
-    /// contiguous marks come from `seq` alone.
+    /// After the commit, while unlocked, every entry of the vault with an unprocessed record
+    /// (this batch's and any left from earlier) is processed under the same store lock
+    /// (`QuarantineChanged` if records moved to quarantine, `VaultsChanged` if the vault
+    /// metadata row changed, then `EntriesChanged`). While locked the records are only stored
+    /// and unlock processes them (ADR 0009). A failure of this processing step does not undo
+    /// the stored batch and is not an `Err`: it is returned in `IngestReport::deferred`, and
+    /// the records stay flagged for the next processing. `checkpoint` (§5 step 4) changes
+    /// nothing here: checkpoint and backfill records are stored alike, and the contiguous
+    /// marks come from `seq` alone.
     // The 1B sync session calls it.
     #[allow(dead_code)]
     pub(crate) fn ingest_records(
@@ -184,7 +204,6 @@ impl Core {
         let members = valid_peers(vault, &genesis, &store.members(vault)?);
         let forked = store.forked_authors(vault)?;
         let mut collision = None;
-        let mut touched = BTreeSet::new();
         let stored = store.tx(|tx| {
             let mut report = IngestReport::default();
             for r in &recs {
@@ -210,11 +229,8 @@ impl Core {
                     return Err(Error::UnknownAuthor);
                 }
                 self.observe(tx, h.hlc)?;
-                match Store::insert_record(tx, r)? {
-                    InsertOutcome::Inserted => {
-                        report.stored += 1;
-                        touched.insert(h.entry_id);
-                    }
+                match Store::insert_ingested(tx, r)? {
+                    InsertOutcome::Inserted => report.stored += 1,
                     InsertOutcome::Duplicate => report.duplicates += 1,
                     InsertOutcome::Conflict { .. } => {
                         collision = Some((h.author, h.seq));
@@ -227,7 +243,7 @@ impl Core {
             }
             Ok(report)
         });
-        let report = match stored {
+        let mut report = match stored {
             Ok(report) => report,
             Err(e) => {
                 if let Some((author, seq)) = collision {
@@ -238,25 +254,34 @@ impl Core {
                 return Err(e);
             }
         };
-        if touched.is_empty() {
-            return Ok(report);
-        }
         // Store, then state read: the lock order. A session read here is live.
         let Some(u) = self.current() else {
             return Ok(report);
         };
-        let entries: Vec<EntryId> = touched.into_iter().collect();
-        let processed = self.process_entries(&mut store, &u, vault, &entries)?;
+        let processed = store.unprocessed_entries(vault).and_then(|pending| {
+            let entries: Vec<EntryId> = pending.into_iter().collect();
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            self.process_entries(&mut store, &u, vault, &entries)
+                .map(Some)
+        });
         drop(store);
-        self.announce(vault, &processed);
-        self.broadcast(CoreEvent::EntriesChanged { vault });
+        match processed {
+            Ok(None) => {}
+            Ok(Some(processed)) => {
+                self.announce(vault, &processed);
+                self.broadcast(CoreEvent::EntriesChanged { vault });
+            }
+            Err(e) => report.deferred = Some(e),
+        }
         Ok(report)
     }
 
     /// Unlock processing (§7): in every vault this session can read, processes each entry
-    /// whose highest record version in `records` is above its in-memory index row's version,
-    /// or that has records but no in-memory row (never written, or its stored row did not
-    /// decrypt). One transaction per vault, one entry's records in memory at a time.
+    /// that has an unprocessed record, whose highest record version in `records` is above its
+    /// in-memory index row's version, or that has records but no in-memory row (never written,
+    /// or its stored row did not decrypt). One transaction per vault, one entry's records in memory at a time.
     /// `QuarantineChanged` for each vault whose quarantine grew. `Error::Locked` if the
     /// session ended.
     pub(crate) fn process_on_unlock(&self) -> Result<()> {
@@ -269,12 +294,15 @@ impl Core {
                 return Err(Error::Locked);
             }
             let heads = store.entry_heads(vault)?;
+            let mut stale = store.unprocessed_entries(vault)?;
             let shown = row_versions(&u, vault);
-            let stale: Vec<EntryId> = heads
-                .into_iter()
-                .filter(|(entry, head)| shown.get(entry).is_none_or(|row| head > row))
-                .map(|(entry, _)| entry)
-                .collect();
+            stale.extend(
+                heads
+                    .into_iter()
+                    .filter(|(entry, head)| shown.get(entry).is_none_or(|row| head > row))
+                    .map(|(entry, _)| entry),
+            );
+            let stale: Vec<EntryId> = stale.into_iter().collect();
             if stale.is_empty() {
                 continue;
             }
@@ -396,6 +424,7 @@ impl Core {
                 Store::put_index_row(tx, vault, entry, u.generations(), version, &blob)?;
                 rows.push(row);
             }
+            failpoint::hit("process_entries")?;
             Ok((rows, moved))
         })?;
         drop(keys);
@@ -439,7 +468,7 @@ fn row_versions(u: &Unlocked, vault: VaultId) -> HashMap<EntryId, (u64, u32, Pee
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
     use tokio::sync::broadcast;
@@ -601,6 +630,12 @@ mod tests {
             .collect()
     }
 
+    /// `(stored, duplicates)` of a report whose processing did not fail.
+    fn counts(r: IngestReport) -> (usize, usize) {
+        assert!(r.deferred.is_none(), "{:?}", r.deferred);
+        (r.stored, r.duplicates)
+    }
+
     fn drain(ev: &mut broadcast::Receiver<CoreEvent>) -> Vec<CoreEvent> {
         std::iter::from_fn(|| ev.try_recv().ok()).collect()
     }
@@ -692,13 +727,7 @@ mod tests {
         // Exactly one hour ahead is accepted.
         let edge = theirs(&f, &e, 1, TEST_NOW_MS + 3_600_000, None);
         let report = f.c.ingest_records(f.v, vec![edge], false).unwrap();
-        assert_eq!(
-            report,
-            IngestReport {
-                stored: 1,
-                duplicates: 0
-            }
-        );
+        assert_eq!(counts(report), (1, 0));
     }
 
     #[test]
@@ -709,19 +738,18 @@ mod tests {
         let r = theirs(&f, &e, 1, TEST_NOW_MS - 1_000, None);
         let mut ev = f.c.events();
         let report = f.c.ingest_records(f.v, vec![r], false).unwrap();
-        assert_eq!(
-            report,
-            IngestReport {
-                stored: 1,
-                duplicates: 0
-            }
-        );
+        assert_eq!(counts(report), (1, 0));
         assert!(drain(&mut ev).is_empty(), "locked: stored only, no event");
-        // Stored, but no index row yet (only the vault metadata row).
+        // Stored and flagged, but no index row yet (only the vault metadata row).
         let store = store_at(f.dir.path());
+        assert_eq!(
+            store.unprocessed_entries(f.v).unwrap(),
+            BTreeSet::from([e.entry_id])
+        );
         assert_eq!(store.records_for_entry(f.v, e.entry_id).unwrap().len(), 1);
         assert_eq!(store.index_rows(0, 0).unwrap().len(), 1);
         f.c.unlock(PW).unwrap();
+        assert!(store.unprocessed_entries(f.v).unwrap().is_empty());
         assert_eq!(titles(&f, FolderFilter::All), ["from peer"]);
         assert_eq!(f.c.entry().get(f.v, e.entry_id).unwrap().body, e.body);
         assert_eq!(store.index_rows(0, 0).unwrap().len(), 2);
@@ -776,13 +804,7 @@ mod tests {
         assert!(!listed[0].lost_version);
         // The quarantined bytes again are a silent duplicate.
         let again = f.c.ingest_records(f.v, vec![r2], false).unwrap();
-        assert_eq!(
-            again,
-            IngestReport {
-                stored: 0,
-                duplicates: 1
-            }
-        );
+        assert_eq!(counts(again), (0, 1));
         assert_eq!(f.c.vault().quarantine_count(f.v).unwrap(), 1);
         // The next local save is based on the record get showed.
         f.c.entry().save(f.v, &titled(&v1, "mine")).unwrap();
@@ -804,13 +826,7 @@ mod tests {
         let wrong = VaultKey::from_bytes([7; 32]);
         let bad = raw_record(&f, &titled(&e, "bad"), 2, TEST_NOW_MS - 1_000, 0, &wrong);
         let report = f.c.ingest_records(f.v, vec![bad], false).unwrap();
-        assert_eq!(
-            report,
-            IngestReport {
-                stored: 1,
-                duplicates: 0
-            }
-        );
+        assert_eq!(counts(report), (1, 0));
         let events = drain(&mut ev);
         assert!(
             matches!(
@@ -1008,32 +1024,14 @@ mod tests {
         let mut ev = f.c.events();
         let r = theirs(&f, &login("x"), 1, TEST_NOW_MS, None);
         let first = f.c.ingest_records(f.v, vec![r.clone()], false).unwrap();
-        assert_eq!(
-            first,
-            IngestReport {
-                stored: 1,
-                duplicates: 0
-            }
-        );
+        assert_eq!(counts(first), (1, 0));
         let again = f.c.ingest_records(f.v, vec![r.clone()], true).unwrap();
-        assert_eq!(
-            again,
-            IngestReport {
-                stored: 0,
-                duplicates: 1
-            }
-        );
+        assert_eq!(counts(again), (0, 1));
         let r2 = theirs(&f, &login("y"), 2, TEST_NOW_MS, None);
         let batch =
             f.c.ingest_records(f.v, vec![r2.clone(), r2], false)
                 .unwrap();
-        assert_eq!(
-            batch,
-            IngestReport {
-                stored: 1,
-                duplicates: 1
-            }
-        );
+        assert_eq!(counts(batch), (1, 1));
         assert!(
             store_at(f.dir.path())
                 .forked_authors(f.v)
@@ -1220,5 +1218,143 @@ mod tests {
             QuarantineReason::UnknownVaultKey.as_str(),
             "UnknownVaultKey"
         );
+    }
+
+    #[test]
+    fn lower_version_unusable_record_ingested_while_locked_is_quarantined_at_unlock() {
+        let f = fixture();
+        let e = login("current");
+        f.c.entry().save(f.v, &e).unwrap();
+        let store = store_at(f.dir.path());
+        assert!(
+            store.unprocessed_entries(f.v).unwrap().is_empty(),
+            "local writes are not flagged"
+        );
+        // Older than the current row, so the head-version rule alone would not process it;
+        // both records have no base, so a kept one would show as a lost version.
+        let wrong = VaultKey::from_bytes([7; 32]);
+        let older = raw_record(&f, &titled(&e, "bad"), 1, TEST_NOW_MS - 5_000, 0, &wrong);
+        f.c.lock();
+        f.c.ingest_records(f.v, vec![older], false).unwrap();
+        assert_eq!(
+            store.unprocessed_entries(f.v).unwrap(),
+            BTreeSet::from([e.entry_id])
+        );
+        f.c.unlock(PW).unwrap();
+        assert_eq!(
+            store.quarantined(f.v).unwrap(),
+            [(f.other.peer_id(), 1, "DecryptOrParse".to_string())]
+        );
+        assert!(store.unprocessed_entries(f.v).unwrap().is_empty());
+        assert_eq!(records_of(&f, e.entry_id).len(), 1);
+        let listed = f.c.entry().list(f.v, FolderFilter::All).unwrap();
+        assert_eq!(listed[0].title, "current");
+        assert!(!listed[0].lost_version);
+    }
+
+    #[test]
+    fn failed_processing_after_commit_is_deferred_and_redone() {
+        let f = fixture();
+        let store = store_at(f.dir.path());
+        let (a, b, c) = (login("a"), login("b"), login("c"));
+        let mut ev = f.c.events();
+        failpoint::arm("process_entries");
+        let report =
+            f.c.ingest_records(f.v, vec![theirs(&f, &a, 1, TEST_NOW_MS, None)], false)
+                .unwrap();
+        assert_eq!(report.stored, 1);
+        assert!(
+            matches!(&report.deferred, Some(Error::Storage(m)) if m == "failpoint"),
+            "{report:?}"
+        );
+        assert!(drain(&mut ev).is_empty());
+        // The batch is stored and stays flagged; nothing is shown yet.
+        assert_eq!(store.records_for_entry(f.v, a.entry_id).unwrap().len(), 1);
+        assert_eq!(
+            store.unprocessed_entries(f.v).unwrap(),
+            BTreeSet::from([a.entry_id])
+        );
+        assert!(titles(&f, FolderFilter::All).is_empty());
+
+        // The next ingest processes the deferred entry with its own.
+        let report =
+            f.c.ingest_records(f.v, vec![theirs(&f, &b, 2, TEST_NOW_MS, None)], false)
+                .unwrap();
+        assert_eq!(counts(report), (1, 0));
+        assert_eq!(titles(&f, FolderFilter::All), ["a", "b"]);
+        assert!(store.unprocessed_entries(f.v).unwrap().is_empty());
+
+        // Or the next unlock does.
+        failpoint::arm("process_entries");
+        let report =
+            f.c.ingest_records(f.v, vec![theirs(&f, &c, 3, TEST_NOW_MS, None)], false)
+                .unwrap();
+        assert!(report.deferred.is_some());
+        f.c.lock();
+        f.c.unlock(PW).unwrap();
+        assert_eq!(titles(&f, FolderFilter::All), ["a", "b", "c"]);
+        assert!(store.unprocessed_entries(f.v).unwrap().is_empty());
+    }
+
+    #[test]
+    fn peer_vault_rename_broadcasts_vaults_changed() {
+        let f = fixture();
+        let meta = records_of(&f, EntryId::VAULT_META).remove(0);
+        let mut renamed = meta.open(&f.vk).unwrap();
+        let EntryBody::VaultMeta(m) = &mut renamed.body else {
+            panic!("not vault metadata");
+        };
+        m.name = "Renamed".into();
+        let base = (meta.header.author, meta.header.seq);
+        let r = theirs(&f, &renamed, 1, TEST_NOW_MS + 1_000, Some(base));
+        let mut ev = f.c.events();
+        f.c.ingest_records(f.v, vec![r], false).unwrap();
+        let events = drain(&mut ev);
+        assert!(
+            matches!(
+                events[..],
+                [CoreEvent::VaultsChanged, CoreEvent::EntriesChanged { vault }] if vault == f.v
+            ),
+            "{events:?}"
+        );
+        assert_eq!(f.c.vault().list().unwrap()[0].name, "Renamed");
+    }
+
+    #[test]
+    fn rebuild_index_broadcasts_quarantine_entries_and_vaults() {
+        let f = fixture();
+        let work = f.c.vault().create("Work").unwrap();
+        let e = login("kept");
+        f.c.entry().save(f.v, &e).unwrap();
+        // A damaged record no processing has seen: stored directly, unflagged, below the row.
+        let wrong = VaultKey::from_bytes([7; 32]);
+        let bad = raw_record(&f, &titled(&e, "bad"), 1, TEST_NOW_MS - 5_000, 0, &wrong);
+        let store = store_at(f.dir.path());
+        let mut direct = store_at(f.dir.path());
+        direct
+            .tx(|tx| Store::insert_record(tx, &bad).map(drop))
+            .unwrap();
+        let mut ev = f.c.events();
+        f.c.rebuild_index_for_test().unwrap();
+        let mut vaults = [f.v, work];
+        vaults.sort();
+        let events = drain(&mut ev);
+        assert!(
+            matches!(
+                events[..],
+                [
+                    CoreEvent::QuarantineChanged { vault, count: 1 },
+                    CoreEvent::EntriesChanged { vault: first },
+                    CoreEvent::EntriesChanged { vault: second },
+                    CoreEvent::VaultsChanged,
+                ] if vault == f.v && [first, second] == vaults
+            ),
+            "{events:?}"
+        );
+        assert_eq!(
+            store.quarantined(f.v).unwrap(),
+            [(f.other.peer_id(), 1, "DecryptOrParse".to_string())]
+        );
+        assert_eq!(titles(&f, FolderFilter::All), ["kept"]);
     }
 }
