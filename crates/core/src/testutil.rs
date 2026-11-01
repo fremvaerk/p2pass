@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use crate::core::{Core, CoreConfig};
+use crate::codec::to_canonical;
+use crate::core::{BiometricCachePayload, Core, CoreConfig};
 use crate::crypto::random_nonce;
 use crate::hlc::{Clock, Hlc};
 use crate::identity::DeviceIdentity;
@@ -241,4 +242,14 @@ pub fn insert_foreign_record(core: &Core, vault: VaultId, record: &Record) {
         .ingest_records(vault, vec![record.clone()], false)
         .expect("foreign record is ingested");
     assert_eq!(report.stored, 1, "the foreign record is new");
+}
+
+/// A `biometric-local-key` item for the local key of `generation`, with a dummy key.
+pub fn biometric_item(generation: u64) -> Vec<u8> {
+    to_canonical(&BiometricCachePayload {
+        generation,
+        boot_session: 1,
+        local_key: vec![0x42; 32],
+    })
+    .expect("payload encodes")
 }

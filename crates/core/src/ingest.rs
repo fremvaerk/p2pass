@@ -353,7 +353,7 @@ impl Core {
                         }
                         if let Some((version, e)) = current {
                             let row = IndexRow::from_entry(*vault, &e, version);
-                            let blob = seal_row(&u.local_key, &row)?;
+                            let blob = seal_row(&u.local_key(), &row)?;
                             let tag = (key_generation, next);
                             Store::put_index_row(tx, *vault, entry, tag, version, &blob)?;
                             index.push(row);
@@ -420,7 +420,7 @@ impl Core {
                     continue;
                 }
                 let row = IndexRow::from_entry(vault, &e, version);
-                let blob = seal_row(&u.local_key, &row)?;
+                let blob = seal_row(&u.local_key(), &row)?;
                 Store::put_index_row(tx, vault, entry, u.generations(), version, &blob)?;
                 rows.push(row);
             }

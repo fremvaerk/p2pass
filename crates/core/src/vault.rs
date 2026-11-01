@@ -127,7 +127,7 @@ impl Core {
             return Err(Error::Storage("own record conflicts".into()));
         }
         let row = IndexRow::from_entry(vault, entry, record.version());
-        let blob = seal_row(&u.local_key, &row)?;
+        let blob = seal_row(&u.local_key(), &row)?;
         Store::put_index_row(
             tx,
             vault,
@@ -298,7 +298,7 @@ impl VaultApi<'_> {
                 if !Store::insert_member(tx, &genesis)? {
                     return Err(Error::Storage("genesis member already stored".into()));
                 }
-                let wrapped = crypto::wrap_vault_key(&u.local_key, vault, &vk);
+                let wrapped = crypto::wrap_vault_key(&u.local_key(), vault, &vk);
                 Store::put_wrapped_key(tx, vault, u.generations().0, &wrapped)?;
                 let (_, row) = core.write_entry_record_with(tx, u, vault, &vk, &entry)?;
                 core.keystore().put(&account, topic_key.as_bytes())?;

@@ -14,6 +14,7 @@ pub mod keystore;
 pub mod lww;
 pub mod members;
 pub mod model;
+mod password;
 pub mod record;
 pub mod schema;
 mod settings;

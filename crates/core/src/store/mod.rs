@@ -563,6 +563,35 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// Replaces the password setup after a master-password change (§7): the salt, the
+    /// parameters, the password check and `key_generation`. `index_generation`, the peer id
+    /// and the clock stay. `Error::NeedsSetup` (nothing written) if no setup is stored.
+    pub fn set_password_setup(
+        tx: &Transaction,
+        salt: &[u8; 16],
+        kdf: &KdfParams,
+        password_check: &[u8],
+        key_generation: u64,
+    ) -> Result<()> {
+        let n = tx.execute(
+            "UPDATE devices SET salt = ?1, kdf_m = ?2, kdf_t = ?3, kdf_p = ?4,
+                                password_check = ?5, key_generation = ?6
+             WHERE id = 1 AND salt IS NOT NULL",
+            params![
+                salt,
+                kdf.m_kib,
+                kdf.t,
+                kdf.p,
+                password_check,
+                to_i64(key_generation)?
+            ],
+        )?;
+        if n != 1 {
+            return Err(Error::NeedsSetup);
+        }
+        Ok(())
+    }
+
     // --- wrapped vault keys and the encrypted index ---
 
     /// Stores `vault`'s key wrapped under the local key of `key_generation`, replacing any
@@ -595,6 +624,15 @@ impl Store {
             Ok((vault_id(vault)?, wrapped))
         })
         .collect()
+    }
+
+    /// Deletes every wrapped vault key that is not of `key_generation`.
+    pub fn delete_wrapped_keys_except(tx: &Transaction, key_generation: u64) -> Result<()> {
+        tx.execute(
+            "DELETE FROM wrapped_keys WHERE key_generation <> ?1",
+            [to_i64(key_generation)?],
+        )?;
+        Ok(())
     }
 
     /// Stores the encrypted index row of `entry`, replacing an earlier row of the same

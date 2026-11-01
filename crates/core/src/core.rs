@@ -92,24 +92,27 @@ pub(crate) struct BiometricCachePayload {
 /// (`LocalKey`, `VaultKey` and the `Zeroizing` strings of `IndexRow`; the locks drop their
 /// contents), so dropping an `Unlocked` zeroizes it all.
 ///
-/// `vault_keys` and `index` change while unlocked (a new vault, every write), so they sit
-/// behind their own locks. Lock order: the store mutex, then a short read of the core state
-/// (`Core::is_live`), then these locks, then the hlc mutex, which is a leaf (taken last,
-/// nothing taken while it is held). `lock()` and `install` never take the store while they
-/// hold the state lock, so a state read under the store mutex cannot deadlock. Never take the
-/// store mutex while holding one of these locks, and never take one of them twice on one
-/// thread (a waiting writer makes a second `read` block).
+/// `vault_keys`, `index` and `local_key` change while unlocked (a new vault, every write, a
+/// master-password change), so they sit behind their own locks. Lock order: the store
+/// mutex, then a short read of the core state (`Core::is_live`), then these locks, then the
+/// hlc mutex, which is a leaf (taken last, nothing taken while it is held). `lock()` and
+/// `install` never take the store while they hold the state lock, so a state read under the
+/// store mutex cannot deadlock. Never take the store mutex while holding one of these locks,
+/// and never take one of them twice on one thread (a waiting writer makes a second `read`
+/// block).
 ///
 /// A writer checks `Core::is_live` after it takes the store mutex: a session that a lock and
 /// a new unlock replaced must not write, because the new session read the disk before the
 /// write and would not see it.
 pub(crate) struct Unlocked {
-    pub(crate) local_key: LocalKey,
+    /// The local key of `key_generation`. `change_password` replaces it under the store mutex,
+    /// with `key_generation`, so read it with the store mutex held.
+    local_key: RwLock<LocalKey>,
     vault_keys: RwLock<VaultKeys>,
     index: RwLock<Index>,
     /// `key_generation` of the stored setup: the generation of the wrapped keys and index
-    /// rows this session reads and writes.
-    key_generation: u64,
+    /// rows this session reads and writes. `change_password` advances it while unlocked.
+    key_generation: AtomicU64,
     /// `index_generation` of the stored setup. `rebuild_index` advances it while unlocked, so
     /// it is read through `generations()` under the store mutex, where the rebuild changes it.
     index_generation: AtomicU64,
@@ -137,10 +140,10 @@ impl Unlocked {
         unreadable_vaults: Vec<VaultId>,
     ) -> Unlocked {
         Unlocked {
-            local_key,
+            local_key: RwLock::new(local_key),
             vault_keys: RwLock::new(vault_keys),
             index: RwLock::new(index),
-            key_generation: generations.0,
+            key_generation: AtomicU64::new(generations.0),
             index_generation: AtomicU64::new(generations.1),
             index_skipped,
             unreadable_vaults,
@@ -168,13 +171,32 @@ impl Unlocked {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `(key_generation, index_generation)` the next index row is written with. Read it with
-    /// the store mutex held: `rebuild_index` changes it under that mutex.
+    /// The local key of the current key generation. Read it with the store mutex held:
+    /// `change_password` replaces it under that mutex.
+    pub(crate) fn local_key(&self) -> RwLockReadGuard<'_, LocalKey> {
+        self.local_key
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `(key_generation, index_generation)` the next wrapped key or index row is written
+    /// with. Read it with the store mutex held: `rebuild_index` and `change_password` change
+    /// it under that mutex.
     pub(crate) fn generations(&self) -> (u64, u64) {
         (
-            self.key_generation,
+            self.key_generation.load(Ordering::SeqCst),
             self.index_generation.load(Ordering::SeqCst),
         )
+    }
+
+    /// Called by `change_password` with the store mutex held, after its switch commits. The
+    /// old local key zeroizes when it drops here.
+    pub(crate) fn set_local_key(&self, local_key: LocalKey, key_generation: u64) {
+        *self
+            .local_key
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = local_key;
+        self.key_generation.store(key_generation, Ordering::SeqCst);
     }
 
     /// Called by `rebuild_index` with the store mutex held, after its flip commits.
@@ -483,6 +505,12 @@ impl Core {
         }
     }
 
+    /// The number of `lock()` calls so far. A call that derives a key outside the store
+    /// mutex reads it first and refuses to write (`Error::Locked`) if it changed.
+    pub(crate) fn lock_requests(&self) -> u64 {
+        self.inner.lock_requests.load(Ordering::SeqCst)
+    }
+
     /// True if `u` is the unlocked state now, not a session a `lock()` ended. Writers call
     /// it with the store mutex held (see `Unlocked`).
     pub(crate) fn is_live(&self, u: &Unlocked) -> bool {
@@ -544,6 +572,11 @@ impl Core {
             .store
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The Argon2id cost for a new local key (`CoreConfig::kdf`).
+    pub(crate) fn kdf(&self) -> KdfParams {
+        self.inner.cfg.kdf
     }
 
     pub(crate) fn keystore(&self) -> &KeyStore {
@@ -624,7 +657,7 @@ impl Core {
     pub(crate) fn test_hook(&self, _: &str) {}
 
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
-    /// `lock_before_broadcast`, `write_before_store`).
+    /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,
@@ -685,11 +718,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::codec::to_canonical;
     use crate::index::{IndexRow, seal_row};
     use crate::keystore::MemoryKeyStore;
     use crate::model::Kind;
-    use crate::testutil::{core_in, open_in, reopen};
+    use crate::testutil::{biometric_item, core_in, open_in, reopen};
     use crate::{EntryId, crypto};
 
     const PW: &str = "correct horse";
@@ -766,15 +798,6 @@ mod tests {
             | CoreEvent::QuarantineChanged { .. }
             | CoreEvent::ForkDetected { .. } => panic!("unexpected {e:?}"),
         })
-    }
-
-    fn biometric_item(generation: u64) -> Vec<u8> {
-        to_canonical(&BiometricCachePayload {
-            generation,
-            boot_session: 1,
-            local_key: vec![0x42; 32],
-        })
-        .unwrap()
     }
 
     #[test]
@@ -1065,7 +1088,7 @@ mod tests {
             assert!(u.unreadable_vaults().is_empty());
             assert_eq!(u.index().rows(), [row(good)]);
             assert_eq!(u.index_skipped, 1);
-            assert_eq!(u.local_key.as_bytes(), lk.as_bytes());
+            assert_eq!(u.local_key().as_bytes(), lk.as_bytes());
             Ok(())
         })
         .unwrap();

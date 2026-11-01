@@ -674,3 +674,50 @@ fn index_rows_by_generations() {
         .unwrap();
     assert_eq!((wall, counter, a), (5, 0, author().0.to_vec()));
 }
+
+#[test]
+fn password_setup_replaced_keeps_index_generation() {
+    let (_d, mut s) = open();
+    let missing =
+        s.tx(|tx| Store::set_password_setup(tx, &[2; 16], &crate::KdfParams::TEST, b"c", 1));
+    assert!(matches!(missing, Err(Error::NeedsSetup)));
+    assert_eq!(s.device_setup().unwrap(), None);
+    let mut first = device_setup(1);
+    first.index_generation = 4;
+    s.tx(|tx| Store::insert_device_setup(tx, &first)).unwrap();
+    let kdf = crate::KdfParams {
+        m_kib: 16,
+        t: 2,
+        p: 1,
+    };
+    s.tx(|tx| Store::set_password_setup(tx, &[2; 16], &kdf, b"new check", 1))
+        .unwrap();
+    let got = s.device_setup().unwrap().unwrap();
+    assert_eq!(
+        got,
+        super::DeviceSetup {
+            salt: [2; 16],
+            kdf,
+            password_check: b"new check".to_vec(),
+            key_generation: 1,
+            index_generation: 4,
+        }
+    );
+}
+
+#[test]
+fn password_change_deletes_wrapped_keys_of_other_generations() {
+    let (_d, mut s) = open();
+    let (v1, v2) = (VaultId([1; 32]), VaultId([2; 32]));
+    s.tx(|tx| {
+        Store::put_wrapped_key(tx, v1, 0, b"old 1")?;
+        Store::put_wrapped_key(tx, v2, 0, b"old 2")?;
+        Store::put_wrapped_key(tx, v1, 1, b"new 1")?;
+        Store::put_wrapped_key(tx, v2, 2, b"later 2")?;
+        Store::delete_wrapped_keys_except(tx, 1)
+    })
+    .unwrap();
+    assert!(s.wrapped_keys(0).unwrap().is_empty());
+    assert_eq!(s.wrapped_keys(1).unwrap(), [(v1, b"new 1".to_vec())]);
+    assert!(s.wrapped_keys(2).unwrap().is_empty());
+}
