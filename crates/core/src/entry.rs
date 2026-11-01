@@ -208,13 +208,23 @@ fn sort_summaries(list: &mut [EntrySummary]) {
     list.sort_by_cached_key(|s| (s.title.to_lowercase(), s.vault, s.id));
 }
 
-/// The current entry of `history`: the highest record that opens and decodes, falling back to
-/// the next one (quarantine proper comes with unlock processing). The order is that of
-/// `lww::current`.
-fn open_current(history: &[Record], vk: &VaultKey) -> Option<Entry> {
+/// The current record of `history` and its entry (§4.4): the highest record in the
+/// `lww::current` order (`version`, then `seq`) that opens and decodes.
+///
+/// This is the one rule for "current" that `get`, `delete`, `move_to_vault` and the `base` of
+/// every write (`next_header_fields`, so `save` and `measure`) use, over the same `records`
+/// rows. Ingest and unlock processing move every record of a processed entry that does not
+/// open to quarantine (`ingest`), so normally the highest record opens; the fallback to the
+/// next one is a defense for a record that was not processed yet.
+pub(crate) fn open_current<'a>(
+    history: &'a [Record],
+    vk: &VaultKey,
+) -> Option<(&'a Record, Entry)> {
     let mut order: Vec<&Record> = history.iter().collect();
     order.sort_by_key(|r| Reverse((r.version(), r.header.seq)));
-    order.into_iter().find_map(|r| r.open(vk).ok())
+    order
+        .into_iter()
+        .find_map(|r| r.open(vk).ok().map(|e| (r, e)))
 }
 
 /// `entry` as the next record carries it: `updated_at` is now, and so is `created_at` for an
@@ -354,6 +364,7 @@ impl EntryApi<'_> {
             let keys = u.vault_keys();
             let vk = keys.get(&vault).ok_or(Error::NotFound)?;
             open_current(&history, vk)
+                .map(|(_, e)| e)
                 .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
                 .ok_or(Error::NotFound)
         })
@@ -377,7 +388,7 @@ impl EntryApi<'_> {
             let hlc = core.peek_stamp()?;
             let keys = u.vault_keys();
             let vk = keys.get(&vault).ok_or(Error::NotFound)?;
-            let header = next_header_fields(vault, entry.entry_id, seq, hlc, &history);
+            let header = next_header_fields(vault, entry.entry_id, seq, hlc, &history, vk);
             sealed_len(
                 header,
                 &stamped(core, entry, !history.is_empty()),
@@ -425,6 +436,7 @@ impl EntryApi<'_> {
                 let vk = keys.get(&vault).ok_or(Error::NotFound)?;
                 let history = Store::records_for_entry_tx(tx, vault, entry)?;
                 let current = open_current(&history, vk)
+                    .map(|(_, e)| e)
                     .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
                     .ok_or(Error::NotFound)?;
                 let tombstone = tombstone_of(&current, core.now_ms());
@@ -455,6 +467,7 @@ impl EntryApi<'_> {
                 let to_key = keys.get(&to).ok_or(Error::NotFound)?;
                 let history = Store::records_for_entry_tx(tx, from, entry)?;
                 let source = open_current(&history, from_key)
+                    .map(|(_, e)| e)
                     .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
                     .ok_or(Error::NotFound)?;
                 if source.kind() == Kind::Folder {
@@ -1322,8 +1335,7 @@ mod tests {
             !lost(&f),
             "the local record is on the chain of its own base"
         );
-        // Ingest will move the clock past a received stamp; here the wall clock does.
-        f.now.store(TEST_NOW_MS + 20_000, Ordering::SeqCst);
+        // Ingest moved the clock past the received stamp, so the local save is newer.
         let mut e = c.entry().get(v, id).unwrap();
         set_title(&mut e, "merged");
         c.entry().save(v, &e).unwrap();

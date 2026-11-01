@@ -30,6 +30,7 @@ pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
 pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
+pub use ingest::QuarantineReason;
 pub use settings::SettingsApi;
 pub use vault::{MemberInfo, VaultApi, VaultSummary};
 

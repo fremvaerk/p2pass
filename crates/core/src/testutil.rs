@@ -8,14 +8,11 @@ use crate::core::{Core, CoreConfig};
 use crate::crypto::random_nonce;
 use crate::hlc::{Clock, Hlc};
 use crate::identity::DeviceIdentity;
-use crate::index::{IndexRow, seal_row};
 use crate::keystore::{KeyStore, MemoryKeyStore};
-use crate::lww;
 use crate::members::{MemberRecord, Role};
 use crate::model::{Entry, EntryBody, Secret, SecretField, SecretValue};
 use crate::record::{HeaderFields, RECORD_LIMIT, Record, RecordHeader, seal, seal_unchecked};
 use crate::schema::encode_plaintext;
-use crate::store::Store;
 use crate::{EntryId, KdfParams, PeerId, VaultId, VaultKey};
 
 /// A fixed device identity for tests.
@@ -191,44 +188,57 @@ pub fn vault_key(core: &Core, vault: VaultId) -> VaultKey {
 }
 
 /// A new device identity that is a member of `vault`: its member record is signed by the
-/// identity of `core` and stored. Stands in for a joined device until ingest exists.
+/// identity of `core` and goes through `ingest_members`, as it would arrive from a peer.
 pub fn second_member(core: &Core, vault: VaultId) -> DeviceIdentity {
     let member = DeviceIdentity::generate();
-    core.store()
-        .tx(|tx| {
-            let hlc = core.stamp(tx)?;
-            let record = MemberRecord::sign(
-                vault,
-                member.peer_id(),
-                member.enc_public(),
-                Role::Full,
-                hlc,
-                core.identity(),
-            );
-            Store::insert_member(tx, &record)?;
-            Ok(())
-        })
+    let hlc = core.peek_stamp().expect("clock has room");
+    let record = MemberRecord::sign(
+        vault,
+        member.peer_id(),
+        member.enc_public(),
+        Role::Full,
+        hlc,
+        core.identity(),
+    );
+    let added = core
+        .ingest_members(vault, vec![record])
         .expect("member record is stored");
+    assert_eq!(added, 1, "the member is valid");
     member
 }
 
-/// Stores `record`, as if it arrived from another device, and recomputes the index row of its
-/// entry (in memory and on disk). No ingest checks run: the caller builds a valid record.
+/// `entry` sealed by `author` into `vault` under `vk`, with `vault_key_gen` 0: a record as
+/// another device would send it.
+pub fn foreign_record(
+    author: &DeviceIdentity,
+    vault: VaultId,
+    entry: &Entry,
+    hlc: Hlc,
+    seq: u64,
+    base: Option<(PeerId, u64)>,
+    vk: &VaultKey,
+) -> Record {
+    seal(
+        HeaderFields {
+            vault_id: vault,
+            entry_id: entry.entry_id,
+            seq,
+            hlc,
+            vault_key_gen: 0,
+            base,
+        },
+        entry,
+        vk,
+        author,
+    )
+    .expect("test entry seals")
+}
+
+/// Ingests `record` as if it arrived from another device (`ingest_records`). The caller
+/// builds a record that passes the ingest checks.
 pub fn insert_foreign_record(core: &Core, vault: VaultId, record: &Record) {
-    core.with_unlocked(|u| {
-        core.commit_write(u, |tx| {
-            Store::insert_record(tx, record)?;
-            let entry_id = record.header.entry_id;
-            let history = Store::records_for_entry_tx(tx, vault, entry_id)?;
-            let keys = u.vault_keys();
-            let vk = keys.get(&vault).ok_or(crate::Error::NotFound)?;
-            let current = lww::current(&history, |_| true).expect("a record was just stored");
-            let entry = current.open(vk)?;
-            let row = IndexRow::from_entry(vault, &entry, current.version());
-            let blob = seal_row(&u.local_key, &row)?;
-            Store::put_index_row(tx, vault, entry_id, u.generations, current.version(), &blob)?;
-            Ok(((), row))
-        })
-    })
-    .expect("foreign record is stored");
+    let report = core
+        .ingest_records(vault, vec![record.clone()], false)
+        .expect("foreign record is ingested");
+    assert_eq!(report.stored, 1, "the foreign record is new");
 }

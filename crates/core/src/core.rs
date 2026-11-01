@@ -57,9 +57,21 @@ pub enum CoreEvent {
     Unlocked,
     /// The vault list changed: a vault was created or renamed, or its relay setting changed.
     VaultsChanged,
-    /// An entry of this vault was saved or deleted on this device.
+    /// Entries of this vault changed: saved or deleted on this device, or arrived from another
+    /// device while unlocked.
     EntriesChanged {
         vault: VaultId,
+    },
+    /// Records of this vault moved to quarantine; `count` is the vault's quarantine count now.
+    QuarantineChanged {
+        vault: VaultId,
+        count: usize,
+    },
+    /// A device identity is in use on two computers (§5): two different records of `author`
+    /// share one `seq` in this vault. Every later record from `author` is refused.
+    ForkDetected {
+        vault: VaultId,
+        author: PeerId,
     },
 }
 
@@ -95,11 +107,15 @@ pub(crate) struct Unlocked {
     pub(crate) local_key: LocalKey,
     vault_keys: RwLock<VaultKeys>,
     index: RwLock<Index>,
-    /// `(key_generation, index_generation)` of the stored setup: the generations of the
-    /// wrapped keys and index rows this session reads and writes.
-    pub(crate) generations: (u64, u64),
-    /// Index rows that did not decrypt at unlock and are not in `index`.
-    // Read by the unlock processing (Task 16).
+    /// `key_generation` of the stored setup: the generation of the wrapped keys and index
+    /// rows this session reads and writes.
+    key_generation: u64,
+    /// `index_generation` of the stored setup. `rebuild_index` advances it while unlocked, so
+    /// it is read through `generations()` under the store mutex, where the rebuild changes it.
+    index_generation: AtomicU64,
+    /// Index rows that did not decrypt at unlock and are not in `index`. Their entries have no
+    /// in-memory row, so `process_on_unlock` writes them again.
+    // Diagnostics; read by tests only.
     #[allow(dead_code)]
     pub(crate) index_skipped: usize,
     /// Vaults whose wrapped key did not unwrap with the right password (damage). They have
@@ -124,7 +140,8 @@ impl Unlocked {
             local_key,
             vault_keys: RwLock::new(vault_keys),
             index: RwLock::new(index),
-            generations,
+            key_generation: generations.0,
+            index_generation: AtomicU64::new(generations.1),
             index_skipped,
             unreadable_vaults,
         }
@@ -151,7 +168,22 @@ impl Unlocked {
         self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    // Read by the unlock processing and the vault damage warning (Task 16).
+    /// `(key_generation, index_generation)` the next index row is written with. Read it with
+    /// the store mutex held: `rebuild_index` changes it under that mutex.
+    pub(crate) fn generations(&self) -> (u64, u64) {
+        (
+            self.key_generation,
+            self.index_generation.load(Ordering::SeqCst),
+        )
+    }
+
+    /// Called by `rebuild_index` with the store mutex held, after its flip commits.
+    pub(crate) fn set_index_generation(&self, index_generation: u64) {
+        self.index_generation
+            .store(index_generation, Ordering::SeqCst);
+    }
+
+    // The vault damage warning reads it (UI phase); tests read it now.
     #[allow(dead_code)]
     pub(crate) fn unreadable_vaults(&self) -> &[VaultId] {
         &self.unreadable_vaults
@@ -353,7 +385,7 @@ impl Core {
         for (vault, entry, blob) in rows {
             match open_row(&local_key, vault, entry, &blob) {
                 Ok(row) => index.push(row),
-                // rebuilt by process_on_unlock (Task 16)
+                // The entry has no in-memory row now, so process_on_unlock writes it again.
                 Err(_) => index_skipped += 1,
             }
         }
@@ -369,7 +401,7 @@ impl Core {
             return Ok(());
         };
         self.test_hook("unlock_after_install");
-        let processed = crate::ingest::process_on_unlock(self);
+        let processed = self.process_on_unlock();
         let mut state = self.state_write();
         let still_ours = state.as_ref().is_some_and(|s| Arc::ptr_eq(s, &ours));
         drop(ours);
@@ -458,7 +490,7 @@ impl Core {
     }
 
     /// The unlocked state, if any. The read lock is held only for the clone.
-    fn current(&self) -> Option<Arc<Unlocked>> {
+    pub(crate) fn current(&self) -> Option<Arc<Unlocked>> {
         self.inner
             .state
             .read()
@@ -543,6 +575,20 @@ impl Core {
         let stamp = hlc.stamp(self.now_ms())?;
         Store::save_clock(tx, stamp)?;
         Ok(stamp)
+    }
+
+    /// Merges the stamp of a received record into the clock (§4.4) and stores the clock in
+    /// `tx`. `Error::ClockTooFarAhead` (clock unchanged) for a stamp more than one hour ahead of
+    /// now. The clock is the one `stamp` uses, so a later local stamp is above every ingested
+    /// record. If `tx` rolls back, the clock in memory stays ahead, as for `stamp`.
+    pub(crate) fn observe(&self, tx: &Transaction, h: Hlc) -> Result<()> {
+        let mut hlc = self
+            .inner
+            .hlc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hlc.observe(h, self.now_ms())?;
+        Store::save_clock(tx, hlc.last())
     }
 
     /// The stamp the next local write would get. Changes and stores nothing (`entry.measure`).
@@ -715,9 +761,10 @@ mod tests {
         events.last().map(|e| match e {
             CoreEvent::Locked => LockState::Locked,
             CoreEvent::Unlocked => LockState::Unlocked,
-            CoreEvent::VaultsChanged | CoreEvent::EntriesChanged { .. } => {
-                panic!("unexpected {e:?}")
-            }
+            CoreEvent::VaultsChanged
+            | CoreEvent::EntriesChanged { .. }
+            | CoreEvent::QuarantineChanged { .. }
+            | CoreEvent::ForkDetected { .. } => panic!("unexpected {e:?}"),
         })
     }
 

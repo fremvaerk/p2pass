@@ -158,6 +158,76 @@ impl Store {
         insert_row(tx, "quarantine", r, Some(reason))
     }
 
+    /// Removes the record `(vault, author, seq)` from the log, the first half of a move to
+    /// quarantine (`insert_quarantine` refuses a `(vault, author, seq)` the log still holds).
+    /// Returns whether a row was removed.
+    pub fn delete_record(
+        tx: &Transaction,
+        vault: VaultId,
+        author: PeerId,
+        seq: u64,
+    ) -> Result<bool> {
+        let n = tx.execute(
+            "DELETE FROM records WHERE vault_id = ?1 AND author = ?2 AND seq = ?3",
+            params![vault.0, author.0, to_i64(seq)?],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Per entry of `vault` with a record in the log, the highest record version
+    /// `(wall_ms, counter, author)`. Reads header columns only, never the wire bytes.
+    pub fn entry_heads(&self, vault: VaultId) -> Result<BTreeMap<EntryId, (u64, u32, PeerId)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT entry_id, wall_ms, counter, author FROM records WHERE vault_id = ?1",
+        )?;
+        let rows = stmt.query_map([vault.0], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        let mut heads: BTreeMap<EntryId, (u64, u32, PeerId)> = BTreeMap::new();
+        for row in rows {
+            let (entry, wall, counter, author) = row?;
+            let entry = EntryId(entry.try_into().map_err(|_| corrupt())?);
+            let version = (
+                u64::try_from(wall).map_err(|_| corrupt())?,
+                u32::try_from(counter).map_err(|_| corrupt())?,
+                peer_id(author)?,
+            );
+            heads
+                .entry(entry)
+                .and_modify(|v| *v = (*v).max(version))
+                .or_insert(version);
+        }
+        Ok(heads)
+    }
+
+    /// `(author, seq, reason)` of every quarantined record of `vault`, in `(author, seq)` order.
+    pub fn quarantined(&self, vault: VaultId) -> Result<Vec<(PeerId, u64, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT author, seq, reason FROM quarantine WHERE vault_id = ?1 ORDER BY author, seq",
+        )?;
+        let rows = stmt.query_map([vault.0], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (author, seq, reason) = row?;
+            Ok((
+                peer_id(author)?,
+                u64::try_from(seq).map_err(|_| corrupt())?,
+                reason.ok_or_else(corrupt)?,
+            ))
+        })
+        .collect()
+    }
+
     /// Marks `author` forked in `vault` at `seq` (§5, SQ30). A second call keeps the lowest
     /// `seq`.
     pub fn mark_forked(tx: &Transaction, vault: VaultId, author: PeerId, seq: u64) -> Result<()> {
@@ -519,6 +589,25 @@ impl Store {
                 author.0,
                 blob
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Makes `index_generation` the authoritative generation of the index rows (§4.5).
+    pub fn set_index_generation(tx: &Transaction, index_generation: u64) -> Result<()> {
+        tx.execute(
+            "UPDATE devices SET index_generation = ?1 WHERE id = 1",
+            [to_i64(index_generation)?],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes every index row that is not of `generations` (`(key_generation,
+    /// index_generation)`).
+    pub fn delete_index_rows_except(tx: &Transaction, generations: (u64, u64)) -> Result<()> {
+        tx.execute(
+            "DELETE FROM entry_index WHERE NOT (key_generation = ?1 AND index_generation = ?2)",
+            params![to_i64(generations.0)?, to_i64(generations.1)?],
         )?;
         Ok(())
     }
