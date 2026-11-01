@@ -258,7 +258,9 @@ fn lost_versions(records: &[Record], vk: &VaultKey) -> LostVersions {
 
 /// Sets `lost_version` on each summary from the records of its entry. One store query per
 /// entry: fine for the phase-1 sizes (Task 19 measures 10,000 entries). Takes the store, then
-/// the vault keys (the lock order); the caller holds neither.
+/// the vault keys (the lock order); the caller holds neither. An entry whose records do not
+/// load (damage) shows no warning, so the list still shows the other entries; `get` of that
+/// entry reports the error.
 fn mark_lost(core: &Core, u: &Unlocked, list: &mut [EntrySummary]) -> Result<()> {
     let store = core.store();
     let keys = u.vault_keys();
@@ -266,7 +268,9 @@ fn mark_lost(core: &Core, u: &Unlocked, list: &mut [EntrySummary]) -> Result<()>
         let Some(vk) = keys.get(&s.vault) else {
             continue;
         };
-        let records = store.records_for_entry(s.vault, s.id)?;
+        let Ok(records) = store.records_for_entry(s.vault, s.id) else {
+            continue;
+        };
         if let LostVersions::Lost(ids) = lost_versions(&records, vk) {
             let dismissed = store.dismissed_lost(s.vault, s.id)?;
             s.lost_version = ids.iter().any(|id| !dismissed.contains(id));

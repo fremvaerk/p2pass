@@ -1,7 +1,7 @@
 //! `Core`: the one handle every UI uses (§3). This module holds its lifecycle (§7): open,
 //! first-run setup, password unlock and lock.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -23,7 +23,7 @@ use crate::identity::DeviceIdentity;
 use crate::index::{Index, open_row};
 use crate::keystore::KeyStore;
 use crate::store::{DeviceSetup, Store};
-use crate::{Error, PeerId, Result, VaultId};
+use crate::{EntryId, Error, PeerId, Result, VaultId};
 
 /// Key store account of the device identity (§4.1).
 pub(crate) const DEVICE_IDENTITY: &str = "device-identity";
@@ -95,7 +95,8 @@ pub(crate) struct BiometricCachePayload {
 /// `vault_keys`, `index` and `local_key` change while unlocked (a new vault, every write, a
 /// master-password change), so they sit behind their own locks. Lock order: the store
 /// mutex, then a short read of the core state (`Core::is_live`), then these locks, then the
-/// hlc mutex, which is a leaf (taken last, nothing taken while it is held). `lock()` and
+/// hlc mutex and the `diagnostics` mutex, which are leaves (taken last, nothing taken while
+/// one is held). `lock()` and
 /// `install` never take the store while they hold the state lock, so a state read under the
 /// store mutex cannot deadlock. Never take the store mutex while holding one of these locks,
 /// and never take one of them twice on one thread (a waiting writer makes a second `read`
@@ -124,6 +125,28 @@ pub(crate) struct Unlocked {
     /// Vaults whose wrapped key did not unwrap with the right password (damage). They have
     /// no entry in `vault_keys`.
     unreadable_vaults: Vec<VaultId>,
+    /// What processing found after unlock. A leaf lock (see above).
+    diagnostics: Mutex<Diagnostics>,
+}
+
+/// Damage and errors that processing (§7, `ingest`) went on after, so one damaged row does
+/// not end the session or block the other entries. Diagnostics: the damage warning of plan
+/// 1D reads them; tests read them now.
+#[derive(Default, Debug)]
+pub(crate) struct Diagnostics {
+    /// Entries whose processing failed (a record that does not decode, for example). Each
+    /// keeps its unprocessed flags and its index row; every later processing step tries it
+    /// again and removes it from here when it succeeds.
+    #[allow(dead_code)]
+    pub(crate) damaged_entries: BTreeSet<(VaultId, EntryId)>,
+    /// Vaults whose record headers did not load (`Store::entry_heads`,
+    /// `Store::unprocessed_entries`). Unlock processing skipped them; their index rows stay.
+    #[allow(dead_code)]
+    pub(crate) damaged_vaults: BTreeSet<VaultId>,
+    /// Errors of unlock processing other than `Locked`. The unlock went on; records still
+    /// flagged unprocessed wait for the next processing step.
+    #[allow(dead_code)]
+    pub(crate) unlock_errors: Vec<Error>,
 }
 
 /// Vault keys by vault. Boxed, so a table resize moves pointers only and leaves no key bytes
@@ -147,7 +170,15 @@ impl Unlocked {
             index_generation: AtomicU64::new(generations.1),
             index_skipped,
             unreadable_vaults,
+            diagnostics: Mutex::default(),
         }
+    }
+
+    /// The processing diagnostics. A leaf lock: take nothing while the guard lives.
+    pub(crate) fn diagnostics(&self) -> MutexGuard<'_, Diagnostics> {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn vault_keys(&self) -> RwLockReadGuard<'_, VaultKeys> {
@@ -424,7 +455,16 @@ impl Core {
             return Ok(());
         };
         self.test_hook("unlock_after_install");
-        let processed = self.process_on_unlock();
+        // Only a lock ends the session here. Any other processing error is a diagnostic: the
+        // records it left flagged wait for the next processing step, and the index rows read
+        // above still show the vaults.
+        let processed = match self.process_on_unlock() {
+            Err(e) if !matches!(e, Error::Locked) => {
+                ours.diagnostics().unlock_errors.push(e);
+                Ok(())
+            }
+            other => other,
+        };
         let mut state = self.state_write();
         let still_ours = state.as_ref().is_some_and(|s| Arc::ptr_eq(s, &ours));
         drop(ours);
@@ -1124,19 +1164,34 @@ mod tests {
     }
 
     #[test]
-    fn failed_unlock_processing_drops_state_without_events() {
+    fn failed_unlock_processing_is_a_diagnostic_not_an_error() {
         let (_dir, c, _) = setup_core();
         c.lock();
         let rx = c.lock_watch();
         let mut ev = c.events();
         crate::failpoint::arm("process_on_unlock");
-        assert!(matches!(c.unlock(PW), Err(Error::Storage(m)) if m == "failpoint"));
-        assert_eq!(c.lock_state(), LockState::Locked);
-        assert!(matches!(c.with_unlocked(|_| Ok(())), Err(Error::Locked)));
-        assert!(drain(&mut ev).is_empty(), "neither Unlocked nor Locked");
-        assert!(rx.has_changed().unwrap(), "in-flight calls are told");
         c.unlock(PW).unwrap();
+        assert_eq!(c.lock_state(), LockState::Unlocked);
         assert!(matches!(drain(&mut ev)[..], [CoreEvent::Unlocked]));
+        assert!(!rx.has_changed().unwrap());
+        c.with_unlocked(|u| {
+            let d = u.diagnostics();
+            assert!(
+                matches!(&d.unlock_errors[..], [Error::Storage(m)] if m == "failpoint"),
+                "{:?}",
+                d.unlock_errors
+            );
+            Ok(())
+        })
+        .unwrap();
+        // The next unlock processes again, with no error.
+        c.lock();
+        c.unlock(PW).unwrap();
+        c.with_unlocked(|u| {
+            assert!(u.diagnostics().unlock_errors.is_empty());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

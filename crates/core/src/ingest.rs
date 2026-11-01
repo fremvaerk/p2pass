@@ -19,6 +19,10 @@
 //! the entry's index row if its version is above the in-memory row's (or there is no row).
 //! Records of a vault this session has no key for are not processed and stay flagged.
 //!
+//! Damage stays local: each entry is processed in its own savepoint, so an entry whose records
+//! do not load is rolled back alone and stays flagged, and unlock skips a vault whose record
+//! headers do not load. Both are recorded in `core::Diagnostics`, never an unlock error.
+//!
 //! Index rows and the in-memory index change only under the store mutex of a live session
 //! (`Core::is_live`), as in `commit_write`.
 
@@ -292,9 +296,15 @@ impl Core {
     /// Unlock processing (§7): in every vault this session can read, processes each entry
     /// that has an unprocessed record, whose highest record version in `records` is above its
     /// in-memory index row's version, or that has records but no in-memory row (never written,
-    /// or its stored row did not decrypt). One transaction per vault, one entry's records in memory at a time.
-    /// `QuarantineChanged` for each vault whose quarantine grew. `Error::Locked` if the
-    /// session ended.
+    /// or its stored row did not decrypt). One transaction per vault, one savepoint per entry,
+    /// one entry's records in memory at a time. `QuarantineChanged` for each vault whose
+    /// quarantine grew.
+    ///
+    /// Damage does not stop it (`Diagnostics`): a vault whose record headers do not load is
+    /// skipped (`damaged_vaults`), an entry whose processing fails is skipped
+    /// (`damaged_entries`, see `process_entries`), and any other error of one vault is
+    /// recorded in `unlock_errors` before the next vault. So its only error is `Error::Locked`
+    /// when the session ended (and the `process_on_unlock` failpoint of tests).
     pub(crate) fn process_on_unlock(&self) -> Result<()> {
         failpoint::hit("process_on_unlock")?;
         let u = self.current().ok_or(Error::Locked)?;
@@ -304,8 +314,14 @@ impl Core {
             if !self.is_live(&u) {
                 return Err(Error::Locked);
             }
-            let heads = store.entry_heads(vault)?;
-            let mut stale = store.unprocessed_entries(vault)?;
+            let headers = store
+                .entry_heads(vault)
+                .and_then(|heads| Ok((heads, store.unprocessed_entries(vault)?)));
+            let Ok((heads, mut stale)) = headers else {
+                u.diagnostics().damaged_vaults.insert(vault);
+                continue;
+            };
+            u.diagnostics().damaged_vaults.remove(&vault);
             let shown = row_versions(&u, vault);
             stale.extend(
                 heads
@@ -317,9 +333,14 @@ impl Core {
             if stale.is_empty() {
                 continue;
             }
-            let processed = self.process_entries(&mut store, &u, vault, &stale)?;
-            drop(store);
-            self.announce(vault, &processed);
+            match self.process_entries(&mut store, &u, vault, &stale) {
+                Ok(processed) => {
+                    drop(store);
+                    self.announce(vault, &processed);
+                }
+                // The vault's flags stay; the next processing step tries again.
+                Err(e) => u.diagnostics().unlock_errors.push(e),
+            }
         }
         Ok(())
     }
@@ -330,6 +351,11 @@ impl Core {
     /// replaces the in-memory index. An interrupted rebuild (`rebuild_before_flip`) leaves the
     /// old generation authoritative; calling it again redoes it. Rows of vaults without a key
     /// are not carried over: they are rebuilt once the key is readable.
+    ///
+    /// Damage does not stop it: the in-memory row of an entry whose processing fails (its
+    /// savepoint rolls back), and every in-memory row of a vault whose record headers do not
+    /// load, are written again under the new generation as they are, so the vault list and
+    /// the entry list do not lose them. Both are recorded in `Diagnostics`.
     // Plan 1D: the index repair action of the desktop UI calls it. Tests use
     // `rebuild_index_for_test`.
     #[allow(dead_code)]
@@ -346,40 +372,77 @@ impl Core {
             let keys = u.vault_keys();
             let mut vaults: Vec<VaultId> = keys.keys().copied().collect();
             vaults.sort();
-            let mut entries = Vec::with_capacity(vaults.len());
-            for vault in vaults {
-                entries.push((
-                    vault,
-                    store.entry_heads(vault)?.into_keys().collect::<Vec<_>>(),
-                ));
-            }
-            let (index, moved) = store.tx(|tx| {
+            // `None`: the vault's record headers do not load (damage).
+            let entries: Vec<(VaultId, Option<Vec<EntryId>>)> = vaults
+                .into_iter()
+                .map(|v| {
+                    (
+                        v,
+                        store.entry_heads(v).ok().map(|h| h.into_keys().collect()),
+                    )
+                })
+                .collect();
+            let tag = (key_generation, next);
+            let (index, moved, failed) = store.tx(|tx| {
                 let mut index = Index::default();
                 let mut moved: BTreeMap<VaultId, usize> = BTreeMap::new();
+                let mut failed = Vec::new();
                 for (vault, ids) in &entries {
-                    let vk = &keys[vault];
+                    let vault = *vault;
+                    let Some(ids) = ids else {
+                        carry_rows(tx, u, tag, &mut index, |r| r.vault == vault)?;
+                        continue;
+                    };
+                    let vk = &keys[&vault];
                     for &entry in ids {
-                        let (current, n) = process_entry(tx, *vault, entry, vk)?;
-                        if n > 0 {
-                            *moved.entry(*vault).or_default() += n;
-                        }
-                        if let Some((version, e)) = current {
-                            let row = IndexRow::from_entry(*vault, &e, version);
+                        let processed = Store::savepoint(tx, |tx| {
+                            let (current, n) = process_entry(tx, vault, entry, vk)?;
+                            let Some((version, e)) = current else {
+                                return Ok((None, n));
+                            };
+                            let row = IndexRow::from_entry(vault, &e, version);
                             let blob = seal_row(&u.local_key(), &row)?;
-                            let tag = (key_generation, next);
-                            Store::put_index_row(tx, *vault, entry, tag, version, &blob)?;
-                            index.push(row);
+                            Store::put_index_row(tx, vault, entry, tag, version, &blob)?;
+                            Ok((Some(row), n))
+                        })?;
+                        match processed {
+                            Ok((row, n)) => {
+                                if n > 0 {
+                                    *moved.entry(vault).or_default() += n;
+                                }
+                                if let Some(row) = row {
+                                    index.push(row);
+                                }
+                            }
+                            Err(_) => {
+                                failed.push((vault, entry));
+                                carry_rows(tx, u, tag, &mut index, |r| {
+                                    r.vault == vault && r.entry_id == entry
+                                })?;
+                            }
                         }
                     }
                 }
                 failpoint::hit("rebuild_before_flip")?;
                 Store::set_index_generation(tx, next)?;
-                Store::delete_index_rows_except(tx, (key_generation, next))?;
-                Ok((index, moved))
+                Store::delete_index_rows_except(tx, tag)?;
+                Ok((index, moved, failed))
             })?;
             drop(keys);
             *u.index_mut() = index;
             u.set_index_generation(next);
+            {
+                let mut d = u.diagnostics();
+                for (vault, ids) in &entries {
+                    if ids.is_some() {
+                        d.damaged_vaults.remove(vault);
+                        d.damaged_entries.retain(|(v, _)| v != vault);
+                    } else {
+                        d.damaged_vaults.insert(*vault);
+                    }
+                }
+                d.damaged_entries.extend(failed);
+            }
             let counts = moved
                 .into_keys()
                 .map(|vault| Ok((vault, store.quarantine_count(vault)?)))
@@ -404,6 +467,11 @@ impl Core {
     /// Processes `entries` of `vault` in one transaction (module docs) and puts the changed
     /// rows in the in-memory index after the commit. The caller holds the store mutex and has
     /// checked that `u` is live. Nothing to do for a vault `u` has no key for.
+    ///
+    /// Each entry runs in its own savepoint. An entry whose processing fails (a record whose
+    /// wire bytes do not decode, for example) is rolled back alone: it keeps its unprocessed
+    /// flags and its index row, is listed in `Diagnostics::damaged_entries`, and the other
+    /// entries are processed. `Err` is a failure of the transaction itself.
     fn process_entries(
         &self,
         store: &mut Store,
@@ -419,27 +487,44 @@ impl Core {
                 meta_changed: false,
             });
         };
-        let (rows, moved) = store.tx(|tx| {
+        let (rows, moved, failed) = store.tx(|tx| {
             let mut rows = Vec::new();
             let mut moved = 0;
+            let mut failed = Vec::new();
             for &entry in entries {
-                let (current, n) = process_entry(tx, vault, entry, vk)?;
-                moved += n;
-                let Some((version, e)) = current else {
-                    continue;
-                };
-                if shown.get(&entry).is_some_and(|row| version <= *row) {
-                    continue;
+                let processed = Store::savepoint(tx, |tx| {
+                    let (current, n) = process_entry(tx, vault, entry, vk)?;
+                    let Some((version, e)) = current else {
+                        return Ok((None, n));
+                    };
+                    if shown.get(&entry).is_some_and(|row| version <= *row) {
+                        return Ok((None, n));
+                    }
+                    let row = IndexRow::from_entry(vault, &e, version);
+                    let blob = seal_row(&u.local_key(), &row)?;
+                    Store::put_index_row(tx, vault, entry, u.generations(), version, &blob)?;
+                    Ok((Some(row), n))
+                })?;
+                match processed {
+                    Ok((row, n)) => {
+                        moved += n;
+                        rows.extend(row);
+                    }
+                    Err(_) => failed.push(entry),
                 }
-                let row = IndexRow::from_entry(vault, &e, version);
-                let blob = seal_row(&u.local_key(), &row)?;
-                Store::put_index_row(tx, vault, entry, u.generations(), version, &blob)?;
-                rows.push(row);
             }
             failpoint::hit("process_entries")?;
-            Ok((rows, moved))
+            Ok((rows, moved, failed))
         })?;
         drop(keys);
+        {
+            let mut d = u.diagnostics();
+            for entry in entries {
+                d.damaged_entries.remove(&(vault, *entry));
+            }
+            d.damaged_entries
+                .extend(failed.into_iter().map(|entry| (vault, entry)));
+        }
         let meta_changed = rows.iter().any(|r| r.entry_id == EntryId::VAULT_META);
         let mut index = u.index_mut();
         for row in rows {
@@ -466,6 +551,30 @@ impl Core {
             self.broadcast(CoreEvent::VaultsChanged);
         }
     }
+}
+
+/// Writes the in-memory index rows that match `keep` again, unchanged, under `tag`, and adds
+/// them to `index`: the rows a rebuild cannot recompute from the records.
+fn carry_rows(
+    tx: &Transaction,
+    u: &Unlocked,
+    tag: (u64, u64),
+    index: &mut Index,
+    keep: impl Fn(&IndexRow) -> bool,
+) -> Result<()> {
+    let rows: Vec<IndexRow> = u
+        .index()
+        .rows()
+        .iter()
+        .filter(|r| keep(r))
+        .cloned()
+        .collect();
+    for row in rows {
+        let blob = seal_row(&u.local_key(), &row)?;
+        Store::put_index_row(tx, row.vault, row.entry_id, tag, row.version, &blob)?;
+        index.push(row);
+    }
+    Ok(())
 }
 
 /// The version of each in-memory index row of `vault`.
@@ -1352,6 +1461,113 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(f.c.vault().list().unwrap()[0].name, "Renamed");
+    }
+
+    /// Overwrites one column of every `records` row of `entry` in `vault`, as disk damage
+    /// would.
+    fn damage_records(dir: &Path, vault: VaultId, entry: EntryId, column: &str, value: &[u8]) {
+        let n = store_at(dir)
+            .tx(|tx| {
+                Ok(tx.execute(
+                    &format!(
+                        "UPDATE records SET {column} = ?1 WHERE vault_id = ?2 AND entry_id = ?3"
+                    ),
+                    rusqlite::params![value, vault.0, entry.0],
+                )?)
+            })
+            .unwrap();
+        assert!(n > 0);
+    }
+
+    #[test]
+    fn damaged_record_wire_skips_only_that_entry() {
+        let f = fixture();
+        let work = f.c.vault().create("Work").unwrap();
+        f.c.entry().save(work, &login("w")).unwrap();
+        let mine = login("mine");
+        f.c.entry().save(f.v, &mine).unwrap();
+        f.c.lock();
+        let (bad, good) = (login("bad"), login("good"));
+        let batch = vec![
+            theirs(&f, &bad, 1, TEST_NOW_MS, None),
+            theirs(&f, &good, 2, TEST_NOW_MS, None),
+        ];
+        f.c.ingest_records(f.v, batch, false).unwrap();
+        // The flagged record of `bad` and the shown record of `mine` no longer decode.
+        damage_records(f.dir.path(), f.v, bad.entry_id, "wire", b"garbage");
+        damage_records(f.dir.path(), f.v, mine.entry_id, "wire", b"garbage");
+
+        f.c.unlock(PW).unwrap();
+        assert_eq!(titles(&f, FolderFilter::All), ["good", "mine"]);
+        assert_eq!(f.c.entry().get(f.v, good.entry_id).unwrap().body, good.body);
+        assert!(f.c.entry().get(f.v, mine.entry_id).is_err());
+        assert_eq!(f.c.search("user").unwrap().len(), 3, "good, mine and w");
+        assert_eq!(all_titles(&f.c)["Work"], ["w"]);
+        let store = store_at(f.dir.path());
+        assert_eq!(
+            store.unprocessed_entries(f.v).unwrap(),
+            BTreeSet::from([bad.entry_id]),
+            "the damaged entry keeps its flag"
+        );
+        f.c.with_unlocked(|u| {
+            let d = u.diagnostics();
+            assert_eq!(d.damaged_entries, BTreeSet::from([(f.v, bad.entry_id)]));
+            assert!(d.damaged_vaults.is_empty());
+            assert!(d.unlock_errors.is_empty());
+            Ok(())
+        })
+        .unwrap();
+
+        // Later ingests into the vault are processed; the damaged entry is skipped again.
+        let late = login("late");
+        let report =
+            f.c.ingest_records(f.v, vec![theirs(&f, &late, 3, TEST_NOW_MS, None)], false)
+                .unwrap();
+        assert_eq!(counts(report), (1, 0));
+        assert_eq!(titles(&f, FolderFilter::All), ["good", "late", "mine"]);
+
+        // A rebuild keeps the rows of entries it cannot read.
+        f.c.rebuild_index_for_test().unwrap();
+        assert_eq!(titles(&f, FolderFilter::All), ["good", "late", "mine"]);
+        assert_eq!(all_titles(&f.c)["Work"], ["w"]);
+    }
+
+    #[test]
+    fn damaged_record_header_skips_only_that_vault() {
+        let f = fixture();
+        let work = f.c.vault().create("Work").unwrap();
+        let (w_member, wk) = (second_member(&f.c, work), vault_key(&f.c, work));
+        let (mine, kept) = (login("mine"), login("kept"));
+        f.c.entry().save(f.v, &mine).unwrap();
+        f.c.entry().save(f.v, &kept).unwrap();
+        f.c.lock();
+        let w = login("w");
+        let r = foreign_record(&w_member, work, &w, hlc(TEST_NOW_MS), 1, None, &wk);
+        f.c.ingest_records(work, vec![r], false).unwrap();
+        // A malformed author column in one row of the first vault.
+        damage_records(f.dir.path(), f.v, mine.entry_id, "author", &[1]);
+
+        f.c.unlock(PW).unwrap();
+        assert_eq!(
+            all_titles(&f.c)["Work"],
+            ["w"],
+            "the other vault is processed"
+        );
+        assert_eq!(titles(&f, FolderFilter::All), ["kept", "mine"]);
+        assert_eq!(f.c.entry().get(f.v, kept.entry_id).unwrap().body, kept.body);
+        f.c.with_unlocked(|u| {
+            let d = u.diagnostics();
+            assert_eq!(d.damaged_vaults, BTreeSet::from([f.v]));
+            assert!(d.damaged_entries.is_empty());
+            Ok(())
+        })
+        .unwrap();
+
+        // A rebuild keeps the rows of the vault it cannot read.
+        f.c.rebuild_index_for_test().unwrap();
+        assert_eq!(titles(&f, FolderFilter::All), ["kept", "mine"]);
+        assert_eq!(all_titles(&f.c)["Work"], ["w"]);
+        assert_eq!(f.c.vault().list().unwrap().len(), 2);
     }
 
     #[test]

@@ -151,7 +151,7 @@ fn insert_outcomes() {
     );
     // The conflicting record is not stored, in either table, and the first one is intact.
     assert_eq!(
-        s.records_from(test_vault_id(), author(), 1).unwrap(),
+        s.records_from(test_vault_id(), author(), 1).unwrap().0,
         std::slice::from_ref(&r)
     );
     // The same outcome on a repeat, and a quarantine insert of the same bytes is a duplicate.
@@ -203,7 +203,10 @@ fn conflict_detected_against_quarantine_too() {
         }
     );
     assert_eq!(
-        s.records_from(test_vault_id(), author(), 1).unwrap().len(),
+        s.records_from(test_vault_id(), author(), 1)
+            .unwrap()
+            .0
+            .len(),
         2
     );
 }
@@ -366,10 +369,28 @@ fn records_from_includes_quarantined() {
     add(&mut s, &rec(1));
     quarantine(&mut s, &rec(2));
     add(&mut s, &rec(3));
-    let all = s.records_from(test_vault_id(), author(), 1).unwrap();
+    let (all, _) = s.records_from(test_vault_id(), author(), 1).unwrap();
     assert_eq!(seqs(&all), [1, 2, 3]);
-    let tail = s.records_from(test_vault_id(), author(), 3).unwrap();
+    let (tail, _) = s.records_from(test_vault_id(), author(), 3).unwrap();
     assert_eq!(seqs(&tail), [3]);
+}
+
+#[test]
+fn records_from_skips_and_counts_undecodable_rows() {
+    let (_d, mut s) = open();
+    add(&mut s, &rec(1));
+    add(&mut s, &rec(2));
+    quarantine(&mut s, &rec(3));
+    s.conn
+        .execute("UPDATE records SET wire = x'00' WHERE seq = 2", [])
+        .unwrap();
+    s.conn
+        .execute("UPDATE quarantine SET wire = x'ff' WHERE seq = 3", [])
+        .unwrap();
+    add(&mut s, &rec(4));
+    let (records, undecodable) = s.records_from(test_vault_id(), author(), 1).unwrap();
+    assert_eq!(seqs(&records), [1, 4]);
+    assert_eq!(undecodable, 2);
 }
 
 #[test]

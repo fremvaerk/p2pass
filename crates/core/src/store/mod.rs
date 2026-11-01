@@ -102,6 +102,23 @@ impl Store {
         Ok(())
     }
 
+    /// Runs `f` inside a savepoint of `tx`. The outer `Result` is the savepoint itself; the
+    /// inner one is `f`'s. If `f` fails, only what it wrote is rolled back and `tx` goes on,
+    /// so one damaged item does not undo the rest of a batch.
+    pub fn savepoint<R>(
+        tx: &Transaction,
+        f: impl FnOnce(&Transaction) -> Result<R>,
+    ) -> Result<Result<R>> {
+        tx.execute_batch("SAVEPOINT item")?;
+        let out = f(tx);
+        if out.is_ok() {
+            tx.execute_batch("RELEASE item")?;
+        } else {
+            tx.execute_batch("ROLLBACK TO item; RELEASE item")?;
+        }
+        Ok(out)
+    }
+
     // --- vaults and members ---
 
     /// Pins the genesis author of `vault`. Returns false if the vault is already known.
@@ -335,13 +352,15 @@ impl Store {
     }
 
     /// Records of `author` with `seq >= from_seq`, from the log and from quarantine, in `seq`
-    /// order. Quarantined records are forwarded too (SQ11).
+    /// order, and the number of rows skipped because their wire bytes do not decode (damage:
+    /// one such row must not stop the backfill of the others). Quarantined records are
+    /// forwarded too (SQ11).
     pub fn records_from(
         &self,
         vault: VaultId,
         author: PeerId,
         from_seq: u64,
-    ) -> Result<Vec<Record>> {
+    ) -> Result<(Vec<Record>, usize)> {
         let mut stmt = self.conn.prepare(
             "SELECT wire FROM (
                  SELECT seq, wire FROM records
@@ -354,7 +373,15 @@ impl Store {
         let rows = stmt.query_map(params![vault.0, author.0, to_i64(from_seq)?], |r| {
             r.get::<_, Vec<u8>>(0)
         })?;
-        rows.map(|w| Record::from_wire(&w?)).collect()
+        let mut records = Vec::new();
+        let mut undecodable = 0;
+        for wire in rows {
+            match Record::from_wire(&wire?) {
+                Ok(r) => records.push(r),
+                Err(_) => undecodable += 1,
+            }
+        }
+        Ok((records, undecodable))
     }
 
     /// Every version of `entry` in the log (not quarantine), highest version first:
