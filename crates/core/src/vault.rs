@@ -82,8 +82,8 @@ impl Core {
     /// The one write path for an entry record (§4.4), inside `tx`: stamps the clock and
     /// stores it, takes the next own `seq`, sets `base` to the entry's current record,
     /// seals (validation and the 65,536-byte limit), stores the record and its encrypted
-    /// index row. The caller commits `tx` and then updates the in-memory index
-    /// (`write_entry` does both). `Error::NotFound` without the vault key.
+    /// index row. Call it inside `commit_write`, which commits and then updates the in-memory
+    /// index (`write_entry` does all of it). `Error::NotFound` without the vault key.
     // First caller outside tests: the entry save of Task 14.
     #[allow(dead_code)]
     pub(crate) fn write_entry_record(
@@ -93,13 +93,25 @@ impl Core {
         vault: VaultId,
         entry: &Entry,
     ) -> Result<Record> {
+        self.write_entry_record_row(tx, u, vault, entry)
+            .map(|(record, _)| record)
+    }
+
+    /// `write_entry_record`, also returning the index row it stored.
+    fn write_entry_record_row(
+        &self,
+        tx: &Transaction,
+        u: &Unlocked,
+        vault: VaultId,
+        entry: &Entry,
+    ) -> Result<(Record, IndexRow)> {
         let keys = u.vault_keys();
         let vk = keys.get(&vault).ok_or(Error::NotFound)?;
         self.write_entry_record_with(tx, u, vault, vk, entry)
     }
 
-    /// `write_entry_record` with the vault key given: `create` writes before its key is in
-    /// the unlocked state.
+    /// `write_entry_record_row` with the vault key given: `create` writes before its key is
+    /// in the unlocked state.
     fn write_entry_record_with(
         &self,
         tx: &Transaction,
@@ -107,7 +119,7 @@ impl Core {
         vault: VaultId,
         vk: &VaultKey,
         entry: &Entry,
-    ) -> Result<Record> {
+    ) -> Result<(Record, IndexRow)> {
         let me = self.peer_id();
         let hlc = self.stamp(tx)?;
         let seq = Store::next_seq(tx, vault, me)?;
@@ -136,11 +148,31 @@ impl Core {
             record.version(),
             &blob,
         )?;
-        Ok(record)
+        Ok((record, row))
     }
 
-    /// Writes `entry` to `vault` in its own transaction, commits, and updates the in-memory
-    /// index under the same store lock, so index updates apply in commit order.
+    /// The one way to write while unlocked. Takes the store mutex, then refuses a session
+    /// that a `lock()` replaced (`Error::Locked`, nothing written): a later unlock already
+    /// read the disk and would miss the write. Runs `f` in one transaction, commits, and puts
+    /// the index row `f` returns in the in-memory index under the same store lock, so index
+    /// updates apply in commit order. Once the check passes, a new unlock waits on the store
+    /// mutex and reads the committed write.
+    pub(crate) fn commit_write<R>(
+        &self,
+        u: &Unlocked,
+        f: impl FnOnce(&Transaction) -> Result<(R, IndexRow)>,
+    ) -> Result<R> {
+        self.test_hook("write_before_store");
+        let mut store = self.store();
+        if !self.is_live(u) {
+            return Err(Error::Locked);
+        }
+        let (out, row) = store.tx(f)?;
+        u.index_mut().upsert(row);
+        Ok(out)
+    }
+
+    /// Writes `entry` to `vault` through `commit_write`.
     // First caller outside tests: the entry save of Task 14.
     #[allow(dead_code)]
     pub(crate) fn write_entry(
@@ -149,11 +181,7 @@ impl Core {
         vault: VaultId,
         entry: &Entry,
     ) -> Result<Record> {
-        let mut store = self.store();
-        let record = store.tx(|tx| self.write_entry_record(tx, u, vault, entry))?;
-        u.index_mut()
-            .upsert(IndexRow::from_entry(vault, entry, record.version()));
-        Ok(record)
+        self.commit_write(u, |tx| self.write_entry_record_row(tx, u, vault, entry))
     }
 
     fn member_info(&self, peer: PeerId, names: &BTreeMap<PeerId, String>) -> MemberInfo {
@@ -237,7 +265,7 @@ impl VaultApi<'_> {
         let core = self.core;
         core.with_unlocked(|u| {
             let vault = VaultId::random();
-            let vk = VaultKey::generate();
+            let vk = Box::new(VaultKey::generate());
             let topic_key = crypto::topic_key(&vk);
             let account = topic_key_account(vault);
             let me = core.peer_id();
@@ -254,38 +282,34 @@ impl VaultApi<'_> {
                     created_at: now,
                 }),
             };
-            let mut store = core.store();
             let mut key_stored = false;
-            let written = store.tx(|tx| {
+            let written = core.commit_write(u, |tx| {
                 if !Store::insert_vault(tx, vault, me)? {
                     return Err(Error::Storage("vault id already in use".into()));
                 }
                 let id = core.identity();
                 let hlc = core.stamp(tx)?;
                 let genesis = MemberRecord::sign(vault, me, id.enc_public(), Role::Full, hlc, id);
-                Store::insert_member(tx, &genesis)?;
+                if !Store::insert_member(tx, &genesis)? {
+                    return Err(Error::Storage("genesis member already stored".into()));
+                }
                 let wrapped = crypto::wrap_vault_key(&u.local_key, vault, &vk);
                 Store::put_wrapped_key(tx, vault, u.generations.0, &wrapped)?;
-                let record = core.write_entry_record_with(tx, u, vault, &vk, &entry)?;
+                let (_, row) = core.write_entry_record_with(tx, u, vault, &vk, &entry)?;
                 core.keystore().put(&account, topic_key.as_bytes())?;
                 key_stored = true;
                 crate::failpoint::hit("create_vault_commit")?;
-                Ok(record)
+                Ok(((), row))
             });
-            let record = match written {
-                Ok(record) => record,
-                Err(e) => {
-                    if key_stored {
-                        // The commit error is the one to report; a stale item is harmless.
-                        let _ = core.keystore().delete(&account);
-                    }
-                    return Err(e);
+            if let Err(e) = written {
+                if key_stored {
+                    // The commit error is the one to report; a stale item is harmless.
+                    let _ = core.keystore().delete(&account);
                 }
-            };
+                return Err(e);
+            }
+            // No other call knows `vault` yet, so adding its key after the store lock is safe.
             u.add_vault_key(vault, vk);
-            u.index_mut()
-                .upsert(IndexRow::from_entry(vault, &entry, record.version()));
-            drop(store);
             core.broadcast(CoreEvent::VaultsChanged);
             Ok(vault)
         })
@@ -298,8 +322,7 @@ impl VaultApi<'_> {
         check_name(name)?;
         let core = self.core;
         core.with_unlocked(|u| {
-            let mut store = core.store();
-            let (record, entry) = store.tx(|tx| {
+            core.commit_write(u, |tx| {
                 let keys = u.vault_keys();
                 let vk = keys.get(&vault).ok_or(Error::NotFound)?;
                 let mut entry = Store::records_for_entry_tx(tx, vault, EntryId::VAULT_META)?
@@ -312,12 +335,9 @@ impl VaultApi<'_> {
                 };
                 meta.name = name.to_owned();
                 entry.updated_at = core.now_ms();
-                let record = core.write_entry_record_with(tx, u, vault, vk, &entry)?;
-                Ok((record, entry))
+                let (_, row) = core.write_entry_record_with(tx, u, vault, vk, &entry)?;
+                Ok(((), row))
             })?;
-            u.index_mut()
-                .upsert(IndexRow::from_entry(vault, &entry, record.version()));
-            drop(store);
             core.broadcast(CoreEvent::VaultsChanged);
             Ok(())
         })
@@ -712,6 +732,69 @@ mod tests {
         assert_eq!(forked.len(), 1);
         assert_eq!(forked[0].peer, other);
         assert!(!forked[0].is_self);
+    }
+
+    /// A lock and a new unlock between a write's state read and its store lock: the new
+    /// session read the disk first, so the old session must not write.
+    #[test]
+    fn write_from_a_replaced_session_is_refused() {
+        let (dir, c, ks) = setup();
+        let v = c.vault().create("a").unwrap();
+        let relock = |c: &Core| {
+            c.lock();
+            c.unlock(PW).unwrap();
+        };
+        c.set_test_hook("write_before_store", relock);
+        assert!(matches!(c.vault().create("b"), Err(Error::Locked)));
+        c.set_test_hook("write_before_store", relock);
+        assert!(matches!(c.vault().rename(v, "renamed"), Err(Error::Locked)));
+        let e = login("x");
+        c.set_test_hook("write_before_store", relock);
+        let res = c.with_unlocked(|u| c.write_entry(u, v, &e));
+        assert!(matches!(res, Err(Error::Locked)));
+
+        // Nothing was committed.
+        let store = store_at(dir.path());
+        assert_eq!(store.vault_ids().unwrap(), [v]);
+        assert_eq!(store.wrapped_keys(0).unwrap().len(), 1);
+        assert_eq!(meta_records(dir.path(), v).len(), 1);
+        assert!(store.records_for_entry(v, e.entry_id).unwrap().is_empty());
+        assert_eq!(store.index_rows(0, 0).unwrap().len(), 1);
+        assert_eq!(ks.accounts().len(), 2); // device identity and one topic key
+        // The live session matches the disk, and writes work again.
+        assert_eq!(names(c.vault().list()), ["a"]);
+        c.with_unlocked(|u| {
+            assert_eq!(u.index().len(), 1);
+            assert_eq!(u.vault_keys().len(), 1);
+            Ok(())
+        })
+        .unwrap();
+        c.vault().rename(v, "b").unwrap();
+        assert_eq!(names(c.vault().list()), ["b"]);
+    }
+
+    #[test]
+    fn vault_name_not_on_disk_in_plaintext() {
+        let (dir, c, _) = setup();
+        let v = c.vault().create("CANARY-VAULT-9f2").unwrap();
+        c.vault().rename(v, "CANARY-VAULT-9f2 renamed").unwrap();
+        let check = || {
+            let mut files = 0;
+            for f in std::fs::read_dir(dir.path()).unwrap() {
+                let path = f.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(16).any(|w| w == b"CANARY-VAULT-9f2"),
+                    "plaintext vault name in {path:?}"
+                );
+                files += 1;
+            }
+            assert!(files >= 1);
+        };
+        // While open (records in the -wal file), then after close (checkpointed).
+        check();
+        drop(c);
+        check();
     }
 
     #[test]

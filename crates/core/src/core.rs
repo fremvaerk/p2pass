@@ -77,13 +77,19 @@ pub(crate) struct BiometricCachePayload {
 /// contents), so dropping an `Unlocked` zeroizes it all.
 ///
 /// `vault_keys` and `index` change while unlocked (a new vault, every write), so they sit
-/// behind their own locks. Lock order: the store mutex, then these locks, then the hlc
-/// mutex, which is a leaf (taken last, nothing taken while it is held). Never take the store
-/// mutex while holding one of these locks, and never take one of them twice on one thread (a
-/// waiting writer makes a second `read` block).
+/// behind their own locks. Lock order: the store mutex, then a short read of the core state
+/// (`Core::is_live`), then these locks, then the hlc mutex, which is a leaf (taken last,
+/// nothing taken while it is held). `lock()` and `install` never take the store while they
+/// hold the state lock, so a state read under the store mutex cannot deadlock. Never take the
+/// store mutex while holding one of these locks, and never take one of them twice on one
+/// thread (a waiting writer makes a second `read` block).
+///
+/// A writer checks `Core::is_live` after it takes the store mutex: a session that a lock and
+/// a new unlock replaced must not write, because the new session read the disk before the
+/// write and would not see it.
 pub(crate) struct Unlocked {
     pub(crate) local_key: LocalKey,
-    vault_keys: RwLock<HashMap<VaultId, VaultKey>>,
+    vault_keys: RwLock<VaultKeys>,
     index: RwLock<Index>,
     /// `(key_generation, index_generation)` of the stored setup: the generations of the
     /// wrapped keys and index rows this session reads and writes.
@@ -97,10 +103,14 @@ pub(crate) struct Unlocked {
     unreadable_vaults: Vec<VaultId>,
 }
 
+/// Vault keys by vault. Boxed, so a table resize moves pointers only and leaves no key bytes
+/// in freed memory; each box zeroizes its key on drop.
+pub(crate) type VaultKeys = HashMap<VaultId, Box<VaultKey>>;
+
 impl Unlocked {
     fn new(
         local_key: LocalKey,
-        vault_keys: HashMap<VaultId, VaultKey>,
+        vault_keys: VaultKeys,
         index: Index,
         generations: (u64, u64),
         index_skipped: usize,
@@ -116,13 +126,13 @@ impl Unlocked {
         }
     }
 
-    pub(crate) fn vault_keys(&self) -> RwLockReadGuard<'_, HashMap<VaultId, VaultKey>> {
+    pub(crate) fn vault_keys(&self) -> RwLockReadGuard<'_, VaultKeys> {
         self.vault_keys
             .read()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn add_vault_key(&self, vault: VaultId, key: VaultKey) {
+    pub(crate) fn add_vault_key(&self, vault: VaultId, key: Box<VaultKey>) {
         self.vault_keys
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -328,7 +338,7 @@ impl Core {
             // vault is unreadable; the others still open.
             match unwrap_vault_key(&local_key, vault, &w) {
                 Ok(key) => {
-                    vault_keys.insert(vault, key);
+                    vault_keys.insert(vault, Box::new(key));
                 }
                 Err(_) => unreadable_vaults.push(vault),
             }
@@ -436,6 +446,12 @@ impl Core {
         }
     }
 
+    /// True if `u` is the unlocked state now, not a session a `lock()` ended. Writers call
+    /// it with the store mutex held (see `Unlocked`).
+    pub(crate) fn is_live(&self, u: &Unlocked) -> bool {
+        self.current().is_some_and(|s| std::ptr::eq(&*s, u))
+    }
+
     /// The unlocked state, if any. The read lock is held only for the clone.
     fn current(&self) -> Option<Arc<Unlocked>> {
         self.inner
@@ -532,7 +548,7 @@ impl Core {
 
     /// Runs and removes the test hook `name`, if one is set. No-op outside tests.
     #[cfg(test)]
-    fn test_hook(&self, name: &str) {
+    pub(crate) fn test_hook(&self, name: &str) {
         let hook = self
             .inner
             .hooks
@@ -545,10 +561,10 @@ impl Core {
     }
 
     #[cfg(not(test))]
-    fn test_hook(&self, _: &str) {}
+    pub(crate) fn test_hook(&self, _: &str) {}
 
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
-    /// `lock_before_broadcast`).
+    /// `lock_before_broadcast`, `write_before_store`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,
