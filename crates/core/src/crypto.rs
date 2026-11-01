@@ -60,12 +60,15 @@ macro_rules! secret_key_type {
         #[derive(Zeroize, ZeroizeOnDrop)]
         pub struct $name([u8; KEY_LEN]);
 
+        // Raw bytes stay inside the crate: UIs never see keys (§3). Later tasks (store, records,
+        // keystore) are the callers; until they land some of these are unused.
+        #[allow(dead_code)]
         impl $name {
-            pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+            pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
                 Self(bytes)
             }
 
-            pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+            pub(crate) fn as_bytes(&self) -> &[u8; KEY_LEN] {
                 &self.0
             }
         }
@@ -113,15 +116,24 @@ pub fn derive_local_key(password: &str, salt: &[u8; 16], p: &KdfParams) -> Resul
         .p_cost(p.p)
         .output_len(KEY_LEN);
     let params = builder.build().map_err(|_| Error::Crypto)?;
+    // The block buffer (64 MiB on desktop) holds password-derived state: clear it on drop. With
+    // argon2's `zeroize` feature the initial hash and block hashes are cleared as well.
+    let mut blocks = Zeroizing::new(vec![argon2::Block::default(); params.block_count()]);
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = LocalKey([0u8; KEY_LEN]);
     argon
-        .hash_password_into(password.as_bytes(), salt, &mut key.0)
+        .hash_password_into_with_memory(
+            password.as_bytes(),
+            salt,
+            &mut key.0,
+            blocks.as_mut_slice(),
+        )
         .map_err(|_| Error::Crypto)?;
     Ok(key)
 }
 
-fn random_nonce() -> [u8; NONCE_LEN] {
+/// A fresh 24-byte nonce from the OS RNG. Production code never uses a fixed nonce.
+pub(crate) fn random_nonce() -> [u8; NONCE_LEN] {
     let mut nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
     nonce
@@ -263,10 +275,14 @@ pub fn seal_to(enc_pub: &[u8; 32], pt: &[u8]) -> Vec<u8> {
 /// `crypto_box_seal_open`. Any failure, including input too short to hold a sealed box, is
 /// `Error::Crypto`.
 pub fn open_sealed(enc_secret: &[u8; 32], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    crypto_box::SecretKey::from_bytes(*enc_secret)
-        .unseal(ct)
-        .map(Zeroizing::new)
-        .map_err(|_| Error::Crypto)
+    // Limitation: crypto_box 0.9 `SecretKey` zeroizes its scalar on drop but keeps a second,
+    // unzeroized copy of the raw bytes, and `from_bytes` takes them by value. So the secret is
+    // exposed in memory only while this `SecretKey` lives. Keep that scope as short as possible
+    // and never hold a `SecretKey` longer than one call.
+    let sk = crypto_box::SecretKey::from_bytes(*enc_secret);
+    let opened = sk.unseal(ct);
+    drop(sk);
+    opened.map(Zeroizing::new).map_err(|_| Error::Crypto)
 }
 
 #[cfg(test)]
@@ -599,7 +615,7 @@ mod tests {
 
     #[test]
     fn key_debug_is_redacted() {
-        assert!(!format!("{:?}", lk()).contains("0001"));
+        assert_eq!(format!("{:?}", lk()), "LocalKey(<redacted>)");
         assert_eq!(format!("{:?}", vk()), "VaultKey(<redacted>)");
         assert_eq!(format!("{:?}", topic_key(&vk())), "TopicKey(<redacted>)");
     }

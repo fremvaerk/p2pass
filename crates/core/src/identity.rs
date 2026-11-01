@@ -13,9 +13,14 @@ const KEY_LEN: usize = 32;
 const IDENTITY_LEN: usize = SEED_LEN + KEY_LEN;
 
 /// The keys of one device. Both secrets zeroize on drop.
+///
+/// The X25519 secret is kept as `Zeroizing` bytes, not as a `crypto_box::SecretKey`: crypto_box
+/// 0.9 zeroizes only the scalar of a `SecretKey`, not its raw-bytes copy, and `SecretKey` is
+/// `Clone`. A `SecretKey` is built only inside the call that needs it (`enc_secret_key`) and
+/// dropped at the end of that call; while it lives, an unzeroized copy of the bytes exists.
 pub struct DeviceIdentity {
     signing: SigningKey,
-    enc: crypto_box::SecretKey,
+    enc: Zeroizing<[u8; KEY_LEN]>,
 }
 
 impl DeviceIdentity {
@@ -23,8 +28,13 @@ impl DeviceIdentity {
     pub fn generate() -> Self {
         Self {
             signing: SigningKey::generate(&mut OsRng),
-            enc: crypto_box::SecretKey::generate(&mut OsRng),
+            enc: Zeroizing::new(crypto_box::SecretKey::generate(&mut OsRng).to_bytes()),
         }
+    }
+
+    /// A short-lived `SecretKey`; see the type documentation for the zeroization limit.
+    fn enc_secret_key(&self) -> crypto_box::SecretKey {
+        crypto_box::SecretKey::from_bytes(*self.enc)
     }
 
     /// The Ed25519 public key.
@@ -34,7 +44,7 @@ impl DeviceIdentity {
 
     /// The X25519 public key that vault keys are sealed to.
     pub fn enc_public(&self) -> [u8; 32] {
-        self.enc.public_key().to_bytes()
+        self.enc_secret_key().public_key().to_bytes()
     }
 
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
@@ -45,7 +55,7 @@ impl DeviceIdentity {
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(IDENTITY_LEN));
         out.extend_from_slice(&self.signing.to_bytes());
-        out.extend_from_slice(&self.enc.to_bytes());
+        out.extend_from_slice(&*self.enc);
         out
     }
 
@@ -59,8 +69,15 @@ impl DeviceIdentity {
         let enc = Zeroizing::new(<[u8; KEY_LEN]>::try_from(enc).map_err(|_| Error::Crypto)?);
         Ok(Self {
             signing: SigningKey::from_bytes(&seed),
-            enc: crypto_box::SecretKey::from_bytes(*enc),
+            enc,
         })
+    }
+
+    /// Opens a sealed box addressed to this device's encryption key. Used by the join flow
+    /// (plan 1B); unused until then.
+    #[allow(dead_code)]
+    pub(crate) fn open_sealed(&self, ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        crate::crypto::open_sealed(&self.enc, ct)
     }
 }
 
@@ -101,7 +118,16 @@ mod tests {
         let id = DeviceIdentity::generate();
         let bytes = id.to_bytes();
         assert_eq!(bytes[..32], id.signing.to_bytes());
-        assert_eq!(bytes[32..], id.enc.to_bytes());
+        assert_eq!(bytes[32..], id.enc[..]);
+    }
+
+    #[test]
+    fn open_sealed_method_opens_box_for_enc_public() {
+        let id = DeviceIdentity::generate();
+        let ct = crate::crypto::seal_to(&id.enc_public(), b"vault key material");
+        assert_eq!(&*id.open_sealed(&ct).unwrap(), b"vault key material");
+        let other = DeviceIdentity::generate();
+        assert!(matches!(other.open_sealed(&ct), Err(Error::Crypto)));
     }
 
     #[test]
@@ -182,6 +208,14 @@ mod tests {
     fn identity_debug_shows_no_key_bytes() {
         let id = DeviceIdentity::generate();
         let dbg = format!("{id:?}");
-        assert!(!dbg.contains(&hex::encode(&id.to_bytes()[..8])));
+        let secret_hex = hex::encode(&*id.to_bytes());
+        // No 8-byte (16 hex digit) window of the secret bytes may appear. Windows that start at
+        // an odd digit are covered too, because the Debug output may be shifted.
+        for start in 0..=secret_hex.len() - 16 {
+            assert!(
+                !dbg.contains(&secret_hex[start..start + 16]),
+                "window at {start}"
+            );
+        }
     }
 }
