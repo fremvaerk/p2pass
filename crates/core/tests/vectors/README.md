@@ -37,5 +37,8 @@ The file was generated with:
 - `record_plaintext` is a fixed opaque byte string (the UTF-8 text
   `p2pass test plaintext v1` followed by bytes 0x00..0x3f). It is not an entry.
 - `record_header_cbor` is canonical CBOR of
-  `{1: format, 2: vault_id, 3: entry_id, 4: author, 5: seq, 6: [wall_ms, counter], 7: nonce}`.
+  `{1: format, 2: vault_id, 3: entry_id, 4: author, 5: seq, 6: [wall_ms, counter], 7: nonce,
+  8: vault_key_gen, 9: base}` with `vault_key_gen` 0 and `base` = `[inputs.inviter_id, 7]`.
+  `record_header_cbor_no_base` is the same header with `base` = `null` (CBOR `f6`). The record
+  ciphertext and signature are over `record_header_cbor`.
 - Read from Rust with `include_str!("../tests/vectors/v1.json")` and `serde_json`.

@@ -51,6 +51,10 @@ pub enum Error {
     InvalidSignature,
     #[error("record author is unknown")]
     UnknownAuthor,
+    /// Two different records under one `(vault, author, seq)`: the author is forked (§5).
+    /// The author shows as its first 8 hex characters.
+    #[error("device identity {} is in use on two computers (forked at seq {seq})", hex::encode(&.author.0[..4]))]
+    Forked { author: PeerId, seq: u64 },
     #[error("invalid vault member")]
     InvalidMember,
     /// One error for every join failure (§6, no oracle).
@@ -71,4 +75,21 @@ pub enum Error {
     KeyStore(String),
     #[error("cryptographic failure")]
     Crypto,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forked_error_shows_short_author_and_seq_only() {
+        let e = Error::Forked {
+            author: PeerId([0xab; 32]),
+            seq: 12,
+        };
+        let msg = e.to_string();
+        assert!(msg.contains("abababab"), "{msg}");
+        assert!(!msg.contains("ababababa"), "{msg}");
+        assert!(msg.contains("12"), "{msg}");
+    }
 }

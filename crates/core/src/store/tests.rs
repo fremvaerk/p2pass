@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use super::Store;
+use super::{InsertOutcome, Store};
 use crate::hlc::Hlc;
 use crate::identity::DeviceIdentity;
 use crate::model::{Entry, EntryBody, Secret};
-use crate::record::{Record, seal};
+use crate::record::{HeaderFields, Record, seal};
 use crate::testutil::{test_entry_id, test_identity, test_vault_id, test_vault_key};
 use crate::{EntryId, Error, PeerId, VaultId};
 
@@ -38,11 +38,27 @@ fn rec_by(
     wall_ms: u64,
     counter: u32,
 ) -> Record {
+    rec_with(vault, entry_id, id, seq, Hlc { wall_ms, counter }, 0, None)
+}
+
+fn rec_with(
+    vault: VaultId,
+    entry_id: EntryId,
+    id: &DeviceIdentity,
+    seq: u64,
+    hlc: Hlc,
+    vault_key_gen: u32,
+    base: Option<(PeerId, u64)>,
+) -> Record {
     seal(
-        vault,
-        entry_id,
-        seq,
-        Hlc { wall_ms, counter },
+        HeaderFields {
+            vault_id: vault,
+            entry_id,
+            seq,
+            hlc,
+            vault_key_gen,
+            base,
+        },
         &entry(entry_id),
         &test_vault_key(),
         id,
@@ -61,11 +77,11 @@ fn rec(seq: u64) -> Record {
     )
 }
 
-fn add(store: &mut Store, r: &Record) -> bool {
+fn add(store: &mut Store, r: &Record) -> InsertOutcome {
     store.tx(|tx| Store::insert_record(tx, r)).unwrap()
 }
 
-fn quarantine(store: &mut Store, r: &Record) -> bool {
+fn quarantine(store: &mut Store, r: &Record) -> InsertOutcome {
     store
         .tx(|tx| Store::insert_quarantine(tx, r, "bad signature"))
         .unwrap()
@@ -83,8 +99,8 @@ fn author() -> PeerId {
 fn duplicate_author_seq_is_dropped() {
     let (_d, mut s) = open();
     let r = rec(1);
-    assert!(add(&mut s, &r));
-    assert!(!add(&mut s, &r));
+    assert_eq!(add(&mut s, &r), InsertOutcome::Inserted);
+    assert_eq!(add(&mut s, &r), InsertOutcome::Duplicate);
     assert_eq!(
         s.records_for_entry(r.header.vault_id, r.header.entry_id)
             .unwrap()
@@ -97,13 +113,220 @@ fn duplicate_author_seq_is_dropped() {
 fn duplicate_of_a_quarantined_record_is_dropped() {
     let (_d, mut s) = open();
     let r = rec(1);
-    assert!(quarantine(&mut s, &r));
-    assert!(!add(&mut s, &r));
-    assert!(!quarantine(&mut s, &r));
+    assert_eq!(quarantine(&mut s, &r), InsertOutcome::Inserted);
+    assert_eq!(add(&mut s, &r), InsertOutcome::Duplicate);
+    assert_eq!(quarantine(&mut s, &r), InsertOutcome::Duplicate);
     assert!(
         s.records_for_entry(r.header.vault_id, r.header.entry_id)
             .unwrap()
             .is_empty()
+    );
+}
+
+/// A record with the same `(vault, author, seq)` as `rec(seq)` and different bytes.
+fn rival(seq: u64) -> Record {
+    rec_by(
+        test_vault_id(),
+        test_entry_id(),
+        &test_identity(),
+        seq,
+        2000,
+        0,
+    )
+}
+
+#[test]
+fn insert_outcomes() {
+    let (_d, mut s) = open();
+    let r = rec(1);
+    let other = rival(1);
+    assert_ne!(r.to_wire(), other.to_wire());
+    assert_eq!(add(&mut s, &r), InsertOutcome::Inserted);
+    assert_eq!(add(&mut s, &r), InsertOutcome::Duplicate);
+    assert_eq!(
+        add(&mut s, &other),
+        InsertOutcome::Conflict {
+            existing_hash: r.record_hash()
+        }
+    );
+    // The conflicting record is not stored, in either table, and the first one is intact.
+    assert_eq!(
+        s.records_from(test_vault_id(), author(), 1).unwrap(),
+        std::slice::from_ref(&r)
+    );
+    // The same outcome on a repeat, and a quarantine insert of the same bytes is a duplicate.
+    assert_eq!(
+        add(&mut s, &other),
+        InsertOutcome::Conflict {
+            existing_hash: r.record_hash()
+        }
+    );
+    assert_eq!(quarantine(&mut s, &r), InsertOutcome::Duplicate);
+}
+
+#[test]
+fn conflict_does_not_abort_the_transaction() {
+    let (_d, mut s) = open();
+    let (r, other, next) = (rec(1), rival(1), rec(2));
+    s.tx(|tx| {
+        assert_eq!(Store::insert_record(tx, &r)?, InsertOutcome::Inserted);
+        assert!(matches!(
+            Store::insert_record(tx, &other)?,
+            InsertOutcome::Conflict { .. }
+        ));
+        assert_eq!(Store::insert_record(tx, &next)?, InsertOutcome::Inserted);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.contiguous_mark(test_vault_id(), author()).unwrap(), 2);
+}
+
+#[test]
+fn conflict_detected_against_quarantine_too() {
+    let (_d, mut s) = open();
+    let r = rec(1);
+    let other = rival(1);
+    assert_eq!(quarantine(&mut s, &r), InsertOutcome::Inserted);
+    let conflict = InsertOutcome::Conflict {
+        existing_hash: r.record_hash(),
+    };
+    // Different bytes conflict with a quarantined record, from either insert function.
+    assert_eq!(add(&mut s, &other), conflict);
+    assert_eq!(quarantine(&mut s, &other), conflict);
+    // And a quarantine insert conflicts with a record in the log.
+    let second = rec(2);
+    assert_eq!(add(&mut s, &second), InsertOutcome::Inserted);
+    assert_eq!(
+        quarantine(&mut s, &rival(2)),
+        InsertOutcome::Conflict {
+            existing_hash: second.record_hash()
+        }
+    );
+    assert_eq!(
+        s.records_from(test_vault_id(), author(), 1).unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn mark_forked_keeps_lowest_seq() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    assert!(s.forked_authors(v).unwrap().is_empty());
+    s.tx(|tx| Store::mark_forked(tx, v, author(), 5)).unwrap();
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 5)])
+    );
+    s.tx(|tx| Store::mark_forked(tx, v, author(), 3)).unwrap();
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 3)])
+    );
+    s.tx(|tx| Store::mark_forked(tx, v, author(), 9)).unwrap();
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 3)])
+    );
+    // Per vault, and per author.
+    let other = PeerId([9; 32]);
+    s.tx(|tx| Store::mark_forked(tx, v, other, 2)).unwrap();
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 3), (other, 2)])
+    );
+    assert!(s.forked_authors(VaultId([8; 32])).unwrap().is_empty());
+}
+
+#[test]
+fn mark_forked_keeps_other_peer_columns() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    s.tx(|tx| {
+        tx.execute(
+            "INSERT INTO peers (vault_id, peer_id, name) VALUES (?1, ?2, 'laptop')",
+            rusqlite::params![v.0, author().0],
+        )?;
+        Store::mark_forked(tx, v, author(), 4)
+    })
+    .unwrap();
+    let name: String = s
+        .conn
+        .query_row("SELECT name FROM peers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(name, "laptop");
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 4)])
+    );
+}
+
+#[test]
+fn header_columns_stored() {
+    let (_d, mut s) = open();
+    let (v, e, a) = (test_vault_id(), test_entry_id(), test_identity());
+    let base = (PeerId([6; 32]), 41);
+    let hlc = Hlc {
+        wall_ms: 1000,
+        counter: 0,
+    };
+    let with_base = rec_with(v, e, &a, 1, hlc, 3, Some(base));
+    let without = rec_with(
+        v,
+        e,
+        &a,
+        2,
+        Hlc {
+            wall_ms: 900,
+            ..hlc
+        },
+        0,
+        None,
+    );
+    add(&mut s, &with_base);
+    add(&mut s, &without);
+    let quarantined = rec_with(v, e, &a, 3, hlc, 7, Some(base));
+    quarantine(&mut s, &quarantined);
+    let got = s.records_for_entry(v, e).unwrap();
+    assert_eq!(got, [with_base.clone(), without.clone()]);
+    assert_eq!(got[0].header.vault_key_gen, 3);
+    assert_eq!(got[0].header.base, Some(base));
+    assert_eq!(got[1].header.base, None);
+    // The columns mirror the header, and `record_hash` is the hash of the wire bytes.
+    type Row = (Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
+    let row = |table: &str, seq: i64| -> Row {
+        s.conn
+            .query_row(
+                &format!(
+                    "SELECT record_hash, vault_key_gen, base_author, base_seq FROM {table}
+                     WHERE seq = ?1"
+                ),
+                [seq],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        row("records", 1),
+        (
+            with_base.record_hash().to_vec(),
+            3,
+            Some(base.0.0.to_vec()),
+            Some(41)
+        )
+    );
+    assert_eq!(
+        row("records", 2),
+        (without.record_hash().to_vec(), 0, None, None)
+    );
+    assert_eq!(
+        row("quarantine", 3),
+        (
+            quarantined.record_hash().to_vec(),
+            7,
+            Some(base.0.0.to_vec()),
+            Some(41)
+        )
     );
 }
 

@@ -63,6 +63,8 @@ fn unchecked_record(pad_len: usize) -> Record {
             counter: 0,
         },
         nonce: random_nonce(),
+        vault_key_gen: 0,
+        base: None,
     };
     let plaintext =
         encode_plaintext(&padded_entry(test_entry_id(), pad_len)).expect("padded entry encodes");

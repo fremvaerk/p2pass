@@ -31,6 +31,22 @@ pub struct RecordHeader {
     pub seq: u64,
     pub hlc: Hlc,
     pub nonce: [u8; 24],
+    /// Generation of the vault key that encrypts this record. v1 writes 0.
+    pub vault_key_gen: u32,
+    /// `(author, seq)` of the record that was current when the edit started. `None` only for
+    /// the first record of an entry. Merge compares plaintext headers only (ADR 0004).
+    pub base: Option<(PeerId, u64)>,
+}
+
+/// The header fields the caller chooses. `format`, `author` and `nonce` are set by `seal`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HeaderFields {
+    pub vault_id: VaultId,
+    pub entry_id: EntryId,
+    pub seq: u64,
+    pub hlc: Hlc,
+    pub vault_key_gen: u32,
+    pub base: Option<(PeerId, u64)>,
 }
 
 /// The error for every malformed record. It never quotes the bytes.
@@ -39,7 +55,8 @@ pub(crate) fn malformed() -> Error {
 }
 
 impl RecordHeader {
-    /// `{1: format, 2: vault_id, 3: entry_id, 4: author, 5: seq, 6: [wall_ms, counter], 7: nonce}`.
+    /// `{1: format, 2: vault_id, 3: entry_id, 4: author, 5: seq, 6: [wall_ms, counter],
+    /// 7: nonce, 8: vault_key_gen, 9: base}`, where `base` is `null` or `[author, seq]`.
     fn to_value(&self) -> Value {
         let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
         int_map(vec![
@@ -56,6 +73,16 @@ impl RecordHeader {
                 ]),
             ),
             (7, bytes(&self.nonce)),
+            (8, Value::Integer(self.vault_key_gen.into())),
+            (
+                9,
+                match &self.base {
+                    None => Value::Null,
+                    Some((author, seq)) => {
+                        Value::Array(vec![bytes(&author.0), Value::Integer((*seq).into())])
+                    }
+                },
+            ),
         ])
     }
 
@@ -65,13 +92,32 @@ impl RecordHeader {
     }
 
     fn from_value(v: &Value) -> Result<Self> {
-        let [format, vault_id, entry_id, author, seq, hlc, nonce] =
-            map_values(v, [1, 2, 3, 4, 5, 6, 7])?;
+        let [
+            format,
+            vault_id,
+            entry_id,
+            author,
+            seq,
+            hlc,
+            nonce,
+            vault_key_gen,
+            base,
+        ] = map_values(v, [1, 2, 3, 4, 5, 6, 7, 8, 9])?;
         let Value::Array(hlc) = hlc else {
             return Err(malformed());
         };
         let [wall_ms, counter] = hlc.as_slice() else {
             return Err(malformed());
+        };
+        let base = match base {
+            Value::Null => None,
+            Value::Array(items) => {
+                let [author, seq] = items.as_slice() else {
+                    return Err(malformed());
+                };
+                Some((PeerId(as_bytes(author)?), as_u64(seq)?))
+            }
+            _ => return Err(malformed()),
         };
         let format = as_u64(format)?;
         if format != u64::from(FORMAT) {
@@ -88,6 +134,8 @@ impl RecordHeader {
                 counter: u32::try_from(as_u64(counter)?).map_err(|_| malformed())?,
             },
             nonce: as_bytes(nonce)?,
+            vault_key_gen: u32::try_from(as_u64(vault_key_gen)?).map_err(|_| malformed())?,
+            base,
         })
     }
 }
@@ -180,18 +228,11 @@ pub(crate) fn seal_raw(
     Ok(record)
 }
 
-/// Validates `entry`, encrypts it under `vk` with a fresh nonce and signs it as `id`.
-/// Fails with `TooLarge` if the wire form is above `RECORD_LIMIT`.
-pub fn seal(
-    vault_id: VaultId,
-    entry_id: EntryId,
-    seq: u64,
-    hlc: Hlc,
-    entry: &Entry,
-    vk: &VaultKey,
-    id: &DeviceIdentity,
-) -> Result<Record> {
-    if entry.entry_id != entry_id {
+/// Validates `entry`, encrypts it under `vk` with a fresh nonce and signs it as `id`
+/// (`format` 1, `author` = `id.peer_id()`). Fails with `TooLarge` if the wire form is above
+/// `RECORD_LIMIT`.
+pub fn seal(h: HeaderFields, entry: &Entry, vk: &VaultKey, id: &DeviceIdentity) -> Result<Record> {
+    if entry.entry_id != h.entry_id {
         return Err(Error::Schema(
             "entry id does not match record header".into(),
         ));
@@ -200,12 +241,14 @@ pub fn seal(
     let plaintext = encode_plaintext(entry)?;
     let header = RecordHeader {
         format: FORMAT,
-        vault_id,
-        entry_id,
+        vault_id: h.vault_id,
+        entry_id: h.entry_id,
         author: id.peer_id(),
-        seq,
-        hlc,
+        seq: h.seq,
+        hlc: h.hlc,
         nonce: random_nonce(),
+        vault_key_gen: h.vault_key_gen,
+        base: h.base,
     };
     seal_raw(header, &plaintext, vk, id)
 }
@@ -240,6 +283,12 @@ impl Record {
             ciphertext: ciphertext.clone(),
             sig: as_bytes(sig)?,
         })
+    }
+
+    /// BLAKE3 of the wire form. Two records with the same `(vault_id, author, seq)` and a
+    /// different hash mean the author is forked (§5).
+    pub fn record_hash(&self) -> [u8; 32] {
+        *blake3::hash(&self.to_wire()).as_bytes()
     }
 
     /// Size of the wire form in bytes.
@@ -300,12 +349,16 @@ mod tests {
 
     fn sample_record() -> Record {
         seal(
-            test_vault_id(),
-            EntryId([7; 16]),
-            3,
-            Hlc {
-                wall_ms: 1_000,
-                counter: 2,
+            HeaderFields {
+                vault_id: test_vault_id(),
+                entry_id: EntryId([7; 16]),
+                seq: 3,
+                hlc: Hlc {
+                    wall_ms: 1_000,
+                    counter: 2,
+                },
+                vault_key_gen: 0,
+                base: Some((PeerId([5; 32]), 2)),
             },
             &sample_entry(),
             &test_vault_key(),
@@ -314,8 +367,19 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn record_matches_vector() {
+    fn fields(entry_id: EntryId, seq: u64, hlc: Hlc) -> HeaderFields {
+        HeaderFields {
+            vault_id: test_vault_id(),
+            entry_id,
+            seq,
+            hlc,
+            vault_key_gen: 0,
+            base: None,
+        }
+    }
+
+    /// The header, author identity and vault key of the generated vectors (base is set).
+    fn vector_inputs() -> (RecordHeader, DeviceIdentity, VaultKey) {
         let v = vectors();
         let n = |k: &str| v["inputs"][k].as_u64().unwrap();
         let mut ident = hex_field("inputs.author_seed");
@@ -333,13 +397,35 @@ mod tests {
                 counter: u32::try_from(n("hlc_counter")).unwrap(),
             },
             nonce: hex_field("inputs.nonce").try_into().unwrap(),
+            vault_key_gen: 0,
+            base: Some((
+                PeerId(hex_field("inputs.inviter_id").try_into().unwrap()),
+                7,
+            )),
         };
         let vk = VaultKey::from_bytes(hex_field("inputs.vault_key").try_into().unwrap());
+        (header, id, vk)
+    }
+
+    #[test]
+    fn record_matches_vector() {
+        let v = vectors();
+        let (header, id, vk) = vector_inputs();
         let r = seal_raw(header, &hex_field("record_plaintext"), &vk, &id).unwrap();
         assert_eq!(hex::encode(r.header.canonical()), v["record_header_cbor"]);
         assert_eq!(hex::encode(&r.ciphertext), v["record_ciphertext"]);
         assert_eq!(hex::encode(r.sig), v["record_sig"]);
         r.verify_sig().unwrap();
+    }
+
+    #[test]
+    fn header_without_base_matches_vector() {
+        let (mut header, _, _) = vector_inputs();
+        header.base = None;
+        assert_eq!(
+            hex::encode(header.canonical()),
+            vectors()["record_header_cbor_no_base"]
+        );
     }
 
     #[test]
@@ -365,6 +451,32 @@ mod tests {
         r.header.seq += 1;
         assert!(matches!(r.verify_sig(), Err(Error::InvalidSignature)));
         assert!(matches!(r.open(&test_vault_key()), Err(Error::Crypto)));
+    }
+
+    #[test]
+    fn tamper_vault_key_gen_or_base_breaks_sig_and_aead() {
+        let vk = test_vault_key();
+        let mut r = sample_record();
+        r.header.vault_key_gen = 1;
+        assert!(matches!(r.verify_sig(), Err(Error::InvalidSignature)));
+        assert!(matches!(r.open(&vk), Err(Error::Crypto)));
+        let mut r = sample_record();
+        r.header.base = None;
+        assert!(matches!(r.verify_sig(), Err(Error::InvalidSignature)));
+        assert!(matches!(r.open(&vk), Err(Error::Crypto)));
+        let mut r = sample_record();
+        r.header.base = Some((PeerId([5; 32]), 3));
+        assert!(matches!(r.verify_sig(), Err(Error::InvalidSignature)));
+        assert!(matches!(r.open(&vk), Err(Error::Crypto)));
+    }
+
+    #[test]
+    fn record_hash_is_blake3_of_wire() {
+        let r = sample_record();
+        assert_eq!(r.record_hash(), *blake3::hash(&r.to_wire()).as_bytes());
+        let mut other = r.clone();
+        other.header.base = None;
+        assert_ne!(r.record_hash(), other.record_hash());
     }
 
     #[test]
@@ -399,6 +511,8 @@ mod tests {
             seq: 1,
             hlc: Hlc::default(),
             nonce: random_nonce(),
+            vault_key_gen: 0,
+            base: None,
         };
         let r = seal_raw(header, &plaintext, &test_vault_key(), &id).unwrap();
         r.verify_sig().unwrap();
@@ -411,10 +525,7 @@ mod tests {
     #[test]
     fn seal_refuses_entry_id_that_differs_from_header_id() {
         let r = seal(
-            test_vault_id(),
-            EntryId([1; 16]),
-            1,
-            Hlc::default(),
+            fields(EntryId([1; 16]), 1, Hlc::default()),
             &sample_entry(),
             &test_vault_key(),
             &test_identity(),
@@ -443,10 +554,7 @@ mod tests {
         let id = test_identity();
         let entry = padded_entry(test_entry_id(), 65_536);
         let r = seal(
-            test_vault_id(),
-            entry.entry_id,
-            1,
-            Hlc::default(),
+            fields(entry.entry_id, 1, Hlc::default()),
             &entry,
             &test_vault_key(),
             &id,
@@ -456,10 +564,7 @@ mod tests {
         let ok = record_of_wire_size(RECORD_LIMIT);
         let pt = ok.open(&test_vault_key()).unwrap();
         let again = seal(
-            test_vault_id(),
-            pt.entry_id,
-            1,
-            ok.header.hlc,
+            fields(pt.entry_id, 1, ok.header.hlc),
             &pt,
             &test_vault_key(),
             &id,
@@ -534,7 +639,7 @@ mod tests {
         assert!(Record::from_wire(&wire_of(good(), ct.clone(), sig.clone())).is_ok());
         // unknown / missing header key
         let mut h = header_value(&r);
-        h.push((8, Value::Null));
+        h.push((10, Value::Null));
         assert!(is_schema(Record::from_wire(&wire_of(
             int_map(h),
             ct.clone(),
@@ -614,6 +719,55 @@ mod tests {
     }
 
     #[test]
+    fn from_wire_requires_keys_8_and_9() {
+        let r = sample_record();
+        let ct = Value::Bytes(r.ciphertext.clone());
+        let sig = Value::Bytes(r.sig.to_vec());
+        let with = |edit: HeaderEdit| {
+            let mut h = header_value(&r);
+            edit(&mut h);
+            Record::from_wire(&wire_of(int_map(h), ct.clone(), sig.clone()))
+        };
+        // control, and base = null round-trips
+        assert_eq!(with(&|_| {}).unwrap(), r);
+        let mut no_base = r.clone();
+        no_base.header.base = None;
+        assert_eq!(Record::from_wire(&no_base.to_wire()).unwrap(), no_base);
+        // keys 1-7 only, or one of keys 8 and 9 missing
+        assert!(is_schema(with(&|h| h.truncate(7))));
+        assert!(is_schema(with(&|h| h.truncate(8))));
+        assert!(is_schema(with(&|h| {
+            h.remove(7);
+        })));
+        // vault_key_gen must fit u32
+        assert!(is_schema(with(&|h| {
+            h[7].1 = Value::Integer((u64::from(u32::MAX) + 1).into());
+        })));
+        assert!(with(&|h| h[7].1 = Value::Integer(u64::from(u32::MAX).into())).is_ok());
+        assert!(is_schema(with(&|h| h[7].1 = Value::Null)));
+        // base: array of exactly two (32-byte bstr, uint)
+        let author = || Value::Bytes(vec![5; 32]);
+        let seq = || Value::Integer(2u8.into());
+        assert!(is_schema(with(&|h| {
+            h[8].1 = Value::Array(vec![author(), seq(), seq()]);
+        })));
+        assert!(is_schema(with(&|h| h[8].1 = Value::Array(vec![author()]))));
+        assert!(is_schema(with(&|h| h[8].1 = Value::Array(vec![]))));
+        assert!(is_schema(with(&|h| {
+            h[8].1 = Value::Array(vec![Value::Bytes(vec![5; 31]), seq()]);
+        })));
+        assert!(is_schema(with(&|h| {
+            h[8].1 = Value::Array(vec![author(), Value::Integer((-1i8).into())]);
+        })));
+        assert!(is_schema(with(&|h| {
+            h[8].1 = Value::Array(vec![seq(), author()]);
+        })));
+        assert!(is_schema(with(&|h| h[8].1 = seq())));
+        assert!(is_schema(with(&|h| h[8].1 = author())));
+        assert!(with(&|h| h[8].1 = Value::Array(vec![author(), seq()])).is_ok());
+    }
+
+    #[test]
     fn from_wire_rejects_more_malformed_records() {
         let r = sample_record();
         let ct = Value::Bytes(r.ciphertext.clone());
@@ -641,11 +795,11 @@ mod tests {
         assert!(is_schema(Record::from_wire(&tagged)));
         // negative map keys, in the header and at the top level
         assert!(is_schema(Record::from_wire(&with(&|h| {
-            h.pop();
+            h.remove(6);
             h.push((7, Value::Null));
         }))));
         let mut header = header_value(&r);
-        header.pop();
+        header.remove(6);
         let mut entries: Vec<(Value, Value)> = header
             .into_iter()
             .map(|(k, v)| (Value::Integer(k.into()), v))

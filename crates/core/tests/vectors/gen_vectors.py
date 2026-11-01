@@ -90,10 +90,12 @@ def main() -> None:
     wrap = nonce + wrap_ct
 
     # Record (§4.4): canonical header, AEAD with header as AAD, signature.
-    header_cbor = cbor2.dumps(
-        {1: 1, 2: vault_id, 3: entry_id, 4: author, 5: seq_no, 6: hlc, 7: nonce},
-        canonical=True,
-    )
+    # Keys 8 and 9 (amendment 2026-11-01): vault_key_gen (v1 writes 0) and base, which is
+    # null or [author, seq]. The signed record uses base = [inviter_id, 7]; a second header
+    # with base = null pins the other encoding.
+    header_fields = {1: 1, 2: vault_id, 3: entry_id, 4: author, 5: seq_no, 6: hlc, 7: nonce, 8: 0}
+    header_cbor = cbor2.dumps({**header_fields, 9: [inviter_id, 7]}, canonical=True)
+    header_cbor_no_base = cbor2.dumps({**header_fields, 9: None}, canonical=True)
     record_ct = aead_encrypt(vault_key, nonce, plaintext, header_cbor)
     assert aead_decrypt(vault_key, nonce, record_ct, header_cbor) == plaintext
     record_sig = author_sk.sign(header_cbor + record_ct).signature
@@ -140,6 +142,7 @@ def main() -> None:
         },
         "wrap": h(wrap),
         "record_header_cbor": h(header_cbor),
+        "record_header_cbor_no_base": h(header_cbor_no_base),
         "record_plaintext": h(plaintext),
         "record_ciphertext": h(record_ct),
         "record_sig": h(record_sig),

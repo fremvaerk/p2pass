@@ -190,7 +190,7 @@ mod tests {
         Value::Bytes(hex_field(path))
     }
 
-    /// The record header exactly as the record module will hand-build it.
+    /// The record header (with `vault_key_gen` 0 and `base` set) as the record module builds it.
     fn header_value_for_vector() -> Value {
         let inputs = &vectors()["inputs"];
         let num = |k: &str| Value::Integer(inputs[k].as_u64().unwrap().into());
@@ -205,6 +205,11 @@ mod tests {
                 Value::Array(vec![num("hlc_wall_ms"), num("hlc_counter")]),
             ),
             (7, bstr("inputs.nonce")),
+            (8, Value::Integer(0u8.into())),
+            (
+                9,
+                Value::Array(vec![bstr("inputs.inviter_id"), Value::Integer(7u8.into())]),
+            ),
         ])
     }
 

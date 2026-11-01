@@ -22,6 +22,12 @@ pub enum KeyStore {
     /// Tests.
     Memory(MemoryKeyStore),
     /// The macOS login keychain, one generic password per account under `service`.
+    ///
+    /// These are generic passwords in the file-based login keychain. That keychain has no
+    /// accessibility classes, and Migration Assistant copies it and Time Machine restores it.
+    /// This is the migratable default (Open decision 2, SQ33). `kSecAttrAccessibleAfterFirstUnlock`
+    /// and its `ThisDeviceOnly` variant exist only in the data-protection keychain, which this
+    /// variant does not use.
     #[cfg(target_os = "macos")]
     Keychain { service: String },
     /// One file per account under a directory. Dev and test processes only: the secrets are

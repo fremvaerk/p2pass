@@ -27,7 +27,10 @@ CREATE TABLE wrapped_keys (
     PRIMARY KEY (vault_id, key_generation)
 );
 
--- `seq` is per author per vault (SQ22).
+-- `seq` is per author per vault (SQ22). `record_hash` is the BLAKE3 of `wire`: identical bytes
+-- are a duplicate, different bytes under one (vault_id, author, seq) mark the author forked (§5).
+-- `vault_key_gen`, `base_author` and `base_seq` mirror the signed header (§4.4); `base_*` are
+-- NULL for the first record of an entry.
 CREATE TABLE records (
     vault_id BLOB,
     entry_id BLOB,
@@ -36,6 +39,10 @@ CREATE TABLE records (
     wall_ms INTEGER,
     counter INTEGER,
     wire BLOB,
+    record_hash BLOB NOT NULL,
+    vault_key_gen INTEGER NOT NULL,
+    base_author BLOB,
+    base_seq INTEGER,
     UNIQUE (vault_id, author, seq)
 );
 CREATE INDEX records_by_entry ON records (vault_id, entry_id);
@@ -48,6 +55,10 @@ CREATE TABLE quarantine (
     wall_ms INTEGER,
     counter INTEGER,
     wire BLOB,
+    record_hash BLOB NOT NULL,
+    vault_key_gen INTEGER NOT NULL,
+    base_author BLOB,
+    base_seq INTEGER,
     reason TEXT,
     UNIQUE (vault_id, author, seq)
 );
@@ -69,7 +80,18 @@ CREATE TABLE peers (
     last_seen INTEGER,
     backoff_ms INTEGER,
     next_attempt INTEGER,
+    -- SQ30: NULL = not forked; else the lowest seq at which this author's records collided (§5).
+    forked_at_seq INTEGER,
     PRIMARY KEY (vault_id, peer_id)
+);
+
+-- Lost versions the user dismissed (§4.4), keyed by the dismissed record.
+CREATE TABLE dismissed_lost (
+    vault_id BLOB,
+    entry_id BLOB,
+    author BLOB,
+    seq INTEGER,
+    PRIMARY KEY (vault_id, entry_id, author, seq)
 );
 
 CREATE TABLE entry_index (

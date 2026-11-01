@@ -144,16 +144,47 @@ impl Store {
 
     // --- records ---
 
-    /// Stores a record in the log. Returns false when `(vault, author, seq)` is already in the
-    /// log or in quarantine; the duplicate is dropped silently (§5).
-    pub fn insert_record(tx: &Transaction, r: &Record) -> Result<bool> {
+    /// Stores a record in the log. `(vault, author, seq)` is looked up in the log and in
+    /// quarantine: identical bytes are a silent `Duplicate` (§5). Different bytes are a
+    /// `Conflict`: nothing is stored and the transaction goes on, so the caller can
+    /// `mark_forked`.
+    pub fn insert_record(tx: &Transaction, r: &Record) -> Result<InsertOutcome> {
         insert_row(tx, "records", r, None)
     }
 
     /// Stores a record that failed validation, with the reason. It still counts toward the
-    /// contiguous mark and is still forwarded (SQ11). Returns false for a duplicate.
-    pub fn insert_quarantine(tx: &Transaction, r: &Record, reason: &str) -> Result<bool> {
+    /// contiguous mark and is still forwarded (SQ11). Outcomes as for `insert_record`.
+    pub fn insert_quarantine(tx: &Transaction, r: &Record, reason: &str) -> Result<InsertOutcome> {
         insert_row(tx, "quarantine", r, Some(reason))
+    }
+
+    /// Marks `author` forked in `vault` at `seq` (§5, SQ30). A second call keeps the lowest
+    /// `seq`.
+    pub fn mark_forked(tx: &Transaction, vault: VaultId, author: PeerId, seq: u64) -> Result<()> {
+        tx.execute(
+            "INSERT INTO peers (vault_id, peer_id, forked_at_seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT (vault_id, peer_id) DO UPDATE
+             SET forked_at_seq = MIN(COALESCE(forked_at_seq, excluded.forked_at_seq),
+                                     excluded.forked_at_seq)",
+            params![vault.0, author.0, to_i64(seq)?],
+        )?;
+        Ok(())
+    }
+
+    /// The forked authors of `vault`, each with the lowest `seq` that collided.
+    pub fn forked_authors(&self, vault: VaultId) -> Result<BTreeMap<PeerId, u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, forked_at_seq FROM peers
+             WHERE vault_id = ?1 AND forked_at_seq IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([vault.0], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.map(|row| {
+            let (author, seq) = row?;
+            Ok((peer_id(author)?, u64::try_from(seq).map_err(|_| corrupt())?))
+        })
+        .collect()
     }
 
     /// The next free `seq` for `author` in `vault`: the highest stored plus one.
@@ -261,39 +292,96 @@ impl Store {
     }
 }
 
+/// What `insert_record` and `insert_quarantine` did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InsertOutcome {
+    Inserted,
+    /// The same bytes are already held under this `(vault, author, seq)`.
+    Duplicate,
+    /// Different bytes are held under this `(vault, author, seq)`; this record was not stored.
+    Conflict {
+        existing_hash: [u8; 32],
+    },
+}
+
 /// Inserts into `table` unless `(vault, author, seq)` is in `records` or `quarantine`.
 /// `table` is one of two fixed names, never input.
-fn insert_row(tx: &Transaction, table: &str, r: &Record, reason: Option<&str>) -> Result<bool> {
+fn insert_row(
+    tx: &Transaction,
+    table: &str,
+    r: &Record,
+    reason: Option<&str>,
+) -> Result<InsertOutcome> {
     let h = &r.header;
     let seq = to_i64(h.seq)?;
-    let taken: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM records WHERE vault_id = ?1 AND author = ?2 AND seq = ?3)
-             OR EXISTS (SELECT 1 FROM quarantine WHERE vault_id = ?1 AND author = ?2 AND seq = ?3)",
-        params![h.vault_id.0, h.author.0, seq],
-        |row| row.get(0),
-    )?;
-    if taken {
-        return Ok(false);
+    let hash = r.record_hash();
+    let existing: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT record_hash FROM records WHERE vault_id = ?1 AND author = ?2 AND seq = ?3
+             UNION ALL
+             SELECT record_hash FROM quarantine WHERE vault_id = ?1 AND author = ?2 AND seq = ?3",
+            params![h.vault_id.0, h.author.0, seq],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        let existing_hash: [u8; 32] = existing.try_into().map_err(|_| corrupt())?;
+        return Ok(if existing_hash == hash {
+            InsertOutcome::Duplicate
+        } else {
+            InsertOutcome::Conflict { existing_hash }
+        });
     }
     let wire = r.to_wire();
     let (wall, counter) = (to_i64(h.hlc.wall_ms)?, h.hlc.counter);
+    let (base_author, base_seq) = match &h.base {
+        Some((author, seq)) => (Some(author.0.to_vec()), Some(to_i64(*seq)?)),
+        None => (None, None),
+    };
     match reason {
         None => tx.execute(
             &format!(
-                "INSERT INTO {table} (vault_id, entry_id, author, seq, wall_ms, counter, wire)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                "INSERT INTO {table} (vault_id, entry_id, author, seq, wall_ms, counter, wire,
+                                      record_hash, vault_key_gen, base_author, base_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
             ),
-            params![h.vault_id.0, h.entry_id.0, h.author.0, seq, wall, counter, wire],
+            params![
+                h.vault_id.0,
+                h.entry_id.0,
+                h.author.0,
+                seq,
+                wall,
+                counter,
+                wire,
+                hash,
+                h.vault_key_gen,
+                base_author,
+                base_seq
+            ],
         )?,
         Some(reason) => tx.execute(
             &format!(
-                "INSERT INTO {table} (vault_id, entry_id, author, seq, wall_ms, counter, wire, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                "INSERT INTO {table} (vault_id, entry_id, author, seq, wall_ms, counter, wire,
+                                      record_hash, vault_key_gen, base_author, base_seq, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
             ),
-            params![h.vault_id.0, h.entry_id.0, h.author.0, seq, wall, counter, wire, reason],
+            params![
+                h.vault_id.0,
+                h.entry_id.0,
+                h.author.0,
+                seq,
+                wall,
+                counter,
+                wire,
+                hash,
+                h.vault_key_gen,
+                base_author,
+                base_seq,
+                reason
+            ],
         )?,
     };
-    Ok(true)
+    Ok(InsertOutcome::Inserted)
 }
 
 /// Gap query over `records ∪ quarantine`: the smallest `seq` with no successor is the end of
