@@ -2,6 +2,7 @@
 
 pub mod codec;
 pub mod crypto;
+pub mod hlc;
 pub mod identity;
 mod ids;
 pub mod model;
@@ -10,6 +11,7 @@ pub mod schema;
 pub(crate) mod test_vectors;
 
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
+pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
 
