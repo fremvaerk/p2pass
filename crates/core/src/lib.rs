@@ -1,0 +1,57 @@
+//! p2pass core: vault, crypto, storage and sync logic. No UI and no iroh dependency.
+
+mod ids;
+
+pub use ids::{EntryId, PeerId, Topic, VaultId};
+
+/// Result type used across the crate.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Every failure the core reports.
+#[derive(thiserror::Error, Debug)]
+pub enum Error {
+    #[error("the vault store is locked")]
+    Locked,
+    #[error("the vault store is not set up yet")]
+    NeedsSetup,
+    #[error("the vault store is already set up")]
+    AlreadySetUp,
+    #[error("wrong password")]
+    WrongPassword,
+    #[error("not found")]
+    NotFound,
+    /// §4.3/§4.4 validation failure.
+    #[error("schema violation: {0}")]
+    Schema(String),
+    /// Record larger than 65,536 bytes.
+    #[error("record too large: {size} bytes (limit {limit})")]
+    TooLarge { size: usize, limit: usize },
+    #[error("record timestamp is too far ahead of the local clock")]
+    ClockTooFarAhead,
+    #[error("hybrid logical clock counter overflow")]
+    ClockCounterOverflow,
+    #[error("invalid signature")]
+    InvalidSignature,
+    #[error("record author is unknown")]
+    UnknownAuthor,
+    #[error("invalid vault member")]
+    InvalidMember,
+    /// One error for every join failure (§6, no oracle).
+    #[error("join rejected")]
+    JoinRejected,
+    #[error("biometric unlock is unavailable")]
+    BiometricUnavailable,
+    #[error("biometric prompt was cancelled")]
+    BiometricCancelled,
+    #[error("biometric enrollment changed; unlock with the password")]
+    BiometricInvalidated,
+    // Transport(TransportError) added in plan 1B
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("key store error: {0}")]
+    KeyStore(String),
+    #[error("cryptographic failure")]
+    Crypto,
+}

@@ -1,0 +1,39 @@
+[package]
+name = "p2pass-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+test-keystore = []
+testutil = []
+
+[dependencies]
+# Crypto crates share the rand_core 0.6 generation: crypto_box 0.9 (the newest
+# stable release; 0.10 is pre-release only) needs rand_core 0.6, so ed25519-dalek
+# stays on 2.x and rand on 0.8. Do not move one of them without the others.
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+ciborium = "0.2"
+crypto_box = { version = "0.9", features = ["seal"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+hex = "0.4.3"
+hkdf = "0.12"
+hmac = "0.12"
+rand = "0.8"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+sha2 = "0.10"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time"] }
+zeroize = { version = "1.9.1", features = ["derive"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
