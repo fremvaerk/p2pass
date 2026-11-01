@@ -78,6 +78,7 @@ pub enum TransportEvent {
     PeerSeen { peer: PeerId, topic: Option<Topic> },
     PathChanged { peer: PeerId, path: PathKind },
     ConnectionLost { peer: PeerId },
+    LanBlocked { blocked: bool },        // macOS Local Network permission denied/restored (1C, SQ32)
 }
 
 #[derive(thiserror::Error, Clone, PartialEq, Eq, Debug)]
@@ -135,7 +136,14 @@ pub enum Error {
     Transport(TransportError),
     Protocol(String),
     Storage(String), KeyStore(String), Crypto,
+    Forked { author: PeerId, seq: u64 },  // same (vault, author, seq), different bytes (§5 amended, 1A Task 10/16)
+    OwnHistoryBehind,                     // local write refused while my own records are backfilled after a restore (§5, SQ34)
 }
+
+// Record header (1A Tasks 7 and 10; §4.4 amended 2026-11-01). Canonical keys 1–9 (SQ20, SQ26).
+pub struct RecordHeader { pub format: u8 /* 1 */, pub vault_id: VaultId, pub entry_id: EntryId, pub author: PeerId,
+    pub seq: u64, pub hlc: Hlc, pub nonce: [u8; 24], pub vault_key_gen: u32 /* v1: 0 */, pub base: Option<(PeerId, u64)> }
+pub enum QuarantineReason { DecryptOrParse, UnknownVaultKey }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct VaultId(pub [u8; 32]);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct EntryId(pub [u8; 16]);
@@ -199,6 +207,7 @@ impl EntryApi<'_> {
     pub fn measure(&self, vault: VaultId, entry: &Entry) -> Result<usize>; // full record bytes
     pub fn save(&self, vault: VaultId, entry: &Entry) -> Result<EntryId>;  // §3 entry.save()
     pub fn delete(&self, vault: VaultId, entry: EntryId) -> Result<()>;
+    pub fn dismiss_lost_versions(&self, vault: VaultId, entry: EntryId) -> Result<()>; // §4.4 lost-version warning (SQ27)
     pub fn move_to_vault(&self, from: VaultId, entry: EntryId, to: VaultId) -> Result<EntryId>;
 }
 
@@ -218,11 +227,13 @@ pub enum Kind { VaultMeta, Folder, Login, SshKey, Card, Identity, Passkey, Secre
 // Field structs: plan 1A Task 5 (§4.3 verbatim + SQ7 for Identity).
 
 pub struct VaultSummary { pub id: VaultId, pub name: String, pub entry_count: usize,
-                          pub quarantined: usize, pub allow_relay: bool }
+                          pub quarantined: usize, pub allow_relay: bool,
+                          pub forked: Vec<MemberInfo> /* device identities seen on two computers, §5 */ }
 pub struct FolderSummary { pub id: EntryId, pub name: String, pub entry_count: usize }
 pub struct EntrySummary { pub vault: VaultId, pub id: EntryId, pub kind: Kind, pub title: String,
                           pub username: Option<String>, pub urls: Vec<String>, pub rp_id: Option<String>,
-                          pub folder: Option<EntryId>, pub field_names: Vec<String> }
+                          pub folder: Option<EntryId>, pub field_names: Vec<String>,
+                          pub lost_version: bool /* parallel edit lost and not dismissed, §4.4 */ }
 pub struct MemberInfo { pub peer: PeerId, pub name: Option<String>, pub is_self: bool }
 
 pub struct SettingsApi<'a>;
@@ -248,6 +259,8 @@ pub enum CoreEvent {
     JoinConfirm { request: JoinRequestId, device_name: String, vault_name: String, sas: Sas }, // 1B
     JoinConfirmClosed { request: JoinRequestId },                    // 1B: timeout or disconnect
     JoinAdmittedNoAck { device_name: String, vault_name: String },   // 1B: §6 step 6 message
+    ForkDetected { vault: VaultId, author: PeerId },                 // 1A Task 16 / 1B: §5 forked author
+    LanBlocked { blocked: bool },                                    // 1B forwards TransportEvent::LanBlocked
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -268,6 +281,7 @@ impl<T: Transport> Node<T> {
     pub fn leave(&self, vault: VaultId) -> impl Future<Output = Result<()>> + Send;
     pub fn sync_status(&self, vault: VaultId) -> SyncStatus;
     pub fn sync_now(&self);                                   // trigger (§5)
+    pub fn lan_blocked(&self) -> bool;                        // last TransportEvent::LanBlocked value
     pub fn shutdown(&self) -> impl Future<Output = ()> + Send;
 }
 impl<T: Transport> InviteApi<'_, T> {
@@ -313,11 +327,13 @@ Run in 1D Task 13 on two Apple Silicon Macs ("A" and "B"). Each line maps to a p
 |---|---|---|
 | "Two Macs create/join a vault via QR" | A creates vault "Shared"; A shows invite QR; B scans it with the camera; B lists "Shared". | 1B Task 9 (in-memory), 1C Task 7 (processes), 1D Tasks 9–10 |
 | "with SAS" | B shows a 6-digit code; A's confirm dialog shows the same code; Allow → join completes. Decline on a second invite → B shows "Join was rejected". | 1B Task 7 |
-| "CRUD all entry kinds" | On A: create, edit, delete one Login, SshKey, Card, Identity, Secret, Folder; Passkey: view, edit display fields, delete (SQ12). Each change appears on B. | 1A Task 13, 1D Tasks 6–8 |
-| "incl. `Secret` with text and bytes fields" | Secret with a multiline text field and a 20 KiB `.p12` bytes field; B "Save to file" gives byte-identical output (`shasum`). | 1A Task 13, 1D Task 7 |
+| "CRUD all entry kinds" | On A: create, edit, delete one Login, SshKey, Card, Identity, Secret, Folder; Passkey: view, edit display fields, delete (SQ12). Each change appears on B. | 1A Task 14, 1D Tasks 6–8 |
+| "incl. `Secret` with text and bytes fields" | Secret with a multiline text field and a 20 KiB `.p12` bytes field; B "Save to file" gives byte-identical output (`shasum`). | 1A Task 14, 1D Task 7 |
 | "sync over internet (direct)" | A and B on different networks (B on a phone hotspot); edit on A shows on B; status shows "In sync"; net-iroh log shows a direct selected path. | 1C Task 7 (manual) |
 | "and LAN" | Both on one LAN with internet unplugged on the router; edit syncs via mDNS. | 1C Task 5, Task 7 |
 | "correct pause + opt-in on relay-only paths" | Block UDP on B (`pf` rule from 1C Task 6 notes); A shows "B reachable only via relay — sync paused"; turn on "Allow relayed sync" on both; sync resumes. | 1B Task 5, 1C Task 6 |
+| (2026-11-01) LAN with the signed app | First launch of the signed app shows the macOS Local Network alert; "Allow" → LAN sync works; "Don't Allow" → the LAN-blocked banner, internet sync still works. | 1C Task 5, 1D Task 13 D9 |
+| (2026-11-01) parallel edit visible | A and B edit one Login offline; after sync both show the lost-version notice; Dismiss clears it. | 1A Tasks 11, 14; 1B Task 9; 1D Task 6 |
 | "lock/unlock with Touch ID" | Lock (menu, auto-lock, sleep); unlock with Touch ID; lock while the Touch ID prompt is open closes it; after reboot the password is required. Blocked on Open decision 1 (fork a). | 1D Task 12 |
 
 ## Open decisions for the user
@@ -328,6 +344,10 @@ Run in 1D Task 13 on two Apple Silicon Macs ("A" and "B"). Each line maps to a p
    - **(b)** No identity now. 1D ships password unlock first, and Task 12 stays blocked on (a). The §13 phrase "lock/unlock with Touch ID" is then not met. The plan does not offer a weaker substitute (for example an LAContext-only gate around a key in memory), because that does not meet ADR 0010.
    - Side effect in both cases: device keys and `topic_key`s use generic passwords in the login keychain (works unsigned). Unsigned or ad-hoc-signed dev builds change identity on each rebuild, so macOS asks "p2pass wants to use … in your keychain" after a rebuild. A stable signing identity from (a) removes most of these prompts.
    - Known: Team ID `FKCZ69Z8U6`, identity `Apple Development: anatolii.lapytskyi@gmail.com (MMF5SA93UV)`, bundle id `dk.fremvaerk.p2pass.desktop` (SQ16). Needed from you for (a): a macOS development provisioning profile for that bundle id with the Keychain Sharing capability (Xcode makes it; `keychain-access-groups` is a restricted entitlement on macOS and needs it).
+
+2. **Keychain class for the device signing and encryption keys** (spec §4.1 amended 2026-11-01; ADR 0012 amendment). **Default (plans use it unless you choose otherwise): migratable.** Today the keys are generic passwords in the file-based login keychain: that keychain has no accessibility classes, is copied by Migration Assistant and restored by Time Machine. If the keys later move to the data-protection keychain (possible now that the app is signed), the class is `kSecAttrAccessibleAfterFirstUnlock`, not synchronizable, **not** `ThisDeviceOnly`. Intent: a Mac moved with Migration Assistant, or restored from its own backup, keeps its identity. This is **not verified**; 1D Task 13 D10 checks it. A clone used on two Macs is caught by fork detection (§5).
+   - **Alternative: `ThisDeviceOnly`** (data-protection keychain). Stops clones, but a one-device user who restores from a backup loses the signing identity, and v1 has no export (ADR 0019) to move the vault to a new identity.
+   - The biometric cache item stays `ThisDeviceOnly` (§4.1).
 
 ## Spec questions
 
@@ -357,3 +377,16 @@ Each item names the choice the plans make. The spec and ADRs are not edited.
 - **SQ22 (§4.4, §4.5, §5)** `seq` is "per-author" and `records` is "unique on `(author, seq)`", but the version vector is per vault. With one counter per author across vaults, every vault would see gaps and its contiguous mark would stall. Plans number `seq` per author **per vault** and make `records` unique on `(vault_id, author, seq)`.
 - **SQ23 (§5 step 6)** "Complete when both `Done` vectors are equal": a side may send `Done` before it has received the peer's records, so raw vectors can differ although the final states are equal. Plans send `Done.vector` = pointwise max of own and peer vector, and call a session complete when both `Done` vectors are equal **and** equal the local vector after all earlier frames are ingested.
 - **SQ24 (§8)** "System notification brings [the join-confirm dialog] forward": a `UNUserNotification` needs a signed bundle. Plans activate the app and request critical dock attention instead; a notification can follow Open decision 1 (a).
+- **SQ25 (§4.4)** HLC counter flood: a member can send a record with `counter` near `u32::MAX` at a `wall_ms` up to 1 h ahead; the local clock adopts it and local stamps fail with `ClockCounterOverflow` until real time passes that `wall_ms`. Plans keep §4.4 ("overflow is an error") and `observe` checks the 1 h bound; there is no counter cap. Possible fix if wanted: refuse remote counters above a bound, or let `stamp` move `wall_ms` forward by 1 on overflow.
+- **SQ26 (§4.4)** Header keys for the amendment: `8: vault_key_gen` (uint), `9: base` (CBOR `null` or `[author bstr(32), seq uint]`). `format` stays 1.
+- **SQ27 (§4.4, §8)** Lost-version warning: shown when a usable record is off the current record's `base` chain and not dismissed; "Dismiss" or a save of the entry stores the current lost record ids as dismissed (device-local table `dismissed_lost`); a new lost record shows it again. Copy: "Another version of this item was saved on another device at the same time. It is stored but not shown."
+- **SQ28 (§5)** Fork reporting: the receiver sends a new frame `Forked { author, seq }` and then closes the stream; the other side marks the author forked too.
+- **SQ29 (§5)** A forked author is left out of the `Done` comparison (not frozen at the fork point).
+- **SQ30 (§4.5, §5)** Fork state: `peers.forked_at_seq` (lowest conflicting `seq`) per vault and author; every later record from that author in that vault is refused; records already held stay.
+- **SQ31 (§3.1)** Remote-input caps: 2 relay URLs and 8 direct addresses per peer (invite, hint, discovery); 4 in-flight inbound connections per source IP.
+- **SQ32 (§3.1, §8)** Local Network: `Info.plist` gets only `NSLocalNetworkUsageDescription` (TN3179: `NSBonjourServices` is for the Bonjour APIs, which net-iroh does not use; "the multicast entitlement isn't required on macOS"). Detection: a Network-framework probe (`nw_path_get_unsatisfied_reason` = local network denied) at bind and every 60 s; event `TransportEvent::LanBlocked`. Terminal runs are allowed automatically, so only the signed app proves it.
+- **SQ33 (§4.1)** The requested class `kSecAttrAccessibleAfterFirstUnlock` exists only in the data-protection keychain; the plans' device keys are in the file-based login keychain, which has no classes and is migratable. See Open decision 2.
+- **SQ34 (§5)** Own-author rule: during the block, `save`, `delete`, `move_to_vault` and `rename` of that vault return `Error::OwnHistoryBehind`; the UI says "Catching up with your other devices — try again in a moment."
+- **SQ35 (§4.4)** Quarantine reasons are stored as the fixed strings `DecryptOrParse` and `UnknownVaultKey`, never an error text (an error text could quote secret values).
+- **SQ36 (§5)** Re-check timing: 5 minutes without any frame sent or received on that session; a session-local timer.
+- **SQ37 (§4.2)** The genesis author is pinned locally per vault (`vaults(vault_id, genesis)`) at create/join, because `VaultMeta.created_by` is encrypted and unreadable while locked; `valid_members(vault, genesis, records)` takes it. A joiner rejects a chain with ≠ 1 self-signed record. Several well-signed self-signed records of the pinned genesis author are all accepted by existing members (only the creator's key can make them).
