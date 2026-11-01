@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -80,20 +80,40 @@ pub(crate) struct Unlocked {
     pub(crate) index: Index,
     /// Index rows that did not decrypt at unlock and are not in `index`.
     pub(crate) index_skipped: usize,
+    /// Vaults whose wrapped key did not unwrap with the right password (damage). They have
+    /// no entry in `vault_keys`.
+    unreadable_vaults: Vec<VaultId>,
+}
+
+// Readers arrive with the vault list (Task 13).
+#[allow(dead_code)]
+impl Unlocked {
+    pub(crate) fn unreadable_vaults(&self) -> &[VaultId] {
+        &self.unreadable_vaults
+    }
 }
 
 /// The handle every UI uses. Clones share one core.
 ///
 /// Lock model (§7): the state holds `Option<Arc<Unlocked>>`. A secret call (`with_unlocked`)
 /// clones the `Arc` under a short read lock and runs without the lock. `lock()` swaps in
-/// `None`, bumps `epoch` and signals the lock watch, then broadcasts `CoreEvent::Locked`.
-/// The keys and the index zeroize when the last `Arc` drops: at once if no call is in
-/// flight, else when the in-flight call returns. That call sees `epoch` changed, drops its
-/// result and returns `Error::Locked`, so no secret read during a lock reaches a caller.
+/// `None`, bumps `epoch`, signals the lock watch and broadcasts `CoreEvent::Locked`, all in
+/// one write section. The keys and the index zeroize when the last `Arc` drops: at once if
+/// no call is in flight, else when the in-flight call returns. That call sees `epoch`
+/// changed, drops its result and returns `Error::Locked`, so no secret read during a lock
+/// reaches a caller.
+///
+/// Events are sent inside the state write section, so the last event a subscriber sees
+/// matches `lock_state()`. A `lock()` that comes while `unlock` or `setup` derives the key
+/// is not lost: those calls then return `Error::Locked` and leave the core locked.
 #[derive(Clone)]
 pub struct Core {
     inner: Arc<Inner>,
 }
+
+/// A test-only action at a named point in the lifecycle code.
+#[cfg(test)]
+type TestHook = Arc<dyn Fn(&Core) + Send + Sync>;
 
 struct Inner {
     cfg: CoreConfig,
@@ -104,9 +124,14 @@ struct Inner {
     state: RwLock<Option<Arc<Unlocked>>>,
     /// Bumped by every `lock()` that ends an unlocked session.
     epoch: AtomicU64,
+    /// Bumped by every `lock()` call, also when already locked. `unlock` and `setup` refuse
+    /// to install keys if it changed while they derived them.
+    lock_requests: AtomicU64,
     /// Carries `epoch`; async secret calls wait on it (§7 (b)).
     lock_tx: watch::Sender<u64>,
     events: broadcast::Sender<CoreEvent>,
+    #[cfg(test)]
+    hooks: Mutex<HashMap<&'static str, TestHook>>,
 }
 
 const _: () = {
@@ -114,17 +139,24 @@ const _: () = {
     assert_send_sync::<Core>();
 };
 
+type StateGuard<'a> = RwLockWriteGuard<'a, Option<Arc<Unlocked>>>;
+
 impl Core {
-    /// Opens the database, creates the device identity in the key store when it is missing,
-    /// and deletes a biometric cache item of another key generation (§7).
+    /// Opens the database, loads the device identity from the key store, and deletes a
+    /// biometric cache item of another key generation (§7).
     ///
-    /// The identity is created here, before setup, so a transport can bind while the core
-    /// needs setup. §7 lists key creation after the password; the order has no security
-    /// effect.
+    /// The identity is created only when neither the key store nor the `devices` row has
+    /// one. The identity is created here, before setup, so a transport can bind while the
+    /// core needs setup. §7 lists key creation after the password; the order has no
+    /// security effect. A `devices` row whose peer id has no matching key store item is
+    /// `Error::KeyStore`: a new identity would not be a member of this device's vaults.
     pub fn open(cfg: CoreConfig) -> Result<Core> {
         let mut store = Store::open(&cfg.db_path)?;
-        let identity = load_or_create_identity(&cfg.keystore)?;
-        store.tx(|tx| Store::set_peer_id(tx, identity.peer_id()))?;
+        let stored_peer = store.device_peer_id()?;
+        let identity = load_identity(&cfg.keystore, stored_peer)?;
+        if stored_peer.is_none() {
+            store.tx(|tx| Store::set_peer_id(tx, identity.peer_id()))?;
+        }
         let setup = store.device_setup()?;
         drop_stale_biometric_cache(&cfg.keystore, setup.as_ref().map(|s| s.key_generation))?;
         let (lock_tx, _) = watch::channel(0);
@@ -137,8 +169,11 @@ impl Core {
                 set_up: AtomicBool::new(setup.is_some()),
                 state: RwLock::new(None),
                 epoch: AtomicU64::new(0),
+                lock_requests: AtomicU64::new(0),
                 lock_tx,
                 events,
+                #[cfg(test)]
+                hooks: Mutex::default(),
             }),
         })
     }
@@ -168,6 +203,9 @@ impl Core {
 
     /// First run (§7): derives the local key from `password` with a fresh 16-byte salt and
     /// `cfg.kdf`, stores the salt, the parameters and a password check, and unlocks.
+    ///
+    /// An empty password is `Error::Schema("empty password")`. A `lock()` during the key
+    /// derivation keeps the stored setup but returns `Error::Locked` and stays locked.
     pub fn setup(&self, password: &str) -> Result<()> {
         if password.is_empty() {
             return Err(Error::Schema("empty password".into()));
@@ -175,11 +213,13 @@ impl Core {
         if self.inner.set_up.load(Ordering::SeqCst) {
             return Err(Error::AlreadySetUp);
         }
+        let requests = self.inner.lock_requests.load(Ordering::SeqCst);
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
         let kdf = self.inner.cfg.kdf;
         // Argon2id runs outside the store lock; the insert re-checks that no salt exists.
         let local_key = derive_local_key(password, &salt, &kdf)?;
+        self.test_hook("after_derive");
         let setup = DeviceSetup {
             salt,
             kdf,
@@ -194,24 +234,24 @@ impl Core {
             return Err(Error::AlreadySetUp);
         }
         self.inner.set_up.store(true, Ordering::SeqCst);
-        let installed = self.install(Unlocked {
+        let unlocked = Unlocked {
             local_key,
             vault_keys: HashMap::new(),
             index: Index::default(),
             index_skipped: 0,
-        });
-        if installed {
-            self.broadcast(CoreEvent::Unlocked);
-        }
-        Ok(())
+            unreadable_vaults: Vec::new(),
+        };
+        self.install(unlocked, requests, true).map(drop)
     }
 
     /// Unlock with the master password (§7). On an unlocked core this only checks the
-    /// password.
+    /// password. A `lock()` before the keys are in place makes this return `Error::Locked`.
     pub fn unlock(&self, password: &str) -> Result<()> {
+        let requests = self.inner.lock_requests.load(Ordering::SeqCst);
         let setup = self.store().device_setup()?.ok_or(Error::NeedsSetup)?;
         // The stored parameters, not `cfg.kdf`: they made the stored check.
         let local_key = derive_local_key(password, &setup.salt, &setup.kdf)?;
+        self.test_hook("after_derive");
         if !verify_password_check(&local_key, &setup.password_check) {
             return Err(Error::WrongPassword);
         }
@@ -226,9 +266,16 @@ impl Core {
             )
         };
         let mut vault_keys = HashMap::with_capacity(wrapped.len());
+        let mut unreadable_vaults = Vec::new();
         for (vault, w) in wrapped {
-            // The password check passed, so a key that does not unwrap is damage: stay locked.
-            vault_keys.insert(vault, unwrap_vault_key(&local_key, vault, &w)?);
+            // The password check passed, so a key that does not unwrap is damage. Only that
+            // vault is unreadable; the others still open.
+            match unwrap_vault_key(&local_key, vault, &w) {
+                Ok(key) => {
+                    vault_keys.insert(vault, key);
+                }
+                Err(_) => unreadable_vaults.push(vault),
+            }
         }
         let mut index = Index::default();
         let mut index_skipped = 0;
@@ -239,44 +286,55 @@ impl Core {
                 Err(_) => index_skipped += 1,
             }
         }
-        let installed = self.install(Unlocked {
+        let unlocked = Unlocked {
             local_key,
             vault_keys,
             index,
             index_skipped,
-        });
-        if !installed {
+            unreadable_vaults,
+        };
+        let Some(ours) = self.install(unlocked, requests, false)? else {
             return Ok(());
+        };
+        self.test_hook("unlock_after_install");
+        let processed = crate::ingest::process_on_unlock(self);
+        let mut state = self.state_write();
+        let still_ours = state.as_ref().is_some_and(|s| Arc::ptr_eq(s, &ours));
+        drop(ours);
+        match processed {
+            Err(e) => {
+                // `Unlocked` was never broadcast, so no `Locked` either.
+                let old = if still_ours {
+                    self.end_session(&mut state)
+                } else {
+                    None
+                };
+                drop(state);
+                drop(old);
+                Err(e)
+            }
+            Ok(()) if still_ours => {
+                self.broadcast(CoreEvent::Unlocked);
+                Ok(())
+            }
+            // A concurrent unlock replaced our state after a lock; it broadcasts.
+            Ok(()) if state.is_some() => Ok(()),
+            Ok(()) => Err(Error::Locked),
         }
-        if let Err(e) = crate::ingest::process_on_unlock(self) {
-            // Never report an error while staying unlocked.
-            self.lock();
-            return Err(e);
-        }
-        self.broadcast(CoreEvent::Unlocked);
-        Ok(())
     }
 
-    /// Lock (§7). A no-op when not unlocked.
+    /// Lock (§7). Without unlocked state there is nothing to zeroize and no event.
     pub fn lock(&self) {
-        let old = {
-            let mut state = self
-                .inner
-                .state
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            let Some(old) = state.take() else {
-                return;
-            };
-            // Inside the write section: a `with_unlocked` that saw the old state also sees
-            // the new epoch when its call returns.
-            let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-            self.inner.lock_tx.send_replace(epoch);
-            old
+        self.inner.lock_requests.fetch_add(1, Ordering::SeqCst);
+        let mut state = self.state_write();
+        let Some(old) = self.end_session(&mut state) else {
+            return;
         };
+        self.test_hook("lock_before_broadcast");
+        self.broadcast(CoreEvent::Locked);
+        drop(state);
         // Zeroizes now, or when the last in-flight call drops its clone.
         drop(old);
-        self.broadcast(CoreEvent::Locked);
     }
 
     /// A new subscription to core events. Events sent before this call are not seen.
@@ -331,19 +389,45 @@ impl Core {
             .clone()
     }
 
-    /// Stores `unlocked` unless the core is already unlocked (a concurrent unlock won);
-    /// then `unlocked` is dropped and this returns false.
-    fn install(&self, unlocked: Unlocked) -> bool {
-        let mut state = self
-            .inner
+    fn state_write(&self) -> StateGuard<'_> {
+        self.inner
             .state
             .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if state.is_some() {
-            return false;
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the unlocked state, bumps `epoch` and signals the lock watch. The caller holds
+    /// the write lock, so a `with_unlocked` that saw the old state sees the new epoch.
+    fn end_session(&self, state: &mut StateGuard<'_>) -> Option<Arc<Unlocked>> {
+        let old = state.take()?;
+        let epoch = self.inner.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.lock_tx.send_replace(epoch);
+        Some(old)
+    }
+
+    /// Makes `unlocked` the state, and with `announce` broadcasts `Unlocked` in the same
+    /// write section. `Error::Locked` (nothing installed) if `lock()` was called since
+    /// `requests` was read. `Ok(None)` if the core is already unlocked (a concurrent unlock
+    /// won); `unlocked` is dropped then.
+    fn install(
+        &self,
+        unlocked: Unlocked,
+        requests: u64,
+        announce: bool,
+    ) -> Result<Option<Arc<Unlocked>>> {
+        let mut state = self.state_write();
+        if self.inner.lock_requests.load(Ordering::SeqCst) != requests {
+            return Err(Error::Locked);
         }
-        *state = Some(Arc::new(unlocked));
-        true
+        if state.is_some() {
+            return Ok(None);
+        }
+        let unlocked = Arc::new(unlocked);
+        *state = Some(Arc::clone(&unlocked));
+        if announce {
+            self.broadcast(CoreEvent::Unlocked);
+        }
+        Ok(Some(unlocked))
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -353,21 +437,68 @@ impl Core {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sends to every subscriber. No subscriber is not an error.
+    /// Sends to every subscriber. No subscriber is not an error. Synchronous, so it is safe
+    /// inside the state write section.
     fn broadcast(&self, event: CoreEvent) {
         let _ = self.inner.events.send(event);
     }
+
+    /// Runs and removes the test hook `name`, if one is set. No-op outside tests.
+    #[cfg(test)]
+    fn test_hook(&self, name: &str) {
+        let hook = self
+            .inner
+            .hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn test_hook(&self, _: &str) {}
+
+    /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
+    /// `lock_before_broadcast`).
+    #[cfg(test)]
+    pub(crate) fn set_test_hook(
+        &self,
+        name: &'static str,
+        hook: impl Fn(&Core) + Send + Sync + 'static,
+    ) {
+        self.inner
+            .hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name, Arc::new(hook));
+    }
 }
 
-/// The device identity from the key store, created and stored when there is none. A stored
-/// identity that does not parse is an error: replacing it would change this device's id.
-fn load_or_create_identity(keys: &KeyStore) -> Result<DeviceIdentity> {
-    if let Some(bytes) = keys.get(DEVICE_IDENTITY)? {
-        return DeviceIdentity::from_bytes(&bytes);
+/// The device identity from the key store. `stored` is the peer id in the `devices` row.
+/// - no item, no row peer id: a new identity, stored in the key store;
+/// - an item, no row peer id: the item is adopted;
+/// - a row peer id with no item or another item: `Error::KeyStore`, nothing is written.
+///
+/// An item that does not parse is `Error::Crypto`, never replaced.
+fn load_identity(keys: &KeyStore, stored: Option<PeerId>) -> Result<DeviceIdentity> {
+    let changed = || Error::KeyStore("device identity missing or changed in the keychain".into());
+    match keys.get(DEVICE_IDENTITY)? {
+        Some(bytes) => {
+            let identity = DeviceIdentity::from_bytes(&bytes)?;
+            match stored {
+                Some(peer) if peer != identity.peer_id() => Err(changed()),
+                _ => Ok(identity),
+            }
+        }
+        None if stored.is_some() => Err(changed()),
+        None => {
+            let identity = DeviceIdentity::generate();
+            keys.put(DEVICE_IDENTITY, &identity.to_bytes())?;
+            Ok(identity)
+        }
     }
-    let identity = DeviceIdentity::generate();
-    keys.put(DEVICE_IDENTITY, &identity.to_bytes())?;
-    Ok(identity)
 }
 
 /// Deletes the biometric cache item unless it holds the local key of `key_generation`
@@ -395,7 +526,7 @@ mod tests {
     use crate::index::{IndexRow, seal_row};
     use crate::keystore::MemoryKeyStore;
     use crate::model::Kind;
-    use crate::testutil::{core_in, reopen};
+    use crate::testutil::{core_in, open_in, reopen};
     use crate::{EntryId, crypto};
 
     const PW: &str = "correct horse";
@@ -420,6 +551,54 @@ mod tests {
 
     fn store_at(dir: &std::path::Path) -> Store {
         Store::open(&dir.join("p2pass.db")).unwrap()
+    }
+
+    fn local_key_at(dir: &std::path::Path) -> LocalKey {
+        let s = store_at(dir).device_setup().unwrap().unwrap();
+        derive_local_key(PW, &s.salt, &s.kdf).unwrap()
+    }
+
+    fn titled_row(vault: VaultId, entry: EntryId, author: PeerId) -> IndexRow {
+        IndexRow {
+            vault,
+            entry_id: entry,
+            kind: Kind::Login,
+            title: Zeroizing::new("Bank".into()),
+            username: None,
+            urls: vec![],
+            rp_id: None,
+            folder: None,
+            field_names: vec![],
+            deleted: false,
+            version: (1, 0, author),
+        }
+    }
+
+    /// Stores one sealed index row with a title, then locks and unlocks so the in-memory
+    /// index holds it.
+    fn with_titled_row(dir: &std::path::Path, c: &Core) {
+        let lk = local_key_at(dir);
+        let (v, e) = (VaultId([1; 32]), EntryId([1; 16]));
+        let row = titled_row(v, e, c.peer_id());
+        store_at(dir)
+            .tx(|tx| Store::put_index_row(tx, v, e, (0, 0), row.version, &seal_row(&lk, &row)?))
+            .unwrap();
+        c.lock();
+        c.unlock(PW).unwrap();
+        assert_eq!(c.with_unlocked(|u| Ok(u.index.len())).unwrap(), 1);
+    }
+
+    /// Every event received so far.
+    fn drain(ev: &mut broadcast::Receiver<CoreEvent>) -> Vec<CoreEvent> {
+        std::iter::from_fn(|| ev.try_recv().ok()).collect()
+    }
+
+    /// The lock state the last event announces.
+    fn announced(events: &[CoreEvent]) -> Option<LockState> {
+        events.last().map(|e| match e {
+            CoreEvent::Locked => LockState::Locked,
+            CoreEvent::Unlocked => LockState::Unlocked,
+        })
     }
 
     fn biometric_item(generation: u64) -> Vec<u8> {
@@ -584,7 +763,8 @@ mod tests {
 
     #[test]
     fn lock_broadcasts_and_zeroizes() {
-        let (_dir, c, _) = setup_core();
+        let (dir, c, _) = setup_core();
+        with_titled_row(dir.path(), &c);
         let weak = c.unlocked_weak().unwrap();
         let mut ev = c.events();
         c.lock();
@@ -619,7 +799,8 @@ mod tests {
 
     #[test]
     fn lock_fails_in_flight_secret_call() {
-        let (_dir, c, _) = setup_core();
+        let (dir, c, _) = setup_core();
+        with_titled_row(dir.path(), &c);
         let weak = c.unlocked_weak().unwrap();
         let (b1, b2) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
         let a = {
@@ -690,23 +871,10 @@ mod tests {
     #[test]
     fn unlock_loads_wrapped_keys_and_index_rows() {
         let (dir, c, ks) = setup_core();
-        let s = store_at(dir.path()).device_setup().unwrap().unwrap();
-        let lk = derive_local_key(PW, &s.salt, &s.kdf).unwrap();
+        let lk = local_key_at(dir.path());
         let vault = VaultId([1; 32]);
         let me = c.peer_id();
-        let row = |entry: EntryId| IndexRow {
-            vault,
-            entry_id: entry,
-            kind: Kind::Login,
-            title: Zeroizing::new("Bank".into()),
-            username: None,
-            urls: vec![],
-            rp_id: None,
-            folder: None,
-            field_names: vec![],
-            deleted: false,
-            version: (1, 0, me),
-        };
+        let row = |entry| titled_row(vault, entry, me);
         let (good, bad, other_gen) = (EntryId([1; 16]), EntryId([2; 16]), EntryId([3; 16]));
         let mut store = store_at(dir.path());
         store
@@ -727,6 +895,7 @@ mod tests {
         c.with_unlocked(|u| {
             assert_eq!(u.vault_keys.len(), 1);
             assert_eq!(u.vault_keys[&vault].as_bytes(), &[9; 32]);
+            assert!(u.unreadable_vaults().is_empty());
             assert_eq!(u.index.rows(), [row(good)]);
             assert_eq!(u.index_skipped, 1);
             assert_eq!(u.local_key.as_bytes(), lk.as_bytes());
@@ -736,14 +905,151 @@ mod tests {
     }
 
     #[test]
-    fn damaged_wrapped_key_fails_unlock_and_stays_locked() {
+    fn damaged_wrapped_key_skips_only_that_vault() {
         let (dir, c, _) = setup_core();
         c.lock();
+        let lk = local_key_at(dir.path());
+        let (good, damaged) = (VaultId([1; 32]), VaultId([2; 32]));
         store_at(dir.path())
-            .tx(|tx| Store::put_wrapped_key(tx, VaultId([1; 32]), 0, &[0; 72]))
+            .tx(|tx| {
+                let wrapped = crypto::wrap_vault_key(&lk, good, &VaultKey::from_bytes([9; 32]));
+                Store::put_wrapped_key(tx, good, 0, &wrapped)?;
+                Store::put_wrapped_key(tx, damaged, 0, &[0; 72])
+            })
             .unwrap();
-        assert!(matches!(c.unlock(PW), Err(Error::Crypto)));
+        c.unlock(PW).unwrap();
+        assert_eq!(c.lock_state(), LockState::Unlocked);
+        c.with_unlocked(|u| {
+            assert_eq!(u.vault_keys.keys().collect::<Vec<_>>(), [&good]);
+            assert_eq!(u.unreadable_vaults(), [damaged]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_unlock_processing_drops_state_without_events() {
+        let (_dir, c, _) = setup_core();
+        c.lock();
+        let rx = c.lock_watch();
+        let mut ev = c.events();
+        crate::failpoint::arm("process_on_unlock");
+        assert!(matches!(c.unlock(PW), Err(Error::Storage(m)) if m == "failpoint"));
         assert_eq!(c.lock_state(), LockState::Locked);
+        assert!(matches!(c.with_unlocked(|_| Ok(())), Err(Error::Locked)));
+        assert!(drain(&mut ev).is_empty(), "neither Unlocked nor Locked");
+        assert!(rx.has_changed().unwrap(), "in-flight calls are told");
+        c.unlock(PW).unwrap();
+        assert!(matches!(drain(&mut ev)[..], [CoreEvent::Unlocked]));
+    }
+
+    #[test]
+    fn lock_during_unlock_derivation_is_not_lost() {
+        let (_dir, c, _) = setup_core();
+        c.lock();
+        let mut ev = c.events();
+        c.set_test_hook("after_derive", Core::lock);
+        assert!(matches!(c.unlock(PW), Err(Error::Locked)));
+        assert_eq!(c.lock_state(), LockState::Locked);
+        assert!(drain(&mut ev).is_empty());
+        c.unlock(PW).unwrap();
+        assert_eq!(c.lock_state(), LockState::Unlocked);
+    }
+
+    #[test]
+    fn lock_during_setup_derivation_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, _, _) = core_in(dir.path());
+        let mut ev = c.events();
+        c.set_test_hook("after_derive", Core::lock);
+        assert!(matches!(c.setup(PW), Err(Error::Locked)));
+        assert_eq!(c.lock_state(), LockState::Locked);
+        assert!(drain(&mut ev).is_empty());
+        assert!(store_at(dir.path()).device_setup().unwrap().is_some());
+        c.unlock(PW).unwrap();
+    }
+
+    #[test]
+    fn lock_between_install_and_unlocked_event() {
+        let (_dir, c, _) = setup_core();
+        c.lock();
+        let mut ev = c.events();
+        c.set_test_hook("unlock_after_install", Core::lock);
+        assert!(matches!(c.unlock(PW), Err(Error::Locked)));
+        let events = drain(&mut ev);
+        assert!(matches!(events[..], [CoreEvent::Locked]), "{events:?}");
+        assert_eq!(announced(&events), Some(c.lock_state()));
+        assert_eq!(c.lock_state(), LockState::Locked);
+    }
+
+    #[test]
+    fn unlock_between_lock_state_change_and_locked_event() {
+        let (_dir, c, _) = setup_core();
+        let mut ev = c.events();
+        let second = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&second);
+        c.set_test_hook("lock_before_broadcast", move |c: &Core| {
+            let c = c.clone();
+            *slot.lock().unwrap() = Some(std::thread::spawn(move || c.unlock(PW)));
+            // Time for the second unlock to run as far as it can.
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        c.lock();
+        let second = second.lock().unwrap().take().unwrap();
+        second.join().unwrap().unwrap();
+        let events = drain(&mut ev);
+        assert!(
+            matches!(events[..], [CoreEvent::Locked, CoreEvent::Unlocked]),
+            "{events:?}"
+        );
+        assert_eq!(announced(&events), Some(c.lock_state()));
+        assert_eq!(c.lock_state(), LockState::Unlocked);
+    }
+
+    #[test]
+    fn row_peer_id_without_keychain_item_is_refused() {
+        let (dir, c, ks) = setup_core();
+        let peer = c.peer_id();
+        drop(c);
+        let keys = KeyStore::Memory(ks.clone());
+        keys.delete(DEVICE_IDENTITY).unwrap();
+        assert!(
+            matches!(open_in(dir.path(), &ks), Err(Error::KeyStore(m)) if m == "device identity missing or changed in the keychain")
+        );
+        assert!(
+            keys.get(DEVICE_IDENTITY).unwrap().is_none(),
+            "no new identity"
+        );
+        assert_eq!(store_at(dir.path()).device_peer_id().unwrap(), Some(peer));
+    }
+
+    #[test]
+    fn row_peer_id_with_other_keychain_identity_is_refused() {
+        let (dir, c, ks) = setup_core();
+        let peer = c.peer_id();
+        drop(c);
+        let keys = KeyStore::Memory(ks.clone());
+        let other = DeviceIdentity::generate();
+        keys.put(DEVICE_IDENTITY, &other.to_bytes()).unwrap();
+        assert!(matches!(open_in(dir.path(), &ks), Err(Error::KeyStore(_))));
+        assert_eq!(
+            &*keys.get(DEVICE_IDENTITY).unwrap().unwrap(),
+            &*other.to_bytes()
+        );
+        assert_eq!(store_at(dir.path()).device_peer_id().unwrap(), Some(peer));
+    }
+
+    #[test]
+    fn keychain_identity_adopted_by_new_database() {
+        let (dir, c, ks) = setup_core();
+        let peer = c.peer_id();
+        drop(c);
+        let fresh = tempfile::tempdir().unwrap();
+        let c = open_in(fresh.path(), &ks).unwrap();
+        assert_eq!(c.peer_id(), peer);
+        assert_eq!(store_at(fresh.path()).device_peer_id().unwrap(), Some(peer));
+        assert_eq!(c.lock_state(), LockState::NeedsSetup);
+        drop(dir);
     }
 
     #[test]

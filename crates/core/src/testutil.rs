@@ -165,8 +165,13 @@ pub fn core_in(dir: &Path) -> (Core, MemoryKeyStore, Arc<AtomicU64>) {
     (core, ks, now)
 }
 
+/// Opens the core in `dir` with `ks` and the settings of `core_in`; errors are returned.
+pub fn open_in(dir: &Path, ks: &MemoryKeyStore) -> crate::Result<Core> {
+    let (clock, _) = Clock::manual(TEST_NOW_MS);
+    Core::open(test_config(dir, ks, clock))
+}
+
 /// Opens the core in `dir` again with the same key store, as after a restart.
 pub fn reopen(dir: &Path, ks: &MemoryKeyStore) -> Core {
-    let (clock, _) = Clock::manual(TEST_NOW_MS);
-    Core::open(test_config(dir, ks, clock)).expect("test core reopens")
+    open_in(dir, ks).expect("test core reopens")
 }

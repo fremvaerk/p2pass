@@ -564,7 +564,9 @@ fn device_setup(salt: u8) -> super::DeviceSetup {
 fn device_setup_written_once_and_kept_with_clock_and_peer_id() {
     let (_d, mut s) = open();
     assert_eq!(s.device_setup().unwrap(), None);
+    assert_eq!(s.device_peer_id().unwrap(), None);
     s.tx(|tx| Store::set_peer_id(tx, author())).unwrap();
+    assert_eq!(s.device_peer_id().unwrap(), Some(author()));
     assert_eq!(s.device_setup().unwrap(), None);
     assert!(
         s.tx(|tx| Store::insert_device_setup(tx, &device_setup(1)))

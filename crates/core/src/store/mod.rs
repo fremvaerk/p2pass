@@ -303,6 +303,18 @@ impl Store {
         Ok(())
     }
 
+    /// The peer id recorded by `set_peer_id`, if any.
+    pub fn device_peer_id(&self) -> Result<Option<PeerId>> {
+        self.conn
+            .query_row("SELECT peer_id FROM devices WHERE id = 1", [], |r| {
+                r.get::<_, Option<Vec<u8>>>(0)
+            })
+            .optional()?
+            .flatten()
+            .map(peer_id)
+            .transpose()
+    }
+
     /// The password setup of this device; `None` until `insert_device_setup` ran.
     pub fn device_setup(&self) -> Result<Option<DeviceSetup>> {
         type Row = (
