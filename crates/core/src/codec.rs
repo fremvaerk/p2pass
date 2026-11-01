@@ -5,8 +5,9 @@
 //! does not re-encode to the same bytes.
 
 use ciborium::Value;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Error, Result};
 
@@ -22,28 +23,80 @@ pub(crate) fn int_map(entries: Vec<(u64, Value)>) -> Value {
     )
 }
 
-/// Encodes a `Value` canonically: definite lengths, minimal integers, map keys sorted
-/// recursively by the bytes of their own encoding.
-pub fn encode_value(v: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
+/// Zeroizes every `Text` and `Bytes` in a value tree in place (map keys included).
+pub(crate) fn zeroize_value(v: &mut Value) {
+    match v {
+        Value::Text(s) => s.zeroize(),
+        Value::Bytes(b) => b.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(zeroize_value),
+        Value::Tag(_, inner) => zeroize_value(inner),
+        Value::Map(entries) => {
+            for (k, val) in entries.iter_mut() {
+                zeroize_value(k);
+                zeroize_value(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Owns a `Value` tree and zeroizes it on drop, on every return path.
+pub(crate) struct ValueGuard(pub(crate) Value);
+
+impl Drop for ValueGuard {
+    fn drop(&mut self) {
+        zeroize_value(&mut self.0);
+    }
+}
+
+impl<'de> Deserialize<'de> for ValueGuard {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Value::deserialize(d).map(ValueGuard)
+    }
+}
+
+/// Counts bytes without storing them.
+struct Counter(usize);
+
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Plain CBOR bytes of a value. The buffer is sized exactly first, so it never reallocates and
+/// leaves no unzeroized copy behind.
+fn write_cbor(v: &Value) -> Zeroizing<Vec<u8>> {
+    let mut counter = Counter(0);
+    ciborium::into_writer(v, &mut counter).expect("CBOR encoding cannot fail");
+    let mut out = Zeroizing::new(Vec::with_capacity(counter.0));
     // Writing into a Vec cannot fail and `sorted` leaves nothing ciborium refuses to encode.
-    ciborium::into_writer(&sorted(v), &mut out).expect("CBOR encoding into a Vec cannot fail");
+    ciborium::into_writer(v, &mut *out).expect("CBOR encoding into a Vec cannot fail");
     out
 }
 
+/// Encodes a `Value` canonically: definite lengths, minimal integers, map keys sorted
+/// recursively by the bytes of their own encoding.
+pub fn encode_value(v: &Value) -> Zeroizing<Vec<u8>> {
+    let tree = ValueGuard(sorted(v));
+    write_cbor(&tree.0)
+}
+
+/// Deep copy of `v` with every map sorted. The caller owns (and must zeroize) the copy.
 fn sorted(v: &Value) -> Value {
     match v {
         Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
         Value::Tag(tag, inner) => Value::Tag(*tag, Box::new(sorted(inner))),
         Value::Map(entries) => {
-            let mut keyed: Vec<(Vec<u8>, Value, Value)> = entries
+            let mut keyed: Vec<(Zeroizing<Vec<u8>>, Value, Value)> = entries
                 .iter()
                 .map(|(k, val)| {
                     let k = sorted(k);
-                    let mut bytes = Vec::new();
-                    ciborium::into_writer(&k, &mut bytes)
-                        .expect("CBOR encoding into a Vec cannot fail");
-                    (bytes, k, sorted(val))
+                    (write_cbor(&k), k, sorted(val))
                 })
                 .collect();
             keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -59,8 +112,9 @@ fn has_duplicate_keys(v: &Value) -> bool {
         Value::Array(items) => items.iter().any(has_duplicate_keys),
         Value::Tag(_, inner) => has_duplicate_keys(inner),
         Value::Map(entries) => {
-            let mut keys: Vec<Vec<u8>> = entries.iter().map(|(k, _)| encode_value(k)).collect();
-            keys.sort();
+            let mut keys: Vec<Zeroizing<Vec<u8>>> =
+                entries.iter().map(|(k, _)| encode_value(k)).collect();
+            keys.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
             keys.windows(2).any(|w| w[0] == w[1])
                 || entries
                     .iter()
@@ -70,28 +124,39 @@ fn has_duplicate_keys(v: &Value) -> bool {
     }
 }
 
+/// Serializes any `Serialize` type to canonical CBOR in a buffer that zeroizes on drop. Use
+/// this when the value holds secrets.
+pub fn to_canonical_zeroizing<T: Serialize>(v: &T) -> Result<Zeroizing<Vec<u8>>> {
+    // Error text names nothing of the value: it may be a secret.
+    let tree =
+        ValueGuard(Value::serialized(v).map_err(|_| Error::Schema("CBOR encode failed".into()))?);
+    Ok(encode_value(&tree.0))
+}
+
 /// Serializes any `Serialize` type to canonical CBOR.
 pub fn to_canonical<T: Serialize>(v: &T) -> Result<Vec<u8>> {
-    let value = Value::serialized(v).map_err(|e| Error::Schema(format!("CBOR encode: {e}")))?;
-    Ok(encode_value(&value))
+    to_canonical_zeroizing(v).map(|z| z.to_vec())
 }
 
 /// Parses canonical CBOR. Input that is not byte-for-byte what `encode_value` would produce
 /// (unsorted keys, non-minimal integers, indefinite lengths, duplicate keys) is refused,
-/// as are trailing bytes.
+/// as are trailing bytes. Error text is generic: it never quotes the input, because the
+/// reason may be stored in plaintext.
 pub fn from_canonical<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
     let mut rest = b;
-    let value: Value =
-        ciborium::from_reader(&mut rest).map_err(|e| Error::Schema(format!("CBOR decode: {e}")))?;
+    let value = ValueGuard(
+        ciborium::from_reader(&mut rest).map_err(|_| Error::Schema("CBOR decode failed".into()))?,
+    );
     if !rest.is_empty() {
         return Err(Error::Schema("trailing bytes after CBOR item".into()));
     }
-    if has_duplicate_keys(&value) || encode_value(&value) != b {
+    if has_duplicate_keys(&value.0) || encode_value(&value.0).as_slice() != b {
         return Err(Error::Schema("non-canonical CBOR".into()));
     }
     value
+        .0
         .deserialized()
-        .map_err(|e| Error::Schema(format!("CBOR schema: {e}")))
+        .map_err(|_| Error::Schema("CBOR does not match the expected type".into()))
 }
 
 #[cfg(test)]
@@ -178,6 +243,59 @@ mod tests {
     }
 
     #[test]
+    fn zeroize_value_clears_nested_text_and_bytes() {
+        let mut v = Value::Map(vec![
+            (
+                Value::Text("key".into()),
+                Value::Array(vec![
+                    Value::Text("secret".into()),
+                    Value::Bytes(vec![1, 2, 3]),
+                    Value::Integer(7.into()),
+                    Value::Tag(
+                        5,
+                        Box::new(Value::Map(vec![(
+                            Value::Bytes(vec![9]),
+                            Value::Text("deep".into()),
+                        )])),
+                    ),
+                ]),
+            ),
+            (Value::Bool(true), Value::Null),
+        ]);
+        zeroize_value(&mut v);
+        fn all_clear(v: &Value) -> bool {
+            match v {
+                Value::Text(s) => s.is_empty(),
+                Value::Bytes(b) => b.is_empty(),
+                Value::Array(a) => a.iter().all(all_clear),
+                Value::Tag(_, i) => all_clear(i),
+                Value::Map(m) => m.iter().all(|(k, v)| all_clear(k) && all_clear(v)),
+                _ => true,
+            }
+        }
+        assert!(all_clear(&v));
+        // Non-secret scalars are untouched.
+        let Value::Map(m) = &v else { panic!() };
+        assert_eq!(m[1].0, Value::Bool(true));
+    }
+
+    #[test]
+    fn decode_errors_never_quote_the_input() {
+        // {"zz": "CANARY-SECRET-42", "a": 23}: string where u8 expected.
+        let v = Value::Map(vec![
+            (
+                Value::Text("zz".into()),
+                Value::Text("CANARY-SECRET-42".into()),
+            ),
+            (Value::Text("a".into()), Value::Integer(23.into())),
+        ]);
+        let Err(Error::Schema(msg)) = from_canonical::<S>(&encode_value(&v)) else {
+            panic!("expected schema error")
+        };
+        assert!(!msg.contains("CANARY"), "{msg}");
+    }
+
+    #[test]
     fn round_trip() {
         let s = S { zz: 1, a: 23 };
         assert_eq!(from_canonical::<S>(&to_canonical(&s).unwrap()).unwrap(), s);
@@ -237,6 +355,6 @@ mod tests {
         let v = vectors();
         let bytes = hex::decode(v["record_header_cbor"].as_str().unwrap()).unwrap();
         let value: Value = from_canonical(&bytes).unwrap();
-        assert_eq!(encode_value(&value), bytes);
+        assert_eq!(*encode_value(&value), bytes);
     }
 }

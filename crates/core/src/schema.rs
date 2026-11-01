@@ -7,11 +7,10 @@
 
 use std::collections::HashSet;
 
-use ciborium::Value;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::codec::{from_canonical, to_canonical};
+use crate::codec::{ValueGuard, from_canonical, to_canonical_zeroizing};
 use crate::model::{Entry, EntryBody, Kind, required_option};
 use crate::{EntryId, Error, Result};
 
@@ -61,7 +60,7 @@ struct EntryIn {
     created_at: u64,
     updated_at: u64,
     deleted: bool,
-    fields: Value,
+    fields: ValueGuard,
 }
 
 #[derive(Deserialize)]
@@ -96,12 +95,14 @@ pub fn encode_plaintext(e: &Entry) -> Result<Zeroizing<Vec<u8>>> {
             fields,
         },
     };
-    to_canonical(&out).map(Zeroizing::new)
+    to_canonical_zeroizing(&out)
 }
 
-fn fields_as<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
-    v.deserialized()
-        .map_err(|e| Error::Schema(format!("entry fields: {e}")))
+/// Decodes `fields` into the struct of `kind`. The error never carries serde's text, which can
+/// quote a secret value; it is stored in plaintext when a record is quarantined.
+fn fields_as<T: serde::de::DeserializeOwned>(v: &ValueGuard, kind: Kind) -> Result<T> {
+    v.0.deserialized()
+        .map_err(|_| Error::Schema(format!("entry fields do not match kind {kind:?}")))
 }
 
 /// Strict decode followed by `validate`. Every failure is `Error::Schema`.
@@ -116,14 +117,14 @@ pub fn decode_plaintext(b: &[u8]) -> Result<Entry> {
     let kind = Kind::from_u8(p.kind)
         .ok_or_else(|| Error::Schema(format!("unknown entry kind {}", p.kind)))?;
     let body = match kind {
-        Kind::VaultMeta => EntryBody::VaultMeta(fields_as(p.entry.fields)?),
-        Kind::Folder => EntryBody::Folder(fields_as(p.entry.fields)?),
-        Kind::Login => EntryBody::Login(fields_as(p.entry.fields)?),
-        Kind::SshKey => EntryBody::SshKey(fields_as(p.entry.fields)?),
-        Kind::Card => EntryBody::Card(fields_as(p.entry.fields)?),
-        Kind::Identity => EntryBody::Identity(fields_as(p.entry.fields)?),
-        Kind::Passkey => EntryBody::Passkey(fields_as(p.entry.fields)?),
-        Kind::Secret => EntryBody::Secret(fields_as(p.entry.fields)?),
+        Kind::VaultMeta => EntryBody::VaultMeta(fields_as(&p.entry.fields, kind)?),
+        Kind::Folder => EntryBody::Folder(fields_as(&p.entry.fields, kind)?),
+        Kind::Login => EntryBody::Login(fields_as(&p.entry.fields, kind)?),
+        Kind::SshKey => EntryBody::SshKey(fields_as(&p.entry.fields, kind)?),
+        Kind::Card => EntryBody::Card(fields_as(&p.entry.fields, kind)?),
+        Kind::Identity => EntryBody::Identity(fields_as(&p.entry.fields, kind)?),
+        Kind::Passkey => EntryBody::Passkey(fields_as(&p.entry.fields, kind)?),
+        Kind::Secret => EntryBody::Secret(fields_as(&p.entry.fields, kind)?),
     };
     let e = Entry {
         entry_id: p.entry.entry_id,
@@ -163,7 +164,7 @@ pub fn validate(e: &Entry) -> Result<()> {
         EntryBody::SshKey(b) => check_len("title", &b.title, NAME_LIMIT)?,
         EntryBody::Card(b) => check_len("title", &b.title, NAME_LIMIT)?,
         EntryBody::Identity(b) => check_len("title", &b.title, NAME_LIMIT)?,
-        EntryBody::Passkey(_) => {}
+        EntryBody::Passkey(b) => check_len("rp_id", &b.rp_id, NAME_LIMIT)?,
         EntryBody::Secret(b) => {
             check_len("title", &b.title, NAME_LIMIT)?;
             let mut seen = HashSet::new();
@@ -313,7 +314,7 @@ mod tests {
     fn tamper(bytes: &[u8], f: impl FnOnce(&mut Vec<(Value, Value)>)) -> Vec<u8> {
         let mut v: Value = from_canonical(bytes).unwrap();
         f(map_mut(&mut v));
-        encode_value(&v)
+        encode_value(&v).to_vec()
     }
 
     fn map_mut(v: &mut Value) -> &mut Vec<(Value, Value)> {
@@ -541,6 +542,94 @@ mod tests {
     }
 
     #[test]
+    fn passkey_rp_id_limit_is_512_bytes_but_other_names_are_free() {
+        let passkey = |rp_id: &str, rp_name: &str, user_name: &str| {
+            Entry::new(EntryBody::Passkey(Passkey {
+                rp_id: rp_id.into(),
+                rp_name: rp_name.into(),
+                user_handle: vec![1],
+                user_name: user_name.into(),
+                credential_id: vec![2],
+                private_key: vec![3],
+                created_at: 1,
+            }))
+        };
+        assert!(validate(&passkey(&"a".repeat(512), "n", "u")).is_ok());
+        assert!(is_schema_err(validate(&passkey(
+            &"a".repeat(513),
+            "n",
+            "u"
+        ))));
+        assert!(is_schema_err(validate(&passkey(
+            &"ж".repeat(257),
+            "n",
+            "u"
+        )))); // 514 bytes
+        assert!(validate(&passkey("a.b", &"n".repeat(600), &"u".repeat(600))).is_ok());
+    }
+
+    /// Runs `edit` on the fields map of a valid entry and returns the decode error text.
+    fn decode_error_after(e: &Entry, edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> String {
+        let bytes = tamper(&encode_plaintext(e).unwrap(), |top| {
+            edit(map_mut(get_mut(map_mut(get_mut(top, "entry")), "fields")));
+        });
+        match decode_plaintext(&bytes) {
+            Err(Error::Schema(m)) => m,
+            other => panic!("expected schema error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_errors_do_not_quote_values() {
+        let canary = "CANARY-SECRET-42";
+        // Integer where the password string should be.
+        let m = decode_error_after(&login_titled("x"), |f| {
+            *get_mut(f, "password") = Value::Integer(424_242.into());
+        });
+        assert!(
+            !m.contains("424242") && !m.contains("424_242") && !m.contains(canary),
+            "{m}"
+        );
+        assert!(m.contains("Login"), "{m}");
+        // String where a bool is expected.
+        let ssh = Entry::new(EntryBody::SshKey(SshKey {
+            title: "t".into(),
+            private_key_pem: "k".into(),
+            public_key: "p".into(),
+            comment: String::new(),
+            confirm_on_use: false,
+        }));
+        let m = decode_error_after(&ssh, |f| {
+            *get_mut(f, "confirm_on_use") = text(canary);
+        });
+        assert!(!m.contains(canary), "{m}");
+        // Canary as an unknown field name and as a wrong-typed field value.
+        let m = decode_error_after(&login_titled("x"), |f| {
+            f.push((text(canary), Value::Bool(true)))
+        });
+        assert!(!m.contains(canary), "{m}");
+        let m = decode_error_after(&login_titled("x"), |f| {
+            *get_mut(f, "urls") = text(canary);
+        });
+        assert!(!m.contains(canary), "{m}");
+        // Canary outside `fields`, in the envelope.
+        let bytes = tamper(&encode_plaintext(&login_titled("x")).unwrap(), |top| {
+            *get_mut(map_mut(get_mut(top, "entry")), "deleted") = text(canary);
+        });
+        let Err(Error::Schema(m)) = decode_plaintext(&bytes) else {
+            panic!()
+        };
+        assert!(!m.contains(canary), "{m}");
+        let bytes = tamper(&encode_plaintext(&login_titled("x")).unwrap(), |top| {
+            *get_mut(top, "format") = text(canary);
+        });
+        let Err(Error::Schema(m)) = decode_plaintext(&bytes) else {
+            panic!()
+        };
+        assert!(!m.contains(canary), "{m}");
+    }
+
+    #[test]
     fn plaintext_roundtrip_all_kinds() {
         for e in one_of_each_kind() {
             let enc = encode_plaintext(&e).unwrap();
@@ -582,7 +671,8 @@ mod tests {
 
     #[test]
     fn debug_does_not_leak_secrets() {
-        for e in one_of_each_kind() {
+        for mut e in one_of_each_kind() {
+            e.entry_id = EntryId([0; 16]); // random id bytes could contain a needle
             let d = format!("{e:?}");
             for leak in [
                 "p\"",
