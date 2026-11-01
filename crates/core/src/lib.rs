@@ -6,6 +6,7 @@ pub mod hlc;
 pub mod identity;
 mod ids;
 pub mod keystore;
+pub mod lww;
 pub mod members;
 pub mod model;
 pub mod record;

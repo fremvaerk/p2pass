@@ -4,9 +4,9 @@ use crate::crypto::random_nonce;
 use crate::hlc::Hlc;
 use crate::identity::DeviceIdentity;
 use crate::model::{Entry, EntryBody, Secret, SecretField, SecretValue};
-use crate::record::{RECORD_LIMIT, Record, RecordHeader, seal_unchecked};
+use crate::record::{HeaderFields, RECORD_LIMIT, Record, RecordHeader, seal, seal_unchecked};
 use crate::schema::encode_plaintext;
-use crate::{EntryId, VaultId, VaultKey};
+use crate::{EntryId, PeerId, VaultId, VaultKey};
 
 /// A fixed device identity for tests.
 pub fn test_identity() -> DeviceIdentity {
@@ -106,4 +106,33 @@ pub fn record_of_wire_size(n: usize) -> Record {
 /// Wire bytes of a record of exactly `n` bytes, built without `seal`'s size check.
 pub fn record_of_wire_size_unchecked(n: usize) -> Vec<u8> {
     record_with_wire_size(n).to_wire()
+}
+
+/// A distinct fixed device identity per `n`, for tests that need several authors.
+pub fn identity_n(n: u8) -> DeviceIdentity {
+    DeviceIdentity::from_bytes(&[n; 64]).expect("64 bytes is a valid identity")
+}
+
+/// Seals `entry` as `author` into the fixed test vault, with `vault_key_gen` 0.
+pub fn record_with(
+    author: &DeviceIdentity,
+    entry: &Entry,
+    seq: u64,
+    hlc: Hlc,
+    base: Option<(PeerId, u64)>,
+) -> Record {
+    seal(
+        HeaderFields {
+            vault_id: test_vault_id(),
+            entry_id: entry.entry_id,
+            seq,
+            hlc,
+            vault_key_gen: 0,
+            base,
+        },
+        entry,
+        &test_vault_key(),
+        author,
+    )
+    .expect("test entry seals")
 }

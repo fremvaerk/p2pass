@@ -87,11 +87,11 @@ id_type!(
 );
 id_type!(
     /// Random identifier of a vault.
-    VaultId, 32,
+    VaultId, 32, PartialOrd, Ord
 );
 id_type!(
     /// Random identifier of an entry (also folders and the vault meta record).
-    EntryId, 16,
+    EntryId, 16, PartialOrd, Ord
 );
 
 impl VaultId {
