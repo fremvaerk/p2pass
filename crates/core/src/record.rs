@@ -228,6 +228,21 @@ pub(crate) fn seal_raw(
     Ok(record)
 }
 
+/// The header `seal` writes for `h`, signed by `id`, with a fresh nonce.
+fn header_of(h: HeaderFields, id: &DeviceIdentity) -> RecordHeader {
+    RecordHeader {
+        format: FORMAT,
+        vault_id: h.vault_id,
+        entry_id: h.entry_id,
+        author: id.peer_id(),
+        seq: h.seq,
+        hlc: h.hlc,
+        nonce: random_nonce(),
+        vault_key_gen: h.vault_key_gen,
+        base: h.base,
+    }
+}
+
 /// Validates `entry`, encrypts it under `vk` with a fresh nonce and signs it as `id`
 /// (`format` 1, `author` = `id.peer_id()`). Fails with `TooLarge` if the wire form is above
 /// `RECORD_LIMIT`.
@@ -239,18 +254,19 @@ pub fn seal(h: HeaderFields, entry: &Entry, vk: &VaultKey, id: &DeviceIdentity) 
     }
     validate(entry)?;
     let plaintext = encode_plaintext(entry)?;
-    let header = RecordHeader {
-        format: FORMAT,
-        vault_id: h.vault_id,
-        entry_id: h.entry_id,
-        author: id.peer_id(),
-        seq: h.seq,
-        hlc: h.hlc,
-        nonce: random_nonce(),
-        vault_key_gen: h.vault_key_gen,
-        base: h.base,
-    };
-    seal_raw(header, &plaintext, vk, id)
+    seal_raw(header_of(h, id), &plaintext, vk, id)
+}
+
+/// The wire size `seal` would give the same arguments, with no validation and no size limit:
+/// the size shown while an entry is edited (`entry.measure`).
+pub(crate) fn sealed_len(
+    h: HeaderFields,
+    entry: &Entry,
+    vk: &VaultKey,
+    id: &DeviceIdentity,
+) -> Result<usize> {
+    let plaintext = encode_plaintext(entry)?;
+    Ok(seal_unchecked(header_of(h, id), &plaintext, vk, id).wire_len())
 }
 
 impl Record {

@@ -397,6 +397,27 @@ fn next_seq_starts_at_one_and_counts_quarantine() {
     add(&mut s, &rec(1));
     quarantine(&mut s, &rec(2));
     assert_eq!(n(&mut s), 3);
+    assert_eq!(s.peek_next_seq(test_vault_id(), author()).unwrap(), 3);
+}
+
+#[test]
+fn dismissed_lost_is_per_entry_and_idempotent() {
+    let (_d, mut s) = open();
+    let (v, e1, e2) = (test_vault_id(), test_entry_id(), EntryId([5; 16]));
+    let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
+    assert!(s.dismissed_lost(v, e1).unwrap().is_empty());
+    s.tx(|tx| Store::dismiss_lost(tx, v, e1, &[(a, 3), (b, 1)]))
+        .unwrap();
+    s.tx(|tx| Store::dismiss_lost(tx, v, e1, &[(a, 3), (a, 4)]))
+        .unwrap();
+    s.tx(|tx| Store::dismiss_lost(tx, v, e2, &[(b, 9)]))
+        .unwrap();
+    assert_eq!(
+        s.dismissed_lost(v, e1).unwrap(),
+        [(a, 3), (a, 4), (b, 1)].into_iter().collect()
+    );
+    assert_eq!(s.dismissed_lost(v, e2).unwrap().len(), 1);
+    assert!(s.dismissed_lost(VaultId([9; 32]), e1).unwrap().is_empty());
 }
 
 #[test]

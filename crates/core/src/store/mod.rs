@@ -2,7 +2,7 @@
 //! index in one file. Only ciphertext, public keys and ids are stored, so SQL errors never
 //! carry a secret.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -189,18 +189,12 @@ impl Store {
 
     /// The next free `seq` for `author` in `vault`: the highest stored plus one.
     pub fn next_seq(tx: &Transaction, vault: VaultId, author: PeerId) -> Result<u64> {
-        let max: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) FROM (
-                 SELECT seq FROM records WHERE vault_id = ?1 AND author = ?2
-                 UNION ALL
-                 SELECT seq FROM quarantine WHERE vault_id = ?1 AND author = ?2)",
-            params![vault.0, author.0],
-            |r| r.get(0),
-        )?;
-        u64::try_from(max)
-            .ok()
-            .and_then(|m| m.checked_add(1))
-            .ok_or_else(corrupt)
+        next_seq(tx, vault, author)
+    }
+
+    /// `next_seq` outside a transaction: what the next write would take, nothing stored.
+    pub fn peek_next_seq(&self, vault: VaultId, author: PeerId) -> Result<u64> {
+        next_seq(&self.conn, vault, author)
     }
 
     /// The highest `n` such that `author` has every `seq` in `1..=n` in `records` or
@@ -529,6 +523,44 @@ impl Store {
         Ok(())
     }
 
+    // --- dismissed lost versions (device-local, §4.4) ---
+
+    /// Marks the records `lost` (`(author, seq)`) of `entry` as dismissed. Known ones stay.
+    pub fn dismiss_lost(
+        tx: &Transaction,
+        vault: VaultId,
+        entry: EntryId,
+        lost: &[(PeerId, u64)],
+    ) -> Result<()> {
+        let mut stmt = tx.prepare(
+            "INSERT OR IGNORE INTO dismissed_lost (vault_id, entry_id, author, seq)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (author, seq) in lost {
+            stmt.execute(params![vault.0, entry.0, author.0, to_i64(*seq)?])?;
+        }
+        Ok(())
+    }
+
+    /// The `(author, seq)` of every dismissed lost record of `entry`.
+    pub fn dismissed_lost(
+        &self,
+        vault: VaultId,
+        entry: EntryId,
+    ) -> Result<BTreeSet<(PeerId, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT author, seq FROM dismissed_lost WHERE vault_id = ?1 AND entry_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![vault.0, entry.0], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.map(|row| {
+            let (author, seq) = row?;
+            Ok((peer_id(author)?, u64::try_from(seq).map_err(|_| corrupt())?))
+        })
+        .collect()
+    }
+
     /// Every encrypted index row of `(key_generation, index_generation)`, in id order.
     pub fn index_rows(
         &self,
@@ -662,6 +694,22 @@ fn insert_row(
         )?,
     };
     Ok(InsertOutcome::Inserted)
+}
+
+/// The next free `seq` for `author` in `vault`: the highest stored plus one.
+fn next_seq(conn: &Connection, vault: VaultId, author: PeerId) -> Result<u64> {
+    let max: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM (
+             SELECT seq FROM records WHERE vault_id = ?1 AND author = ?2
+             UNION ALL
+             SELECT seq FROM quarantine WHERE vault_id = ?1 AND author = ?2)",
+        params![vault.0, author.0],
+        |r| r.get(0),
+    )?;
+    u64::try_from(max)
+        .ok()
+        .and_then(|m| m.checked_add(1))
+        .ok_or_else(corrupt)
 }
 
 fn records_for_entry(conn: &Connection, vault: VaultId, entry: EntryId) -> Result<Vec<Record>> {

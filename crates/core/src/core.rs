@@ -540,6 +540,15 @@ impl Core {
         Ok(stamp)
     }
 
+    /// The stamp the next local write would get. Changes and stores nothing (`entry.measure`).
+    pub(crate) fn peek_stamp(&self) -> Result<Hlc> {
+        self.inner
+            .hlc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peek(self.now_ms())
+    }
+
     /// Sends to every subscriber. No subscriber is not an error. Synchronous, so it is safe
     /// inside the state write section.
     pub(crate) fn broadcast(&self, event: CoreEvent) {

@@ -1,5 +1,5 @@
 //! Vaults (§4.2, §6 Create): genesis, list, rename, members and the relay setting. Also the
-//! one write path for entry records (`write_entry_record`) that every later save uses.
+//! one write path for entry records (`write_entry_record_with`) that every entry save uses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -82,37 +82,10 @@ impl Core {
     /// The one write path for an entry record (§4.4), inside `tx`: stamps the clock and
     /// stores it, takes the next own `seq`, sets `base` to the entry's current record,
     /// seals (validation and the 65,536-byte limit), stores the record and its encrypted
-    /// index row. Call it inside `commit_write`, which commits and then updates the in-memory
-    /// index (`write_entry` does all of it). `Error::NotFound` without the vault key.
-    // First caller outside tests: the entry save of Task 14.
-    #[allow(dead_code)]
-    pub(crate) fn write_entry_record(
-        &self,
-        tx: &Transaction,
-        u: &Unlocked,
-        vault: VaultId,
-        entry: &Entry,
-    ) -> Result<Record> {
-        self.write_entry_record_row(tx, u, vault, entry)
-            .map(|(record, _)| record)
-    }
-
-    /// `write_entry_record`, also returning the index row it stored.
-    fn write_entry_record_row(
-        &self,
-        tx: &Transaction,
-        u: &Unlocked,
-        vault: VaultId,
-        entry: &Entry,
-    ) -> Result<(Record, IndexRow)> {
-        let keys = u.vault_keys();
-        let vk = keys.get(&vault).ok_or(Error::NotFound)?;
-        self.write_entry_record_with(tx, u, vault, vk, entry)
-    }
-
-    /// `write_entry_record_row` with the vault key given: `create` writes before its key is
-    /// in the unlocked state.
-    fn write_entry_record_with(
+    /// index row. `vk` is the vault key, which the caller read from `u` (`create` writes
+    /// before its key is in the unlocked state). Call it inside `commit_write`, which commits
+    /// and then updates the in-memory index.
+    pub(crate) fn write_entry_record_with(
         &self,
         tx: &Transaction,
         u: &Unlocked,
@@ -172,16 +145,20 @@ impl Core {
         Ok(out)
     }
 
-    /// Writes `entry` to `vault` through `commit_write`.
-    // First caller outside tests: the entry save of Task 14.
-    #[allow(dead_code)]
+    /// Writes `entry` to `vault` through `commit_write`. `Error::NotFound` without the vault
+    /// key. The entry API has its own closure (`save` also dismisses lost versions).
+    #[cfg(test)]
     pub(crate) fn write_entry(
         &self,
         u: &Unlocked,
         vault: VaultId,
         entry: &Entry,
     ) -> Result<Record> {
-        self.commit_write(u, |tx| self.write_entry_record_row(tx, u, vault, entry))
+        self.commit_write(u, |tx| {
+            let keys = u.vault_keys();
+            let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+            self.write_entry_record_with(tx, u, vault, vk, entry)
+        })
     }
 
     fn member_info(&self, peer: PeerId, names: &BTreeMap<PeerId, String>) -> MemberInfo {

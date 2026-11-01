@@ -101,8 +101,8 @@ impl HlcState {
         self.last
     }
 
-    /// Stamp a local write. State is unchanged if this returns an error.
-    pub fn stamp(&mut self, now: u64) -> Result<Hlc> {
+    /// The stamp `stamp(now)` would issue, without changing the state.
+    pub fn peek(&self, now: u64) -> Result<Hlc> {
         let wall_ms = now.max(self.last.wall_ms);
         let counter = if wall_ms == self.last.wall_ms {
             self.last
@@ -112,7 +112,12 @@ impl HlcState {
         } else {
             0
         };
-        self.last = Hlc { wall_ms, counter };
+        Ok(Hlc { wall_ms, counter })
+    }
+
+    /// Stamp a local write. State is unchanged if this returns an error.
+    pub fn stamp(&mut self, now: u64) -> Result<Hlc> {
+        self.last = self.peek(now)?;
         Ok(self.last)
     }
 
@@ -143,6 +148,28 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::codec::{from_canonical, to_canonical};
+
+    #[test]
+    fn peek_is_the_next_stamp_and_changes_nothing() {
+        let mut s = HlcState::new(Hlc {
+            wall_ms: 100,
+            counter: 5,
+        });
+        for now in [50, 100, 200] {
+            let peeked = s.peek(now).unwrap();
+            assert_eq!(
+                s.last(),
+                Hlc {
+                    wall_ms: 100,
+                    counter: 5
+                }
+            );
+            assert_eq!(s.clone().stamp(now).unwrap(), peeked);
+        }
+        s.last.counter = u32::MAX;
+        assert!(matches!(s.peek(100), Err(Error::ClockCounterOverflow)));
+        assert_eq!(s.last.counter, u32::MAX);
+    }
 
     #[test]
     fn stamp_rules() {

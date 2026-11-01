@@ -1,0 +1,1079 @@
+//! Entries (§4.3, §4.4): save, get, delete, list, measure and search, and the device-local
+//! lost-version warning.
+//!
+//! `get` decrypts the current record from the store; the in-memory index serves `list` and
+//! `search`, which show titles and names, never field values (ADR 0023).
+
+use std::cmp::Reverse;
+
+use crate::core::Core;
+use crate::crypto::VaultKey;
+use crate::index::IndexRow;
+use crate::lww::{self, LostVersions};
+use crate::model::{Entry, Kind};
+use crate::record::{HeaderFields, Record, sealed_len};
+use crate::store::Store;
+use crate::{EntryId, Error, Result, VaultId};
+
+/// Entry calls; `Core::entry()`.
+pub struct EntryApi<'a> {
+    core: &'a Core,
+}
+
+/// Which entries of a vault `list` shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderFilter {
+    /// Every entry, in or out of a folder.
+    All,
+    /// Entries that are in no folder.
+    NoFolder,
+    /// Entries in this folder.
+    Folder(EntryId),
+}
+
+/// What a list or a search shows of one entry: names, never field values.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EntrySummary {
+    pub vault: VaultId,
+    pub id: EntryId,
+    pub kind: Kind,
+    pub title: String,
+    pub username: Option<String>,
+    pub urls: Vec<String>,
+    pub rp_id: Option<String>,
+    pub folder: Option<EntryId>,
+    /// `Secret` field names; empty for other kinds.
+    pub field_names: Vec<String>,
+    /// A parallel edit was lost and the user has not dismissed it (§4.4, SQ27).
+    pub lost_version: bool,
+}
+
+impl std::fmt::Debug for EntrySummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntrySummary")
+            .field("vault", &self.vault)
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("lost_version", &self.lost_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EntrySummary {
+    /// The summary of `row`, with no lost-version flag yet.
+    fn of(row: &IndexRow) -> EntrySummary {
+        let plain = |v: &[zeroize::Zeroizing<String>]| v.iter().map(|s| s.to_string()).collect();
+        EntrySummary {
+            vault: row.vault,
+            id: row.entry_id,
+            kind: row.kind,
+            title: row.title.to_string(),
+            username: row.username.as_ref().map(|s| s.to_string()),
+            urls: plain(&row.urls),
+            rp_id: row.rp_id.as_ref().map(|s| s.to_string()),
+            folder: row.folder,
+            field_names: plain(&row.field_names),
+            lost_version: false,
+        }
+    }
+}
+
+/// True for the rows a list or a search may show: live entries that are not vault metadata
+/// or folders.
+fn shown(row: &IndexRow) -> bool {
+    !row.deleted && !matches!(row.kind, Kind::VaultMeta | Kind::Folder)
+}
+
+/// Sorts by title (case-insensitive), then vault, then id.
+fn sort_summaries(list: &mut [EntrySummary]) {
+    list.sort_by_cached_key(|s| (s.title.to_lowercase(), s.vault, s.id));
+}
+
+/// The current entry of `history`: the highest record that opens and decodes, falling back to
+/// the next one (quarantine proper comes with unlock processing). The order is that of
+/// `lww::current`.
+fn open_current(history: &[Record], vk: &VaultKey) -> Option<Entry> {
+    let mut order: Vec<&Record> = history.iter().collect();
+    order.sort_by_key(|r| Reverse((r.version(), r.header.seq)));
+    order.into_iter().find_map(|r| r.open(vk).ok())
+}
+
+/// `entry` as the next record carries it: `updated_at` is now, and so is `created_at` for an
+/// entry without a record.
+fn stamped(core: &Core, entry: &Entry, has_record: bool) -> Entry {
+    let mut out = entry.clone();
+    out.updated_at = core.now_ms();
+    if !has_record {
+        out.created_at = out.updated_at;
+    }
+    out
+}
+
+/// Sets `lost_version` on each summary from the record headers of its entry. One store query
+/// per entry: fine for the phase-1 sizes (Task 19 measures 10,000 entries).
+fn mark_lost(core: &Core, list: &mut [EntrySummary]) -> Result<()> {
+    let store = core.store();
+    for s in list {
+        let records = store.records_for_entry(s.vault, s.id)?;
+        if let LostVersions::Lost(ids) = lww::lost_versions(&records, |_| true) {
+            let dismissed = store.dismissed_lost(s.vault, s.id)?;
+            s.lost_version = ids.iter().any(|id| !dismissed.contains(id));
+        }
+    }
+    Ok(())
+}
+
+impl Core {
+    pub fn entry(&self) -> EntryApi<'_> {
+        EntryApi { core: self }
+    }
+
+    /// Entries of all vaults whose title, username, URLs, relying party id or `Secret` field
+    /// names contain `query`, ignoring case (Unicode lowercase). Never field values. Folders,
+    /// vault metadata and deleted entries are not hits; an empty query has none.
+    pub fn search(&self, query: &str) -> Result<Vec<EntrySummary>> {
+        self.with_unlocked(|u| {
+            if query.is_empty() {
+                return Ok(Vec::new());
+            }
+            let needle = query.to_lowercase();
+            let has = |s: &str| s.to_lowercase().contains(&needle);
+            let mut found: Vec<EntrySummary> = u
+                .index()
+                .rows()
+                .iter()
+                .filter(|r| shown(r))
+                .filter(|r| {
+                    has(&r.title)
+                        || r.username.iter().any(|s| has(s))
+                        || r.urls.iter().any(|s| has(s))
+                        || r.rp_id.iter().any(|s| has(s))
+                        || r.field_names.iter().any(|s| has(s))
+                })
+                .map(EntrySummary::of)
+                .collect();
+            sort_summaries(&mut found);
+            mark_lost(self, &mut found)?;
+            Ok(found)
+        })
+    }
+}
+
+impl EntryApi<'_> {
+    /// The entries of `vault` that match `filter`, from the in-memory index, sorted by title
+    /// (case-insensitive), then id. Folders are not entries here. `Error::NotFound` for a
+    /// vault this session cannot read.
+    pub fn list(&self, vault: VaultId, filter: FolderFilter) -> Result<Vec<EntrySummary>> {
+        let core = self.core;
+        core.with_unlocked(|u| {
+            if !u.vault_keys().contains_key(&vault) {
+                return Err(Error::NotFound);
+            }
+            let mut list: Vec<EntrySummary> = u
+                .index()
+                .rows()
+                .iter()
+                .filter(|r| r.vault == vault && shown(r))
+                .filter(|r| match filter {
+                    FolderFilter::All => true,
+                    FolderFilter::NoFolder => r.folder.is_none(),
+                    FolderFilter::Folder(f) => r.folder == Some(f),
+                })
+                .map(EntrySummary::of)
+                .collect();
+            sort_summaries(&mut list);
+            mark_lost(core, &mut list)?;
+            Ok(list)
+        })
+    }
+
+    /// Decrypts the current record of `entry` (never the index). `Error::NotFound` for a
+    /// missing entry, a deleted one, vault metadata or a vault this session cannot read.
+    pub fn get(&self, vault: VaultId, entry: EntryId) -> Result<Entry> {
+        let core = self.core;
+        core.with_unlocked(|u| {
+            // The store comes first (lock order); the key read follows.
+            let history = core.store().records_for_entry(vault, entry)?;
+            let keys = u.vault_keys();
+            let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+            open_current(&history, vk)
+                .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
+                .ok_or(Error::NotFound)
+        })
+    }
+
+    /// The wire size of the record `save` would write for `entry` now: the same header (next
+    /// `seq`, `base`, next clock stamp) and the same encoding. Stores nothing, not even the
+    /// clock. It does not validate and has no limit: a size above 65,536 is returned, and only
+    /// `save` refuses it.
+    pub fn measure(&self, vault: VaultId, entry: &Entry) -> Result<usize> {
+        let core = self.core;
+        core.with_unlocked(|u| {
+            let me = core.peer_id();
+            let (history, seq) = {
+                let store = core.store();
+                (
+                    store.records_for_entry(vault, entry.entry_id)?,
+                    store.peek_next_seq(vault, me)?,
+                )
+            };
+            let hlc = core.peek_stamp()?;
+            let base = lww::current(&history, |_| true).map(|r| (r.header.author, r.header.seq));
+            let keys = u.vault_keys();
+            let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+            let header = HeaderFields {
+                vault_id: vault,
+                entry_id: entry.entry_id,
+                seq,
+                hlc,
+                vault_key_gen: 0,
+                base,
+            };
+            sealed_len(
+                header,
+                &stamped(core, entry, !history.is_empty()),
+                vk,
+                core.identity(),
+            )
+        })
+    }
+
+    /// Writes `entry` as a new record (§4.4): `updated_at` is now, and `created_at` too for
+    /// an entry without a record. Validation and the 65,536-byte limit come from the write
+    /// path, and a refused save stores nothing. `Error::Schema` for vault metadata, which
+    /// only `VaultApi` writes. The save also dismisses the lost versions the entry has now.
+    pub fn save(&self, vault: VaultId, entry: &Entry) -> Result<EntryId> {
+        if entry.kind() == Kind::VaultMeta {
+            return Err(Error::Schema(
+                "vault metadata is written by the vault API".into(),
+            ));
+        }
+        let core = self.core;
+        core.with_unlocked(|u| {
+            core.commit_write(u, |tx| {
+                let history = Store::records_for_entry_tx(tx, vault, entry.entry_id)?;
+                let to_write = stamped(core, entry, !history.is_empty());
+                let keys = u.vault_keys();
+                let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+                let (_, row) = core.write_entry_record_with(tx, u, vault, vk, &to_write)?;
+                if let LostVersions::Lost(ids) = lww::lost_versions(&history, |_| true) {
+                    Store::dismiss_lost(tx, vault, entry.entry_id, &ids)?;
+                }
+                Ok((entry.entry_id, row))
+            })
+        })
+    }
+
+    /// Writes a tombstone: the current entry with `deleted = true`. `Error::NotFound` for a
+    /// missing or already deleted entry, and for vault metadata.
+    pub fn delete(&self, vault: VaultId, entry: EntryId) -> Result<()> {
+        let core = self.core;
+        core.with_unlocked(|u| {
+            core.commit_write(u, |tx| {
+                let keys = u.vault_keys();
+                let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+                let history = Store::records_for_entry_tx(tx, vault, entry)?;
+                let mut current = open_current(&history, vk)
+                    .filter(|e| !e.deleted && e.kind() != Kind::VaultMeta)
+                    .ok_or(Error::NotFound)?;
+                current.deleted = true;
+                current.updated_at = core.now_ms();
+                let (_, row) = core.write_entry_record_with(tx, u, vault, vk, &current)?;
+                Ok(((), row))
+            })
+        })
+    }
+
+    /// Stores the lost versions of `entry` as dismissed on this device (§4.4, SQ27). A lost
+    /// version that arrives later shows the warning again.
+    pub fn dismiss_lost_versions(&self, vault: VaultId, entry: EntryId) -> Result<()> {
+        let core = self.core;
+        core.with_unlocked(|u| {
+            if !u.vault_keys().contains_key(&vault) {
+                return Err(Error::NotFound);
+            }
+            let mut store = core.store();
+            let history = store.records_for_entry(vault, entry)?;
+            if let LostVersions::Lost(ids) = lww::lost_versions(&history, |_| true) {
+                store.tx(|tx| Store::dismiss_lost(tx, vault, entry, &ids))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::PeerId;
+    use crate::hlc::Hlc;
+    use crate::keystore::MemoryKeyStore;
+    use crate::model::{
+        Card, EntryBody, Folder, Identity, Login, Passkey, Secret, SecretField, SecretValue, SshKey,
+    };
+    use crate::record::{HeaderFields, RECORD_LIMIT, Record, seal};
+    use crate::store::Store;
+    use crate::testutil::{
+        TEST_NOW_MS, core_in, insert_foreign_record, reopen, second_member, vault_key,
+    };
+
+    const PW: &str = "correct horse";
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        c: Core,
+        ks: MemoryKeyStore,
+        now: Arc<AtomicU64>,
+        v: VaultId,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, ks, now) = core_in(dir.path());
+        c.setup(PW).unwrap();
+        let v = c.vault().create("Personal").unwrap();
+        Fixture { dir, c, ks, now, v }
+    }
+
+    fn store_at(f: &Fixture) -> Store {
+        Store::open(&f.dir.path().join("p2pass.db")).unwrap()
+    }
+
+    fn login(title: &str) -> Entry {
+        Entry::new(EntryBody::Login(Login {
+            title: title.into(),
+            username: "user".into(),
+            password: "pw".into(),
+            urls: vec![],
+            totp_secret: None,
+            notes: String::new(),
+        }))
+    }
+
+    fn secret(title: &str, fields: Vec<SecretField>) -> Entry {
+        Entry::new(EntryBody::Secret(Secret {
+            title: title.into(),
+            fields,
+            notes: String::new(),
+            confirm_on_use: false,
+        }))
+    }
+
+    fn text_field(name: &str, value: &str) -> SecretField {
+        SecretField {
+            name: name.into(),
+            value: SecretValue::Text(value.into()),
+            concealed: true,
+        }
+    }
+
+    fn secret_with_bytes(n: usize) -> Entry {
+        secret(
+            "blob",
+            vec![SecretField {
+                name: "data".into(),
+                value: SecretValue::Bytes(vec![0xAB; n]),
+                concealed: true,
+            }],
+        )
+    }
+
+    fn bytes_len(e: &Entry) -> usize {
+        let EntryBody::Secret(s) = &e.body else {
+            panic!("not a secret");
+        };
+        match &s.fields[0].value {
+            SecretValue::Bytes(b) => b.len(),
+            SecretValue::Text(_) => panic!("not bytes"),
+        }
+    }
+
+    fn set_bytes_len(e: &mut Entry, n: usize) {
+        let EntryBody::Secret(s) = &mut e.body else {
+            panic!("not a secret");
+        };
+        s.fields[0].value = SecretValue::Bytes(vec![0xAB; n]);
+    }
+
+    /// Grows the one bytes field until the record `save` would build is `target` bytes.
+    fn grow_to_wire_size(f: &Fixture, e: &mut Entry, target: usize) {
+        for _ in 0..8 {
+            let size = f.c.entry().measure(f.v, e).unwrap();
+            if size == target {
+                return;
+            }
+            let len = bytes_len(e);
+            set_bytes_len(e, (len + target).checked_sub(size).unwrap());
+        }
+        panic!("wire size {target} is not reachable");
+    }
+
+    fn set_title(e: &mut Entry, title: &str) {
+        match &mut e.body {
+            EntryBody::VaultMeta(b) => b.name = title.into(),
+            EntryBody::Folder(b) => b.name = title.into(),
+            EntryBody::Login(b) => b.title = title.into(),
+            EntryBody::SshKey(b) => b.title = title.into(),
+            EntryBody::Card(b) => b.title = title.into(),
+            EntryBody::Identity(b) => b.title = title.into(),
+            EntryBody::Passkey(b) => b.rp_id = title.into(),
+            EntryBody::Secret(b) => b.title = title.into(),
+        }
+    }
+
+    fn samples_of_every_user_kind() -> Vec<EntryBody> {
+        let s = |x: &str| x.to_owned();
+        vec![
+            EntryBody::Folder(Folder { name: s("Work") }),
+            EntryBody::Login(Login {
+                title: s("GitHub"),
+                username: s("ala"),
+                password: s("hunter2"),
+                urls: vec![s("https://github.com")],
+                totp_secret: Some(s("JBSWY3DPEHPK3PXP")),
+                notes: s("note"),
+            }),
+            EntryBody::SshKey(SshKey {
+                title: s("server"),
+                private_key_pem: s("-----BEGIN-----"),
+                public_key: s("ssh-ed25519 AAAA"),
+                comment: s("me@host"),
+                confirm_on_use: true,
+            }),
+            EntryBody::Card(Card {
+                title: s("Visa"),
+                holder: s("A L"),
+                number: s("4111111111111111"),
+                expiry: s("12/30"),
+                cvv: s("123"),
+                notes: s(""),
+            }),
+            EntryBody::Identity(Identity {
+                title: s("Me"),
+                first_name: s("Anatolii"),
+                middle_name: s(""),
+                last_name: s("L"),
+                company: s("Co"),
+                address_line1: s("1 Road"),
+                address_line2: s(""),
+                city: s("Aarhus"),
+                region: s(""),
+                postal_code: s("8000"),
+                country: s("DK"),
+                phone: s("+45"),
+                email: s("a@b.c"),
+                notes: s(""),
+            }),
+            EntryBody::Passkey(Passkey {
+                rp_id: s("example.com"),
+                rp_name: s("Example"),
+                user_handle: vec![1, 2, 3],
+                user_name: s("ala"),
+                credential_id: vec![4, 5, 6],
+                private_key: vec![7; 40],
+                created_at: 5,
+            }),
+            EntryBody::Secret(Secret {
+                title: s("aws-prod"),
+                fields: vec![
+                    text_field("access_key_id", "AKIAXXXX"),
+                    SecretField {
+                        name: s("blob"),
+                        value: SecretValue::Bytes(vec![0, 255, 7]),
+                        concealed: false,
+                    },
+                ],
+                notes: s("n"),
+                confirm_on_use: true,
+            }),
+        ]
+    }
+
+    fn hits(res: Result<Vec<EntrySummary>>) -> Vec<String> {
+        res.unwrap().into_iter().map(|s| s.title).collect()
+    }
+
+    fn listed(f: &Fixture) -> Vec<EntrySummary> {
+        f.c.entry().list(f.v, FolderFilter::All).unwrap()
+    }
+
+    #[test]
+    fn crud_every_kind() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        for body in samples_of_every_user_kind() {
+            let id = c.entry().save(v, &Entry::new(body.clone())).unwrap();
+            assert_eq!(c.entry().get(v, id).unwrap().body, body);
+            let mut e = c.entry().get(v, id).unwrap();
+            set_title(&mut e, "edited");
+            c.entry().save(v, &e).unwrap();
+            assert_eq!(c.entry().get(v, id).unwrap().body.title(), "edited");
+            c.entry().delete(v, id).unwrap();
+            assert!(matches!(c.entry().get(v, id), Err(Error::NotFound)));
+        }
+        assert!(listed(&f).is_empty());
+    }
+
+    #[test]
+    fn secret_text_and_bytes_roundtrip() {
+        let f = fixture();
+        let bytes: Vec<u8> = (0..20 * 1024).map(|i| (i * 31 % 251) as u8).collect();
+        let e = secret(
+            "multi",
+            vec![
+                text_field("pem", "line one\nline two\r\n\u{1F512} trailing\n"),
+                SecretField {
+                    name: "bin".into(),
+                    value: SecretValue::Bytes(bytes),
+                    concealed: true,
+                },
+            ],
+        );
+        let id = f.c.entry().save(f.v, &e).unwrap();
+        let back = f.c.entry().get(f.v, id).unwrap();
+        assert_eq!(back.body, e.body);
+        f.c.lock();
+        f.c.unlock(PW).unwrap();
+        assert_eq!(f.c.entry().get(f.v, id).unwrap().body, e.body);
+    }
+
+    #[test]
+    fn save_over_limit_keeps_previous_version() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let id = c.entry().save(v, &secret_with_bytes(1_000)).unwrap();
+        let mut e = c.entry().get(v, id).unwrap();
+        grow_to_wire_size(&f, &mut e, 65_537);
+        let before = store_at(&f).records_for_entry(v, id).unwrap().len();
+        assert!(matches!(
+            c.entry().save(v, &e),
+            Err(Error::TooLarge {
+                size: 65_537,
+                limit: 65_536
+            })
+        ));
+        assert_eq!(bytes_len(&c.entry().get(v, id).unwrap()), 1_000);
+        assert_eq!(store_at(&f).records_for_entry(v, id).unwrap().len(), before);
+        // One byte less is accepted.
+        grow_to_wire_size(&f, &mut e, RECORD_LIMIT);
+        c.entry().save(v, &e).unwrap();
+        assert_eq!(bytes_len(&c.entry().get(v, id).unwrap()), bytes_len(&e));
+        // A new entry over the limit leaves no record, no index row and no list entry.
+        let mut fresh = secret_with_bytes(1);
+        grow_to_wire_size(&f, &mut fresh, 65_537);
+        assert!(matches!(
+            c.entry().save(v, &fresh),
+            Err(Error::TooLarge { .. })
+        ));
+        assert!(
+            store_at(&f)
+                .records_for_entry(v, fresh.entry_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(listed(&f).len(), 1);
+    }
+
+    #[test]
+    fn measure_equals_stored_wire_len() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let clock_before = store_at(&f).load_clock().unwrap();
+        let mut e = secret_with_bytes(0);
+        for n in [0, 1, 255, 256, 1_000, 20_000] {
+            set_bytes_len(&mut e, n);
+            let measured = c.entry().measure(v, &e).unwrap();
+            if n == 0 {
+                // Measuring stores nothing, not even the clock.
+                assert!(
+                    store_at(&f)
+                        .records_for_entry(v, e.entry_id)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(store_at(&f).load_clock().unwrap(), clock_before);
+                assert_eq!(c.entry().measure(v, &e).unwrap(), measured);
+            }
+            c.entry().save(v, &e).unwrap();
+            let stored = &store_at(&f).records_for_entry(v, e.entry_id).unwrap()[0];
+            assert_eq!(stored.wire_len(), measured, "n = {n}");
+        }
+        // Also with the clock advanced: the counter and wall time change the header size.
+        f.now.store(TEST_NOW_MS + 70_000, Ordering::SeqCst);
+        set_bytes_len(&mut e, 3);
+        let measured = c.entry().measure(v, &e).unwrap();
+        c.entry().save(v, &e).unwrap();
+        let stored = &store_at(&f).records_for_entry(v, e.entry_id).unwrap()[0];
+        assert_eq!(stored.wire_len(), measured);
+    }
+
+    #[test]
+    fn measure_above_the_limit_returns_the_size() {
+        let f = fixture();
+        let mut e = secret_with_bytes(70_000);
+        let size = f.c.entry().measure(f.v, &e).unwrap();
+        assert!(size > RECORD_LIMIT);
+        assert!(matches!(
+            f.c.entry().save(f.v, &e),
+            Err(Error::TooLarge { size: s, limit: 65_536 }) if s == size
+        ));
+        // A mid-edit entry that save would refuse still has a size.
+        let EntryBody::Secret(s) = &mut e.body else {
+            unreachable!()
+        };
+        s.fields[0].name = String::new();
+        assert!(f.c.entry().measure(f.v, &e).unwrap() > 0);
+        assert!(matches!(
+            f.c.entry().save(f.v, &e),
+            Err(Error::Schema(_) | Error::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn save_vault_meta_refused() {
+        let f = fixture();
+        let meta = Entry {
+            entry_id: EntryId::VAULT_META,
+            folder: None,
+            created_at: 1,
+            updated_at: 1,
+            deleted: false,
+            body: EntryBody::VaultMeta(crate::model::VaultMeta {
+                name: "evil".into(),
+                created_by: f.c.peer_id(),
+                created_at: 1,
+            }),
+        };
+        assert!(matches!(
+            f.c.entry().save(f.v, &meta),
+            Err(Error::Schema(_))
+        ));
+        assert!(matches!(
+            f.c.entry().get(f.v, EntryId::VAULT_META),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            f.c.entry().delete(f.v, EntryId::VAULT_META),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(f.c.vault().list().unwrap()[0].name, "Personal");
+        assert_eq!(
+            store_at(&f)
+                .records_for_entry(f.v, EntryId::VAULT_META)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn save_stamps_times_and_validates() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let e = login("one");
+        let id = c.entry().save(v, &e).unwrap();
+        assert_eq!(id, e.entry_id);
+        let first = c.entry().get(v, id).unwrap();
+        assert_eq!(
+            (first.created_at, first.updated_at),
+            (TEST_NOW_MS, TEST_NOW_MS)
+        );
+        f.now.store(TEST_NOW_MS + 5_000, Ordering::SeqCst);
+        c.entry().save(v, &first).unwrap();
+        let second = c.entry().get(v, id).unwrap();
+        assert_eq!(
+            (second.created_at, second.updated_at),
+            (TEST_NOW_MS, TEST_NOW_MS + 5_000)
+        );
+        // Validation comes from the write path and stores nothing.
+        let bad = secret("bad", vec![text_field("", "x")]);
+        assert!(matches!(c.entry().save(v, &bad), Err(Error::Schema(_))));
+        let long = login(&"a".repeat(513));
+        assert!(matches!(c.entry().save(v, &long), Err(Error::Schema(_))));
+        assert!(
+            store_at(&f)
+                .records_for_entry(v, bad.entry_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(listed(&f).len(), 1);
+    }
+
+    #[test]
+    fn unknown_vault_missing_entry_and_locked() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let nowhere = VaultId([9; 32]);
+        let e = login("x");
+        assert!(matches!(c.entry().save(nowhere, &e), Err(Error::NotFound)));
+        assert!(matches!(
+            c.entry().get(nowhere, e.entry_id),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(c.entry().get(v, e.entry_id), Err(Error::NotFound)));
+        assert!(matches!(
+            c.entry().delete(v, e.entry_id),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            c.entry().list(nowhere, FolderFilter::All),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            c.entry().measure(nowhere, &e),
+            Err(Error::NotFound)
+        ));
+        let id = c.entry().save(v, &e).unwrap();
+        c.entry().delete(v, id).unwrap();
+        assert!(matches!(c.entry().delete(v, id), Err(Error::NotFound)));
+        c.lock();
+        assert!(matches!(c.entry().save(v, &e), Err(Error::Locked)));
+        assert!(matches!(c.entry().get(v, id), Err(Error::Locked)));
+        assert!(matches!(c.entry().delete(v, id), Err(Error::Locked)));
+        assert!(matches!(c.entry().measure(v, &e), Err(Error::Locked)));
+        assert!(matches!(
+            c.entry().list(v, FolderFilter::All),
+            Err(Error::Locked)
+        ));
+        assert!(matches!(c.search("x"), Err(Error::Locked)));
+        assert!(matches!(
+            c.entry().dismiss_lost_versions(v, id),
+            Err(Error::Locked)
+        ));
+    }
+
+    #[test]
+    fn delete_writes_a_tombstone_that_keeps_the_body() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let e = login("gone");
+        let id = c.entry().save(v, &e).unwrap();
+        f.now.store(TEST_NOW_MS + 1_000, Ordering::SeqCst);
+        c.entry().delete(v, id).unwrap();
+        let recs = store_at(&f).records_for_entry(v, id).unwrap();
+        assert_eq!(recs.len(), 2);
+        let me = c.peer_id();
+        assert_eq!(recs[0].header.base, Some((me, recs[1].header.seq)));
+        let vk = vault_key(c, v);
+        let tomb = recs[0].open(&vk).unwrap();
+        assert!(tomb.deleted);
+        assert_eq!(tomb.body, e.body);
+        assert_eq!(tomb.updated_at, TEST_NOW_MS + 1_000);
+        // The row stays but shows as deleted: no list or search hit, no vault count.
+        assert!(listed(&f).is_empty());
+        assert!(c.search("gone").unwrap().is_empty());
+        assert_eq!(c.vault().list().unwrap()[0].entry_count, 0);
+    }
+
+    #[test]
+    fn list_filters_sorts_and_leaves_out_folders() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let folder = Entry::new(EntryBody::Folder(Folder {
+            name: "Work".into(),
+        }));
+        let fid = c.entry().save(v, &folder).unwrap();
+        let mut in_folder = login("beta");
+        in_folder.folder = Some(fid);
+        c.entry().save(v, &in_folder).unwrap();
+        c.entry().save(v, &login("Alpha")).unwrap();
+        c.entry().save(v, &login("alpha")).unwrap();
+        c.entry().save(v, &login("Éclair")).unwrap();
+        c.entry().save(v, &login("Zulu")).unwrap();
+        let titles = |filter| hits(c.entry().list(v, filter));
+        let all = listed(&f);
+        // Case-insensitive title order, then id.
+        let key: Vec<_> = all.iter().map(|s| (s.title.to_lowercase(), s.id)).collect();
+        let mut sorted = key.clone();
+        sorted.sort();
+        assert_eq!(key, sorted);
+        assert_eq!(
+            titles(FolderFilter::All)
+                .iter()
+                .map(|t| t.to_lowercase())
+                .collect::<Vec<_>>(),
+            ["alpha", "alpha", "beta", "zulu", "éclair"]
+        );
+        assert_eq!(
+            titles(FolderFilter::NoFolder).len(),
+            4,
+            "no folder rows and no in-folder entry"
+        );
+        assert_eq!(titles(FolderFilter::Folder(fid)), ["beta"]);
+        assert!(titles(FolderFilter::Folder(EntryId([7; 16]))).is_empty());
+        let summary = all.iter().find(|s| s.title == "beta").unwrap();
+        assert_eq!(
+            (
+                summary.kind,
+                summary.username.as_deref(),
+                summary.folder,
+                summary.lost_version
+            ),
+            (Kind::Login, Some("user"), Some(fid), false)
+        );
+    }
+
+    #[test]
+    fn search_matches_titles_and_field_names_not_values() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        c.entry()
+            .save(
+                v,
+                &secret("aws-prod", vec![text_field("access_key_id", "AKIAXXXX")]),
+            )
+            .unwrap();
+        c.entry().save(v, &login("Other")).unwrap();
+        assert_eq!(hits(c.search("access_key")), ["aws-prod"]);
+        assert!(hits(c.search("AKIAXXXX")).is_empty());
+        assert_eq!(hits(c.search("AWS-PR")), ["aws-prod"]);
+        let found = c.search("aws").unwrap();
+        assert_eq!(found[0].field_names, ["access_key_id"]);
+        assert!(c.search("").unwrap().is_empty());
+        assert!(c.search("no-such-thing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_covers_username_urls_rp_id_and_unicode_case() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let mut l = login("Site");
+        let EntryBody::Login(b) = &mut l.body else {
+            unreachable!()
+        };
+        b.username = "Anatolii".into();
+        b.urls = vec!["https://Example.ORG/login".into()];
+        c.entry().save(v, &l).unwrap();
+        let pk = samples_of_every_user_kind().remove(5);
+        c.entry().save(v, &Entry::new(pk)).unwrap();
+        c.entry().save(v, &login("Жук")).unwrap();
+        assert_eq!(hits(c.search("anatol")), ["Site"]);
+        assert_eq!(hits(c.search("example.org/LOG")), ["Site"]);
+        assert_eq!(hits(c.search("EXAMPLE.COM")), ["example.com"]);
+        assert_eq!(hits(c.search("жУК")), ["Жук"]);
+        // Passwords and notes are not searched.
+        assert!(c.search("pw").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_spans_vaults_and_folders() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let v2 = c.vault().create("Work").unwrap();
+        let folder = Entry::new(EntryBody::Folder(Folder {
+            name: "needle-folder".into(),
+        }));
+        let fid = c.entry().save(v, &folder).unwrap();
+        let mut inside = login("needle one");
+        inside.folder = Some(fid);
+        c.entry().save(v, &inside).unwrap();
+        c.entry().save(v2, &login("needle two")).unwrap();
+        let mut gone = login("needle three");
+        gone.deleted = true;
+        c.entry().save(v2, &gone).unwrap();
+        let found = c.search("needle").unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|s| (s.title.as_str(), s.vault))
+                .collect::<Vec<_>>(),
+            [("needle one", v), ("needle two", v2)]
+        );
+        // Neither folder names nor the vault name are hits.
+        assert!(c.search("Personal").unwrap().is_empty());
+    }
+
+    #[test]
+    fn index_blob_on_disk_has_no_plaintext() {
+        let f = fixture();
+        let mut e = login("CANARY-7f3a");
+        let EntryBody::Login(b) = &mut e.body else {
+            unreachable!()
+        };
+        b.username = "CANARY-user-7f3a".into();
+        f.c.entry().save(f.v, &e).unwrap();
+        let check = || {
+            let mut files = 0;
+            for entry in std::fs::read_dir(f.dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(7).any(|w| w == b"CANARY-"),
+                    "plaintext in {path:?}"
+                );
+                files += 1;
+            }
+            assert!(files >= 1);
+        };
+        check();
+        // The index row is on disk and survives a restart.
+        assert!(store_at(&f).index_rows(0, 0).unwrap().len() >= 2);
+        let c = reopen(f.dir.path(), &f.ks);
+        c.unlock(PW).unwrap();
+        assert_eq!(hits(c.search("canary-7f3a")), ["CANARY-7f3a"]);
+        check();
+    }
+
+    #[test]
+    fn save_sets_base_to_current_record() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let e = login("one");
+        c.entry().save(v, &e).unwrap();
+        let mut again = c.entry().get(v, e.entry_id).unwrap();
+        set_title(&mut again, "two");
+        c.entry().save(v, &again).unwrap();
+        let recs = store_at(&f).records_for_entry(v, e.entry_id).unwrap();
+        let me = c.peer_id();
+        let (new, old) = (&recs[0].header, &recs[1].header);
+        assert_eq!(old.base, None);
+        assert_eq!(new.base, Some((me, old.seq)));
+        assert!(new.seq > old.seq);
+        assert_eq!((old.vault_key_gen, new.vault_key_gen), (0, 0));
+    }
+
+    /// A record of `e` by `author` on `base`, older than every local record.
+    fn foreign(
+        f: &Fixture,
+        author: &crate::DeviceIdentity,
+        e: &Entry,
+        seq: u64,
+        base: Option<(PeerId, u64)>,
+    ) -> Record {
+        foreign_at(f, author, e, seq, base, TEST_NOW_MS - 1_000)
+    }
+
+    fn foreign_at(
+        f: &Fixture,
+        author: &crate::DeviceIdentity,
+        e: &Entry,
+        seq: u64,
+        base: Option<(PeerId, u64)>,
+        wall_ms: u64,
+    ) -> Record {
+        seal(
+            HeaderFields {
+                vault_id: f.v,
+                entry_id: e.entry_id,
+                seq,
+                hlc: Hlc {
+                    wall_ms,
+                    counter: 0,
+                },
+                vault_key_gen: 0,
+                base,
+            },
+            e,
+            &vault_key(&f.c, f.v),
+            author,
+        )
+        .unwrap()
+    }
+
+    fn lost(f: &Fixture) -> bool {
+        listed(f)[0].lost_version
+    }
+
+    #[test]
+    fn parallel_edit_shows_lost_version_until_save_or_dismiss() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let other = second_member(c, v);
+        let me = c.peer_id();
+        let id = c.entry().save(v, &login("v1")).unwrap();
+        let mut e = c.entry().get(v, id).unwrap();
+        let first = store_at(&f).records_for_entry(v, id).unwrap()[0].header.seq;
+        set_title(&mut e, "v1 edited here");
+        c.entry().save(v, &e).unwrap();
+        assert!(!lost(&f));
+
+        // The other member edited v1 too; their record loses and is stored, not shown.
+        let mut theirs = e.clone();
+        set_title(&mut theirs, "v1 edited there");
+        insert_foreign_record(c, v, &foreign(&f, &other, &theirs, 1, Some((me, first))));
+        assert!(lost(&f));
+        assert_eq!(listed(&f)[0].title, "v1 edited here");
+        assert!(c.search("edited").unwrap()[0].lost_version);
+
+        c.entry().dismiss_lost_versions(v, id).unwrap();
+        assert!(!lost(&f));
+        assert!(!c.search("edited").unwrap()[0].lost_version);
+        // Dismissing is device-local state and survives a restart.
+        let again = reopen(f.dir.path(), &f.ks);
+        again.unlock(PW).unwrap();
+        assert!(!again.entry().list(v, FolderFilter::All).unwrap()[0].lost_version);
+        drop(again);
+
+        // Another parallel record on that base shows the warning again.
+        insert_foreign_record(c, v, &foreign(&f, &other, &theirs, 2, Some((me, first))));
+        assert!(lost(&f));
+        // A save of the entry dismisses the lost ids it saw.
+        let mut mine = c.entry().get(v, id).unwrap();
+        set_title(&mut mine, "v3");
+        c.entry().save(v, &mine).unwrap();
+        assert!(!lost(&f));
+        // ... and a record that arrives after the save shows it again.
+        insert_foreign_record(c, v, &foreign(&f, &other, &theirs, 3, Some((me, first))));
+        assert!(lost(&f));
+    }
+
+    #[test]
+    fn failed_save_does_not_dismiss() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let other = second_member(c, v);
+        let me = c.peer_id();
+        let id = c.entry().save(v, &secret_with_bytes(10)).unwrap();
+        let first = store_at(&f).records_for_entry(v, id).unwrap()[0].header.seq;
+        let mut e = c.entry().get(v, id).unwrap();
+        insert_foreign_record(c, v, &foreign(&f, &other, &e, 1, Some((me, first))));
+        // The local record is newer and stays current; the foreign one shares its base.
+        assert!(listed(&f)[0].lost_version);
+        grow_to_wire_size(&f, &mut e, 65_537);
+        assert!(matches!(c.entry().save(v, &e), Err(Error::TooLarge { .. })));
+        assert!(
+            listed(&f)[0].lost_version,
+            "a refused save dismisses nothing"
+        );
+        assert!(store_at(&f).dismissed_lost(v, id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreign_winner_becomes_current_and_next_save_uses_it_as_base() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let other = second_member(c, v);
+        let me = c.peer_id();
+        let id = c.entry().save(v, &login("mine")).unwrap();
+        let first = store_at(&f).records_for_entry(v, id).unwrap()[0].header.seq;
+        let mut theirs = c.entry().get(v, id).unwrap();
+        set_title(&mut theirs, "theirs");
+        // Newer than every local record.
+        let rec = foreign_at(
+            &f,
+            &other,
+            &theirs,
+            1,
+            Some((me, first)),
+            TEST_NOW_MS + 10_000,
+        );
+        insert_foreign_record(c, v, &rec);
+        assert_eq!(c.entry().get(v, id).unwrap().body.title(), "theirs");
+        assert_eq!(listed(&f)[0].title, "theirs");
+        assert!(
+            !lost(&f),
+            "the local record is on the chain of its own base"
+        );
+        // Ingest will move the clock past a received stamp; here the wall clock does.
+        f.now.store(TEST_NOW_MS + 20_000, Ordering::SeqCst);
+        let mut e = c.entry().get(v, id).unwrap();
+        set_title(&mut e, "merged");
+        c.entry().save(v, &e).unwrap();
+        let newest = &store_at(&f).records_for_entry(v, id).unwrap()[0];
+        assert_eq!(newest.header.base, Some((other.peer_id(), 1)));
+        assert_eq!(c.entry().get(v, id).unwrap().body.title(), "merged");
+    }
+}
