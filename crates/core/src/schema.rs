@@ -150,7 +150,11 @@ fn check_len(what: &str, s: &str, limit: usize) -> Result<()> {
 
 /// The one validator (§4.3): name limits in UTF-8 bytes, `Secret` field names non-empty and
 /// unique, no folder on a `Folder` or `VaultMeta`. A `folder` that points at nothing is valid.
+/// A `VaultMeta` body has the fixed id `EntryId::VAULT_META`, and no other kind may use it.
 pub fn validate(e: &Entry) -> Result<()> {
+    if matches!(e.body, EntryBody::VaultMeta(_)) != (e.entry_id == crate::EntryId::VAULT_META) {
+        return Err(Error::Schema("entry id does not fit the entry kind".into()));
+    }
     match &e.body {
         EntryBody::VaultMeta(b) => {
             check_len("vault name", &b.name, NAME_LIMIT)?;
@@ -238,11 +242,13 @@ mod tests {
     }
 
     fn vault_meta_named(n: &str) -> Entry {
-        Entry::new(EntryBody::VaultMeta(VaultMeta {
+        let mut e = Entry::new(EntryBody::VaultMeta(VaultMeta {
             name: n.into(),
             created_by: PeerId([7; 32]),
             created_at: 5,
-        }))
+        }));
+        e.entry_id = EntryId::VAULT_META;
+        e
     }
 
     fn one_of_each_kind() -> Vec<Entry> {
@@ -428,6 +434,25 @@ mod tests {
         assert!(is_schema_err(decode_plaintext(
             &encode_plaintext(&f).unwrap()
         )));
+    }
+
+    #[test]
+    fn vault_meta_id_and_kind_go_together() {
+        let meta = vault_meta_named("v");
+        assert_eq!(meta.entry_id, EntryId::VAULT_META);
+        validate(&meta).unwrap();
+        // A VaultMeta body under any other id.
+        let mut moved = vault_meta_named("v");
+        moved.entry_id = EntryId([1; 16]);
+        assert!(is_schema_err(validate(&moved)));
+        // Any other kind under the vault metadata id, also after a decode.
+        for mut other in [login_titled("x"), folder_named("f")] {
+            other.entry_id = EntryId::VAULT_META;
+            assert!(is_schema_err(validate(&other)));
+            assert!(is_schema_err(decode_plaintext(
+                &encode_plaintext(&other).unwrap()
+            )));
+        }
     }
 
     #[test]

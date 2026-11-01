@@ -57,6 +57,10 @@ pub enum CoreEvent {
     Unlocked,
     /// The vault list changed: a vault was created or renamed, or its relay setting changed.
     VaultsChanged,
+    /// An entry of this vault was saved or deleted on this device.
+    EntriesChanged {
+        vault: VaultId,
+    },
 }
 
 /// The payload of the `biometric-local-key` item: canonical CBOR
@@ -179,7 +183,8 @@ type TestHook = Arc<dyn Fn(&Core) + Send + Sync>;
 struct Inner {
     cfg: CoreConfig,
     store: Mutex<Store>,
-    /// The device clock (§4.4). Taken only inside a store transaction, after the store mutex.
+    /// The device clock (§4.4). A leaf lock: taken last, nothing taken while it is held. A write
+    /// takes it inside its store transaction (`stamp`); `peek_stamp` takes it with no store held.
     hlc: Mutex<HlcState>,
     identity: DeviceIdentity,
     /// True once the devices row has a salt. Cached so `lock_state` never reads SQLite.
@@ -710,7 +715,9 @@ mod tests {
         events.last().map(|e| match e {
             CoreEvent::Locked => LockState::Locked,
             CoreEvent::Unlocked => LockState::Unlocked,
-            CoreEvent::VaultsChanged => panic!("unexpected VaultsChanged"),
+            CoreEvent::VaultsChanged | CoreEvent::EntriesChanged { .. } => {
+                panic!("unexpected {e:?}")
+            }
         })
     }
 

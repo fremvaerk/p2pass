@@ -6,13 +6,14 @@
 
 use std::cmp::Reverse;
 
-use crate::core::Core;
+use crate::core::{Core, CoreEvent};
 use crate::crypto::VaultKey;
 use crate::index::IndexRow;
 use crate::lww::{self, LostVersions};
 use crate::model::{Entry, Kind};
-use crate::record::{HeaderFields, Record, sealed_len};
+use crate::record::{Record, sealed_len};
 use crate::store::Store;
+use crate::vault::next_header_fields;
 use crate::{EntryId, Error, Result, VaultId};
 
 /// Entry calls; `Core::entry()`.
@@ -138,11 +139,12 @@ impl Core {
             }
             let needle = query.to_lowercase();
             let has = |s: &str| s.to_lowercase().contains(&needle);
+            let keys = u.vault_keys();
             let mut found: Vec<EntrySummary> = u
                 .index()
                 .rows()
                 .iter()
-                .filter(|r| shown(r))
+                .filter(|r| shown(r) && keys.contains_key(&r.vault))
                 .filter(|r| {
                     has(&r.title)
                         || r.username.iter().any(|s| has(s))
@@ -218,17 +220,9 @@ impl EntryApi<'_> {
                 )
             };
             let hlc = core.peek_stamp()?;
-            let base = lww::current(&history, |_| true).map(|r| (r.header.author, r.header.seq));
             let keys = u.vault_keys();
             let vk = keys.get(&vault).ok_or(Error::NotFound)?;
-            let header = HeaderFields {
-                vault_id: vault,
-                entry_id: entry.entry_id,
-                seq,
-                hlc,
-                vault_key_gen: 0,
-                base,
-            };
+            let header = next_header_fields(vault, entry.entry_id, seq, hlc, &history);
             sealed_len(
                 header,
                 &stamped(core, entry, !history.is_empty()),
@@ -250,7 +244,7 @@ impl EntryApi<'_> {
         }
         let core = self.core;
         core.with_unlocked(|u| {
-            core.commit_write(u, |tx| {
+            let id = core.commit_write(u, |tx| {
                 let history = Store::records_for_entry_tx(tx, vault, entry.entry_id)?;
                 let to_write = stamped(core, entry, !history.is_empty());
                 let keys = u.vault_keys();
@@ -260,7 +254,9 @@ impl EntryApi<'_> {
                     Store::dismiss_lost(tx, vault, entry.entry_id, &ids)?;
                 }
                 Ok((entry.entry_id, row))
-            })
+            })?;
+            core.broadcast(CoreEvent::EntriesChanged { vault });
+            Ok(id)
         })
     }
 
@@ -280,7 +276,9 @@ impl EntryApi<'_> {
                 current.updated_at = core.now_ms();
                 let (_, row) = core.write_entry_record_with(tx, u, vault, vk, &current)?;
                 Ok(((), row))
-            })
+            })?;
+            core.broadcast(CoreEvent::EntriesChanged { vault });
+            Ok(())
         })
     }
 
@@ -626,10 +624,7 @@ mod tests {
         };
         s.fields[0].name = String::new();
         assert!(f.c.entry().measure(f.v, &e).unwrap() > 0);
-        assert!(matches!(
-            f.c.entry().save(f.v, &e),
-            Err(Error::Schema(_) | Error::TooLarge { .. })
-        ));
+        assert!(matches!(f.c.entry().save(f.v, &e), Err(Error::Schema(_))));
     }
 
     #[test]
@@ -651,6 +646,16 @@ mod tests {
             f.c.entry().save(f.v, &meta),
             Err(Error::Schema(_))
         ));
+        // A user kind that borrows the vault metadata id is refused too, and nothing is stored.
+        let mut squatter = login("squatter");
+        squatter.entry_id = EntryId::VAULT_META;
+        assert!(matches!(
+            f.c.entry().save(f.v, &squatter),
+            Err(Error::Schema(_))
+        ));
+        assert!(f.c.entry().measure(f.v, &squatter).is_ok());
+        assert!(listed(&f).is_empty());
+        assert!(f.c.search("squatter").unwrap().is_empty());
         assert!(matches!(
             f.c.entry().get(f.v, EntryId::VAULT_META),
             Err(Error::NotFound)
@@ -667,6 +672,34 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn save_and_delete_broadcast_entries_changed_after_commit() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let mut ev = c.events();
+        let e = login("one");
+        c.entry().save(v, &e).unwrap();
+        assert!(matches!(
+            ev.try_recv().unwrap(),
+            CoreEvent::EntriesChanged { vault } if vault == v
+        ));
+        c.entry().delete(v, e.entry_id).unwrap();
+        assert!(matches!(
+            ev.try_recv().unwrap(),
+            CoreEvent::EntriesChanged { vault } if vault == v
+        ));
+        // Failures send nothing.
+        assert!(
+            c.entry()
+                .save(v, &secret("bad", vec![text_field("", "x")]))
+                .is_err()
+        );
+        assert!(c.entry().save(v, &secret_with_bytes(70_000)).is_err());
+        assert!(c.entry().delete(v, e.entry_id).is_err());
+        assert!(c.entry().delete(v, EntryId::VAULT_META).is_err());
+        assert!(ev.try_recv().is_err());
     }
 
     #[test]
@@ -884,6 +917,26 @@ mod tests {
         );
         // Neither folder names nor the vault name are hits.
         assert!(c.search("Personal").unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_skips_vaults_without_a_key() {
+        let f = fixture();
+        let (c, v) = (&f.c, f.v);
+        let v2 = c.vault().create("Other").unwrap();
+        c.entry().save(v, &login("needle one")).unwrap();
+        c.entry().save(v2, &login("needle two")).unwrap();
+        c.lock();
+        // Damage the wrapped key of `v2` (it then has no key in the next session).
+        store_at(&f)
+            .tx(|tx| Store::put_wrapped_key(tx, v2, 0, &[0; 72]))
+            .unwrap();
+        c.unlock(PW).unwrap();
+        assert_eq!(hits(c.search("needle")), ["needle one"]);
+        assert!(matches!(
+            c.entry().list(v2, FolderFilter::All),
+            Err(Error::NotFound)
+        ));
     }
 
     #[test]

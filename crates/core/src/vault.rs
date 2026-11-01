@@ -7,6 +7,7 @@ use rusqlite::Transaction;
 
 use crate::core::{Core, CoreEvent, Unlocked};
 use crate::crypto::{self, VaultKey};
+use crate::hlc::Hlc;
 use crate::index::{IndexRow, seal_row};
 use crate::lww;
 use crate::members::{MemberRecord, Role, valid_members};
@@ -60,6 +61,28 @@ fn topic_key_account(vault: VaultId) -> String {
     format!("topic-key/{}", vault.to_hex())
 }
 
+/// The header fields of the next record of an entry: `seq` and `hlc` as given, `base` the
+/// current record of `history`, and the vault key generation v1 writes. The write path and
+/// `entry.measure` both build their header here, so they agree.
+pub(crate) fn next_header_fields(
+    vault: VaultId,
+    entry_id: EntryId,
+    seq: u64,
+    hlc: Hlc,
+    history: &[Record],
+) -> HeaderFields {
+    // Every stored record counts as usable until unlock processing quarantines (Task 16).
+    let base = lww::current(history, |_| true).map(|r| (r.header.author, r.header.seq));
+    HeaderFields {
+        vault_id: vault,
+        entry_id,
+        seq,
+        hlc,
+        vault_key_gen: 0,
+        base,
+    }
+}
+
 /// A vault name is 1 to `NAME_LIMIT` UTF-8 bytes (§4.3).
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() {
@@ -97,16 +120,7 @@ impl Core {
         let hlc = self.stamp(tx)?;
         let seq = Store::next_seq(tx, vault, me)?;
         let history = Store::records_for_entry_tx(tx, vault, entry.entry_id)?;
-        // Every stored record counts as usable until unlock processing quarantines (Task 16).
-        let base = lww::current(&history, |_| true).map(|r| (r.header.author, r.header.seq));
-        let header = HeaderFields {
-            vault_id: vault,
-            entry_id: entry.entry_id,
-            seq,
-            hlc,
-            vault_key_gen: 0,
-            base,
-        };
+        let header = next_header_fields(vault, entry.entry_id, seq, hlc, &history);
         let record = seal(header, entry, vk, self.identity())?;
         if Store::insert_record(tx, &record)? != InsertOutcome::Inserted {
             return Err(Error::Storage("own record conflicts".into()));
