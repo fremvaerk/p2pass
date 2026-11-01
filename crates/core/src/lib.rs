@@ -25,6 +25,7 @@ pub(crate) mod test_vectors;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
 pub mod totp;
+pub mod transport;
 mod vault;
 
 pub use crate::core::{Core, CoreConfig, CoreEvent, LockState};
@@ -35,6 +36,10 @@ pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
 pub use ingest::QuarantineReason;
 pub use settings::SettingsApi;
+pub use transport::{
+    AddrHint, PathKind, PathPolicy, Stream, TResult, Transport, TransportError, TransportEvent,
+    classify, io_error,
+};
 pub use vault::{MemberInfo, VaultApi, VaultSummary};
 
 /// Result type used across the crate.
@@ -82,7 +87,8 @@ pub enum Error {
     BiometricCancelled,
     #[error("biometric enrollment changed; unlock with the password")]
     BiometricInvalidated,
-    // Transport(TransportError) added in plan 1B
+    #[error("transport: {0}")]
+    Transport(#[from] TransportError),
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("storage error: {0}")]
