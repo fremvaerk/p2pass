@@ -336,7 +336,7 @@ Snapshots: `invite-sheet`, `join-confirm`, `join-waiting`, `settings-devices`.
 
 ### Task 12: Touch ID through the ADR 0010 Keychain item — **fork on Open decision 1**
 
-**Gate:** Before Step 1, read the user's answer to the index "Open decisions for the user" item 1.
+**Gate:** Before Step 1, read the user's answer to the index "Open decisions for the user" item 1. (2026-11-01: the user chose (a); the index lists the identity, Team ID and profile path. The free profile expires every 7 days: if `make-app.sh --sign` reports an expired profile, rebuild the temporary Xcode project and use the new profile path.)
 - **(a) a signing identity exists**: do all steps.
 - **(b) no identity**: do not start this task. Leave it unchecked with the note "blocked on signing identity (index Open decision 1)". The app ships with password unlock (Task 4); `docs/testing/desktop-manual.md` records §13 "lock/unlock with Touch ID" as **not met**. Do not build a substitute (for example an `LAContext` check that gates a key held in memory): it does not meet ADR 0010.
 
