@@ -549,3 +549,105 @@ fn database_file_is_private() {
         }
     }
 }
+
+fn device_setup(salt: u8) -> super::DeviceSetup {
+    super::DeviceSetup {
+        salt: [salt; 16],
+        kdf: crate::KdfParams::TEST,
+        password_check: vec![0xcc; 72],
+        key_generation: 0,
+        index_generation: 0,
+    }
+}
+
+#[test]
+fn device_setup_written_once_and_kept_with_clock_and_peer_id() {
+    let (_d, mut s) = open();
+    assert_eq!(s.device_setup().unwrap(), None);
+    s.tx(|tx| Store::set_peer_id(tx, author())).unwrap();
+    assert_eq!(s.device_setup().unwrap(), None);
+    assert!(
+        s.tx(|tx| Store::insert_device_setup(tx, &device_setup(1)))
+            .unwrap()
+    );
+    assert!(
+        !s.tx(|tx| Store::insert_device_setup(tx, &device_setup(2)))
+            .unwrap()
+    );
+    let h = Hlc {
+        wall_ms: 9,
+        counter: 1,
+    };
+    s.tx(|tx| Store::save_clock(tx, h)).unwrap();
+    assert_eq!(s.device_setup().unwrap(), Some(device_setup(1)));
+    assert_eq!(s.load_clock().unwrap(), h);
+    let peer: Vec<u8> = s
+        .conn
+        .query_row("SELECT peer_id FROM devices WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(peer, author().0);
+}
+
+#[test]
+fn device_setup_with_bad_salt_length_is_storage_error() {
+    let (_d, mut s) = open();
+    s.tx(|tx| Store::insert_device_setup(tx, &device_setup(1)))
+        .unwrap();
+    s.conn
+        .execute("UPDATE devices SET salt = x'0102'", [])
+        .unwrap();
+    assert!(matches!(s.device_setup(), Err(Error::Storage(_))));
+}
+
+#[test]
+fn wrapped_keys_by_generation() {
+    let (_d, mut s) = open();
+    let (a, b) = (VaultId([1; 32]), VaultId([2; 32]));
+    s.tx(|tx| {
+        Store::put_wrapped_key(tx, b, 0, b"wb")?;
+        Store::put_wrapped_key(tx, a, 0, b"old")?;
+        Store::put_wrapped_key(tx, a, 0, b"wa")?;
+        Store::put_wrapped_key(tx, a, 1, b"next")
+    })
+    .unwrap();
+    assert_eq!(
+        s.wrapped_keys(0).unwrap(),
+        [(a, b"wa".to_vec()), (b, b"wb".to_vec())]
+    );
+    assert_eq!(s.wrapped_keys(1).unwrap(), [(a, b"next".to_vec())]);
+    assert!(s.wrapped_keys(2).unwrap().is_empty());
+}
+
+#[test]
+fn index_rows_by_generations() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    let (e1, e2) = (EntryId([1; 16]), EntryId([2; 16]));
+    let ver = (5, 0, author());
+    s.tx(|tx| {
+        Store::put_index_row(tx, v, e2, (0, 0), ver, b"r2")?;
+        Store::put_index_row(tx, v, e1, (0, 0), ver, b"old")?;
+        Store::put_index_row(tx, v, e1, (0, 0), ver, b"r1")?;
+        Store::put_index_row(tx, v, e1, (0, 1), ver, b"next index")?;
+        Store::put_index_row(tx, v, e1, (1, 0), ver, b"next key")
+    })
+    .unwrap();
+    assert_eq!(
+        s.index_rows(0, 0).unwrap(),
+        [(v, e1, b"r1".to_vec()), (v, e2, b"r2".to_vec())]
+    );
+    assert_eq!(
+        s.index_rows(0, 1).unwrap(),
+        [(v, e1, b"next index".to_vec())]
+    );
+    assert_eq!(s.index_rows(1, 0).unwrap(), [(v, e1, b"next key".to_vec())]);
+    let (wall, counter, a): (i64, i64, Vec<u8>) = s
+        .conn
+        .query_row(
+            "SELECT wall_ms, counter, author FROM entry_index WHERE entry_id = ?1",
+            [e2.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((wall, counter, a), (5, 0, author().0.to_vec()));
+}

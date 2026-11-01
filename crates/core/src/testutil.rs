@@ -1,12 +1,18 @@
 //! Fixtures shared by tests in this crate and, behind the `testutil` feature, by other crates.
 
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use crate::core::{Core, CoreConfig};
 use crate::crypto::random_nonce;
-use crate::hlc::Hlc;
+use crate::hlc::{Clock, Hlc};
 use crate::identity::DeviceIdentity;
+use crate::keystore::{KeyStore, MemoryKeyStore};
 use crate::model::{Entry, EntryBody, Secret, SecretField, SecretValue};
 use crate::record::{HeaderFields, RECORD_LIMIT, Record, RecordHeader, seal, seal_unchecked};
 use crate::schema::encode_plaintext;
-use crate::{EntryId, PeerId, VaultId, VaultKey};
+use crate::{EntryId, KdfParams, PeerId, VaultId, VaultKey};
 
 /// A fixed device identity for tests.
 pub fn test_identity() -> DeviceIdentity {
@@ -135,4 +141,32 @@ pub fn record_with(
         author,
     )
     .expect("test entry seals")
+}
+
+/// The fixed time of the manual clock of `core_in` and `reopen`.
+pub const TEST_NOW_MS: u64 = 1_700_000_000_000;
+
+fn test_config(dir: &Path, ks: &MemoryKeyStore, clock: Clock) -> CoreConfig {
+    CoreConfig {
+        db_path: dir.join("p2pass.db"),
+        keystore: KeyStore::Memory(ks.clone()),
+        kdf: KdfParams::TEST,
+        clock,
+        device_name: "test device".into(),
+    }
+}
+
+/// A new core in `dir` with `KdfParams::TEST`, an in-memory key store and a manual clock at
+/// `TEST_NOW_MS`. Returns the key store (for `reopen`) and the clock handle.
+pub fn core_in(dir: &Path) -> (Core, MemoryKeyStore, Arc<AtomicU64>) {
+    let ks = MemoryKeyStore::default();
+    let (clock, now) = Clock::manual(TEST_NOW_MS);
+    let core = Core::open(test_config(dir, &ks, clock)).expect("test core opens");
+    (core, ks, now)
+}
+
+/// Opens the core in `dir` again with the same key store, as after a restart.
+pub fn reopen(dir: &Path, ks: &MemoryKeyStore) -> Core {
+    let (clock, _) = Clock::manual(TEST_NOW_MS);
+    Core::open(test_config(dir, ks, clock)).expect("test core reopens")
 }

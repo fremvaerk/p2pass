@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::hlc::Hlc;
 use crate::members::MemberRecord;
 use crate::record::Record;
-use crate::{EntryId, Error, PeerId, Result, VaultId};
+use crate::{EntryId, Error, KdfParams, PeerId, Result, VaultId};
 
 #[cfg(test)]
 mod tests;
@@ -290,6 +290,201 @@ impl Store {
         )?;
         Ok(())
     }
+
+    // --- device setup (§4.1, §4.5) ---
+
+    /// Records this device's own peer id, creating the `devices` row if it is absent.
+    pub fn set_peer_id(tx: &Transaction, peer: PeerId) -> Result<()> {
+        tx.execute(
+            "INSERT INTO devices (id, peer_id) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET peer_id = ?1",
+            [peer.0],
+        )?;
+        Ok(())
+    }
+
+    /// The password setup of this device; `None` until `insert_device_setup` ran.
+    pub fn device_setup(&self) -> Result<Option<DeviceSetup>> {
+        type Row = (
+            Vec<u8>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT salt, kdf_m, kdf_t, kdf_p, password_check, key_generation,
+                        index_generation
+                 FROM devices WHERE id = 1 AND salt IS NOT NULL",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((salt, Some(m), Some(t), Some(p), Some(check), Some(kgen), Some(igen))) = row
+        else {
+            return match row {
+                None => Ok(None),
+                Some(_) => Err(corrupt()),
+            };
+        };
+        let u32_of = |v: i64| u32::try_from(v).map_err(|_| corrupt());
+        let u64_of = |v: i64| u64::try_from(v).map_err(|_| corrupt());
+        Ok(Some(DeviceSetup {
+            salt: salt.try_into().map_err(|_| corrupt())?,
+            kdf: KdfParams {
+                m_kib: u32_of(m)?,
+                t: u32_of(t)?,
+                p: u32_of(p)?,
+            },
+            password_check: check,
+            key_generation: u64_of(kgen)?,
+            index_generation: u64_of(igen)?,
+        }))
+    }
+
+    /// Stores the first password setup. Returns false (and writes nothing) if a salt is
+    /// already stored.
+    pub fn insert_device_setup(tx: &Transaction, s: &DeviceSetup) -> Result<bool> {
+        let n = tx.execute(
+            "INSERT INTO devices (id, salt, kdf_m, kdf_t, kdf_p, password_check, key_generation,
+                                  index_generation)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET
+                 salt = ?1, kdf_m = ?2, kdf_t = ?3, kdf_p = ?4, password_check = ?5,
+                 key_generation = ?6, index_generation = ?7
+             WHERE devices.salt IS NULL",
+            params![
+                s.salt,
+                s.kdf.m_kib,
+                s.kdf.t,
+                s.kdf.p,
+                s.password_check,
+                to_i64(s.key_generation)?,
+                to_i64(s.index_generation)?
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    // --- wrapped vault keys and the encrypted index ---
+
+    /// Stores `vault`'s key wrapped under the local key of `key_generation`, replacing any
+    /// earlier value.
+    pub fn put_wrapped_key(
+        tx: &Transaction,
+        vault: VaultId,
+        key_generation: u64,
+        wrapped: &[u8],
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT OR REPLACE INTO wrapped_keys (vault_id, key_generation, wrapped)
+             VALUES (?1, ?2, ?3)",
+            params![vault.0, to_i64(key_generation)?, wrapped],
+        )?;
+        Ok(())
+    }
+
+    /// Every wrapped vault key of `key_generation`, in vault id order.
+    pub fn wrapped_keys(&self, key_generation: u64) -> Result<Vec<(VaultId, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT vault_id, wrapped FROM wrapped_keys WHERE key_generation = ?1
+             ORDER BY vault_id",
+        )?;
+        let rows = stmt.query_map([to_i64(key_generation)?], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        rows.map(|row| {
+            let (vault, wrapped) = row?;
+            Ok((vault_id(vault)?, wrapped))
+        })
+        .collect()
+    }
+
+    /// Stores the encrypted index row of `entry`, replacing an earlier row of the same
+    /// generations. `version` is `(wall_ms, counter, author)` of the record the row shows.
+    pub fn put_index_row(
+        tx: &Transaction,
+        vault: VaultId,
+        entry: EntryId,
+        generations: (u64, u64),
+        version: (u64, u32, PeerId),
+        blob: &[u8],
+    ) -> Result<()> {
+        let (key_generation, index_generation) = generations;
+        let (wall_ms, counter, author) = version;
+        tx.execute(
+            "INSERT OR REPLACE INTO entry_index (vault_id, entry_id, key_generation,
+                                                 index_generation, wall_ms, counter, author, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                vault.0,
+                entry.0,
+                to_i64(key_generation)?,
+                to_i64(index_generation)?,
+                to_i64(wall_ms)?,
+                counter,
+                author.0,
+                blob
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every encrypted index row of `(key_generation, index_generation)`, in id order.
+    pub fn index_rows(
+        &self,
+        key_generation: u64,
+        index_generation: u64,
+    ) -> Result<Vec<(VaultId, EntryId, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT vault_id, entry_id, blob FROM entry_index
+             WHERE key_generation = ?1 AND index_generation = ?2
+             ORDER BY vault_id, entry_id",
+        )?;
+        let rows = stmt.query_map(
+            params![to_i64(key_generation)?, to_i64(index_generation)?],
+            |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (vault, entry, blob) = row?;
+            let entry = EntryId(entry.try_into().map_err(|_| corrupt())?);
+            Ok((vault_id(vault)?, entry, blob))
+        })
+        .collect()
+    }
+}
+
+/// The password setup stored in the `devices` row (§4.1): plaintext, no secret. The
+/// password check proves a local key without any vault (SQ9).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceSetup {
+    pub salt: [u8; 16],
+    pub kdf: KdfParams,
+    pub password_check: Vec<u8>,
+    /// Generation of the local key; `wrapped_keys` and `entry_index` rows carry it (§7).
+    pub key_generation: u64,
+    /// Generation of the index rows (§4.5 index execution model).
+    pub index_generation: u64,
 }
 
 /// What `insert_record` and `insert_quarantine` did.
