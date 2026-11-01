@@ -163,14 +163,14 @@ impl Core {
             }
             r.verify_sig()?;
         }
-        let before = valid_peers(vault, &genesis, &store.members(vault)?);
+        let before = valid_peers(vault, &genesis, &store.members(vault)?.0);
         store.tx(|tx| {
             for r in &recs {
                 Store::insert_member(tx, r)?;
             }
             Ok(())
         })?;
-        let after = valid_peers(vault, &genesis, &store.members(vault)?);
+        let after = valid_peers(vault, &genesis, &store.members(vault)?.0);
         Ok(after.difference(&before).count())
     }
 
@@ -208,7 +208,7 @@ impl Core {
         let _ = checkpoint;
         let mut store = self.store();
         let genesis = store.vault_genesis(vault)?.ok_or(Error::NotFound)?;
-        let members = valid_peers(vault, &genesis, &store.members(vault)?);
+        let members = valid_peers(vault, &genesis, &store.members(vault)?.0);
         let forked = store.forked_authors(vault)?;
         let mut collision = None;
         let stored = store.tx(|tx| {
@@ -890,12 +890,12 @@ mod tests {
             BTreeSet::from([e.entry_id])
         );
         assert_eq!(store.records_for_entry(f.v, e.entry_id).unwrap().len(), 1);
-        assert_eq!(store.index_rows(0, 0).unwrap().len(), 1);
+        assert_eq!(store.index_rows(0, 0).unwrap().0.len(), 1);
         f.c.unlock(PW).unwrap();
         assert!(store.unprocessed_entries(f.v).unwrap().is_empty());
         assert_eq!(titles(&f, FolderFilter::All), ["from peer"]);
         assert_eq!(f.c.entry().get(f.v, e.entry_id).unwrap().body, e.body);
-        assert_eq!(store.index_rows(0, 0).unwrap().len(), 2);
+        assert_eq!(store.index_rows(0, 0).unwrap().0.len(), 2);
         // A restart reads the written row.
         drop(f.c);
         let c = reopen(f.dir.path(), &f.ks);
@@ -1086,7 +1086,7 @@ mod tests {
     }
 
     fn rows_of_generation(dir: &Path, g: u64) -> usize {
-        store_at(dir).index_rows(0, g).unwrap().len()
+        store_at(dir).index_rows(0, g).unwrap().0.len()
     }
 
     #[test]
@@ -1331,6 +1331,47 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn index_row_with_malformed_id_is_skipped_counted_and_written_again_on_unlock() {
+        let f = fixture();
+        let e = login("kept");
+        f.c.entry().save(f.v, &e).unwrap();
+        f.c.lock();
+        // Only the row of `kept` is damaged: the `VaultMeta` row stays good.
+        rusqlite::Connection::open(f.dir.path().join("p2pass.db"))
+            .unwrap()
+            .execute(
+                "UPDATE entry_index SET vault_id = x'00' WHERE entry_id = ?1",
+                [e.entry_id.0],
+            )
+            .unwrap();
+        f.c.unlock(PW).unwrap();
+        f.c.with_unlocked(|u| {
+            assert_eq!(u.index_skipped, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(titles(&f, FolderFilter::All), ["kept"]);
+        // The damaged row has another primary key, so `process_on_unlock` added a new good row
+        // and the damaged one stays until `change_password` or `rebuild_index` deletes the old
+        // generation: it is counted again on every reopen.
+        let (rows, damaged) = store_at(f.dir.path()).index_rows(0, 0).unwrap();
+        assert_eq!(damaged, 1);
+        assert!(
+            rows.iter().any(|(v, id, _)| (*v, *id) == (f.v, e.entry_id)),
+            "a good row of `kept` was written again"
+        );
+        drop(f.c);
+        let c = reopen(f.dir.path(), &f.ks);
+        c.unlock(PW).unwrap();
+        c.with_unlocked(|u| {
+            assert_eq!(u.index_skipped, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(c.entry().get(f.v, e.entry_id).unwrap().body.title(), "kept");
     }
 
     #[test]

@@ -355,7 +355,7 @@ impl VaultApi<'_> {
         let (genesis, records, names) = {
             let store = self.core.store();
             let genesis = store.vault_genesis(vault)?.ok_or(Error::NotFound)?;
-            (genesis, store.members(vault)?, store.peer_names(vault)?)
+            (genesis, store.members(vault)?.0, store.peer_names(vault)?)
         };
         let mut seen = BTreeSet::new();
         Ok(valid_members(vault, &genesis, &records)
@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(members[0].peer, c.peer_id());
         assert!(members[0].is_self);
         assert_eq!(members[0].name.as_deref(), Some("test device"));
-        let stored = store_at(dir.path()).members(v).unwrap();
+        let stored = store_at(dir.path()).members(v).unwrap().0;
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].member, stored[0].added_by);
         assert_eq!(stored[0].role, crate::members::Role::Full);
@@ -626,7 +626,7 @@ mod tests {
         let store = store_at(dir.path());
         assert!(store.vault_ids().unwrap().is_empty());
         assert!(store.wrapped_keys(0).unwrap().is_empty());
-        assert!(store.index_rows(0, 0).unwrap().is_empty());
+        assert!(store.index_rows(0, 0).unwrap().0.is_empty());
         assert!(c.vault().list().unwrap().is_empty());
         c.with_unlocked(|u| {
             assert!(u.vault_keys().is_empty());
@@ -657,7 +657,7 @@ mod tests {
         let (dir, c, _) = setup();
         let v = c.vault().create("a").unwrap();
         let store = store_at(dir.path());
-        let member_hlc = store.members(v).unwrap()[0].hlc;
+        let member_hlc = store.members(v).unwrap().0[0].hlc;
         let meta_hlc = meta_records(dir.path(), v)[0].header.hlc;
         assert!(meta_hlc > member_hlc);
         assert_eq!(store.load_clock().unwrap(), meta_hlc);
@@ -716,7 +716,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(titles, [("two".to_string(), r2.version())]);
-        assert_eq!(store_at(dir.path()).index_rows(0, 0).unwrap().len(), 2);
+        assert_eq!(store_at(dir.path()).index_rows(0, 0).unwrap().0.len(), 2);
     }
 
     #[test]
@@ -765,7 +765,7 @@ mod tests {
         assert_eq!(store.wrapped_keys(0).unwrap().len(), 1);
         assert_eq!(meta_records(dir.path(), v).len(), 1);
         assert!(store.records_for_entry(v, e.entry_id).unwrap().is_empty());
-        assert_eq!(store.index_rows(0, 0).unwrap().len(), 1);
+        assert_eq!(store.index_rows(0, 0).unwrap().0.len(), 1);
         assert_eq!(ks.accounts().len(), 2); // device identity and one topic key
         // The live session matches the disk, and writes work again.
         assert_eq!(names(c.vault().list()), ["a"]);

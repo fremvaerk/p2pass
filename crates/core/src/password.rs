@@ -86,7 +86,9 @@ impl Core {
             .checked_add(1)
             .ok_or_else(|| Error::Storage("key generation overflow".into()))?;
         let wrapped = store.wrapped_keys(key_generation)?;
-        let rows = store.index_rows(key_generation, index_generation)?;
+        // A row with a malformed id has the old generation tag: it is deleted with the others
+        // and counted as skipped.
+        let (rows, damaged) = store.index_rows(key_generation, index_generation)?;
         let skipped = store.tx(|tx| {
             for (vault, blob) in &wrapped {
                 let rewrapped = match unwrap_vault_key(&old_key, *vault, blob) {
@@ -96,7 +98,7 @@ impl Core {
                 };
                 Store::put_wrapped_key(tx, *vault, next, &rewrapped)?;
             }
-            let mut skipped = 0;
+            let mut skipped = damaged;
             for (vault, entry, blob) in &rows {
                 let Ok(row) = open_row(&old_key, *vault, *entry, blob) else {
                     skipped += 1;
@@ -191,7 +193,7 @@ mod tests {
                 wrapped.push((kg, v, w));
             }
             for ig in 0..4 {
-                for (_, _, blob) in s.index_rows(kg, ig).unwrap() {
+                for (_, _, blob) in s.index_rows(kg, ig).unwrap().0 {
                     index.push((kg, ig, blob));
                 }
             }
@@ -447,6 +449,32 @@ mod tests {
     }
 
     #[test]
+    fn password_change_counts_a_malformed_index_row_as_skipped() {
+        let f = fixture();
+        let db = rusqlite::Connection::open(f.dir.path().join("p2pass.db")).unwrap();
+        db.execute(
+            "UPDATE entry_index SET vault_id = x'00' WHERE entry_id = ?1",
+            [f.e.0],
+        )
+        .unwrap();
+        assert_eq!(f.c.change_password_counting(OLD, NEW).unwrap(), 1);
+        let damaged: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM entry_index WHERE length(vault_id) != 32",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            damaged, 0,
+            "the damaged row is deleted with the old generation"
+        );
+        f.c.lock();
+        f.c.unlock(NEW).unwrap();
+        assert_intact(&f.c, f.v, f.e);
+    }
+
+    #[test]
     fn password_change_skips_index_rows_that_do_not_open() {
         let f = fixture();
         let s = setup_at(f.dir.path());
@@ -483,7 +511,7 @@ mod tests {
         assert!(index.iter().all(|(kg, _, _)| *kg == 1));
         let s = setup_at(f.dir.path());
         let nk = derive_local_key(NEW, &s.salt, &s.kdf).unwrap();
-        let rows = store_at(f.dir.path()).index_rows(1, 0).unwrap();
+        let rows = store_at(f.dir.path()).index_rows(1, 0).unwrap().0;
         let (_, _, blob) = rows
             .iter()
             .find(|(rv, re, _)| (*rv, *re) == (v, good))

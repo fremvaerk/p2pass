@@ -451,9 +451,32 @@ fn version_vector_has_one_mark_per_author() {
         &mut s,
         &rec_by(test_vault_id(), test_entry_id(), &other, 2, 1000, 0),
     );
-    let vv = s.version_vector(test_vault_id()).unwrap();
+    let (vv, skipped) = s.version_vector(test_vault_id()).unwrap();
     assert_eq!(vv, BTreeMap::from([(author(), 2), (other.peer_id(), 0)]));
-    assert!(s.version_vector(VaultId([9; 32])).unwrap().is_empty());
+    assert_eq!(skipped, 0);
+    assert!(s.version_vector(VaultId([9; 32])).unwrap().0.is_empty());
+}
+
+#[test]
+fn version_vector_skips_and_counts_a_malformed_author() {
+    let (_d, mut s) = open();
+    let other = DeviceIdentity::from_bytes(&[0x55; 64]).unwrap();
+    add(&mut s, &rec(1));
+    add(&mut s, &rec(2));
+    add(
+        &mut s,
+        &rec_by(test_vault_id(), test_entry_id(), &other, 1, 1000, 0),
+    );
+    s.conn
+        .execute(
+            "UPDATE records SET author = x'00' WHERE author = ?1",
+            [other.peer_id().0],
+        )
+        .unwrap();
+    assert_eq!(
+        s.version_vector(test_vault_id()).unwrap(),
+        (BTreeMap::from([(author(), 2)]), 1)
+    );
 }
 
 #[test]
@@ -526,8 +549,48 @@ fn members_dedupe_by_member_and_adder() {
     );
     assert!(s.tx(|tx| Store::insert_member(tx, &m)).unwrap());
     assert!(!s.tx(|tx| Store::insert_member(tx, &m)).unwrap());
-    assert_eq!(s.members(test_vault_id()).unwrap(), [m]);
-    assert!(s.members(VaultId([9; 32])).unwrap().is_empty());
+    assert_eq!(s.members(test_vault_id()).unwrap(), (vec![m], 0));
+    assert!(s.members(VaultId([9; 32])).unwrap().0.is_empty());
+}
+
+#[test]
+fn members_skips_and_counts_an_undecodable_wire() {
+    use crate::members::{MemberRecord, Role};
+    let (_d, mut s) = open();
+    let a = test_identity();
+    let b = DeviceIdentity::from_bytes(&[0x55; 64]).unwrap();
+    let hlc = Hlc {
+        wall_ms: 5,
+        counter: 0,
+    };
+    let m_a = MemberRecord::sign(
+        test_vault_id(),
+        a.peer_id(),
+        a.enc_public(),
+        Role::Full,
+        hlc,
+        &a,
+    );
+    let m_b = MemberRecord::sign(
+        test_vault_id(),
+        b.peer_id(),
+        b.enc_public(),
+        Role::Full,
+        hlc,
+        &a,
+    );
+    s.tx(|tx| {
+        Store::insert_member(tx, &m_a)?;
+        Store::insert_member(tx, &m_b)
+    })
+    .unwrap();
+    s.conn
+        .execute(
+            "UPDATE members SET wire = x'00' WHERE member = ?1",
+            [b.peer_id().0],
+        )
+        .unwrap();
+    assert_eq!(s.members(test_vault_id()).unwrap(), (vec![m_a], 1));
 }
 
 #[test]
@@ -678,13 +741,16 @@ fn index_rows_by_generations() {
     .unwrap();
     assert_eq!(
         s.index_rows(0, 0).unwrap(),
-        [(v, e1, b"r1".to_vec()), (v, e2, b"r2".to_vec())]
+        (vec![(v, e1, b"r1".to_vec()), (v, e2, b"r2".to_vec())], 0)
     );
     assert_eq!(
         s.index_rows(0, 1).unwrap(),
-        [(v, e1, b"next index".to_vec())]
+        (vec![(v, e1, b"next index".to_vec())], 0)
     );
-    assert_eq!(s.index_rows(1, 0).unwrap(), [(v, e1, b"next key".to_vec())]);
+    assert_eq!(
+        s.index_rows(1, 0).unwrap(),
+        (vec![(v, e1, b"next key".to_vec())], 0)
+    );
     let (wall, counter, a): (i64, i64, Vec<u8>) = s
         .conn
         .query_row(
@@ -694,6 +760,50 @@ fn index_rows_by_generations() {
         )
         .unwrap();
     assert_eq!((wall, counter, a), (5, 0, author().0.to_vec()));
+}
+
+#[test]
+fn index_rows_skips_and_counts_a_malformed_vault_id() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    let (e1, e2) = (EntryId([1; 16]), EntryId([2; 16]));
+    let ver = (5, 0, author());
+    s.tx(|tx| {
+        Store::put_index_row(tx, v, e1, (0, 0), ver, b"r1")?;
+        Store::put_index_row(tx, v, e2, (0, 0), ver, b"r2")
+    })
+    .unwrap();
+    s.conn
+        .execute(
+            "UPDATE entry_index SET vault_id = x'00' WHERE entry_id = ?1",
+            [e2.0],
+        )
+        .unwrap();
+    let (rows, skipped) = s.index_rows(0, 0).unwrap();
+    assert_eq!((rows, skipped), (vec![(v, e1, b"r1".to_vec())], 1));
+}
+
+#[test]
+fn index_rows_skips_and_counts_a_malformed_entry_id() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    let (e1, e2) = (EntryId([1; 16]), EntryId([2; 16]));
+    let ver = (5, 0, author());
+    s.tx(|tx| {
+        Store::put_index_row(tx, v, e1, (0, 0), ver, b"r1")?;
+        Store::put_index_row(tx, v, e2, (0, 0), ver, b"r2")
+    })
+    .unwrap();
+    s.conn
+        .execute(
+            "UPDATE entry_index SET entry_id = x'00' WHERE blob = x'7232'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        s.index_rows(0, 0).unwrap(),
+        (vec![(v, e1, b"r1".to_vec())], 1)
+    );
 }
 
 #[test]

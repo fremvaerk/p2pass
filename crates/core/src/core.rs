@@ -117,8 +117,9 @@ pub(crate) struct Unlocked {
     /// `index_generation` of the stored setup. `rebuild_index` advances it while unlocked, so
     /// it is read through `generations()` under the store mutex, where the rebuild changes it.
     index_generation: AtomicU64,
-    /// Index rows that did not decrypt at unlock and are not in `index`. Their entries have no
-    /// in-memory row, so `process_on_unlock` writes them again.
+    /// Index rows that did not decrypt at unlock, or that the store skipped for a malformed id,
+    /// and are not in `index`. Their entries have no in-memory row, so `process_on_unlock`
+    /// writes them again.
     // Diagnostics; read by tests only.
     #[allow(dead_code)]
     pub(crate) index_skipped: usize,
@@ -415,7 +416,7 @@ impl Core {
         if self.current().is_some() {
             return Ok(());
         }
-        let (wrapped, rows) = {
+        let (wrapped, (rows, damaged)) = {
             let store = self.store();
             (
                 store.wrapped_keys(setup.key_generation)?,
@@ -435,7 +436,8 @@ impl Core {
             }
         }
         let mut index = Index::default();
-        let mut index_skipped = 0;
+        // A row with a malformed id was skipped by the store; the entry gets a new row below.
+        let mut index_skipped = damaged;
         for (vault, entry, blob) in rows {
             match open_row(&local_key, vault, entry, &blob) {
                 Ok(row) => index.push(row),

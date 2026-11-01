@@ -160,13 +160,23 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Every stored member record of `vault`, oldest insert first.
-    pub fn members(&self, vault: VaultId) -> Result<Vec<MemberRecord>> {
+    /// Every stored member record of `vault`, oldest insert first, and the number of rows
+    /// skipped because their wire bytes do not decode (damage: one such row must not hide the
+    /// other members). A skipped member is unknown until a peer sends it again.
+    pub fn members(&self, vault: VaultId) -> Result<(Vec<MemberRecord>, usize)> {
         let mut stmt = self
             .conn
             .prepare("SELECT wire FROM members WHERE vault_id = ?1 ORDER BY rowid")?;
         let rows = stmt.query_map([vault.0], |r| r.get::<_, Vec<u8>>(0))?;
-        rows.map(|w| MemberRecord::from_wire(&w?)).collect()
+        let mut members = Vec::new();
+        let mut undecodable = 0;
+        for wire in rows {
+            match MemberRecord::from_wire(&wire?) {
+                Ok(m) => members.push(m),
+                Err(_) => undecodable += 1,
+            }
+        }
+        Ok((members, undecodable))
     }
 
     // --- records ---
@@ -334,21 +344,29 @@ impl Store {
         contiguous_mark(&self.conn, vault, author)
     }
 
-    /// The contiguous mark of every author with a record in either table.
-    pub fn version_vector(&self, vault: VaultId) -> Result<BTreeMap<PeerId, u64>> {
+    /// The contiguous mark of every author with a record in either table, and the number of
+    /// distinct author values skipped because they are not 32 bytes (damage: one such row must
+    /// not stop the exchange for the other authors).
+    pub fn version_vector(&self, vault: VaultId) -> Result<(BTreeMap<PeerId, u64>, usize)> {
         let mut stmt = self.conn.prepare(
             "SELECT author FROM records WHERE vault_id = ?1
              UNION
              SELECT author FROM quarantine WHERE vault_id = ?1",
         )?;
-        let authors = stmt
-            .query_map([vault.0], |r| r.get::<_, Vec<u8>>(0))?
-            .map(|a| peer_id(a?))
-            .collect::<Result<Vec<_>>>()?;
-        authors
+        let rows = stmt.query_map([vault.0], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut authors = Vec::new();
+        let mut malformed = 0;
+        for author in rows {
+            match peer_id(author?) {
+                Ok(a) => authors.push(a),
+                Err(_) => malformed += 1,
+            }
+        }
+        let marks = authors
             .into_iter()
             .map(|a| Ok((a, self.contiguous_mark(vault, a)?)))
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((marks, malformed))
     }
 
     /// Records of `author` with `seq >= from_seq`, from the log and from quarantine, in `seq`
@@ -759,12 +777,16 @@ impl Store {
         .collect()
     }
 
-    /// Every encrypted index row of `(key_generation, index_generation)`, in id order.
+    /// Every encrypted index row of `(key_generation, index_generation)`, in id order, and the
+    /// number of rows skipped because their `vault_id` or `entry_id` has the wrong length
+    /// (damage: one such row must not fail the unlock). The index is derived data: processing
+    /// on unlock writes a skipped entry's row again.
+    #[allow(clippy::type_complexity)]
     pub fn index_rows(
         &self,
         key_generation: u64,
         index_generation: u64,
-    ) -> Result<Vec<(VaultId, EntryId, Vec<u8>)>> {
+    ) -> Result<(Vec<(VaultId, EntryId, Vec<u8>)>, usize)> {
         let mut stmt = self.conn.prepare(
             "SELECT vault_id, entry_id, blob FROM entry_index
              WHERE key_generation = ?1 AND index_generation = ?2
@@ -780,12 +802,17 @@ impl Store {
                 ))
             },
         )?;
-        rows.map(|row| {
+        let mut index = Vec::new();
+        let mut malformed = 0;
+        for row in rows {
             let (vault, entry, blob) = row?;
-            let entry = EntryId(entry.try_into().map_err(|_| corrupt())?);
-            Ok((vault_id(vault)?, entry, blob))
-        })
-        .collect()
+            let (Ok(vault), Ok(entry)) = (vault_id(vault), <[u8; 16]>::try_from(entry)) else {
+                malformed += 1;
+                continue;
+            };
+            index.push((vault, EntryId(entry), blob));
+        }
+        Ok((index, malformed))
     }
 }
 

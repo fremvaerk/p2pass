@@ -1247,7 +1247,7 @@ mod tests {
         };
         check();
         // The index row is on disk and survives a restart.
-        assert!(store_at(&f).index_rows(0, 0).unwrap().len() >= 2);
+        assert!(store_at(&f).index_rows(0, 0).unwrap().0.len() >= 2);
         let c = reopen(f.dir.path(), &f.ks);
         c.unlock(PW).unwrap();
         assert_eq!(hits(c.search("canary-7f3a")), ["CANARY-7f3a"]);
