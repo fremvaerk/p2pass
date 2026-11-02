@@ -56,7 +56,7 @@ docs/testing/net-iroh-manual.md     # manual checklist L1–L4
 
 ### Task 1: Re-check this plan's Interfaces against the real core API
 
-Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Known issue N1 and Carry-forward to plan 1C first; fold each item into the owning 1C task.
+Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Carry-forward to plan 1C first; fold each item into the owning 1C task.
 
 **Files:**
 - Modify: this plan file, and `docs/superpowers/plans/2026-10-31-phase-1-index.md` if a signature moved.
