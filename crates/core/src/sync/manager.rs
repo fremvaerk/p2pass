@@ -7,7 +7,9 @@
 //! - the scheduler (`run`): reacts to the triggers of §5 and to its retry timer, and dials;
 //! - one task per dial (connect, `Hello`, then the session) and per accepted stream (first
 //!   frame, `Hello`, then the session);
-//! - one task per `join_topic`.
+//! - one task per `join_topic`;
+//! - the invite watcher (`Invites::watch`): burns pending invites on a lock and on their local
+//!   deadline (plan 1B Task 6).
 //!
 //! State. One std `Mutex<State>`, never held across an `.await` and never held while the store
 //! mutex, the key store or the transport is used. Each (vault, peer) has at most one `Slot`: a
@@ -66,6 +68,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::core::{Core, CoreEvent, LocalWrite, SyncStatus};
+use crate::invite::Invites;
 use crate::members::valid_peers;
 use crate::store::Store;
 use crate::sync::session::{SessionOpts, SessionOutcome, run_session};
@@ -527,6 +530,8 @@ pub(crate) struct Manager<T: Transport> {
     emit: Mutex<()>,
     /// Scheduler trigger: `sync_now` and every outcome that changes a due time.
     wake: Notify,
+    /// The invites this device issued and has not burned (plan 1B Task 6).
+    invites: Invites,
     #[cfg(test)]
     dialed: Notify,
 }
@@ -539,6 +544,7 @@ impl<T: Transport> Manager<T> {
         let core_events = core.events();
         let local_writes = core.local_writes();
         let transport_events = transport.events();
+        let lock_rx = core.lock_watch();
         let peers = load_peers(&core);
         let manager = Arc::new(Manager {
             me: core.peer_id(),
@@ -551,16 +557,27 @@ impl<T: Transport> Manager<T> {
             }),
             emit: Mutex::new(()),
             wake: Notify::new(),
+            invites: Invites::default(),
             #[cfg(test)]
             dialed: Notify::new(),
         });
         manager.spawn(Arc::clone(&manager).accept_loop());
         manager.spawn(Arc::clone(&manager).run(core_events, local_writes, transport_events));
+        let watcher = Arc::clone(&manager);
+        manager.spawn(async move { watcher.invites.watch(&watcher.core, lock_rx).await });
         manager
     }
 
     pub(crate) fn core(&self) -> &Core {
         &self.core
+    }
+
+    pub(crate) fn transport(&self) -> &Arc<T> {
+        &self.transport
+    }
+
+    pub(crate) fn invites(&self) -> &Invites {
+        &self.invites
     }
 
     pub(crate) fn sync_status(&self, vault: VaultId) -> SyncStatus {
@@ -579,7 +596,8 @@ impl<T: Transport> Manager<T> {
         self.state().lan_blocked
     }
 
-    /// Stops at once: no new task, every slot dropped, every task aborted. Does not wait.
+    /// Stops at once: no new task, every slot dropped, every invite burned, every task aborted.
+    /// Does not wait.
     pub(crate) fn stop_now(&self) {
         drop(self.stop());
     }
@@ -591,6 +609,8 @@ impl<T: Transport> Manager<T> {
     }
 
     fn stop(&self) -> JoinSet<()> {
+        // No task burns invites any more: burn them now, and take no new one.
+        self.invites.close();
         let mut st = self.state();
         st.stopped = true;
         st.slots.clear();
@@ -1248,7 +1268,8 @@ async fn cancellable(cancelled: oneshot::Receiver<()>, task: impl Future<Output 
     }
 }
 
-async fn sleep_until(at: Option<Instant>) {
+/// Sleeps until `at`; forever for `None`.
+pub(crate) async fn sleep_until(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,

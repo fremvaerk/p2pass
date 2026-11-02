@@ -1,14 +1,22 @@
 //! `Node`: a [`Core`] on a network (plan 1B, index "`Node` and invites"). It runs the sync
 //! manager (`sync::manager`): the accept loop and the scheduler, on the caller's tokio runtime.
-//! Plan 1B Task 6 adds `invite()`, Task 8 `leave()`.
+//! `invite()` gives the inviter side of pairing (`invite`); plan 1B Task 7 adds `accept` and
+//! `confirm`, Task 8 `leave()`.
 
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::VaultId;
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde_bytes::ByteArray;
+use tokio::time::Instant;
+
 use crate::core::{Core, SyncStatus};
+use crate::invite::{INVITE_TTL, INVITE_TTL_MS, Invite};
 use crate::sync::manager::Manager;
 use crate::transport::Transport;
+use crate::{Error, Result, VaultId};
 
 /// A core with its sync manager. Clones share one manager.
 ///
@@ -77,9 +85,97 @@ impl<T: Transport> Node<T> {
         Arc::clone(&self.handle.manager).shutdown()
     }
 
+    /// The inviter side of pairing (§6).
+    pub fn invite(&self) -> InviteApi<'_, T> {
+        InviteApi { node: self }
+    }
+
     #[cfg(test)]
     pub(crate) fn manager(&self) -> &Arc<Manager<T>> {
         &self.handle.manager
+    }
+
+    /// Whether `vault` has an invite that is not burned (test access).
+    #[cfg(test)]
+    pub(crate) fn has_pending_invite(&self, vault: VaultId) -> bool {
+        self.handle.manager.invites().has(vault)
+    }
+}
+
+/// Invites of a [`Node`]: `create` and `cancel` here; `accept` and `confirm` come with plan 1B
+/// Task 7.
+pub struct InviteApi<'a, T: Transport> {
+    node: &'a Node<T>,
+}
+
+impl<T: Transport> InviteApi<'_, T> {
+    /// A new invite for `vault`, valid for 10 minutes by the local timer of this node (§6).
+    ///
+    /// The vault has at most one pending invite: this one replaces (burns) the last. The secret
+    /// stays in the memory of the node. The invite is burned on `cancel`, on its deadline, on a
+    /// lock of the core, and on shutdown.
+    ///
+    /// Errors: `Locked` when the core is locked, `NotFound` when this device has no key of
+    /// `vault`, `Transport(Closed)` after shutdown.
+    pub fn create(&self, vault: VaultId) -> Result<InviteTicket> {
+        let manager = &self.node.handle.manager;
+        let core = manager.core();
+        let mut invite = Invite {
+            vault_id: vault,
+            inviter: core.peer_id(),
+            addr_hints: manager.transport().addr_hints(),
+            secret: ByteArray::new([0; 32]),
+            expires_at: core.now_ms().saturating_add(INVITE_TTL_MS),
+        };
+        OsRng.fill_bytes(&mut *invite.secret);
+        let deadline = Instant::now() + INVITE_TTL;
+        // The table takes the invite inside `with_unlocked`. A lock before the call is an
+        // error. A lock during it makes the call return `Locked`, and the invite goes then. A
+        // lock after it moves the lock watch, and the watcher burns the invite.
+        let added = core.with_unlocked(|u| {
+            if !u.vault_keys().contains_key(&vault) {
+                return Err(Error::NotFound);
+            }
+            manager.invites().add(vault, &invite.secret, deadline)
+        });
+        if added.is_err() {
+            manager.invites().cancel(vault, &invite.secret);
+        }
+        added?;
+        Ok(InviteTicket {
+            code: invite.encode(),
+            expires_at: invite.expires_at,
+        })
+    }
+
+    /// Burns the invite of `ticket`, if it is still the pending invite of its vault. A ticket
+    /// that is not an invite, and a ticket whose invite a newer one replaced, change nothing.
+    pub fn cancel(&self, ticket: &InviteTicket) {
+        if let Ok(invite) = Invite::decode(&ticket.code) {
+            self.node
+                .handle
+                .manager
+                .invites()
+                .cancel(invite.vault_id, &invite.secret);
+        }
+    }
+}
+
+/// What the inviter shows: the invite as text (and as a QR code), and when it expires.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InviteTicket {
+    /// `P2PASS1:` and base32 (`Invite::encode`). Holds the secret of the invite.
+    pub code: String,
+    /// Wall time in ms, advisory (`Invite::expires_at`).
+    pub expires_at: u64,
+}
+
+impl fmt::Debug for InviteTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InviteTicket")
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
     }
 }
 

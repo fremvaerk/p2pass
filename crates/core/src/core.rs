@@ -653,10 +653,9 @@ impl Core {
         out
     }
 
-    /// A receiver that changes on every lock, for async secret calls (§7 (b)). Subscribe
-    /// first, then check the state: a lock before the subscription is not signalled.
-    // Callers arrive with the async secret calls of plan 1B (reads that wait for a confirm).
-    #[allow(dead_code)]
+    /// A receiver that changes on every lock, for async secret calls (§7 (b)) and the burn of
+    /// pending invites (`Invites::watch`). Subscribe first, then check the state: a lock
+    /// before the subscription is not signalled.
     pub(crate) fn lock_watch(&self) -> watch::Receiver<u64> {
         self.inner.lock_tx.subscribe()
     }

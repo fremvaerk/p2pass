@@ -11,6 +11,7 @@ pub mod identity;
 mod ids;
 mod index;
 mod ingest;
+mod invite;
 pub mod keystore;
 pub mod lww;
 pub mod members;
@@ -38,7 +39,8 @@ pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
 pub use ingest::QuarantineReason;
-pub use node::Node;
+pub use invite::Invite;
+pub use node::{InviteApi, InviteTicket, Node};
 pub use settings::SettingsApi;
 pub use transport::{
     AddrHint, PathKind, PathPolicy, Stream, TResult, Transport, TransportError, TransportEvent,

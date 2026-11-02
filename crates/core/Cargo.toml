@@ -19,6 +19,7 @@ blake3 = "1"
 chacha20poly1305 = "0.10"
 ciborium = "0.2"
 crypto_box = { version = "0.9", features = ["seal"] }
+data-encoding = "2"
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 futures = "0.3"
 hex = "0.4.3"
