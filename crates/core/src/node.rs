@@ -276,7 +276,7 @@ mod tests {
     use crate::keystore::KeyStore;
     use crate::model::{Entry, EntryBody, Login};
     use crate::store::Store;
-    use crate::sync::manager::{FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT};
+    use crate::sync::manager::{FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT, Verdict};
     use crate::testutil::{
         PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, install_from,
         paired_cores, vault_key,
@@ -1979,6 +1979,53 @@ mod tests {
         .await;
         assert_eq!(frames(&bytes), [refusal()]);
         drop(silent);
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_member_may_dial_more_vaults_at_once_than_the_per_peer_handshake_limit() {
+        // More vaults than one stranger may hold handshakes for (N1).
+        const SHARED: usize = 6;
+        const { assert!(SHARED > PEER_HANDSHAKE_LIMIT) };
+        let [da, db] = dirs();
+        let (a, b, first) = paired_cores(da.path(), db.path());
+        let mut vaults = vec![first];
+        for n in 1..SHARED {
+            let vault = a.vault().create(&format!("shared {n}")).unwrap();
+            add_peer_member(&a, &b, vault);
+            install_from(&a, &b, vault).unwrap();
+            vaults.push(vault);
+        }
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        // The scan of each node dials every shared vault at once, one stream per vault.
+        for vault in &vaults {
+            in_sync(&na, *vault).await;
+            in_sync(&nb, *vault).await;
+        }
+        // No stream of a member was dropped: no failed dial, no backoff, no second round.
+        for (node, core, other) in [(&na, &a, b.peer_id()), (&nb, &b, a.peer_id())] {
+            assert_eq!(node.manager().open_sessions().len(), SHARED);
+            let dropped = node
+                .manager()
+                .verdicts()
+                .iter()
+                .filter(|(_, _, verdict)| *verdict == Verdict::Unreachable)
+                .count();
+            assert_eq!(
+                dropped, 0,
+                "Unreachable verdicts: a dial of a member was dropped"
+            );
+            assert_eq!(
+                node.manager().dial_log().len(),
+                SHARED,
+                "one dial per vault"
+            );
+            for vault in &vaults {
+                assert_eq!(backoff_of(core, *vault, other), 0);
+            }
+        }
         na.shutdown().await;
         nb.shutdown().await;
     }
