@@ -90,7 +90,8 @@ pub struct IrohConfig {
     pub idle_timeout: Duration,
     /// QUIC keep-alive; must be shorter than `idle_timeout`.
     pub keep_alive: Duration,
-    /// A write with no progress for this long fails `Timeout` (Task 3).
+    /// A write with no progress for this long fails `Timeout`: bounds a peer that stops reading
+    /// but keeps the stream open (QUIC still acknowledges, so the idle timeout never fires).
     pub write_stall: Duration,
     /// A connection with no open stream for this long is closed, on both sides.
     pub conn_idle_close: Duration,
@@ -183,7 +184,7 @@ impl IrohTransport {
         }
         let endpoint = extra(builder).bind().await?;
 
-        let pool = Pool::new(endpoint.clone(), cfg.conn_idle_close);
+        let pool = Pool::new(endpoint.clone(), cfg.conn_idle_close, cfg.write_stall);
         let (accepted_tx, accepted_rx) = mpsc::channel(ACCEPT_QUEUE);
         let accept_task = tokio::spawn(pool.clone().accept_loop(accepted_tx)).abort_handle();
         Ok(Arc::new(IrohTransport {

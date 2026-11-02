@@ -13,7 +13,7 @@
 //! Locks: `std::sync::Mutex` only, never held across an `.await`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use crate::ALPN;
-use crate::stream::IrohStream;
+use crate::stream::{IrohStream, connect_error, connection_error_of};
 
 /// Bidirectional streams a peer may have open on one connection at once (core's member
 /// handshake cap, `HANDSHAKE_LIMIT / 2`). QUIC enforces it: the extra `open_bi` waits.
@@ -34,14 +34,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One per connection; every stream of the connection holds it. Task 3 adds `violated`, Task 4
-/// `selected`.
+/// One per connection; every stream of the connection holds it. Task 4 adds `selected`.
 pub(crate) struct ConnState {
     /// The policy of the pool key; None for an incoming connection.
     pub(crate) policy: Option<PathPolicy>,
     /// Open streams of the connection. A watch (not a bare atomic), so the idle task wakes on
     /// every change of the count.
     streams: watch::Sender<usize>,
+    /// The connection's path policy was violated (a `DirectOnly` connection on a relay path).
+    /// Task 4's watcher sets it (`Release`) before it closes the connection; from then on every
+    /// stream of the connection fails with `RelayOnly`. False until then.
+    pub(crate) violated: AtomicBool,
 }
 
 impl ConnState {
@@ -49,7 +52,12 @@ impl ConnState {
         Arc::new(ConnState {
             policy,
             streams: watch::Sender::new(0),
+            violated: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn violated(&self) -> bool {
+        self.violated.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -69,6 +77,10 @@ impl StreamSlot {
         StreamSlot {
             state: state.clone(),
         }
+    }
+
+    pub(crate) fn state(&self) -> &Arc<ConnState> {
+        &self.state
     }
 }
 
@@ -111,6 +123,8 @@ enum Entry {
 pub(crate) struct Pool {
     endpoint: Endpoint,
     idle_close: Duration,
+    /// `IrohConfig::write_stall` of every stream.
+    write_stall: Duration,
     outgoing: Mutex<HashMap<Key, Entry>>,
     /// Open connections per peer, both directions, all policies.
     open: Mutex<HashMap<PeerId, usize>>,
@@ -118,10 +132,15 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    pub(crate) fn new(endpoint: Endpoint, idle_close: Duration) -> Arc<Pool> {
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        idle_close: Duration,
+        write_stall: Duration,
+    ) -> Arc<Pool> {
         Arc::new(Pool {
             endpoint,
             idle_close,
+            write_stall,
             outgoing: Mutex::new(HashMap::new()),
             open: Mutex::new(HashMap::new()),
             next_dial: AtomicU64::new(0),
@@ -149,13 +168,22 @@ impl Pool {
             // connection while `open_bi` waits for stream credit.
             let slot = StreamSlot::new(&state);
             match conn.open_bi().await {
-                Ok((send, recv)) => return Ok(IrohStream::new(conn, send, recv, peer, slot)),
+                Ok((send, recv)) => {
+                    return Ok(IrohStream::new(
+                        conn,
+                        send,
+                        recv,
+                        peer,
+                        slot,
+                        self.write_stall,
+                    ));
+                }
                 Err(e) => {
                     drop(slot);
                     self.forget(key, conn.stable_id());
                     debug!(error = %e, attempt, "open_bi failed");
                     if attempt == 2 {
-                        return Err(TransportError::Unreachable);
+                        return Err(connect_error(Some(&e)));
                     }
                 }
             }
@@ -248,8 +276,7 @@ impl Pool {
                         outgoing.remove(&key);
                     }
                     debug!(error = %e, "dial failed");
-                    // Task 3 refines the mapping (`Timeout` for a timed-out handshake).
-                    Err(TransportError::Unreachable)
+                    Err(connect_error(connection_error_of(&e)))
                 }
             }
         };
@@ -302,7 +329,8 @@ impl Pool {
         let state = ConnState::new(None);
         self.track(conn.clone(), state.clone(), peer);
         while let Ok((send, recv)) = conn.accept_bi().await {
-            let stream = IrohStream::new(conn.clone(), send, recv, peer, StreamSlot::new(&state));
+            let slot = StreamSlot::new(&state);
+            let stream = IrohStream::new(conn.clone(), send, recv, peer, slot, self.write_stall);
             if accepted.send((peer, stream)).await.is_err() {
                 return; // the transport is gone
             }
@@ -405,8 +433,19 @@ mod tests {
         let local = loopback_endpoint().await;
         let target = loopback_endpoint().await;
         let (accepted, _keep) = mpsc::channel(8);
-        tokio::spawn(Pool::new(target.clone(), Duration::from_secs(60)).accept_loop(accepted));
-        let pool = Pool::new(local.clone(), Duration::from_secs(60));
+        tokio::spawn(
+            Pool::new(
+                target.clone(),
+                Duration::from_secs(60),
+                Duration::from_secs(30),
+            )
+            .accept_loop(accepted),
+        );
+        let pool = Pool::new(
+            local.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        );
         let key = Key::new(PeerId(*target.id().as_bytes()), PathPolicy::AllowRelay);
         let addrs: Vec<TransportAddr> = target.addr().addrs.into_iter().collect();
 
