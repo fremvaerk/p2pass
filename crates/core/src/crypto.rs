@@ -62,13 +62,6 @@ macro_rules! secret_key_type {
 
         // Raw bytes stay inside the crate: UIs never see keys (§3).
         impl $name {
-            // Tests build fixed keys with it. `TopicKey` has no caller yet: plan 1B reads a
-            // topic key from the key store and from a join with it.
-            #[allow(dead_code)]
-            pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
-                Self(bytes)
-            }
-
             pub(crate) fn as_bytes(&self) -> &[u8; KEY_LEN] {
                 &self.0
             }
@@ -95,6 +88,28 @@ secret_key_type!(
     /// One-way derivation of the vault key; seeds the rendezvous topic.
     TopicKey
 );
+
+// Tests build fixed keys with these two; no release code path does.
+impl LocalKey {
+    #[allow(dead_code)]
+    pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl VaultKey {
+    #[allow(dead_code)]
+    pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl TopicKey {
+    /// A topic key read from the key store (`Core::vault_topics`).
+    pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(bytes)
+    }
+}
 
 impl VaultKey {
     /// A fresh random vault key from the OS RNG.

@@ -15,6 +15,7 @@ pub mod keystore;
 pub mod lww;
 pub mod members;
 pub mod model;
+mod node;
 mod password;
 pub mod record;
 pub mod schema;
@@ -30,13 +31,14 @@ pub mod transport;
 mod vault;
 pub mod wire;
 
-pub use crate::core::{Core, CoreConfig, CoreEvent, LockState};
+pub use crate::core::{Core, CoreConfig, CoreEvent, LockState, SyncStatus};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
 pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
 pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
 pub use ingest::QuarantineReason;
+pub use node::Node;
 pub use settings::SettingsApi;
 pub use transport::{
     AddrHint, PathKind, PathPolicy, Stream, TResult, Transport, TransportError, TransportEvent,

@@ -1,0 +1,1214 @@
+//! The sync manager (§5, ADR 0002): accept dispatch, the scheduler, backoff, relay policy and
+//! the sync status of each vault. `Node` owns one.
+//!
+//! Tasks, all in one `JoinSet` that `shutdown` aborts and awaits:
+//! - the accept loop: `Transport::accept`, then one handshake task per stream, so a silent
+//!   dialer never blocks the next one;
+//! - the scheduler (`run`): reacts to the triggers of §5 and to its retry timer, and dials;
+//! - one task per dial (connect, `Hello`, then the session) and per accepted stream (first
+//!   frame, `Hello`, then the session);
+//! - one task per `join_topic`.
+//!
+//! State. One std `Mutex<State>`, never held across an `.await` and never held while the store
+//! mutex, the key store or the transport is used. Each (vault, peer) has at most one `Slot`: a
+//! dial in progress or an open session. A slot carries an id; a task reports its outcome only
+//! while its slot still has that id, so a replaced slot's task changes nothing. Dropping a slot
+//! drops its `cancel` sender, which ends the task that owns it (and drops its stream).
+//!
+//! Simultaneous dials: the session dialed by the lower `PeerId` stays. A responder refuses an
+//! incoming `Hello` (it closes the stream without an answer) only when the dialer has the
+//! higher id and this side has its own dial (in progress or open) to it. Otherwise the incoming
+//! session replaces whatever slot exists: the peer dials only when it has no session, so an
+//! open session it dials again is stale. The losing dialer reads `Closed` and counts one
+//! failure, which the session that stays resets when it succeeds.
+//!
+//! Status, per vault, over its valid members (`SyncStatus`):
+//! - `Paused { relay_only }` when a member is marked relay-only;
+//! - else `Syncing` when a reachable member has not completed a session: an open session
+//!   before its `Done` exchange, or a session that ended incomplete and waits for its retry;
+//! - else `InSync` when a reachable member exists (each has completed a session);
+//! - else `NoPeers`.
+//!
+//! A member is reachable from its last session start until a connect or a handshake with it
+//! fails. A relay-only mark comes from a `RelayOnly` connect error, a session that ends with
+//! `RelayOnly`, or a relay refusal (`Hello { vaults: [] }` on a relayed stream, SQ39), on
+//! either side. `VaultsChanged`, `PathChanged { Direct }` and `PeerSeen` lift the dial gate of
+//! a mark: the member is dialed again, and the mark stays shown until that attempt decides (a
+//! session that starts clears it; another refusal keeps it). So the status does not flash
+//! `NoPeers` between the trigger and the answer.
+//!
+//! Backoff, per (vault, peer): a failure is a connect error other than `RelayOnly`, a failed
+//! handshake, or a session that ends incomplete, degraded or with an error other than
+//! `RelayOnly`; a success is a session that ends complete and not degraded. Nothing else
+//! (relay-only, a replaced slot) changes it. Base `min(300 s, max(1 s, 2 × base))`, delay
+//! `base × uniform(0.5, 1.0)`; a success sets the base to 0 and the peer is due at once. Each
+//! outcome is persisted in `peers` (`backoff_ms`, `next_attempt` in wall ms of the core clock);
+//! `start` converts `next_attempt` back to a tokio instant.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures::StreamExt;
+use rand::Rng;
+use rand::rngs::OsRng;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{Notify, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::core::{Core, CoreEvent, LocalWrite, SyncStatus};
+use crate::members::valid_peers;
+use crate::store::Store;
+use crate::sync::session::{SessionOpts, SessionOutcome, run_session};
+use crate::transport::{
+    AddrHint, PathKind, PathPolicy, Stream, Transport, TransportError, TransportEvent,
+};
+use crate::vault::MemberInfo;
+use crate::wire::{self, Msg};
+use crate::{Error, PeerId, Result, Topic, VaultId};
+
+/// The bound on every network wait of the manager: connect, the `Hello` exchange, the
+/// answer to a refused stream (§6, SQ19).
+pub(crate) const NETWORK_WAIT: Duration = Duration::from_secs(30);
+/// The first retry base, and the lowest.
+const BACKOFF_MIN_MS: u64 = 1_000;
+/// The highest retry base (§5: 1 s → 5 min).
+const BACKOFF_MAX_MS: u64 = 300_000;
+/// `write_msg` refuses a longer `device_name`.
+const DEVICE_NAME_LIMIT: usize = 512;
+
+/// The retry base after one more failure.
+fn next_backoff(base_ms: u64) -> u64 {
+    base_ms
+        .saturating_mul(2)
+        .clamp(BACKOFF_MIN_MS, BACKOFF_MAX_MS)
+}
+
+/// `base × uniform(0.5, 1.0)`, in whole ms.
+fn jittered(base_ms: u64) -> u64 {
+    OsRng.gen_range(base_ms / 2..=base_ms)
+}
+
+/// `name` cut to at most 512 bytes at a char boundary.
+fn hello_name(name: &str) -> String {
+    let mut end = name.len().min(DEVICE_NAME_LIMIT);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_owned()
+}
+
+/// The one answer to a `Hello` this device does not take: unknown topic, not a member, or a
+/// relayed stream to a direct-only vault (SQ39). No device name, so a stranger learns nothing.
+fn refusal() -> Msg {
+    Msg::Hello {
+        vaults: Vec::new(),
+        device_name: String::new(),
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `msg`, ends the write side, and lets the caller drop the stream. Best effort, bounded.
+async fn answer_and_close(stream: &mut Box<dyn Stream>, msg: &Msg) {
+    let _ = tokio::time::timeout(NETWORK_WAIT, async {
+        wire::write_msg(stream, msg).await?;
+        stream
+            .shutdown()
+            .await
+            .map_err(|e| Error::Transport(crate::transport::classify(&e)))
+    })
+    .await;
+}
+
+/// What the scheduler knows of one vault, read from the store at each scan.
+struct View {
+    topic: Topic,
+    allow_relay: bool,
+    /// Valid members, this device left out.
+    members: BTreeSet<PeerId>,
+    names: BTreeMap<PeerId, String>,
+    hints: BTreeMap<PeerId, Vec<u8>>,
+}
+
+impl View {
+    fn policy(&self) -> PathPolicy {
+        policy(self.allow_relay)
+    }
+}
+
+fn policy(allow_relay: bool) -> PathPolicy {
+    if allow_relay {
+        PathPolicy::AllowRelay
+    } else {
+        PathPolicy::DirectOnly
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reach {
+    Unknown,
+    Unreachable,
+    Reachable,
+}
+
+/// Per (vault, peer) scheduling and status state.
+struct Peer {
+    /// Un-jittered retry base; 0 after a success.
+    backoff_ms: u64,
+    /// No dial before this instant.
+    due: Instant,
+    reach: Reach,
+    /// A session with the peer completed since it became reachable.
+    synced: bool,
+    relay_only: bool,
+    /// A trigger lifted the dial gate of the relay-only mark; the next attempt decides.
+    relay_retry: bool,
+}
+
+impl Peer {
+    fn new(due: Instant) -> Peer {
+        Peer {
+            backoff_ms: 0,
+            due,
+            reach: Reach::Unknown,
+            synced: false,
+            relay_only: false,
+            relay_retry: false,
+        }
+    }
+
+    /// A session with the peer starts.
+    fn opened(&mut self) {
+        self.reach = Reach::Reachable;
+        self.synced = false;
+        self.relay_only = false;
+        self.relay_retry = false;
+    }
+
+    fn mark_relay_only(&mut self) {
+        self.reach = Reach::Unknown;
+        self.synced = false;
+        self.relay_only = true;
+        self.relay_retry = false;
+    }
+
+    /// One more failure; returns what to persist.
+    fn fail(&mut self, now: Instant, wall_ms: u64) -> (u64, u64) {
+        self.backoff_ms = next_backoff(self.backoff_ms);
+        let delay = jittered(self.backoff_ms);
+        self.due = now + Duration::from_millis(delay);
+        (self.backoff_ms, wall_ms.saturating_add(delay))
+    }
+
+    /// A success; returns what to persist.
+    fn succeed(&mut self, now: Instant, wall_ms: u64) -> (u64, u64) {
+        self.backoff_ms = 0;
+        self.due = now;
+        (0, wall_ms)
+    }
+
+    fn dialable(&self, now: Instant) -> bool {
+        (!self.relay_only || self.relay_retry) && self.due <= now
+    }
+}
+
+enum Phase {
+    Dialing,
+    Open {
+        path: watch::Sender<PathKind>,
+        policy: PathPolicy,
+    },
+}
+
+/// A dial in progress or an open session with one peer for one vault.
+struct Slot {
+    id: u64,
+    /// This side dialed.
+    dialer: bool,
+    phase: Phase,
+    /// Dropping it ends the task that owns the slot.
+    _cancel: oneshot::Sender<()>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestLog {
+    dials: Vec<(VaultId, PeerId, Instant)>,
+    sessions_started: u64,
+}
+
+#[derive(Default)]
+struct State {
+    stopped: bool,
+    tasks: JoinSet<()>,
+    next_id: u64,
+    /// `Core::vault_topics`, refreshed on start, `VaultsChanged`, a lag and an unknown topic.
+    topics: Vec<(VaultId, Topic)>,
+    /// Topics joined, or being joined.
+    joined: HashSet<Topic>,
+    views: BTreeMap<VaultId, View>,
+    peers: HashMap<(VaultId, PeerId), Peer>,
+    slots: HashMap<(VaultId, PeerId), Slot>,
+    /// The last status of each vault in `views`.
+    statuses: BTreeMap<VaultId, SyncStatus>,
+    lan_blocked: bool,
+    #[cfg(test)]
+    log: TestLog,
+}
+
+impl State {
+    fn take_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn peer(&mut self, key: (VaultId, PeerId)) -> &mut Peer {
+        self.peers
+            .entry(key)
+            .or_insert_with(|| Peer::new(Instant::now()))
+    }
+
+    /// Removes the slot `key` if it is still the one with `id`.
+    fn take_slot(&mut self, key: (VaultId, PeerId), id: u64) -> Option<Slot> {
+        if self.slots.get(&key).is_some_and(|s| s.id == id) {
+            self.slots.remove(&key)
+        } else {
+            None
+        }
+    }
+
+    /// Recomputes every vault's status; returns the changes, in vault order.
+    fn refresh_statuses(&mut self) -> Vec<(VaultId, SyncStatus)> {
+        let State {
+            views,
+            peers,
+            statuses,
+            ..
+        } = self;
+        statuses.retain(|vault, _| views.contains_key(vault));
+        let mut changes = Vec::new();
+        for (vault, view) in views.iter() {
+            let status = status_of(peers, *vault, view);
+            if statuses.get(vault).unwrap_or(&SyncStatus::NoPeers) != &status {
+                changes.push((*vault, status.clone()));
+            }
+            statuses.insert(*vault, status);
+        }
+        changes
+    }
+
+    /// Ends every `AllowRelay` session that runs on a relayed path of a vault that is direct
+    /// only now: the relay setting was turned off (SQ5). The member shows as relay-only.
+    fn enforce_policy(&mut self) {
+        let stale: Vec<(VaultId, PeerId)> = self
+            .slots
+            .iter()
+            .filter(|((vault, _), slot)| match &slot.phase {
+                Phase::Open { path, policy } => {
+                    *policy == PathPolicy::AllowRelay
+                        && *path.borrow() == PathKind::Relayed
+                        && self.views.get(vault).is_some_and(|v| !v.allow_relay)
+                }
+                Phase::Dialing => false,
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in stale {
+            self.relay_only(key);
+        }
+    }
+
+    /// `key` is reachable only through a relay that a direct-only side refuses. No session
+    /// with it can live on that path, so its slot goes too (a peer that dials again over the
+    /// relay has no session of its own: the slot is stale, as in `Manager::hello`).
+    fn relay_only(&mut self, key: (VaultId, PeerId)) {
+        self.slots.remove(&key);
+        self.peer(key).mark_relay_only();
+    }
+}
+
+fn status_of(peers: &HashMap<(VaultId, PeerId), Peer>, vault: VaultId, view: &View) -> SyncStatus {
+    let mut relay_only = Vec::new();
+    let (mut syncing, mut synced) = (false, false);
+    for peer in &view.members {
+        let Some(p) = peers.get(&(vault, *peer)) else {
+            continue;
+        };
+        if p.relay_only {
+            relay_only.push(MemberInfo {
+                peer: *peer,
+                name: view.names.get(peer).cloned(),
+                is_self: false,
+            });
+        } else if p.reach == Reach::Reachable {
+            if p.synced {
+                synced = true;
+            } else {
+                syncing = true;
+            }
+        }
+    }
+    if !relay_only.is_empty() {
+        SyncStatus::Paused { relay_only }
+    } else if syncing {
+        SyncStatus::Syncing
+    } else if synced {
+        SyncStatus::InSync
+    } else {
+        SyncStatus::NoPeers
+    }
+}
+
+/// How a dial or an accepted stream ended before or during its session.
+enum Outcome {
+    /// Connect or handshake failed.
+    Unreachable,
+    /// `RelayOnly` connect error or relay refusal.
+    RelayOnly,
+    /// The session ended.
+    Session(Result<SessionOutcome>),
+}
+
+pub(crate) struct Manager<T: Transport> {
+    core: Core,
+    transport: Arc<T>,
+    me: PeerId,
+    /// The local device name for `Hello`, at most 512 bytes.
+    hello_name: String,
+    state: Mutex<State>,
+    /// Taken before `state` by every change that can change a status, and held until the
+    /// change is broadcast, so `SyncStatus` events go out in the order they were computed.
+    /// Nothing else is taken while it is held.
+    emit: Mutex<()>,
+    /// Scheduler trigger: `sync_now` and every outcome that changes a due time.
+    wake: Notify,
+    #[cfg(test)]
+    dialed: Notify,
+}
+
+impl<T: Transport> Manager<T> {
+    /// Subscribes to the core and transport events, loads the stored retry state and spawns the
+    /// accept loop and the scheduler on the current runtime.
+    pub(crate) fn start(core: Core, transport: Arc<T>) -> Arc<Manager<T>> {
+        // Before anything runs: events are not replayed.
+        let core_events = core.events();
+        let local_writes = core.local_writes();
+        let transport_events = transport.events();
+        let peers = load_peers(&core);
+        let manager = Arc::new(Manager {
+            me: core.peer_id(),
+            hello_name: hello_name(core.device_name()),
+            core,
+            transport,
+            state: Mutex::new(State {
+                peers,
+                ..State::default()
+            }),
+            emit: Mutex::new(()),
+            wake: Notify::new(),
+            #[cfg(test)]
+            dialed: Notify::new(),
+        });
+        manager.spawn(Arc::clone(&manager).accept_loop());
+        manager.spawn(Arc::clone(&manager).run(core_events, local_writes, transport_events));
+        manager
+    }
+
+    pub(crate) fn core(&self) -> &Core {
+        &self.core
+    }
+
+    pub(crate) fn sync_status(&self, vault: VaultId) -> SyncStatus {
+        self.state()
+            .statuses
+            .get(&vault)
+            .cloned()
+            .unwrap_or(SyncStatus::NoPeers)
+    }
+
+    pub(crate) fn sync_now(&self) {
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn lan_blocked(&self) -> bool {
+        self.state().lan_blocked
+    }
+
+    /// Stops at once: no new task, every slot dropped, every task aborted. Does not wait.
+    pub(crate) fn stop_now(&self) {
+        drop(self.stop());
+    }
+
+    pub(crate) async fn shutdown(self: Arc<Self>) {
+        let mut tasks = self.stop();
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+
+    fn stop(&self) -> JoinSet<()> {
+        let mut st = self.state();
+        st.stopped = true;
+        st.slots.clear();
+        std::mem::take(&mut st.tasks)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// Runs `f` on the state, then broadcasts the status changes it caused (after the state
+    /// lock is released). `f` must not call `update`, the store or the transport.
+    fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let _order = lock(&self.emit);
+        let (out, changes) = {
+            let mut st = self.state();
+            let out = f(&mut st);
+            (out, st.refresh_statuses())
+        };
+        for (vault, status) in changes {
+            self.core.broadcast(CoreEvent::SyncStatus { vault, status });
+        }
+        out
+    }
+
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut st = self.state();
+        spawn_in(&mut st, task);
+    }
+
+    // --- scheduler ---
+
+    async fn run(
+        self: Arc<Self>,
+        mut core_events: broadcast::Receiver<CoreEvent>,
+        mut local_writes: broadcast::Receiver<LocalWrite>,
+        mut transport_events: impl futures::Stream<Item = TransportEvent> + Send + Unpin + 'static,
+    ) {
+        self.refresh_topics();
+        self.scan();
+        let (mut local_open, mut transport_open) = (true, true);
+        loop {
+            let next = self.next_due();
+            tokio::select! {
+                event = core_events.recv() => match event {
+                    Ok(CoreEvent::Unlocked) => self.scan(),
+                    // `set_allow_relay` sends it too. A lag may have hidden one.
+                    Ok(CoreEvent::VaultsChanged) | Err(RecvError::Lagged(_)) => {
+                        self.refresh_topics();
+                        self.lift_relay(None);
+                        self.scan();
+                    }
+                    Ok(_) => {}
+                    // The manager holds the core, so the channel never closes.
+                    Err(RecvError::Closed) => return,
+                },
+                event = transport_events.next(), if transport_open => match event {
+                    Some(event) => self.on_transport_event(event),
+                    None => transport_open = false,
+                },
+                write = local_writes.recv(), if local_open => match write {
+                    Ok((vault, _)) => {
+                        if self.has_idle_member(vault) {
+                            self.scan();
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => self.scan(),
+                    Err(RecvError::Closed) => local_open = false,
+                },
+                () = self.wake.notified() => self.scan(),
+                () = sleep_until(next) => self.scan(),
+            }
+        }
+    }
+
+    fn on_transport_event(self: &Arc<Self>, event: TransportEvent) {
+        match event {
+            TransportEvent::PeerSeen { peer, .. } => {
+                self.lift_relay(Some(peer));
+                self.scan();
+            }
+            TransportEvent::PathChanged { peer, path } => {
+                self.update(|st| {
+                    for ((_, p), slot) in st.slots.iter() {
+                        if *p == peer
+                            && let Phase::Open { path: tx, .. } = &slot.phase
+                        {
+                            tx.send_replace(path);
+                        }
+                    }
+                    st.enforce_policy();
+                });
+                if path == PathKind::Direct {
+                    self.lift_relay(Some(peer));
+                }
+                self.scan();
+            }
+            TransportEvent::ConnectionLost { .. } => self.scan(),
+            TransportEvent::LanBlocked { blocked } => {
+                self.state().lan_blocked = blocked;
+                self.core.broadcast(CoreEvent::LanBlocked { blocked });
+            }
+        }
+    }
+
+    /// The topics of every vault, from the key store. A failure keeps the last list.
+    fn refresh_topics(&self) {
+        if let Ok(topics) = self.core.vault_topics() {
+            self.state().topics = topics;
+        }
+    }
+
+    /// Lifts the dial gate of the relay-only marks of `peer` (every peer for `None`).
+    fn lift_relay(&self, peer: Option<PeerId>) {
+        let mut st = self.state();
+        for ((_, p), state) in st.peers.iter_mut() {
+            if state.relay_only && peer.is_none_or(|peer| peer == *p) {
+                state.relay_retry = true;
+            }
+        }
+    }
+
+    fn has_idle_member(&self, vault: VaultId) -> bool {
+        let st = self.state();
+        st.views.get(&vault).is_some_and(|view| {
+            view.members
+                .iter()
+                .any(|p| !st.slots.contains_key(&(vault, *p)))
+        })
+    }
+
+    /// The earliest due time of a member that waits for its retry.
+    fn next_due(&self) -> Option<Instant> {
+        let st = self.state();
+        let now = Instant::now();
+        st.views
+            .iter()
+            .flat_map(|(vault, view)| view.members.iter().map(move |p| (*vault, *p)))
+            .filter(|key| !st.slots.contains_key(key))
+            .filter_map(|key| st.peers.get(&key))
+            .filter(|p| !p.relay_only || p.relay_retry)
+            .map(|p| p.due)
+            .filter(|due| *due > now)
+            .min()
+    }
+
+    /// Reads the vaults from the store, joins new topics, and dials every member that has no
+    /// slot, is not relay-only and is due.
+    fn scan(self: &Arc<Self>) {
+        let topics = self.state().topics.clone();
+        let read: Vec<(VaultId, Option<View>)> = topics
+            .iter()
+            .map(|(vault, topic)| (*vault, self.read_view(*vault, *topic).ok()))
+            .collect();
+        let now = Instant::now();
+        self.update(|st| {
+            let mut views = BTreeMap::new();
+            for (vault, view) in read {
+                // A failed read keeps the last view of the vault.
+                if let Some(view) = view.or_else(|| st.views.remove(&vault)) {
+                    views.insert(vault, view);
+                }
+            }
+            st.views = views;
+            st.enforce_policy();
+            if st.stopped {
+                return;
+            }
+            for (_, topic) in &topics {
+                if st.joined.insert(*topic) {
+                    let manager = Arc::clone(self);
+                    let topic = *topic;
+                    spawn_in(st, async move { manager.join(topic).await });
+                }
+            }
+            let mut dials = Vec::new();
+            for (vault, view) in &st.views {
+                for peer in &view.members {
+                    let key = (*vault, *peer);
+                    if st.slots.contains_key(&key) {
+                        continue;
+                    }
+                    let dialable = st.peers.get(&key).is_none_or(|p: &Peer| p.dialable(now));
+                    if dialable {
+                        let hint = view.hints.get(peer).cloned().map(AddrHint);
+                        dials.push((key, view.topic, view.policy(), hint));
+                    }
+                }
+            }
+            for (key, topic, policy, hint) in dials {
+                let id = st.take_id();
+                let (cancel, cancelled) = oneshot::channel();
+                st.peer(key);
+                st.slots.insert(
+                    key,
+                    Slot {
+                        id,
+                        dialer: true,
+                        phase: Phase::Dialing,
+                        _cancel: cancel,
+                    },
+                );
+                let manager = Arc::clone(self);
+                spawn_in(
+                    st,
+                    cancellable(cancelled, async move {
+                        manager.dial(key, id, topic, policy, hint).await;
+                    }),
+                );
+            }
+        });
+    }
+
+    fn read_view(&self, vault: VaultId, topic: Topic) -> Result<View> {
+        let (genesis, records, allow_relay, rows) = {
+            let store = self.core.store();
+            (
+                store.vault_genesis(vault)?,
+                store.members(vault)?.0,
+                store.allow_relay(vault)?,
+                store.peer_rows(vault)?,
+            )
+        };
+        let genesis = genesis.ok_or(Error::NotFound)?;
+        let mut members = valid_peers(vault, &genesis, &records);
+        members.remove(&self.me);
+        let mut names = BTreeMap::new();
+        let mut hints = BTreeMap::new();
+        for row in rows {
+            if let Some(name) = row.name {
+                names.insert(row.peer, name);
+            }
+            if let Some(hint) = row.addr_hint {
+                hints.insert(row.peer, hint);
+            }
+        }
+        Ok(View {
+            topic,
+            allow_relay,
+            members,
+            names,
+            hints,
+        })
+    }
+
+    /// Joins `topic`; a failure lets the next scan try again.
+    async fn join(self: Arc<Self>, topic: Topic) {
+        let joined = tokio::time::timeout(NETWORK_WAIT, self.transport.join_topic(topic)).await;
+        if !matches!(joined, Ok(Ok(()))) {
+            self.state().joined.remove(&topic);
+        }
+    }
+
+    // --- dialing ---
+
+    async fn dial(
+        self: Arc<Self>,
+        key: (VaultId, PeerId),
+        id: u64,
+        topic: Topic,
+        policy: PathPolicy,
+        hint: Option<AddrHint>,
+    ) {
+        let (vault, peer) = key;
+        #[cfg(test)]
+        self.log_dial(key);
+        let connected =
+            tokio::time::timeout(NETWORK_WAIT, self.transport.connect(peer, hint, policy)).await;
+        let mut stream = match connected {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(TransportError::RelayOnly)) => return self.finish(key, id, Outcome::RelayOnly),
+            Ok(Err(_)) | Err(_) => return self.finish(key, id, Outcome::Unreachable),
+        };
+        let hello = Msg::Hello {
+            vaults: vec![topic],
+            device_name: self.hello_name.clone(),
+        };
+        // Not cancel-safe: a stream whose exchange timed out is dropped, never read again.
+        let reply = tokio::time::timeout(NETWORK_WAIT, async {
+            wire::write_msg(&mut stream, &hello).await?;
+            wire::read_msg(&mut stream).await
+        })
+        .await;
+        let device_name = match reply {
+            Ok(Ok(Msg::Hello {
+                vaults,
+                device_name,
+            })) if vaults == [topic] => device_name,
+            // SQ39: a member that refuses a relayed stream refuses the relay.
+            Ok(Ok(Msg::Hello { vaults, .. }))
+                if vaults.is_empty()
+                    && stream.path() == PathKind::Relayed
+                    && self.is_member(vault, peer) =>
+            {
+                return self.finish(key, id, Outcome::RelayOnly);
+            }
+            // A refusal on a direct path (the peer does not hold this device as a member of
+            // the vault), any other frame, a closed stream or a timeout.
+            _ => return self.finish(key, id, Outcome::Unreachable),
+        };
+        self.seen(vault, peer, &device_name);
+        let path_now = stream.path();
+        let opened = self.update(|st| {
+            let slot = st.slots.get_mut(&key).filter(|s| s.id == id)?;
+            let (path, rx) = watch::channel(path_now);
+            slot.phase = Phase::Open { path, policy };
+            st.peer(key).opened();
+            #[cfg(test)]
+            {
+                st.log.sessions_started += 1;
+            }
+            Some(rx)
+        });
+        let Some(path) = opened else {
+            return;
+        };
+        self.follow_path(key, id, stream.as_ref());
+        self.session(key, id, stream, policy, path).await;
+    }
+
+    // --- accepting ---
+
+    async fn accept_loop(self: Arc<Self>) {
+        loop {
+            match self.transport.accept().await {
+                Ok((peer, stream)) => {
+                    let manager = Arc::clone(&self);
+                    self.spawn(async move { manager.incoming(peer, stream).await });
+                }
+                Err(TransportError::Closed) => return,
+                // Not a busy loop on a broken endpoint.
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+    }
+
+    async fn incoming(self: Arc<Self>, peer: PeerId, mut stream: Box<dyn Stream>) {
+        // Not cancel-safe: on a timeout the stream is dropped.
+        let Ok(Ok(first)) = tokio::time::timeout(NETWORK_WAIT, wire::read_msg(&mut stream)).await
+        else {
+            return;
+        };
+        match first {
+            // Plan 1B Task 7 replaces this branch with `join::handle_join_request`.
+            Msg::JoinRequest { .. } => answer_and_close(&mut stream, &Msg::JoinRejected).await,
+            Msg::Hello {
+                vaults,
+                device_name,
+            } => self.hello(peer, stream, &vaults, &device_name).await,
+            // Any other first frame is a protocol error: close.
+            _ => {}
+        }
+    }
+
+    async fn hello(
+        self: Arc<Self>,
+        peer: PeerId,
+        mut stream: Box<dyn Stream>,
+        vaults: &[Topic],
+        device_name: &str,
+    ) {
+        // Exactly one topic per stream (SQ6); the empty form is only an answer.
+        let [topic] = *vaults else {
+            return;
+        };
+        let vault = self
+            .vault_of(topic)
+            .filter(|vault| peer != self.me && self.is_member(*vault, peer));
+        let Some(vault) = vault else {
+            return answer_and_close(&mut stream, &refusal()).await;
+        };
+        let key = (vault, peer);
+        let allow_relay = self.core.store().allow_relay(vault).unwrap_or(false);
+        let path_now = stream.path();
+        if !allow_relay && path_now == PathKind::Relayed {
+            self.update(|st| st.relay_only(key));
+            return answer_and_close(&mut stream, &refusal()).await;
+        }
+        let policy = policy(allow_relay);
+        let (cancel, cancelled) = oneshot::channel();
+        let claimed = self.update(|st| {
+            if st.stopped {
+                return None;
+            }
+            if st.slots.get(&key).is_some_and(|s| s.dialer) && peer > self.me {
+                // Our own dial to the peer wins (lower id): close without an answer.
+                return None;
+            }
+            let id = st.take_id();
+            let (path, rx) = watch::channel(path_now);
+            // Replaces (and so cancels) any slot of this peer.
+            st.slots.insert(
+                key,
+                Slot {
+                    id,
+                    dialer: false,
+                    phase: Phase::Open { path, policy },
+                    _cancel: cancel,
+                },
+            );
+            st.peer(key).opened();
+            #[cfg(test)]
+            {
+                st.log.sessions_started += 1;
+            }
+            Some((id, rx))
+        });
+        let Some((id, path)) = claimed else {
+            return;
+        };
+        self.seen(vault, peer, device_name);
+        let manager = Arc::clone(&self);
+        cancellable(cancelled, async move {
+            let reply = Msg::Hello {
+                vaults: vec![topic],
+                device_name: manager.hello_name.clone(),
+            };
+            let sent =
+                tokio::time::timeout(NETWORK_WAIT, wire::write_msg(&mut stream, &reply)).await;
+            match sent {
+                Ok(Ok(())) => {
+                    manager.follow_path(key, id, stream.as_ref());
+                    manager.session(key, id, stream, policy, path).await;
+                }
+                Ok(Err(e)) => manager.finish(key, id, Outcome::Session(Err(e))),
+                Err(_) => manager.finish(
+                    key,
+                    id,
+                    Outcome::Session(Err(Error::Transport(TransportError::Timeout))),
+                ),
+            }
+        })
+        .await;
+    }
+
+    /// The vault of `topic`; an unknown topic reads the topics again once.
+    fn vault_of(&self, topic: Topic) -> Option<VaultId> {
+        let find = |st: &State| {
+            st.topics
+                .iter()
+                .find(|(_, t)| *t == topic)
+                .map(|(vault, _)| *vault)
+        };
+        if let Some(vault) = find(&self.state()) {
+            return Some(vault);
+        }
+        self.refresh_topics();
+        find(&self.state())
+    }
+
+    /// Whether `peer` is a valid member of `vault` now (§4.2). A store error is "no".
+    fn is_member(&self, vault: VaultId, peer: PeerId) -> bool {
+        let read = || -> Result<bool> {
+            let (genesis, records) = {
+                let store = self.core.store();
+                (store.vault_genesis(vault)?, store.members(vault)?.0)
+            };
+            Ok(genesis.is_some_and(|g| valid_peers(vault, &g, &records).contains(&peer)))
+        };
+        read().unwrap_or(false)
+    }
+
+    // --- sessions ---
+
+    /// A path change between the `path()` read and the slot registration went to no slot: send
+    /// the current path to the session's watch.
+    fn follow_path(&self, key: (VaultId, PeerId), id: u64, stream: &dyn Stream) {
+        let now = stream.path();
+        let st = self.state();
+        if let Some(Slot {
+            phase: Phase::Open { path, .. },
+            ..
+        }) = st.slots.get(&key).filter(|s| s.id == id)
+        {
+            path.send_if_modified(|p| std::mem::replace(p, now) != now);
+        }
+    }
+
+    async fn session(
+        self: &Arc<Self>,
+        key: (VaultId, PeerId),
+        id: u64,
+        stream: Box<dyn Stream>,
+        policy: PathPolicy,
+        path: watch::Receiver<PathKind>,
+    ) {
+        let manager = Arc::clone(self);
+        let ended = run_session(
+            &self.core,
+            stream,
+            key.0,
+            policy,
+            path,
+            SessionOpts::default(),
+            move || manager.completed(key, id),
+        )
+        .await;
+        self.finish(key, id, Outcome::Session(ended));
+    }
+
+    /// `on_complete`: the status may become `InSync` while the session stays open. Backoff
+    /// waits for the end (a degraded session is a failure).
+    fn completed(&self, key: (VaultId, PeerId), id: u64) {
+        self.update(|st| {
+            if st.slots.get(&key).is_some_and(|s| s.id == id) {
+                st.peer(key).synced = true;
+            }
+        });
+    }
+
+    /// Records the outcome of slot `id`, persists the retry state, and wakes the scheduler.
+    /// Nothing happens if the slot was replaced or removed.
+    fn finish(&self, key: (VaultId, PeerId), id: u64, outcome: Outcome) {
+        let (now, wall) = (Instant::now(), self.core.now_ms());
+        let persist = self.update(|st| {
+            st.take_slot(key, id)?;
+            let peer = st.peer(key);
+            match outcome {
+                Outcome::RelayOnly
+                | Outcome::Session(Err(Error::Transport(TransportError::RelayOnly))) => {
+                    peer.mark_relay_only();
+                    None
+                }
+                Outcome::Unreachable => {
+                    peer.reach = Reach::Unreachable;
+                    peer.synced = false;
+                    peer.relay_only = false;
+                    peer.relay_retry = false;
+                    Some(peer.fail(now, wall))
+                }
+                Outcome::Session(Ok(o)) if o.complete && !o.degraded => {
+                    Some(peer.succeed(now, wall))
+                }
+                Outcome::Session(Ok(o)) => {
+                    peer.synced &= o.complete;
+                    Some(peer.fail(now, wall))
+                }
+                Outcome::Session(Err(_)) => {
+                    peer.synced = false;
+                    Some(peer.fail(now, wall))
+                }
+            }
+        });
+        if let Some((backoff_ms, next_attempt_ms)) = persist {
+            let (vault, peer) = key;
+            // Best effort: the state in memory is what schedules.
+            let _ = self
+                .core
+                .store()
+                .tx(|tx| Store::set_peer_backoff(tx, vault, peer, backoff_ms, next_attempt_ms));
+        }
+        self.wake.notify_one();
+    }
+
+    /// `peers` row of a member that completed a `Hello` (SQ4). Best effort.
+    fn seen(&self, vault: VaultId, peer: PeerId, device_name: &str) {
+        let now = self.core.now_ms();
+        let _ = self
+            .core
+            .store()
+            .tx(|tx| Store::upsert_peer_seen(tx, vault, peer, Some(device_name), None, now));
+    }
+
+    // --- test hooks ---
+
+    #[cfg(test)]
+    fn log_dial(&self, (vault, peer): (VaultId, PeerId)) {
+        self.state().log.dials.push((vault, peer, Instant::now()));
+        self.dialed.notify_waiters();
+    }
+
+    /// Every dial so far: vault, peer and tokio instant of the connect.
+    #[cfg(test)]
+    pub(crate) fn dial_log(&self) -> Vec<(VaultId, PeerId, Instant)> {
+        self.state().log.dials.clone()
+    }
+
+    /// Waits until `n` dials happened; returns the log.
+    #[cfg(test)]
+    pub(crate) async fn wait_dials(&self, n: usize) -> Vec<(VaultId, PeerId, Instant)> {
+        loop {
+            let dialed = self.dialed.notified();
+            let log = self.dial_log();
+            if log.len() >= n {
+                return log;
+            }
+            dialed.await;
+        }
+    }
+
+    /// The open sessions: vault, peer, and whether this side dialed.
+    #[cfg(test)]
+    pub(crate) fn open_sessions(&self) -> Vec<(VaultId, PeerId, bool)> {
+        let mut out: Vec<_> = self
+            .state()
+            .slots
+            .iter()
+            .filter(|(_, s)| matches!(s.phase, Phase::Open { .. }))
+            .map(|((vault, peer), s)| (*vault, *peer, s.dialer))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sessions_started(&self) -> u64 {
+        self.state().log.sessions_started
+    }
+
+    /// Tasks that have not been reaped yet.
+    #[cfg(test)]
+    pub(crate) fn task_count(&self) -> usize {
+        self.state().tasks.len()
+    }
+}
+
+/// Spawns `task` into the manager's set, unless the manager stopped. Reaps finished tasks.
+fn spawn_in(st: &mut State, task: impl Future<Output = ()> + Send + 'static) {
+    if st.stopped {
+        return;
+    }
+    while st.tasks.try_join_next().is_some() {}
+    st.tasks.spawn(task);
+}
+
+/// Runs `task` until it ends or `cancelled` fires (its slot was dropped).
+async fn cancellable(cancelled: oneshot::Receiver<()>, task: impl Future<Output = ()>) {
+    tokio::select! {
+        _ = cancelled => {}
+        () = task => {}
+    }
+}
+
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The stored retry state of every peer, as due instants (§5). A remaining wait longer than
+/// the highest base (a clock moved back) is cut to it. A store error starts from nothing.
+fn load_peers(core: &Core) -> HashMap<(VaultId, PeerId), Peer> {
+    let now = Instant::now();
+    let wall = core.now_ms();
+    let rows = {
+        let store = core.store();
+        store.vault_ids().map(|vaults| {
+            vaults
+                .into_iter()
+                .filter_map(|vault| Some((vault, store.peer_rows(vault).ok()?)))
+                .collect::<Vec<_>>()
+        })
+    };
+    let mut peers = HashMap::new();
+    for (vault, rows) in rows.unwrap_or_default() {
+        for row in rows {
+            let wait = row.next_attempt_ms.saturating_sub(wall).min(BACKOFF_MAX_MS);
+            let mut peer = Peer::new(now + Duration::from_millis(wait));
+            peer.backoff_ms = row.backoff_ms.min(BACKOFF_MAX_MS);
+            peers.insert((vault, row.peer), peer);
+        }
+    }
+    peers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_base_doubles_from_one_second_to_five_minutes() {
+        let mut base = 0;
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            base = next_backoff(base);
+            seen.push(base);
+        }
+        assert_eq!(
+            seen,
+            [
+                1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000,
+                300_000, 300_000
+            ]
+        );
+        assert_eq!(next_backoff(u64::MAX), BACKOFF_MAX_MS);
+    }
+
+    #[test]
+    fn jitter_stays_between_half_and_full_base() {
+        for base in [1_000, 2_000, 300_000] {
+            for _ in 0..200 {
+                let d = jittered(base);
+                assert!((base / 2..=base).contains(&d), "{d} for {base}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_refusal_by_the_responder_drops_an_open_session() {
+        // B holds an open, completed session with A; A dials again over a relay to a vault
+        // that is direct only on B (A restarted, or its end of the session died).
+        let (vault, a) = (VaultId([1; 32]), PeerId([2; 32]));
+        let key = (vault, a);
+        let mut st = State::default();
+        st.views.insert(
+            vault,
+            View {
+                topic: Topic([3; 32]),
+                allow_relay: false,
+                members: BTreeSet::from([a]),
+                names: BTreeMap::new(),
+                hints: BTreeMap::new(),
+            },
+        );
+        let (cancel, mut cancelled) = oneshot::channel();
+        let (path, _rx) = watch::channel(PathKind::Direct);
+        st.slots.insert(
+            key,
+            Slot {
+                id: 1,
+                dialer: false,
+                phase: Phase::Open {
+                    path,
+                    policy: PathPolicy::DirectOnly,
+                },
+                _cancel: cancel,
+            },
+        );
+        st.peer(key).opened();
+        st.peer(key).synced = true;
+        assert_eq!(st.refresh_statuses(), [(vault, SyncStatus::InSync)]);
+        st.relay_only(key);
+        assert!(st.slots.is_empty(), "the stale session goes");
+        assert!(
+            matches!(
+                cancelled.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            ),
+            "its task is cancelled"
+        );
+        let changes = st.refresh_statuses();
+        assert!(
+            matches!(&changes[..], [(v, SyncStatus::Paused { relay_only })]
+                if *v == vault && relay_only.iter().map(|m| m.peer).eq([a])),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn hello_name_is_cut_at_a_char_boundary() {
+        assert_eq!(hello_name("laptop"), "laptop");
+        let long = "é".repeat(300); // 600 bytes
+        let cut = hello_name(&long);
+        assert!(cut.len() <= DEVICE_NAME_LIMIT);
+        assert_eq!(cut, "é".repeat(256));
+        let odd = format!("a{}", "é".repeat(300));
+        assert_eq!(hello_name(&odd).len(), 511);
+    }
+}

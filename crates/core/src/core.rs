@@ -15,8 +15,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::from_canonical;
 use crate::crypto::{
-    KdfParams, LocalKey, VaultKey, derive_local_key, password_check, unwrap_vault_key,
-    verify_password_check,
+    self, KdfParams, LocalKey, TopicKey, VaultKey, derive_local_key, password_check,
+    unwrap_vault_key, verify_password_check,
 };
 use crate::hlc::{Clock, Hlc, HlcState};
 use crate::identity::DeviceIdentity;
@@ -24,7 +24,8 @@ use crate::index::{Index, open_row};
 use crate::keystore::KeyStore;
 use crate::record::Record;
 use crate::store::{DeviceSetup, Store};
-use crate::{EntryId, Error, PeerId, Result, VaultId};
+use crate::vault::{MemberInfo, topic_key_account};
+use crate::{EntryId, Error, PeerId, Result, Topic, VaultId};
 
 /// Key store account of the device identity (§4.1).
 pub(crate) const DEVICE_IDENTITY: &str = "device-identity";
@@ -74,6 +75,31 @@ pub enum CoreEvent {
         vault: VaultId,
         author: PeerId,
     },
+    /// The sync status of `vault` changed (`Node::sync_status`).
+    SyncStatus {
+        vault: VaultId,
+        status: SyncStatus,
+    },
+    /// The macOS Local Network permission was denied (`true`) or restored (`false`), as the
+    /// transport reports it (1C, SQ32). `Node::lan_blocked` keeps the last value.
+    LanBlocked {
+        blocked: bool,
+    },
+}
+
+/// The sync state of one vault, as the vault list shows it (§5, ADR 0002).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SyncStatus {
+    /// No member device is reachable now.
+    NoPeers,
+    /// A session with a reachable member has not completed yet (or failed and waits for its
+    /// retry).
+    Syncing,
+    /// Every member that is reachable now has completed a session.
+    InSync,
+    /// These members are reachable only through a relay, and a side does not allow relays
+    /// for this vault (SQ5): turn on "Allow relayed sync" on both devices.
+    Paused { relay_only: Vec<MemberInfo> },
 }
 
 /// The payload of the `biometric-local-key` item: canonical CBOR
@@ -736,6 +762,27 @@ impl Core {
         &self.inner.cfg.device_name
     }
 
+    /// The rendezvous topic of every vault on this device (§4.5), in vault id order:
+    /// `Store::vault_ids`, the topic key from the key store, `crypto::topic`. Works while
+    /// locked: the topic keys are not wrapped. A vault whose topic key item is missing or not
+    /// 32 bytes is left out (it cannot sync); a key store failure is an error.
+    pub(crate) fn vault_topics(&self) -> Result<Vec<(VaultId, Topic)>> {
+        let vaults = self.store().vault_ids()?;
+        let mut out = Vec::with_capacity(vaults.len());
+        for vault in vaults {
+            let Some(item) = self.keystore().get(&topic_key_account(vault))? else {
+                continue;
+            };
+            let mut bytes = Zeroizing::new([0u8; 32]);
+            if item.len() != bytes.len() {
+                continue;
+            }
+            bytes.copy_from_slice(&item);
+            out.push((vault, crypto::topic(&TopicKey::from_bytes(*bytes))));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn now_ms(&self) -> u64 {
         self.inner.cfg.clock.now_ms()
     }
@@ -870,7 +917,7 @@ mod tests {
     use crate::index::{IndexRow, seal_row};
     use crate::keystore::MemoryKeyStore;
     use crate::model::Kind;
-    use crate::testutil::{biometric_item, core_in, open_in, reopen};
+    use crate::testutil::{biometric_item, core_in, open_in, reopen, vault_key};
     use crate::{EntryId, crypto};
 
     const PW: &str = "correct horse";
@@ -945,7 +992,9 @@ mod tests {
             CoreEvent::VaultsChanged
             | CoreEvent::EntriesChanged { .. }
             | CoreEvent::QuarantineChanged { .. }
-            | CoreEvent::ForkDetected { .. } => panic!("unexpected {e:?}"),
+            | CoreEvent::ForkDetected { .. }
+            | CoreEvent::SyncStatus { .. }
+            | CoreEvent::LanBlocked { .. } => panic!("unexpected {e:?}"),
         })
     }
 
@@ -1205,6 +1254,31 @@ mod tests {
         assert!(!rx.has_changed().unwrap());
         c.lock();
         assert!(rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn vault_topics_lists_every_vault_topic_while_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, _, _) = core_in(dir.path());
+        c.setup(PW).unwrap();
+        assert!(c.vault_topics().unwrap().is_empty());
+        let first = c.vault().create("one").unwrap();
+        let second = c.vault().create("two").unwrap();
+        let topic_of = |v| crypto::topic(&crypto::topic_key(&vault_key(&c, v)));
+        let mut want = vec![(first, topic_of(first)), (second, topic_of(second))];
+        want.sort_by_key(|(v, _)| *v);
+        assert_ne!(want[0].1, want[1].1);
+        c.lock();
+        assert_eq!(c.lock_state(), LockState::Locked);
+        assert_eq!(c.vault_topics().unwrap(), want);
+        // A vault without its topic key item cannot sync and is left out.
+        c.keystore().delete(&topic_key_account(first)).unwrap();
+        assert_eq!(
+            c.vault_topics().unwrap(),
+            want.into_iter()
+                .filter(|(v, _)| *v != first)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

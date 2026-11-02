@@ -69,8 +69,6 @@ const MAX_SEQ: u64 = i64::MAX as u64;
 
 /// What a session reports when it returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-// Plan 1B Task 5: the sync manager reads it.
-#[allow(dead_code)]
 pub(crate) struct SessionOutcome {
     /// The `Done` exchange matched (step 6) and `on_complete` ran. When it did not match,
     /// the session closed the stream right after the exchange.
@@ -154,8 +152,6 @@ fn relay_only() -> Error {
 /// A write block (own-author rule) lives until the peer's `Done` passes the claim check, at
 /// the latest until this returns. While it lives, the peer must send each frame within 30 s
 /// (`Err(Transport(Timeout))`).
-// Plan 1B Task 5: the sync manager runs it.
-#[allow(dead_code)]
 pub(crate) async fn run_session(
     core: &Core,
     stream: Box<dyn Stream>,

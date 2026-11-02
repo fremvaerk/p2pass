@@ -485,6 +485,89 @@ impl Store {
         .collect()
     }
 
+    /// Records that a peer was seen in `vault` (§4.5 `peers`): `last_seen = now_ms`, and the
+    /// device name (SQ4) and address hint when given. `None` keeps the stored value. The fork
+    /// mark and the backoff columns are never touched.
+    pub fn upsert_peer_seen(
+        tx: &Transaction,
+        vault: VaultId,
+        peer: PeerId,
+        name: Option<&str>,
+        addr_hint: Option<&[u8]>,
+        now_ms: u64,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO peers (vault_id, peer_id, name, addr_hint, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (vault_id, peer_id) DO UPDATE
+             SET name = COALESCE(excluded.name, name),
+                 addr_hint = COALESCE(excluded.addr_hint, addr_hint),
+                 last_seen = excluded.last_seen",
+            params![vault.0, peer.0, name, addr_hint, to_i64(now_ms)?],
+        )?;
+        Ok(())
+    }
+
+    /// Stores the retry state of `peer` in `vault` (§5): `backoff_ms` is the un-jittered base
+    /// (0 after a success), `next_attempt_ms` the wall time of the next attempt. The name, the
+    /// address hint, `last_seen` and the fork mark are never touched.
+    pub fn set_peer_backoff(
+        tx: &Transaction,
+        vault: VaultId,
+        peer: PeerId,
+        backoff_ms: u64,
+        next_attempt_ms: u64,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO peers (vault_id, peer_id, backoff_ms, next_attempt)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (vault_id, peer_id) DO UPDATE
+             SET backoff_ms = excluded.backoff_ms,
+                 next_attempt = excluded.next_attempt",
+            params![
+                vault.0,
+                peer.0,
+                to_i64(backoff_ms)?,
+                to_i64(next_attempt_ms)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every `peers` row of `vault`, in peer id order. A NULL `backoff_ms` or `next_attempt`
+    /// reads as 0.
+    pub fn peer_rows(&self, vault: VaultId) -> Result<Vec<PeerRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT peer_id, name, addr_hint, last_seen, backoff_ms, next_attempt FROM peers
+             WHERE vault_id = ?1 ORDER BY peer_id",
+        )?;
+        let rows = stmt.query_map([vault.0], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<Vec<u8>>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let to_u64 = |v: Option<i64>| -> Result<u64> {
+            v.map_or(Ok(0), |v| u64::try_from(v).map_err(|_| corrupt()))
+        };
+        rows.map(|row| {
+            let (peer, name, addr_hint, last_seen, backoff_ms, next_attempt) = row?;
+            Ok(PeerRow {
+                peer: peer_id(peer)?,
+                name,
+                addr_hint,
+                last_seen: last_seen.map(|v| to_u64(Some(v))).transpose()?,
+                backoff_ms: to_u64(backoff_ms)?,
+                next_attempt_ms: to_u64(next_attempt)?,
+            })
+        })
+        .collect()
+    }
+
     /// Whether `vault` may use relays (SQ5). Off unless set.
     pub fn allow_relay(&self, vault: VaultId) -> Result<bool> {
         Ok(self
@@ -868,6 +951,21 @@ pub struct DeviceSetup {
     pub key_generation: u64,
     /// Generation of the index rows (§4.5 index execution model).
     pub index_generation: u64,
+}
+
+/// One `peers` row (§4.5): what this device knows of a peer in one vault. Ids and plaintext
+/// only.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PeerRow {
+    pub peer: PeerId,
+    /// The device name the peer gave in its `Hello` (SQ4).
+    pub name: Option<String>,
+    pub addr_hint: Option<Vec<u8>>,
+    pub last_seen: Option<u64>,
+    /// The un-jittered retry base in ms; 0 after a success or when never set.
+    pub backoff_ms: u64,
+    /// Wall time (ms) of the next attempt; 0 when never set.
+    pub next_attempt_ms: u64,
 }
 
 /// What `insert_record` and `insert_quarantine` did.

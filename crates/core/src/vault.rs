@@ -57,7 +57,7 @@ pub struct MemberInfo {
 }
 
 /// The key store account of a vault's topic key (§4.5).
-fn topic_key_account(vault: VaultId) -> String {
+pub(crate) fn topic_key_account(vault: VaultId) -> String {
     format!("topic-key/{}", vault.to_hex())
 }
 

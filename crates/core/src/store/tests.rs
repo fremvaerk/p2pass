@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{InsertOutcome, Store};
+use super::{InsertOutcome, PeerRow, Store};
 use crate::hlc::Hlc;
 use crate::identity::DeviceIdentity;
 use crate::model::{Entry, EntryBody, Secret};
@@ -262,6 +262,116 @@ fn mark_forked_keeps_other_peer_columns() {
         s.forked_authors(v).unwrap(),
         BTreeMap::from([(author(), 4)])
     );
+}
+
+#[test]
+fn upsert_peer_seen_never_clears_fork_mark_backoff_or_stored_name() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    s.tx(|tx| {
+        Store::mark_forked(tx, v, author(), 3)?;
+        Store::set_peer_backoff(tx, v, author(), 4_000, 123)?;
+        Store::upsert_peer_seen(tx, v, author(), Some("laptop"), Some(&[1, 2]), 10)
+    })
+    .unwrap();
+    // `None` keeps the stored name and hint; `last_seen` moves.
+    s.tx(|tx| Store::upsert_peer_seen(tx, v, author(), None, None, 20))
+        .unwrap();
+    assert_eq!(
+        s.peer_rows(v).unwrap(),
+        [PeerRow {
+            peer: author(),
+            name: Some("laptop".into()),
+            addr_hint: Some(vec![1, 2]),
+            last_seen: Some(20),
+            backoff_ms: 4_000,
+            next_attempt_ms: 123,
+        }]
+    );
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 3)])
+    );
+    // A new name and hint replace the stored ones; still nothing else changes.
+    s.tx(|tx| Store::upsert_peer_seen(tx, v, author(), Some("desk"), Some(&[3]), 30))
+        .unwrap();
+    let row = s.peer_rows(v).unwrap().remove(0);
+    assert_eq!(
+        (row.name.as_deref(), row.addr_hint.as_deref(), row.last_seen),
+        (Some("desk"), Some(&[3u8][..]), Some(30))
+    );
+    assert_eq!((row.backoff_ms, row.next_attempt_ms), (4_000, 123));
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 3)])
+    );
+    // A first sighting creates the row with no fork mark and no backoff.
+    let other = PeerId([9; 32]);
+    s.tx(|tx| Store::upsert_peer_seen(tx, v, other, None, None, 40))
+        .unwrap();
+    assert_eq!(
+        s.peer_rows(v)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.peer == other)
+            .unwrap(),
+        PeerRow {
+            peer: other,
+            name: None,
+            addr_hint: None,
+            last_seen: Some(40),
+            backoff_ms: 0,
+            next_attempt_ms: 0,
+        }
+    );
+    assert_eq!(s.forked_authors(v).unwrap().len(), 1);
+}
+
+#[test]
+fn set_peer_backoff_roundtrips_through_peer_rows_and_keeps_fork_mark() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    // A row with only a fork mark: NULL backoff columns read as 0.
+    s.tx(|tx| Store::mark_forked(tx, v, author(), 7)).unwrap();
+    let row = s.peer_rows(v).unwrap().remove(0);
+    assert_eq!(
+        (row.backoff_ms, row.next_attempt_ms, row.last_seen),
+        (0, 0, None)
+    );
+    s.tx(|tx| Store::upsert_peer_seen(tx, v, author(), Some("laptop"), None, 5))
+        .unwrap();
+    s.tx(|tx| Store::set_peer_backoff(tx, v, author(), 8_000, 1_700_000_005_000))
+        .unwrap();
+    s.tx(|tx| Store::set_peer_backoff(tx, v, author(), 16_000, 1_700_000_013_000))
+        .unwrap();
+    assert_eq!(
+        s.peer_rows(v).unwrap(),
+        [PeerRow {
+            peer: author(),
+            name: Some("laptop".into()),
+            addr_hint: None,
+            last_seen: Some(5),
+            backoff_ms: 16_000,
+            next_attempt_ms: 1_700_000_013_000,
+        }]
+    );
+    assert_eq!(
+        s.forked_authors(v).unwrap(),
+        BTreeMap::from([(author(), 7)])
+    );
+    // A success stores 0; a peer with only backoff has no name. Rows are per vault.
+    let other = PeerId([2; 32]);
+    s.tx(|tx| {
+        Store::set_peer_backoff(tx, v, author(), 0, 1_700_000_020_000)?;
+        Store::set_peer_backoff(tx, v, other, 1_000, 1)
+    })
+    .unwrap();
+    let rows = s.peer_rows(v).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].peer, other, "peer id order");
+    assert_eq!((rows[0].name.clone(), rows[0].backoff_ms), (None, 1_000));
+    assert_eq!(rows[1].backoff_ms, 0);
+    assert!(s.peer_rows(VaultId([8; 32])).unwrap().is_empty());
 }
 
 #[test]
