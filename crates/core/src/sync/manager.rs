@@ -17,10 +17,13 @@
 //!
 //! Simultaneous dials: the session dialed by the lower `PeerId` stays. A responder refuses an
 //! incoming `Hello` (it closes the stream without an answer) only when the dialer has the
-//! higher id and this side has its own dial (in progress or open) to it. Otherwise the incoming
-//! session replaces whatever slot exists: the peer dials only when it has no session, so an
-//! open session it dials again is stale. The losing dialer reads `Closed` and counts one
-//! failure, which the session that stays resets when it succeeds.
+//! higher id and this side has its own dial to it: in progress, or open for at most
+//! `NETWORK_WAIT`. Otherwise the incoming session replaces whatever slot exists: the peer dials
+//! only when it has no session, so an open session it dials again is stale (after 30 s also
+//! one this side dialed: a peer that restarted is not locked out by a session whose stream has
+//! not failed yet here). The losing dialer reads `Closed` and counts one failure, which the
+//! session that stays resets when it succeeds. `TransportEvent::ConnectionLost` ends every slot
+//! of that peer at once, with the outcome of a session the network ended.
 //!
 //! Status, per vault, over its valid members (`SyncStatus`):
 //! - `Paused { relay_only }` when a member is marked relay-only;
@@ -37,13 +40,16 @@
 //! session that starts clears it; another refusal keeps it). So the status does not flash
 //! `NoPeers` between the trigger and the answer.
 //!
-//! Backoff, per (vault, peer): a failure is a connect error other than `RelayOnly`, a failed
-//! handshake, or a session that ends incomplete, degraded or with an error other than
-//! `RelayOnly`; a success is a session that ends complete and not degraded. Nothing else
-//! (relay-only, a replaced slot) changes it. Base `min(300 s, max(1 s, 2 × base))`, delay
-//! `base × uniform(0.5, 1.0)`; a success sets the base to 0 and the peer is due at once. Each
-//! outcome is persisted in `peers` (`backoff_ms`, `next_attempt` in wall ms of the core clock);
-//! `start` converts `next_attempt` back to a tokio instant.
+//! Backoff, per (vault, peer), decided by `verdict`: a failure is a connect error other than
+//! `RelayOnly`, a failed handshake, or a session that ends incomplete, degraded or with an
+//! error other than `RelayOnly`; a success is a session that ends complete and not degraded,
+//! or a completed session that the network ended (a transport error after `on_complete`: sleep,
+//! idle timeout, the peer quit; `degraded` is not known then). Nothing else (relay-only, a
+//! replaced slot) changes it. Base `min(300 s, max(1 s, 2 × base))`, delay
+//! `base × uniform(0.5, 1.0)`; a success sets the base to 0 and the peer is due after
+//! `1 s × uniform(0.5, 1.0)` (not at once: no reconnect loop at network speed). Each outcome is
+//! persisted in `peers` (`backoff_ms`, `next_attempt` in wall ms of the core clock); `start`
+//! converts `next_attempt` back to a tokio instant.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -206,11 +212,39 @@ impl Peer {
         (self.backoff_ms, wall_ms.saturating_add(delay))
     }
 
-    /// A success; returns what to persist.
+    /// A success: base 0, next attempt after `1 s × uniform(0.5, 1.0)`; returns what to
+    /// persist.
     fn succeed(&mut self, now: Instant, wall_ms: u64) -> (u64, u64) {
         self.backoff_ms = 0;
-        self.due = now;
-        (0, wall_ms)
+        let delay = jittered(BACKOFF_MIN_MS);
+        self.due = now + Duration::from_millis(delay);
+        (0, wall_ms.saturating_add(delay))
+    }
+
+    /// Applies `verdict`; returns the retry state to persist, if it changed.
+    fn apply(&mut self, verdict: Verdict, now: Instant, wall_ms: u64) -> Option<(u64, u64)> {
+        match verdict {
+            Verdict::RelayOnly => {
+                self.mark_relay_only();
+                None
+            }
+            Verdict::Unreachable => {
+                self.reach = Reach::Unreachable;
+                self.synced = false;
+                self.relay_only = false;
+                self.relay_retry = false;
+                Some(self.fail(now, wall_ms))
+            }
+            Verdict::Success => {
+                self.reach = Reach::Reachable;
+                self.synced = true;
+                Some(self.succeed(now, wall_ms))
+            }
+            Verdict::Failure { synced } => {
+                self.synced &= synced;
+                Some(self.fail(now, wall_ms))
+            }
+        }
     }
 
     fn dialable(&self, now: Instant) -> bool {
@@ -232,8 +266,21 @@ struct Slot {
     /// This side dialed.
     dialer: bool,
     phase: Phase,
+    /// When the slot was created; for an open slot, when its session started.
+    since: Instant,
+    /// `on_complete` ran for this session.
+    completed: bool,
     /// Dropping it ends the task that owns the slot.
     _cancel: oneshot::Sender<()>,
+}
+
+impl Slot {
+    /// An open session older than `NETWORK_WAIT`: a dial of the peer replaces it even when
+    /// this side dialed it (a restarted peer is not locked out by a stream that has not failed
+    /// here yet).
+    fn replaceable_at(&self, now: Instant) -> bool {
+        matches!(self.phase, Phase::Open { .. }) && now.duration_since(self.since) > NETWORK_WAIT
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +371,68 @@ impl State {
         }
     }
 
+    /// The earliest due time of a member without a slot whose dial gate is open. A time that
+    /// has passed counts too: every member that was due when the last scan ran got a slot then,
+    /// so a passed time here fell between that scan and now, and the timer fires at once.
+    fn next_due(&self) -> Option<Instant> {
+        if self.stopped {
+            return None;
+        }
+        self.views
+            .iter()
+            .flat_map(|(vault, view)| view.members.iter().map(move |p| (*vault, *p)))
+            .filter(|key| !self.slots.contains_key(key))
+            .filter_map(|key| self.peers.get(&key))
+            .filter(|p| !p.relay_only || p.relay_retry)
+            .map(|p| p.due)
+            .min()
+    }
+
+    /// Records the outcome of `slot` (already removed) for `key`; returns what to persist.
+    fn settle(
+        &mut self,
+        key: (VaultId, PeerId),
+        slot: &Slot,
+        outcome: &Outcome,
+        now: Instant,
+        wall_ms: u64,
+    ) -> Option<(u64, u64)> {
+        self.peer(key)
+            .apply(verdict(outcome, slot.completed), now, wall_ms)
+    }
+
+    /// `TransportEvent::ConnectionLost`: ends every slot of `peer`. An open session ends as one
+    /// the network closed; a dial in progress as a failed connect. Returns what to persist.
+    fn lose_connection(
+        &mut self,
+        peer: PeerId,
+        now: Instant,
+        wall_ms: u64,
+    ) -> Vec<((VaultId, PeerId), (u64, u64))> {
+        let keys: Vec<(VaultId, PeerId)> = self
+            .slots
+            .keys()
+            .filter(|(_, p)| *p == peer)
+            .copied()
+            .collect();
+        let mut persist = Vec::new();
+        for key in keys {
+            let Some(slot) = self.slots.remove(&key) else {
+                continue;
+            };
+            let outcome = match slot.phase {
+                Phase::Open { .. } => {
+                    Outcome::Session(Err(Error::Transport(TransportError::Closed)))
+                }
+                Phase::Dialing => Outcome::Unreachable,
+            };
+            if let Some(retry) = self.settle(key, &slot, &outcome, now, wall_ms) {
+                persist.push((key, retry));
+            }
+        }
+        persist
+    }
+
     /// `key` is reachable only through a relay that a direct-only side refuses. No session
     /// with it can live on that path, so its slot goes too (a peer that dials again over the
     /// relay has no session of its own: the slot is stale, as in `Manager::hello`).
@@ -373,6 +482,36 @@ enum Outcome {
     RelayOnly,
     /// The session ended.
     Session(Result<SessionOutcome>),
+}
+
+/// What an outcome means for the peer's status and retry state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    /// A relay-only mark; the retry state stays.
+    RelayOnly,
+    /// A failure that also makes the peer unreachable.
+    Unreachable,
+    Success,
+    /// A failure of a reached peer; `synced` false when the session did not complete.
+    Failure {
+        synced: bool,
+    },
+}
+
+/// The outcome of a slot whose session called `on_complete` (`completed`) or not.
+fn verdict(outcome: &Outcome, completed: bool) -> Verdict {
+    match outcome {
+        Outcome::RelayOnly | Outcome::Session(Err(Error::Transport(TransportError::RelayOnly))) => {
+            Verdict::RelayOnly
+        }
+        Outcome::Unreachable => Verdict::Unreachable,
+        Outcome::Session(Ok(o)) if o.complete && !o.degraded => Verdict::Success,
+        Outcome::Session(Ok(o)) => Verdict::Failure { synced: o.complete },
+        // The network ended a completed session (quinn reports a lost connection as an error,
+        // not as the end of the stream). `degraded` is not known on this path.
+        Outcome::Session(Err(Error::Transport(_))) if completed => Verdict::Success,
+        Outcome::Session(Err(_)) => Verdict::Failure { synced: false },
+    }
 }
 
 pub(crate) struct Manager<T: Transport> {
@@ -549,7 +688,14 @@ impl<T: Transport> Manager<T> {
                 }
                 self.scan();
             }
-            TransportEvent::ConnectionLost { .. } => self.scan(),
+            TransportEvent::ConnectionLost { peer } => {
+                let (now, wall) = (Instant::now(), self.core.now_ms());
+                let persist = self.update(|st| st.lose_connection(peer, now, wall));
+                for ((vault, peer), (backoff_ms, next_attempt_ms)) in persist {
+                    self.persist(vault, peer, backoff_ms, next_attempt_ms);
+                }
+                self.scan();
+            }
             TransportEvent::LanBlocked { blocked } => {
                 self.state().lan_blocked = blocked;
                 self.core.broadcast(CoreEvent::LanBlocked { blocked });
@@ -583,19 +729,9 @@ impl<T: Transport> Manager<T> {
         })
     }
 
-    /// The earliest due time of a member that waits for its retry.
+    /// The earliest due time of a member that waits for its retry (`State::next_due`).
     fn next_due(&self) -> Option<Instant> {
-        let st = self.state();
-        let now = Instant::now();
-        st.views
-            .iter()
-            .flat_map(|(vault, view)| view.members.iter().map(move |p| (*vault, *p)))
-            .filter(|key| !st.slots.contains_key(key))
-            .filter_map(|key| st.peers.get(&key))
-            .filter(|p| !p.relay_only || p.relay_retry)
-            .map(|p| p.due)
-            .filter(|due| *due > now)
-            .min()
+        self.state().next_due()
     }
 
     /// Reads the vaults from the store, joins new topics, and dials every member that has no
@@ -651,6 +787,8 @@ impl<T: Transport> Manager<T> {
                         id,
                         dialer: true,
                         phase: Phase::Dialing,
+                        since: now,
+                        completed: false,
                         _cancel: cancel,
                     },
                 );
@@ -758,6 +896,7 @@ impl<T: Transport> Manager<T> {
             let slot = st.slots.get_mut(&key).filter(|s| s.id == id)?;
             let (path, rx) = watch::channel(path_now);
             slot.phase = Phase::Open { path, policy };
+            slot.since = Instant::now();
             st.peer(key).opened();
             #[cfg(test)]
             {
@@ -836,7 +975,13 @@ impl<T: Transport> Manager<T> {
             if st.stopped {
                 return None;
             }
-            if st.slots.get(&key).is_some_and(|s| s.dialer) && peer > self.me {
+            let now = Instant::now();
+            if peer > self.me
+                && st
+                    .slots
+                    .get(&key)
+                    .is_some_and(|s| s.dialer && !s.replaceable_at(now))
+            {
                 // Our own dial to the peer wins (lower id): close without an answer.
                 return None;
             }
@@ -849,6 +994,8 @@ impl<T: Transport> Manager<T> {
                     id,
                     dialer: false,
                     phase: Phase::Open { path, policy },
+                    since: now,
+                    completed: false,
                     _cancel: cancel,
                 },
             );
@@ -956,7 +1103,8 @@ impl<T: Transport> Manager<T> {
     /// waits for the end (a degraded session is a failure).
     fn completed(&self, key: (VaultId, PeerId), id: u64) {
         self.update(|st| {
-            if st.slots.get(&key).is_some_and(|s| s.id == id) {
+            if let Some(slot) = st.slots.get_mut(&key).filter(|s| s.id == id) {
+                slot.completed = true;
                 st.peer(key).synced = true;
             }
         });
@@ -967,43 +1115,21 @@ impl<T: Transport> Manager<T> {
     fn finish(&self, key: (VaultId, PeerId), id: u64, outcome: Outcome) {
         let (now, wall) = (Instant::now(), self.core.now_ms());
         let persist = self.update(|st| {
-            st.take_slot(key, id)?;
-            let peer = st.peer(key);
-            match outcome {
-                Outcome::RelayOnly
-                | Outcome::Session(Err(Error::Transport(TransportError::RelayOnly))) => {
-                    peer.mark_relay_only();
-                    None
-                }
-                Outcome::Unreachable => {
-                    peer.reach = Reach::Unreachable;
-                    peer.synced = false;
-                    peer.relay_only = false;
-                    peer.relay_retry = false;
-                    Some(peer.fail(now, wall))
-                }
-                Outcome::Session(Ok(o)) if o.complete && !o.degraded => {
-                    Some(peer.succeed(now, wall))
-                }
-                Outcome::Session(Ok(o)) => {
-                    peer.synced &= o.complete;
-                    Some(peer.fail(now, wall))
-                }
-                Outcome::Session(Err(_)) => {
-                    peer.synced = false;
-                    Some(peer.fail(now, wall))
-                }
-            }
+            let slot = st.take_slot(key, id)?;
+            st.settle(key, &slot, &outcome, now, wall)
         });
         if let Some((backoff_ms, next_attempt_ms)) = persist {
-            let (vault, peer) = key;
-            // Best effort: the state in memory is what schedules.
-            let _ = self
-                .core
-                .store()
-                .tx(|tx| Store::set_peer_backoff(tx, vault, peer, backoff_ms, next_attempt_ms));
+            self.persist(key.0, key.1, backoff_ms, next_attempt_ms);
         }
         self.wake.notify_one();
+    }
+
+    /// Stores the retry state of a peer. Best effort: the state in memory is what schedules.
+    fn persist(&self, vault: VaultId, peer: PeerId, backoff_ms: u64, next_attempt_ms: u64) {
+        let _ = self
+            .core
+            .store()
+            .tx(|tx| Store::set_peer_backoff(tx, vault, peer, backoff_ms, next_attempt_ms));
     }
 
     /// `peers` row of a member that completed a `Hello` (SQ4). Best effort.
@@ -1021,6 +1147,43 @@ impl<T: Transport> Manager<T> {
     fn log_dial(&self, (vault, peer): (VaultId, PeerId)) {
         self.state().log.dials.push((vault, peer, Instant::now()));
         self.dialed.notify_waiters();
+    }
+
+    /// An open session slot with no task behind it (a stream that never fails), as if this
+    /// side had opened it now. Returns its id and the receiver its drop closes.
+    #[cfg(test)]
+    pub(crate) fn insert_open_slot(
+        &self,
+        key: (VaultId, PeerId),
+        dialer: bool,
+    ) -> (u64, oneshot::Receiver<()>) {
+        self.update(|st| {
+            let id = st.take_id();
+            let (cancel, cancelled) = oneshot::channel();
+            let (path, _) = watch::channel(PathKind::Direct);
+            st.slots.insert(
+                key,
+                Slot {
+                    id,
+                    dialer,
+                    phase: Phase::Open {
+                        path,
+                        policy: PathPolicy::DirectOnly,
+                    },
+                    since: Instant::now(),
+                    completed: false,
+                    _cancel: cancel,
+                },
+            );
+            st.peer(key).opened();
+            (id, cancelled)
+        })
+    }
+
+    /// `on_complete` of the slot `id` (test access).
+    #[cfg(test)]
+    pub(crate) fn complete_slot(&self, key: (VaultId, PeerId), id: u64) {
+        self.completed(key, id);
     }
 
     /// Every dial so far: vault, peer and tokio instant of the connect.
@@ -1178,6 +1341,8 @@ mod tests {
                     path,
                     policy: PathPolicy::DirectOnly,
                 },
+                since: Instant::now(),
+                completed: true,
                 _cancel: cancel,
             },
         );
@@ -1199,6 +1364,125 @@ mod tests {
                 if *v == vault && relay_only.iter().map(|m| m.peer).eq([a])),
             "{changes:?}"
         );
+    }
+
+    fn view_of(peer: PeerId) -> View {
+        View {
+            topic: Topic([3; 32]),
+            allow_relay: false,
+            members: BTreeSet::from([peer]),
+            names: BTreeMap::new(),
+            hints: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_due_retry_the_scan_missed_keeps_the_timer() {
+        let (vault, peer) = (VaultId([1; 32]), PeerId([2; 32]));
+        let key = (vault, peer);
+        let mut st = State::default();
+        st.views.insert(vault, view_of(peer));
+        // The scan read `now` just before `due`, so it did not dial; `next_due` runs after it.
+        let due = Instant::now() + Duration::from_millis(1);
+        st.peers.insert(key, Peer::new(due));
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(due < Instant::now());
+        assert_eq!(
+            st.next_due(),
+            Some(due),
+            "the timer fires at once, not never"
+        );
+        // No timer for a member with a slot, for a relay-only mark without a lift, or once
+        // stopped.
+        st.peer(key).relay_only = true;
+        assert_eq!(st.next_due(), None);
+        st.peer(key).relay_retry = true;
+        assert_eq!(st.next_due(), Some(due));
+        let (cancel, _cancelled) = oneshot::channel();
+        st.slots.insert(
+            key,
+            Slot {
+                id: 1,
+                dialer: true,
+                phase: Phase::Dialing,
+                since: Instant::now(),
+                completed: false,
+                _cancel: cancel,
+            },
+        );
+        assert_eq!(st.next_due(), None);
+        st.slots.clear();
+        st.stopped = true;
+        assert_eq!(st.next_due(), None);
+    }
+
+    #[test]
+    fn verdict_counts_a_completed_session_ended_by_the_network_as_success() {
+        let ok = |complete, degraded| Outcome::Session(Ok(SessionOutcome { complete, degraded }));
+        let err = |e: Error| Outcome::Session(Err(e));
+        let transport = |e: TransportError| err(Error::Transport(e));
+        let lost = || transport(TransportError::Other("connection lost".into()));
+        // A lost connection (quinn: `NotConnected` → `Other`) after `on_complete`: success.
+        assert_eq!(verdict(&lost(), true), Verdict::Success);
+        assert_eq!(
+            verdict(&transport(TransportError::Closed), true),
+            Verdict::Success
+        );
+        assert_eq!(
+            verdict(&transport(TransportError::Timeout), true),
+            Verdict::Success
+        );
+        // Before completion it is a failure.
+        assert_eq!(verdict(&lost(), false), Verdict::Failure { synced: false });
+        // Protocol, ingest and fork errors stay failures after completion too.
+        for e in [
+            Error::Protocol("bad frame".into()),
+            Error::UnknownAuthor,
+            Error::Forked {
+                author: PeerId([4; 32]),
+                seq: 1,
+            },
+        ] {
+            assert_eq!(verdict(&err(e), true), Verdict::Failure { synced: false });
+        }
+        // `RelayOnly` stays a relay-only mark, completed or not.
+        for completed in [true, false] {
+            assert_eq!(
+                verdict(&transport(TransportError::RelayOnly), completed),
+                Verdict::RelayOnly
+            );
+            assert_eq!(verdict(&Outcome::RelayOnly, completed), Verdict::RelayOnly);
+            assert_eq!(
+                verdict(&Outcome::Unreachable, completed),
+                Verdict::Unreachable
+            );
+        }
+        assert_eq!(verdict(&ok(true, false), true), Verdict::Success);
+        assert_eq!(
+            verdict(&ok(true, true), true),
+            Verdict::Failure { synced: true }
+        );
+        assert_eq!(
+            verdict(&ok(false, false), false),
+            Verdict::Failure { synced: false }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_success_waits_half_to_one_second() {
+        for _ in 0..200 {
+            let now = Instant::now();
+            let mut peer = Peer::new(now);
+            peer.backoff_ms = 64_000;
+            let (base, next) = peer.succeed(now, 1_000);
+            let wait = peer.due - now;
+            assert_eq!(base, 0);
+            assert_eq!(next - 1_000, wait.as_millis() as u64);
+            assert!(
+                (Duration::from_millis(500)..=Duration::from_secs(1)).contains(&wait),
+                "{wait:?}"
+            );
+        }
     }
 
     #[test]

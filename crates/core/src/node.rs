@@ -93,6 +93,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt;
     use tokio::sync::broadcast::error::RecvError;
+    use tokio::sync::oneshot::error::TryRecvError;
     use tokio::time::Instant;
 
     use super::*;
@@ -175,6 +176,18 @@ mod tests {
             SyncStatus::Paused { relay_only } => Some(relay_only.iter().map(|m| m.peer).collect()),
             _ => None,
         }
+    }
+
+    /// Yields until `cond` holds. Paused time does not move meanwhile (the runtime is never
+    /// idle), so no retry timer fires.
+    async fn settle_until(what: &str, mut cond: impl FnMut() -> bool) {
+        for _ in 0..100_000 {
+            if cond() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("never happened: {what}");
     }
 
     /// Polls `cond` every 5 ms (of tokio time).
@@ -349,13 +362,24 @@ mod tests {
         let nb = start(&net, &b);
         in_sync(&na, vault).await;
         in_sync(&nb, vault).await;
-        // The link drops: a complete session is a success, so A dials again at once, fails,
-        // and waits about one second.
+        // The link drops: a complete session is a success, so A dials again after 0.5–1 s,
+        // fails, and waits 0.5–1 s more.
         let before = na.manager().dial_log().len();
         let cut = Instant::now();
         net.set_reachable(pa, pb, false);
+        settle_until("the session ends", || {
+            na.manager().open_sessions().is_empty()
+        })
+        .await;
+        let row = peer_row(&a, vault, pb).unwrap();
+        assert_eq!(row.backoff_ms, 0, "a success resets the base");
+        let wait = Duration::from_millis(row.next_attempt_ms - TEST_NOW_MS);
+        assert!(
+            (Duration::from_millis(500)..=Duration::from_millis(1_000)).contains(&wait),
+            "{wait:?} after a success"
+        );
         let first = dials(&na, before + 1).await[before].2;
-        assert_eq!(first, cut, "a success makes the next dial due at once");
+        assert_eq!(first - cut, wait, "no dial before the wait after a success");
         let row = peer_row(&a, vault, pb).unwrap();
         assert_eq!(row.backoff_ms, 1_000, "the base starts over");
         let d = dials(&na, before + 2).await[before + 1].2 - first;
@@ -432,8 +456,10 @@ mod tests {
             "nothing counts before the end"
         );
         let dialed = nb.manager().dial_log().len();
-        // The outcome counts when the session ends.
-        net.set_reachable(pa, pb, false);
+        // The outcome counts when the session ends: A goes away and its stream ends. (A lost
+        // connection would end the session before its outcome is known: `degraded` is lost on
+        // that path, which counts a completed session as a success.)
+        na.shutdown().await;
         wait_until("B stores the end of the session", || {
             backoff_of(&b, vault, pa) != 4_000
         })
@@ -796,6 +822,126 @@ mod tests {
         assert_eq!(na.sync_status(vault), SyncStatus::InSync);
         na.shutdown().await;
         nb.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_session_cut_by_the_network_counts_as_success() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        for (core, peer) in [(&a, pb), (&b, pa)] {
+            core.store()
+                .tx(|tx| Store::set_peer_backoff(tx, vault, peer, 8_000, TEST_NOW_MS))
+                .unwrap();
+        }
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        let dialed = (na.manager().dial_log().len(), nb.manager().dial_log().len());
+        // The live session is lost (sleep, idle timeout): a success, not a failure.
+        net.set_reachable(pa, pb, false);
+        settle_until("both sessions end", || {
+            na.manager().open_sessions().is_empty() && nb.manager().open_sessions().is_empty()
+        })
+        .await;
+        for (core, peer) in [(&a, pb), (&b, pa)] {
+            let row = peer_row(core, vault, peer).unwrap();
+            assert_eq!(row.backoff_ms, 0, "the base resets");
+            assert!((500..=1_000).contains(&(row.next_attempt_ms - TEST_NOW_MS)));
+        }
+        assert_eq!(na.sync_status(vault), SyncStatus::InSync);
+        assert_eq!(
+            (na.manager().dial_log().len(), nb.manager().dial_log().len()),
+            dialed,
+            "no dial at once after a success"
+        );
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restarted_peer_replaces_a_stale_session_after_30_s() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (lo, hi) = if a.peer_id() < b.peer_id() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let ph = hi.peer_id();
+        let from_hi = hi.entry().save(vault, &login("after the restart")).unwrap();
+        let net = MemNetwork::new();
+        let nl = start(&net, &lo);
+        // The lower side holds a session it dialed whose stream never fails here: the higher
+        // side lost its end (it restarted).
+        let (_, mut stale) = nl.manager().insert_open_slot((vault, ph), true);
+        let nh = start(&net, &hi);
+        // Inside 30 s the simultaneous-dial rule closes the higher side's dials.
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(nl.manager().open_sessions(), [(vault, ph, true)]);
+        assert!(nh.manager().open_sessions().is_empty());
+        assert!(
+            nh.manager().dial_log().len() >= 2,
+            "the higher side kept trying"
+        );
+        assert!(matches!(stale.try_recv(), Err(TryRecvError::Empty)));
+        // A dial after 30 s replaces the stale session.
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while nh.sync_status(vault) != SyncStatus::InSync {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the restarted peer gets a session");
+        assert!(
+            matches!(stale.try_recv(), Err(TryRecvError::Closed)),
+            "the stale session was cancelled"
+        );
+        assert_eq!(nl.manager().open_sessions(), [(vault, ph, false)]);
+        in_sync(&nl, vault).await;
+        assert!(has(&lo, vault, from_hi));
+        nl.shutdown().await;
+        nh.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_lost_cancels_the_peer_slots() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        let key = (vault, pb);
+        let net = MemNetwork::new();
+        // B has no endpoint. A's sessions with B have streams that never fail by themselves.
+        let na = start(&net, &a);
+        let (_, mut first) = na.manager().insert_open_slot(key, true);
+        net.set_reachable(pa, pb, false);
+        settle_until("the slot is gone", || {
+            na.manager().open_sessions().is_empty()
+        })
+        .await;
+        assert!(matches!(first.try_recv(), Err(TryRecvError::Closed)));
+        assert_eq!(
+            backoff_of(&a, vault, pb),
+            1_000,
+            "a session lost before completion is a failure"
+        );
+        // A completed session that loses its connection is a success.
+        net.set_reachable(pa, pb, true);
+        let (id, mut second) = na.manager().insert_open_slot(key, false);
+        na.manager().complete_slot(key, id);
+        assert_eq!(na.sync_status(vault), SyncStatus::InSync);
+        net.set_reachable(pa, pb, false);
+        settle_until("the slot is gone", || {
+            na.manager().open_sessions().is_empty()
+        })
+        .await;
+        assert!(matches!(second.try_recv(), Err(TryRecvError::Closed)));
+        let row = peer_row(&a, vault, pb).unwrap();
+        assert_eq!(row.backoff_ms, 0);
+        assert!((500..=1_000).contains(&(row.next_attempt_ms - TEST_NOW_MS)));
+        assert_eq!(na.sync_status(vault), SyncStatus::InSync);
+        na.shutdown().await;
     }
 
     #[tokio::test]
