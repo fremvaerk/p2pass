@@ -32,6 +32,7 @@ use tokio::runtime::Handle;
 use tokio::time::Sleep;
 
 use crate::conn::{ConnState, StreamSlot};
+use crate::path::Selected;
 
 /// How long a dropped stream waits for the peer to acknowledge its data (or to stop the stream)
 /// before its connection's stream count goes down.
@@ -304,14 +305,13 @@ impl Stream for IrohStream {
         self.peer
     }
 
-    /// `Direct` when the connection's selected path is an IP path; `Relayed` for a relay path and
-    /// while no path is selected (no data flows then; the conservative answer for `DirectOnly`).
+    /// `Direct` when the connection's selected path (kept by the path watcher) is an IP path;
+    /// `Relayed` for a relay path and while no path is selected (the conservative answer for
+    /// `DirectOnly`).
     fn path(&self) -> PathKind {
-        let paths = self.conn.paths();
-        if paths.iter().any(|p| p.is_selected() && p.is_ip()) {
-            PathKind::Direct
-        } else {
-            PathKind::Relayed
+        match self.state.selected() {
+            Selected::Direct => PathKind::Direct,
+            Selected::Relayed | Selected::None => PathKind::Relayed,
         }
     }
 
@@ -808,6 +808,91 @@ mod tests {
         close_all(&[&a, &b]).await;
     }
 
+    /// What the path watcher does on a relay selection for B (iroh applies it to every connection
+    /// to B): the `DirectOnly` connection with a stream is violated and closed, the `AllowRelay`
+    /// one goes on, and the peer's path is reported once. Localhost cannot make iroh move from an
+    /// IP path to the relay, so the test calls the watcher's handler with the event's value.
+    #[tokio::test]
+    async fn relay_selection_closes_only_the_direct_only_connection() {
+        use futures::StreamExt;
+
+        use crate::path::{self, Selected};
+
+        let a = local(local_cfg()).await;
+        let b = local(local_cfg()).await;
+        let pb = b.local_peer_id();
+        let addrs = decode_hint(&hint(&b), true).unwrap();
+        let mut events = a.events();
+        let mut direct = timeout(
+            WAIT,
+            a.pool
+                .open_stream(pb, addrs.clone(), PathPolicy::DirectOnly),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut relay = timeout(WAIT, a.pool.open_stream(pb, addrs, PathPolicy::AllowRelay))
+            .await
+            .unwrap()
+            .unwrap();
+        direct.write_all(&[1]).await.unwrap();
+        relay.write_all(&[2]).await.unwrap();
+        let mut on_b = Vec::new();
+        for _ in 0..2 {
+            let (_, mut s) = timeout(WAIT, b.accept()).await.unwrap().unwrap();
+            let mut one = [0u8; 1];
+            timeout(WAIT, s.read_exact(&mut one))
+                .await
+                .unwrap()
+                .unwrap();
+            on_b.push((one[0], s));
+        }
+        assert_eq!(direct.path(), PathKind::Direct);
+        assert_eq!(a.connection_count(pb), 2);
+
+        for s in [&direct, &relay] {
+            path::on_selected(&a.pool, &s.conn, &s.state, pb, Selected::Relayed);
+        }
+        assert!(direct.state.violated());
+        assert!(direct.conn.close_reason().is_some(), "closed");
+        assert_eq!(
+            classify(&direct.write(b"x").await.unwrap_err()),
+            TransportError::RelayOnly
+        );
+        let mut one = [0u8; 1];
+        assert_eq!(
+            classify(&direct.read(&mut one).await.unwrap_err()),
+            TransportError::RelayOnly
+        );
+        assert!(!relay.state.violated());
+        assert_eq!(relay.path(), PathKind::Relayed);
+        relay.write_all(&[3]).await.unwrap();
+        let (_, on_relay) = on_b.iter_mut().find(|(i, _)| *i == 2).unwrap();
+        timeout(WAIT, on_relay.read_exact(&mut one))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one, [3], "the AllowRelay stream goes on");
+        // One report for the peer, though both connections saw the selection.
+        let mut changes = Vec::new();
+        while let Ok(Some(ev)) = timeout(Duration::from_millis(500), events.next()).await {
+            changes.push(ev);
+        }
+        assert_eq!(
+            changes,
+            vec![p2pass_core::TransportEvent::PathChanged {
+                peer: pb,
+                path: PathKind::Relayed
+            }]
+        );
+        let start = Instant::now();
+        while a.connection_count(pb) != 1 {
+            assert!(start.elapsed() < WAIT, "the violated connection is gone");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        close_all(&[&a, &b]).await;
+    }
+
     #[tokio::test]
     async fn dropped_stream_waits_at_most_3_s_for_the_ack() {
         let a = local(local_cfg()).await;
@@ -821,12 +906,15 @@ mod tests {
             .unwrap();
         let state = first.state.clone();
         drop(first);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            state.stream_count(),
-            0,
-            "an acknowledged stream ends at once"
-        );
+        // An acknowledged stream ends at once (localhost: milliseconds).
+        let dropped = Instant::now();
+        while state.stream_count() > 0 {
+            assert!(
+                dropped.elapsed() < Duration::from_secs(2),
+                "an acknowledged stream ends at once"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         b.vanish().await;
 
         // B acknowledges nothing now: the dropped stream holds its count for 3 s, not longer.

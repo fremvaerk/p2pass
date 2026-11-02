@@ -4,46 +4,77 @@
 //! - Outgoing: one pool entry per (peer, policy): an open connection, or a dial in progress that
 //!   every concurrent `connect` for that key awaits. The dial runs in its own task, so a caller
 //!   whose future is dropped does not cancel it for the others.
-//! - Incoming: one task per `Incoming` awaits the handshake and hands every bi stream the peer
-//!   opens to the accept channel.
+//! - `DirectOnly` (ADR 0002, fails closed): a stream is opened only while the connection's
+//!   selected path is an IP path; `connect` waits up to `direct_upgrade_window` for that and else
+//!   returns `RelayOnly` with no stream opened, so no application byte crosses the relay. The
+//!   stream-less connection stays until it closes (the accepting side closes it after its
+//!   first-stream wait); an upgrade on it is reported as `PathChanged { Direct }` (see `path`).
+//! - Incoming: the accept loop counts each `Incoming` by source (see `inbound`) and refuses it
+//!   above a limit. One task per admitted connection awaits the handshake and hands every bi
+//!   stream the peer opens to the accept channel; the first one only after the dialer's first
+//!   write (`direct_upgrade_window + 10 s` at most, else the connection is closed).
 //! - Each connection counts its open streams ([`StreamSlot`], RAII). A connection with no open
 //!   stream for `conn_idle_close` is closed with code 0, on both sides; the timer runs from the
 //!   connection's start and again from every drop of the count to 0.
 //!
-//! Locks: `std::sync::Mutex` only, never held across an `.await`.
+//! Locks: `std::sync::Mutex` only, never held across an `.await`. Order: `outgoing`, then
+//! `peers`; the `ConnState` watch and `Inbound` are leaves.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, Incoming, VarInt};
+use iroh::endpoint::{Connection, ConnectionError, Incoming, IncomingAddr, VarInt};
 use iroh::{Endpoint, EndpointAddr, TransportAddr};
-use p2pass_core::{PathPolicy, PeerId, TResult, TransportError};
-use tokio::sync::{mpsc, watch};
+use p2pass_core::{PathKind, PathPolicy, PeerId, TResult, TransportError, TransportEvent};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::debug;
 
-use crate::ALPN;
+use crate::inbound::{InFlightGuard, Inbound, OpenGuard, Source};
+use crate::path::{self, PathAction, Selected, on_event};
 use crate::stream::{IrohStream, connect_error, connection_error_of};
+use crate::{ALPN, IrohConfig};
 
 /// Bidirectional streams a peer may have open on one connection at once (core's member
-/// handshake cap, `HANDSHAKE_LIMIT / 2`). QUIC enforces it: the extra `open_bi` waits.
+/// handshake cap, `HANDSHAKE_LIMIT / 2`). QUIC enforces it: the extra `open_bi` waits. noq
+/// returns stream credit in batches: only after more than 32 / 8 = 4 streams ended.
 pub const MAX_STREAMS_PER_CONNECTION: u32 = 32;
+
+/// What the accepting side adds to `direct_upgrade_window` when it waits for a connection's first
+/// stream: a `DirectOnly` dialer writes only after its own upgrade wait.
+const FIRST_STREAM_EXTRA: Duration = Duration::from_secs(10);
+
+/// One accepted stream for `accept()`; the first stream of a connection carries the in-flight
+/// guard, which `accept()` drops when it hands the stream to core.
+pub(crate) type Accepted = (PeerId, IrohStream, Option<InFlightGuard>);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One per connection; every stream of the connection holds it. Task 4 adds `selected`.
+/// What changes on a connection while it lives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Live {
+    /// Open streams.
+    streams: usize,
+    /// Streams ever counted; a new stream changes it even when the count returns to the same value.
+    opened: u64,
+    /// The selected path, kept by the watcher (`path::watch`).
+    selected: Selected,
+}
+
+/// One per connection; every stream of the connection holds it.
 pub(crate) struct ConnState {
     /// The policy of the pool key; None for an incoming connection.
     pub(crate) policy: Option<PathPolicy>,
-    /// Open streams of the connection. A watch (not a bare atomic), so the idle task wakes on
-    /// every change of the count.
-    streams: watch::Sender<usize>,
-    /// The connection's path policy was violated (a `DirectOnly` connection on a relay path).
-    /// Task 4's watcher sets it (`Release`) before it closes the connection; from then on every
-    /// stream of the connection fails with `RelayOnly`. False until then.
+    /// The stream count and the selected path in one watch: the idle task and the waits wake on
+    /// every change, and one lock covers the watcher's violation decision and the count of a new
+    /// `DirectOnly` stream (`set_selected`, `StreamSlot::direct`).
+    live: watch::Sender<Live>,
+    /// The connection's path policy was violated (a `DirectOnly` connection with streams on a
+    /// relay path). The watcher sets it (under the `live` lock) before it closes the connection;
+    /// from then on every stream of the connection fails with `RelayOnly`.
     pub(crate) violated: AtomicBool,
 }
 
@@ -51,7 +82,11 @@ impl ConnState {
     pub(crate) fn new(policy: Option<PathPolicy>) -> Arc<ConnState> {
         Arc::new(ConnState {
             policy,
-            streams: watch::Sender::new(0),
+            live: watch::Sender::new(Live {
+                streams: 0,
+                opened: 0,
+                selected: Selected::None,
+            }),
             violated: AtomicBool::new(false),
         })
     }
@@ -60,9 +95,36 @@ impl ConnState {
         self.violated.load(Ordering::Acquire)
     }
 
+    pub(crate) fn selected(&self) -> Selected {
+        self.live.borrow().selected
+    }
+
+    /// Records the selected path and decides, under the same lock as the stream count, whether
+    /// the policy is violated; a violation sets `violated` before the lock is released.
+    pub(crate) fn set_selected(&self, selected: Selected) -> PathAction {
+        let mut action = PathAction::Continue;
+        self.live.send_if_modified(|live| {
+            let changed = live.selected != selected;
+            live.selected = selected;
+            action = on_event(self.policy, live.streams > 0, selected == Selected::Relayed);
+            if action == PathAction::Violate {
+                self.violated.store(true, Ordering::Release);
+            }
+            changed
+        });
+        action
+    }
+
+    /// Waits up to `window` for the selected path to be direct (no wait when it is).
+    async fn wait_direct(&self, window: Duration) {
+        let mut live = self.live.subscribe();
+        let _ =
+            tokio::time::timeout(window, live.wait_for(|l| l.selected == Selected::Direct)).await;
+    }
+
     #[cfg(test)]
     pub(crate) fn stream_count(&self) -> usize {
-        *self.streams.borrow()
+        self.live.borrow().streams
     }
 }
 
@@ -73,10 +135,29 @@ pub(crate) struct StreamSlot {
 
 impl StreamSlot {
     pub(crate) fn new(state: &Arc<ConnState>) -> StreamSlot {
-        state.streams.send_modify(|n| *n += 1);
+        state.live.send_modify(|l| {
+            l.streams += 1;
+            l.opened += 1;
+        });
         StreamSlot {
             state: state.clone(),
         }
+    }
+
+    /// A slot for a `DirectOnly` stream: only while the selected path is direct and the
+    /// connection is not violated, checked under the lock that the watcher's decision takes.
+    fn direct(state: &Arc<ConnState>) -> Option<StreamSlot> {
+        let added = state.live.send_if_modified(|l| {
+            if l.selected != Selected::Direct || state.violated() {
+                return false;
+            }
+            l.streams += 1;
+            l.opened += 1;
+            true
+        });
+        added.then(|| StreamSlot {
+            state: state.clone(),
+        })
     }
 
     pub(crate) fn state(&self) -> &Arc<ConnState> {
@@ -86,8 +167,20 @@ impl StreamSlot {
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        self.state.streams.send_modify(|n| *n = n.saturating_sub(1));
+        self.state
+            .live
+            .send_modify(|l| l.streams = l.streams.saturating_sub(1));
     }
+}
+
+/// The result of a `DirectOnly` connection's upgrade wait.
+enum Upgrade {
+    /// The selected path is direct: the stream is counted.
+    Direct(StreamSlot),
+    /// Not direct within the window.
+    NotDirect,
+    /// The connection closed while it waited.
+    Closed(ConnectionError),
 }
 
 /// `PathPolicy` has no `Hash`; the pool keys on this instead.
@@ -120,36 +213,52 @@ enum Entry {
     },
 }
 
+/// A peer with at least one open connection.
+struct PeerPaths {
+    /// Open connections, both directions, all policies.
+    conns: usize,
+    /// The path kind last reported (or first seen) for the peer.
+    last: Option<PathKind>,
+}
+
 pub(crate) struct Pool {
     endpoint: Endpoint,
     idle_close: Duration,
     /// `IrohConfig::write_stall` of every stream.
     write_stall: Duration,
+    /// `IrohConfig::direct_upgrade_window`.
+    upgrade_window: Duration,
     outgoing: Mutex<HashMap<Key, Entry>>,
-    /// Open connections per peer, both directions, all policies.
-    open: Mutex<HashMap<PeerId, usize>>,
+    /// Peers with open connections. A peer without one has no entry, so no last path kind.
+    peers: Mutex<HashMap<PeerId, PeerPaths>>,
     next_dial: AtomicU64,
+    inbound: Arc<Inbound>,
+    events: broadcast::Sender<TransportEvent>,
 }
 
 impl Pool {
     pub(crate) fn new(
         endpoint: Endpoint,
-        idle_close: Duration,
-        write_stall: Duration,
+        cfg: &IrohConfig,
+        events: broadcast::Sender<TransportEvent>,
     ) -> Arc<Pool> {
         Arc::new(Pool {
             endpoint,
-            idle_close,
-            write_stall,
+            idle_close: cfg.conn_idle_close,
+            write_stall: cfg.write_stall,
+            upgrade_window: cfg.direct_upgrade_window,
             outgoing: Mutex::new(HashMap::new()),
-            open: Mutex::new(HashMap::new()),
+            peers: Mutex::new(HashMap::new()),
             next_dial: AtomicU64::new(0),
+            inbound: Arc::new(Inbound::default()),
+            events,
         })
     }
 
     /// A new stream to `peer` on the pool's connection for (`peer`, `policy`), dialed with `addrs`
-    /// (none: by id through the lookups) when there is none. If the stream cannot be opened because
-    /// the connection closed, the entry is dropped and the peer is dialed once more.
+    /// (none: by id through the lookups) when there is none. If the connection closed, the entry
+    /// is dropped and the peer is dialed once more. Under `DirectOnly` the stream is opened only
+    /// on a direct path (see the module doc), else `RelayOnly`.
     pub(crate) async fn open_stream(
         self: &Arc<Self>,
         peer: PeerId,
@@ -166,8 +275,31 @@ impl Pool {
             let (conn, state) = self.connection(key, remote, addrs.clone()).await?;
             // Count the stream before it is opened, so the idle timer cannot close the
             // connection while `open_bi` waits for stream credit.
-            let slot = StreamSlot::new(&state);
+            let slot = match policy {
+                PathPolicy::AllowRelay => StreamSlot::new(&state),
+                PathPolicy::DirectOnly => {
+                    match self.direct_slot(&conn, &state).await {
+                        Upgrade::Direct(slot) => slot,
+                        // No stream exists, so nothing was sent. The connection stays
+                        // stream-less in the pool until it closes.
+                        Upgrade::NotDirect => return Err(TransportError::RelayOnly),
+                        Upgrade::Closed(_) if state.violated() => {
+                            return Err(TransportError::RelayOnly);
+                        }
+                        Upgrade::Closed(e) => {
+                            self.forget(key, conn.stable_id());
+                            debug!(error = %e, attempt, "connection closed in the upgrade wait");
+                            if attempt == 2 {
+                                return Err(connect_error(Some(&e)));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
             match conn.open_bi().await {
+                // A violation while `open_bi` waited: the stream would fail at its first poll.
+                Ok(_) if state.violated() => return Err(TransportError::RelayOnly),
                 Ok((send, recv)) => {
                     return Ok(IrohStream::new(
                         conn,
@@ -178,6 +310,7 @@ impl Pool {
                         self.write_stall,
                     ));
                 }
+                Err(_) if state.violated() => return Err(TransportError::RelayOnly),
                 Err(e) => {
                     drop(slot);
                     self.forget(key, conn.stable_id());
@@ -187,6 +320,33 @@ impl Pool {
                     }
                 }
             }
+        }
+    }
+
+    /// Waits up to `direct_upgrade_window` for `conn`'s selected path to be direct and counts the
+    /// stream then (no wait when it is direct already; a zero window checks once, with no timer).
+    async fn direct_slot(&self, conn: &Connection, state: &Arc<ConnState>) -> Upgrade {
+        let mut live = state.live.subscribe();
+        if let Some(slot) = StreamSlot::direct(state) {
+            return Upgrade::Direct(slot);
+        }
+        if self.upgrade_window.is_zero() {
+            return Upgrade::NotDirect;
+        }
+        let direct = async {
+            loop {
+                if let Some(slot) = StreamSlot::direct(state) {
+                    return slot;
+                }
+                // The sender lives in `state`, which this function holds: never an error.
+                let _ = live.changed().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            slot = direct => Upgrade::Direct(slot),
+            e = conn.closed() => Upgrade::Closed(e),
+            () = tokio::time::sleep(self.upgrade_window) => Upgrade::NotDirect,
         }
     }
 
@@ -257,9 +417,10 @@ impl Pool {
                     } else {
                         PathPolicy::AllowRelay
                     }));
-                    // Registered under the same lock, so a `connect` that finds the entry also
-                    // finds the connection counted. Lock order: `outgoing`, then `open`.
-                    self.track(conn.clone(), state.clone(), key.peer);
+                    // Registered (and its selected path read) under the same lock, so a
+                    // `connect` that finds the entry also finds the connection counted and its
+                    // path known. Lock order: `outgoing`, then `peers`.
+                    self.track(conn.clone(), state.clone(), key.peer, None);
                     if ours {
                         outgoing.insert(
                             key,
@@ -292,12 +453,66 @@ impl Pool {
         }
     }
 
-    /// Counts `conn` as open to `peer` from now until it closes, and runs its idle timer.
-    fn track(self: &Arc<Self>, conn: Connection, state: Arc<ConnState>, peer: PeerId) {
+    /// Drops the `DirectOnly` entry of `peer` if it is the connection `stable_id` (closed for a
+    /// policy violation).
+    pub(crate) fn forget_violated(&self, peer: PeerId, stable_id: usize) {
+        self.forget(Key::new(peer, PathPolicy::DirectOnly), stable_id);
+    }
+
+    /// Reports `peer`'s selected path kind when it changed (`PathChanged`). A connection's first
+    /// snapshot (`snapshot`) only records the kind when the peer has none; a `Selected` event
+    /// reports every change, also the first kind. A peer with no open connection has no kind.
+    pub(crate) fn report_path(&self, peer: PeerId, kind: PathKind, snapshot: bool) {
+        let mut peers = lock(&self.peers);
+        let Some(p) = peers.get_mut(&peer) else {
+            return;
+        };
+        match p.last {
+            Some(last) if last == kind => {}
+            None if snapshot => p.last = Some(kind),
+            _ => {
+                p.last = Some(kind);
+                debug!(?kind, "selected path changed");
+                // Under the lock, so the events keep the order of `last`.
+                let _ = self
+                    .events
+                    .send(TransportEvent::PathChanged { peer, path: kind });
+            }
+        }
+    }
+
+    /// Counts `conn` as open to `peer` from now until it closes, starts its path watcher (after
+    /// the first snapshot of its selected path) and runs its idle timer. `open` (an incoming
+    /// connection's slot) drops when the connection closes.
+    fn track(
+        self: &Arc<Self>,
+        conn: Connection,
+        state: Arc<ConnState>,
+        peer: PeerId,
+        open: Option<OpenGuard>,
+    ) {
         let registered = Registered::new(self.clone(), peer);
+        // Subscribe before the snapshot, so no change falls between them.
+        let events = conn.path_events();
+        let first = Selected::of_paths(&conn.paths());
+        // A new connection has no stream, so this cannot be a violation (and `on_selected` must
+        // not run here: `dial` holds the `outgoing` lock).
+        let action = state.set_selected(first);
+        debug_assert_eq!(action, PathAction::Continue);
+        if let Some(kind) = first.kind() {
+            self.report_path(peer, kind, true);
+        }
+        tokio::spawn(path::watch(
+            self.clone(),
+            conn.clone(),
+            state.clone(),
+            peer,
+            events,
+        ));
         let idle = self.idle_close;
         tokio::spawn(async move {
             close_when_idle(&conn, &state, idle).await;
+            drop(open);
             if let Some(policy) = state.policy {
                 registered
                     .pool
@@ -307,12 +522,16 @@ impl Pool {
         });
     }
 
-    /// Handshake of one incoming connection, then every bi stream the peer opens on it goes to
-    /// `accepted`. A failed handshake or stream ends this task only.
-    pub(crate) async fn serve_incoming(
+    /// Handshake of one admitted incoming connection, then every bi stream the peer opens on it
+    /// goes to `accepted`. A failed handshake or stream ends this task only (and drops its
+    /// in-flight count). The connection is closed when no first stream comes within
+    /// `direct_upgrade_window + 10 s`.
+    async fn serve_incoming(
         self: Arc<Self>,
         incoming: Incoming,
-        accepted: mpsc::Sender<(PeerId, IrohStream)>,
+        open: OpenGuard,
+        in_flight: InFlightGuard,
+        accepted: mpsc::Sender<Accepted>,
     ) {
         let conn = match incoming.await {
             Ok(conn) => conn,
@@ -327,31 +546,86 @@ impl Pool {
         }
         let peer = PeerId(*conn.remote_id().as_bytes());
         let state = ConnState::new(None);
-        self.track(conn.clone(), state.clone(), peer);
+        self.track(conn.clone(), state.clone(), peer, Some(open));
+
+        // The first stream exists for this side only after the dialer's first write.
+        let first_wait = self.upgrade_window + FIRST_STREAM_EXTRA;
+        let (send, recv) = match tokio::time::timeout(first_wait, conn.accept_bi()).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                debug!(error = %e, "connection ended before its first stream");
+                return;
+            }
+            Err(_) => {
+                debug!("no first stream in time: closing the connection");
+                conn.close(VarInt::from_u32(0), b"");
+                return;
+            }
+        };
+        let slot = StreamSlot::new(&state);
+        // The dialer wrote because its own selected path is direct; this side may select the
+        // direct path a moment later. Core checks the path of the first stream once.
+        if state.selected() != Selected::Direct && conn.paths().iter().any(|p| p.is_ip()) {
+            state.wait_direct(self.upgrade_window).await;
+        }
+        let stream = IrohStream::new(conn.clone(), send, recv, peer, slot, self.write_stall);
+        if accepted
+            .send((peer, stream, Some(in_flight)))
+            .await
+            .is_err()
+        {
+            return; // the transport is gone
+        }
         while let Ok((send, recv)) = conn.accept_bi().await {
             let slot = StreamSlot::new(&state);
             let stream = IrohStream::new(conn.clone(), send, recv, peer, slot, self.write_stall);
-            if accepted.send((peer, stream)).await.is_err() {
-                return; // the transport is gone
+            if accepted.send((peer, stream, None)).await.is_err() {
+                return;
             }
         }
     }
 
-    /// Takes every incoming connection until the endpoint closes.
-    pub(crate) async fn accept_loop(self: Arc<Self>, accepted: mpsc::Sender<(PeerId, IrohStream)>) {
+    /// Takes every incoming connection until the endpoint closes. An unvalidated IP source gets a
+    /// QUIC retry first (the dialer's repeated Initial proves it receives at that address); a
+    /// source above a limit is refused before any stream.
+    pub(crate) async fn accept_loop(self: Arc<Self>, accepted: mpsc::Sender<Accepted>) {
         while let Some(incoming) = self.endpoint.accept().await {
-            tokio::spawn(self.clone().serve_incoming(incoming, accepted.clone()));
+            let source = match incoming.remote_addr() {
+                IncomingAddr::Ip(addr) => {
+                    if !incoming.remote_addr_validated() {
+                        if let Err(e) = incoming.retry() {
+                            e.into_incoming().refuse();
+                        }
+                        continue;
+                    }
+                    Source::of(addr.ip())
+                }
+                IncomingAddr::Relay { endpoint_id, .. } => Source::Relayed(endpoint_id),
+                _ => {
+                    incoming.refuse();
+                    continue;
+                }
+            };
+            let Some((open, in_flight)) = self.inbound.admit(source) else {
+                debug!("inbound limit reached: refused");
+                incoming.refuse();
+                continue;
+            };
+            tokio::spawn(
+                self.clone()
+                    .serve_incoming(incoming, open, in_flight, accepted.clone()),
+            );
         }
     }
 
     /// Open connections to `peer`, both directions, all policies (dials in progress not included).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn connection_count(&self, peer: PeerId) -> usize {
-        lock(&self.open).get(&peer).copied().unwrap_or(0)
+        lock(&self.peers).get(&peer).map_or(0, |p| p.conns)
     }
 }
 
-/// One open connection to a peer in `Pool::open`, from creation to close.
+/// One open connection to a peer in `Pool::peers`, from creation to close.
 struct Registered {
     pool: Arc<Pool>,
     peer: PeerId,
@@ -359,42 +633,61 @@ struct Registered {
 
 impl Registered {
     fn new(pool: Arc<Pool>, peer: PeerId) -> Registered {
-        *lock(&pool.open).entry(peer).or_insert(0) += 1;
+        lock(&pool.peers)
+            .entry(peer)
+            .or_insert(PeerPaths {
+                conns: 0,
+                last: None,
+            })
+            .conns += 1;
         Registered { pool, peer }
     }
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        let mut open = lock(&self.pool.open);
-        if let Some(n) = open.get_mut(&self.peer) {
-            *n -= 1;
-            if *n == 0 {
-                open.remove(&self.peer);
+        let mut peers = lock(&self.pool.peers);
+        if let Some(p) = peers.get_mut(&self.peer) {
+            p.conns -= 1;
+            if p.conns == 0 {
+                peers.remove(&self.peer);
             }
         }
     }
 }
 
 /// Returns when `conn` is closed: by the peer, by the endpoint, or here after `idle` with no open
-/// stream (code 0). Every change of the stream count restarts the wait.
+/// stream (code 0). A new stream restarts the wait; a change of the selected path does not.
 async fn close_when_idle(conn: &Connection, state: &ConnState, idle: Duration) {
-    let mut count = state.streams.subscribe();
+    let mut live = state.live.subscribe();
     let closed = conn.closed();
     tokio::pin!(closed);
     loop {
-        tokio::select! {
+        let opened = tokio::select! {
             _ = &mut closed => return,
-            zero = count.wait_for(|n| *n == 0) => if zero.is_err() { return },
-        }
-        // `wait_for` marked the count as seen: any change from here is a new stream.
-        tokio::select! {
-            biased;
-            _ = &mut closed => return,
-            changed = count.changed() => if changed.is_err() { return },
-            () = tokio::time::sleep(idle) => {
-                conn.close(VarInt::from_u32(0), b"");
-                return;
+            idle_now = live.wait_for(|l| l.streams == 0) => match idle_now {
+                Ok(l) => l.opened,
+                Err(_) => return,
+            },
+        };
+        let deadline = tokio::time::Instant::now() + idle;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut closed => return,
+                changed = live.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let l = *live.borrow_and_update();
+                    if l.opened != opened || l.streams > 0 {
+                        break; // a new stream: wait for the count to drop to 0 again
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    conn.close(VarInt::from_u32(0), b"");
+                    return;
+                }
             }
         }
     }
@@ -403,6 +696,67 @@ async fn close_when_idle(conn: &Connection, state: &ConnState, idle: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_streams_only_on_a_direct_path() {
+        let state = ConnState::new(Some(PathPolicy::DirectOnly));
+        assert!(StreamSlot::direct(&state).is_none(), "no path selected yet");
+        assert_eq!(state.set_selected(Selected::Direct), PathAction::Continue);
+        let slot = StreamSlot::direct(&state).expect("direct");
+        assert_eq!(state.stream_count(), 1);
+        // A relay selection with a stream: violated before the lock is released.
+        assert_eq!(state.set_selected(Selected::Relayed), PathAction::Violate);
+        assert!(state.violated());
+        assert!(StreamSlot::direct(&state).is_none());
+        drop(slot);
+        assert_eq!(state.stream_count(), 0);
+
+        // Stream-less: the relay selection keeps the connection; no stream until direct again.
+        let kept = ConnState::new(Some(PathPolicy::DirectOnly));
+        kept.set_selected(Selected::Direct);
+        assert_eq!(kept.set_selected(Selected::Relayed), PathAction::Continue);
+        assert!(!kept.violated());
+        assert!(StreamSlot::direct(&kept).is_none());
+        kept.set_selected(Selected::Direct);
+        assert!(StreamSlot::direct(&kept).is_some());
+
+        // AllowRelay and incoming connections are never violated for their path.
+        for policy in [Some(PathPolicy::AllowRelay), None] {
+            let state = ConnState::new(policy);
+            let _slot = StreamSlot::new(&state);
+            assert_eq!(state.set_selected(Selected::Relayed), PathAction::Continue);
+            assert!(!state.violated());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_direct_ends_on_a_direct_selection_or_after_the_window() {
+        let window = Duration::from_secs(10);
+        let state = ConnState::new(None);
+        state.set_selected(Selected::Relayed);
+        let start = tokio::time::Instant::now();
+        state.wait_direct(window).await;
+        assert_eq!(start.elapsed(), window, "no upgrade: the whole window");
+
+        let start = tokio::time::Instant::now();
+        let upgrade = tokio::spawn({
+            let state = state.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                state.set_selected(Selected::Direct);
+            }
+        });
+        state.wait_direct(window).await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(2),
+            "ends at the upgrade"
+        );
+        upgrade.await.unwrap();
+        let start = tokio::time::Instant::now();
+        state.wait_direct(window).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "no wait when direct");
+    }
 
     #[test]
     fn stream_slots_count_raii() {
@@ -436,15 +790,15 @@ mod tests {
         tokio::spawn(
             Pool::new(
                 target.clone(),
-                Duration::from_secs(60),
-                Duration::from_secs(30),
+                &IrohConfig::default(),
+                broadcast::channel(8).0,
             )
             .accept_loop(accepted),
         );
         let pool = Pool::new(
             local.clone(),
-            Duration::from_secs(60),
-            Duration::from_secs(30),
+            &IrohConfig::default(),
+            broadcast::channel(8).0,
         );
         let key = Key::new(PeerId(*target.id().as_bytes()), PathPolicy::AllowRelay);
         let addrs: Vec<TransportAddr> = target.addr().addrs.into_iter().collect();

@@ -2,7 +2,9 @@
 //!
 //! [`IrohTransport`] owns one `iroh::Endpoint` whose secret key is the device's Ed25519 key, so the
 //! endpoint id is the device `PeerId`. Connections are pooled per (peer, `PathPolicy`) per
-//! direction, with one bidirectional stream per `connect` (see `conn`). The transport exposes no
+//! direction, with one bidirectional stream per `connect` (see `conn`). Application data crosses a
+//! relay only under `PathPolicy::AllowRelay` (ADR 0002, see `path`); incoming connections are
+//! limited per source (see `inbound`). The transport exposes no
 //! key material except [`Stream::export_keying_material`]; `endpoint()` and `bind_with` exist only
 //! with the `test-support` feature, because `Endpoint::secret_key()` is public.
 
@@ -21,12 +23,18 @@ use zeroize::Zeroizing;
 
 mod conn;
 pub mod hints;
+mod inbound;
+mod path;
 mod stream;
 
 pub use conn::MAX_STREAMS_PER_CONNECTION;
+pub use inbound::{
+    MAX_INBOUND_IP_TOTAL, MAX_INBOUND_PER_SOURCE, MAX_INBOUND_RELAYED_TOTAL, MAX_OPEN_IP_TOTAL,
+    MAX_OPEN_PER_SOURCE, MAX_OPEN_RELAYED_TOTAL,
+};
 pub use stream::IrohStream;
 
-use crate::conn::Pool;
+use crate::conn::{Accepted, Pool};
 use crate::hints::{decode_hint, encode_hint};
 
 /// QUIC ALPN of p2pass sync.
@@ -84,7 +92,9 @@ pub struct IrohConfig {
     pub bind_port: Option<u16>,
     /// Keep loopback addresses in hints and discovery results. Desktop: false; localhost tests: true.
     pub allow_loopback: bool,
-    /// How long `DirectOnly` waits for a direct path (Task 4).
+    /// How long `DirectOnly` waits for a direct path before it returns `RelayOnly`; also how long
+    /// the accepting side waits for a first stream's direct path. The accepting side closes a
+    /// connection with no first stream after this + 10 s.
     pub direct_upgrade_window: Duration,
     /// QUIC max idle timeout.
     pub idle_timeout: Duration,
@@ -119,7 +129,7 @@ impl Default for IrohConfig {
 pub struct IrohTransport {
     endpoint: Endpoint,
     pool: Arc<Pool>,
-    accepted: tokio::sync::Mutex<mpsc::Receiver<(PeerId, IrohStream)>>,
+    accepted: tokio::sync::Mutex<mpsc::Receiver<Accepted>>,
     events: broadcast::Sender<TransportEvent>,
     cfg: IrohConfig,
     accept_task: AbortHandle,
@@ -184,14 +194,15 @@ impl IrohTransport {
         }
         let endpoint = extra(builder).bind().await?;
 
-        let pool = Pool::new(endpoint.clone(), cfg.conn_idle_close, cfg.write_stall);
+        let events = broadcast::channel(EVENT_CAPACITY).0;
+        let pool = Pool::new(endpoint.clone(), &cfg, events.clone());
         let (accepted_tx, accepted_rx) = mpsc::channel(ACCEPT_QUEUE);
         let accept_task = tokio::spawn(pool.clone().accept_loop(accepted_tx)).abort_handle();
         Ok(Arc::new(IrohTransport {
             endpoint,
             pool,
             accepted: tokio::sync::Mutex::new(accepted_rx),
-            events: broadcast::channel(EVENT_CAPACITY).0,
+            events,
             cfg,
             accept_task,
         }))
@@ -259,11 +270,15 @@ impl Transport for IrohTransport {
     }
 
     /// The next stream a peer opened on any connection to this side. `Err(Closed)` only after the
-    /// endpoint is closed and every accepted stream was taken.
+    /// endpoint is closed and every accepted stream was taken. Returning the first stream of a
+    /// connection ends that connection's in-flight count (SQ31).
     async fn accept(&self) -> TResult<(PeerId, Box<dyn Stream>)> {
         let mut accepted = self.accepted.lock().await;
         match accepted.recv().await {
-            Some((peer, stream)) => Ok((peer, Box::new(stream))),
+            Some((peer, stream, in_flight)) => {
+                drop(in_flight);
+                Ok((peer, Box::new(stream)))
+            }
             None => Err(TransportError::Closed),
         }
     }

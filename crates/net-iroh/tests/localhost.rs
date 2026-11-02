@@ -1,19 +1,25 @@
-//! net-iroh on localhost: relays disabled, no lookups, every endpoint that connects is bound to
-//! 127.0.0.1, so no test traffic leaves the host.
+//! net-iroh on localhost: no lookups, every endpoint that connects is bound to 127.0.0.1, so no
+//! test traffic leaves the host. Relays are disabled, except in the path tests, which use the
+//! local test relay of iroh's `test-utils` (also on 127.0.0.1).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use futures::future::join_all;
 use iroh::endpoint::{RelayMode, presets};
-use iroh::{EndpointAddr, RelayUrl, TransportAddr};
-use p2pass_core::{AddrHint, PathPolicy, PeerId, Stream, Transport};
+use iroh::tls::CaTlsConfig;
+use iroh::{EndpointAddr, RelayMap, RelayUrl, TransportAddr};
+use p2pass_core::wire::{self, Msg};
+use p2pass_core::{
+    AddrHint, PathKind, PathPolicy, PeerId, Stream, Transport, TransportError, TransportEvent,
+};
 use p2pass_net_iroh::hints::{
     HINT_DIRECT_ADDRS, HINT_RELAY_URLS, MAX_DIRECT_ADDRS, MAX_HINT_BYTES, MAX_RELAY_URLS,
     cap_addrs, decode_hint, encode_hint,
 };
-use p2pass_net_iroh::{IrohConfig, IrohTransport, RelayChoice};
+use p2pass_net_iroh::{ALPN, IrohConfig, IrohTransport, MAX_STREAMS_PER_CONNECTION, RelayChoice};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -324,6 +330,505 @@ async fn accept_is_closed_after_close() {
         Err(_) => panic!("accept after close did not end"),
     }
     b.close().await;
+}
+
+// ---- path policy (local test relay on 127.0.0.1) ----
+
+/// Upper bound of a `DirectOnly` connect: the 10 s upgrade window plus the dial.
+const UPGRADE_WAIT: Duration = Duration::from_secs(12);
+
+/// The local test relay (`https://127.0.0.1:<port>`, self-signed); keep the third value alive.
+async fn relay_server() -> (RelayMap, RelayUrl, impl Sized) {
+    iroh::test_utils::run_relay_server().await.unwrap()
+}
+
+/// An endpoint on 127.0.0.1 with the local relay as its only relay, online (home relay
+/// connected), so its relay URL is known.
+async fn relayed(map: &RelayMap, cfg: IrohConfig) -> Arc<IrohTransport> {
+    let cfg = IrohConfig {
+        relay: RelayChoice::Custom(map.clone()),
+        ..cfg
+    };
+    let t = IrohTransport::bind_with(new_secret(), cfg, |b| {
+        b.ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    timeout(WAIT, t.endpoint().online())
+        .await
+        .expect("online within 10 s");
+    t
+}
+
+/// A hint that holds `t`'s relay URL and no IP address: the dial starts on the relay path.
+fn relay_hint(t: &IrohTransport, url: &RelayUrl) -> AddrHint {
+    let addr = EndpointAddr::from_parts(t.endpoint().id(), [TransportAddr::Relay(url.clone())]);
+    let hint = encode_hint(&addr, true);
+    assert_eq!(
+        decode_hint(&hint, true),
+        Some(vec![TransportAddr::Relay(url.clone())])
+    );
+    hint
+}
+
+/// The next `PathChanged` of `events` within `limit`.
+async fn next_path_changed(
+    events: &mut (impl futures::Stream<Item = TransportEvent> + Unpin),
+    limit: Duration,
+) -> Option<(PeerId, PathKind)> {
+    timeout(limit, async {
+        while let Some(event) = events.next().await {
+            if let TransportEvent::PathChanged { peer, path } = event {
+                return Some((peer, path));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tokio::test]
+async fn direct_only_waits_for_upgrade() {
+    let (map, url, _relay) = relay_server().await;
+    let a = relayed(&map, local_cfg()).await;
+    let b = relayed(&map, local_cfg()).await;
+    let start = Instant::now();
+    let mut sb = timeout(
+        UPGRADE_WAIT,
+        b.connect(
+            a.local_peer_id(),
+            Some(relay_hint(&a, &url)),
+            PathPolicy::DirectOnly,
+        ),
+    )
+    .await
+    .expect("connect within the window")
+    .expect("DirectOnly connects after the upgrade");
+    eprintln!(
+        "direct_only_waits_for_upgrade: connect after {:?}",
+        start.elapsed()
+    );
+    assert_eq!(sb.path(), PathKind::Direct);
+    sb.write_all(b"x").await.unwrap();
+    let (from, sa) = accept(&a).await;
+    assert_eq!(from, b.local_peer_id());
+    assert_eq!(sa.path(), PathKind::Direct);
+    close_all(&[&a, &b]).await;
+}
+
+/// Fail closed: B has no IP transport, so only the relay path exists. `DirectOnly` returns
+/// `RelayOnly` when the window runs out, and no stream of it ever reaches A.
+#[tokio::test]
+async fn direct_only_opens_no_stream_on_a_relay_path() {
+    let (map, url, _relay) = relay_server().await;
+    let a = relayed(&map, local_cfg()).await;
+    let window = Duration::from_secs(2);
+    let b = IrohTransport::bind_with(
+        new_secret(),
+        IrohConfig {
+            relay: RelayChoice::Custom(map.clone()),
+            direct_upgrade_window: window,
+            ..local_cfg()
+        },
+        |b| {
+            b.ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .clear_ip_transports()
+        },
+    )
+    .await
+    .unwrap();
+    timeout(WAIT, b.endpoint().online()).await.unwrap();
+    let start = Instant::now();
+    let dialed = timeout(
+        window + Duration::from_secs(1),
+        b.connect(
+            a.local_peer_id(),
+            Some(relay_hint(&a, &url)),
+            PathPolicy::DirectOnly,
+        ),
+    )
+    .await
+    .expect("connect returns within the window + 1 s");
+    assert_eq!(dialed.err(), Some(TransportError::RelayOnly));
+    assert!(start.elapsed() >= window, "waited for the window");
+    assert_eq!(
+        b.connection_count(a.local_peer_id()),
+        1,
+        "kept, stream-less"
+    );
+    assert!(
+        timeout(Duration::from_secs(1), a.accept()).await.is_err(),
+        "A got no stream"
+    );
+    // The AllowRelay connection to the same peer runs on the relay.
+    let mut s = timeout(
+        WAIT,
+        b.connect(
+            a.local_peer_id(),
+            Some(relay_hint(&a, &url)),
+            PathPolicy::AllowRelay,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.path(), PathKind::Relayed);
+    s.write_all(b"r").await.unwrap();
+    let (_, sa) = accept(&a).await;
+    assert_eq!(sa.path(), PathKind::Relayed);
+    close_all(&[&a, &b]).await;
+}
+
+#[tokio::test]
+async fn accepted_stream_reports_direct_after_upgrade() {
+    let (map, url, _relay) = relay_server().await;
+    let a = relayed(&map, local_cfg()).await;
+    let b = relayed(&map, local_cfg()).await;
+    let mut sb = timeout(
+        UPGRADE_WAIT,
+        b.connect(
+            a.local_peer_id(),
+            Some(relay_hint(&a, &url)),
+            PathPolicy::DirectOnly,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let done = Msg::Done { vector: vec![] };
+    wire::write_msg(&mut sb, &done).await.unwrap();
+    let (_, mut sa) = accept(&a).await;
+    assert_eq!(sa.path(), PathKind::Direct, "when accept() returns it");
+    let got = timeout(WAIT, wire::read_msg(&mut sa))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got == done);
+    assert_eq!(sa.path(), PathKind::Direct, "after the first frame");
+    close_all(&[&a, &b]).await;
+}
+
+#[tokio::test]
+async fn path_changed_only_for_selected_path() {
+    let (map, url, _relay) = relay_server().await;
+    let a = relayed(&map, local_cfg()).await;
+    let b = relayed(&map, local_cfg()).await;
+    let mut events = a.events();
+    let mut s1 = timeout(
+        WAIT,
+        b.connect(
+            a.local_peer_id(),
+            Some(relay_hint(&a, &url)),
+            PathPolicy::AllowRelay,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    s1.write_all(b"1").await.unwrap();
+    let (_, _a1) = accept(&a).await;
+    // The first snapshot (relay path) is silent; the upgrade is one event.
+    assert_eq!(
+        next_path_changed(&mut events, WAIT).await,
+        Some((b.local_peer_id(), PathKind::Direct))
+    );
+    // B's DirectOnly connection to the same peer: a second connection on A, same path.
+    let mut s2 = timeout(
+        UPGRADE_WAIT,
+        b.connect(
+            a.local_peer_id(),
+            Some(relay_hint(&a, &url)),
+            PathPolicy::DirectOnly,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    s2.write_all(b"2").await.unwrap();
+    let (_, _a2) = accept(&a).await;
+    assert_eq!(a.connection_count(b.local_peer_id()), 2);
+    assert_eq!(
+        next_path_changed(&mut events, Duration::from_secs(2)).await,
+        None,
+        "no second event"
+    );
+    close_all(&[&a, &b]).await;
+}
+
+#[tokio::test]
+async fn relay_only_connection_reports_direct_later() {
+    let (map, url, _relay) = relay_server().await;
+    // A keeps the 10 s window, so it closes the stream-less connection after about 20 s.
+    let a = relayed(&map, local_cfg()).await;
+    let b = relayed(
+        &map,
+        IrohConfig {
+            direct_upgrade_window: Duration::ZERO,
+            ..local_cfg()
+        },
+    )
+    .await;
+    let pa = a.local_peer_id();
+    let mut events = b.events();
+    let dialed = timeout(
+        WAIT,
+        b.connect(pa, Some(relay_hint(&a, &url)), PathPolicy::DirectOnly),
+    )
+    .await
+    .expect("connect returns");
+    let refused_at = Instant::now();
+    assert_eq!(
+        dialed.err(),
+        Some(TransportError::RelayOnly),
+        "the first path is the relay path"
+    );
+    assert_eq!(b.connection_count(pa), 1);
+    assert_eq!(
+        next_path_changed(&mut events, WAIT).await,
+        Some((pa, PathKind::Direct))
+    );
+    eprintln!(
+        "relay_only_connection_reports_direct_later: PathChanged(Direct) {:?} after RelayOnly",
+        refused_at.elapsed()
+    );
+    let mut s = timeout(WAIT, b.connect(pa, None, PathPolicy::DirectOnly))
+        .await
+        .expect("connect returns")
+        .expect("a stream on the upgraded connection");
+    assert_eq!(b.connection_count(pa), 1, "the same connection");
+    assert_eq!(s.path(), PathKind::Direct);
+    s.write_all(b"x").await.unwrap();
+    let (from, _sa) = accept(&a).await;
+    assert_eq!(from, b.local_peer_id());
+    close_all(&[&a, &b]).await;
+}
+
+/// The accepting side closes a connection that got no first stream after
+/// `direct_upgrade_window + 10 s` (here 0 + 10 s), and its slots with it.
+#[tokio::test]
+async fn connection_without_a_first_stream_is_closed_by_the_acceptor() {
+    let a = local(IrohConfig {
+        direct_upgrade_window: Duration::ZERO,
+        ..local_cfg()
+    })
+    .await;
+    let b = local(local_cfg()).await;
+    let pb = b.local_peer_id();
+    // B holds a stream but writes nothing: A never sees a stream, B's idle close never starts.
+    let _sb = dial(&b, &a, PathPolicy::AllowRelay).await;
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(a.connection_count(pb), 1, "still open before 10 s");
+    wait_until(Duration::from_secs(3), "A closes it", || {
+        a.connection_count(pb) == 0 && b.connection_count(a.local_peer_id()) == 0
+    })
+    .await;
+    eprintln!(
+        "connection_without_a_first_stream_is_closed_by_the_acceptor: closed after {:?}",
+        start.elapsed()
+    );
+    close_all(&[&a, &b]).await;
+}
+
+// ---- inbound limits ----
+
+/// `n` transports on 127.0.0.1 (one source address).
+async fn dialers(n: usize, cfg: IrohConfig) -> Vec<Arc<IrohTransport>> {
+    join_all((0..n).map(|_| local(cfg.clone()))).await
+}
+
+async fn try_dial(
+    from: &IrohTransport,
+    to: &IrohTransport,
+) -> p2pass_core::TResult<Box<dyn Stream>> {
+    timeout(
+        WAIT,
+        from.connect(to.local_peer_id(), Some(hint(to)), PathPolicy::AllowRelay),
+    )
+    .await
+    .expect("the dial ends")
+}
+
+#[tokio::test]
+async fn inbound_limit_per_source() {
+    let a = local(local_cfg()).await;
+    let ds = dialers(6, local_cfg()).await;
+    // Four connections that wrote nothing: in flight on A.
+    let mut streams = Vec::new();
+    for d in &ds[..4] {
+        streams.push(try_dial(d, &a).await.expect("one of the first 4"));
+    }
+    assert_eq!(
+        try_dial(&ds[4], &a).await.err(),
+        Some(TransportError::Unreachable),
+        "the 5th is refused"
+    );
+    // One of the 4 writes; A hands its first stream to core: no longer in flight.
+    streams[0].write_all(b"x").await.unwrap();
+    let (from, _sa) = accept(&a).await;
+    assert_eq!(from, ds[0].local_peer_id());
+    let _s6 = try_dial(&ds[5], &a).await.expect("a 6th connects");
+    drop(streams);
+    for d in &ds {
+        d.close().await;
+    }
+    a.close().await;
+}
+
+#[tokio::test]
+async fn open_connections_per_source_are_capped() {
+    let a = local(local_cfg()).await;
+    let ds = dialers(
+        10,
+        IrohConfig {
+            conn_idle_close: Duration::from_secs(1),
+            ..local_cfg()
+        },
+    )
+    .await;
+    let mut dialed = Vec::new();
+    let mut accepted = Vec::new();
+    for d in &ds[..8] {
+        let mut s = try_dial(d, &a).await.expect("one of the first 8");
+        s.write_all(b"x").await.unwrap();
+        let (from, sa) = accept(&a).await;
+        assert_eq!(from, d.local_peer_id());
+        dialed.push(s);
+        accepted.push(sa);
+    }
+    assert_eq!(
+        try_dial(&ds[8], &a).await.err(),
+        Some(TransportError::Unreachable),
+        "the 9th open is refused"
+    );
+    let open: usize = ds[..8]
+        .iter()
+        .map(|d| a.connection_count(d.local_peer_id()))
+        .sum();
+    assert_eq!(open, 8);
+    // Dialer 0 ends its stream; its idle close (1 s) closes the connection, A's slot frees.
+    let freed = Instant::now();
+    drop(dialed.remove(0));
+    let p0 = ds[0].local_peer_id();
+    wait_until(Duration::from_secs(5), "A sees the close", || {
+        a.connection_count(p0) == 0
+    })
+    .await;
+    let _s10 = try_dial(&ds[9], &a).await.expect("a 10th connects");
+    eprintln!(
+        "open_connections_per_source_are_capped: slot free after {:?}",
+        freed.elapsed()
+    );
+    drop((dialed, accepted));
+    for d in &ds {
+        d.close().await;
+    }
+    a.close().await;
+}
+
+/// A plain iroh endpoint on 127.0.0.1, no relay.
+async fn raw_endpoint() -> iroh::Endpoint {
+    iroh::Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn accept_survives_failed_incoming() {
+    let a = local(local_cfg()).await;
+    let b = local(local_cfg()).await;
+    let raw = raw_endpoint().await;
+    // Four failed handshakes from 127.0.0.1: as many as the in-flight limit of that source.
+    for _ in 0..4 {
+        let wrong = timeout(WAIT, raw.connect(a.endpoint().addr(), b"other"))
+            .await
+            .expect("the dial ends");
+        assert!(wrong.is_err(), "A refuses another ALPN");
+    }
+    let mut sb = dial(&b, &a, PathPolicy::AllowRelay).await;
+    sb.write_all(b"x").await.unwrap();
+    match timeout(Duration::from_secs(1), a.accept()).await {
+        Ok(Ok((from, _))) => assert_eq!(from, b.local_peer_id()),
+        Ok(Err(e)) => panic!("accept failed: {e}"),
+        Err(_) => panic!("B's stream not accepted within 1 s"),
+    }
+    raw.close().await;
+    close_all(&[&a, &b]).await;
+}
+
+#[tokio::test]
+async fn streams_per_connection_capped_at_32() {
+    let a = local(local_cfg()).await;
+    let raw = raw_endpoint().await;
+    let conn = timeout(WAIT, raw.connect(a.endpoint().addr(), ALPN))
+        .await
+        .unwrap()
+        .unwrap();
+    let max = MAX_STREAMS_PER_CONNECTION as usize;
+    let mut sends = Vec::new();
+    for i in 0..max {
+        let (mut send, recv) = timeout(WAIT, conn.open_bi()).await.unwrap().unwrap();
+        send.write_all(&[i as u8]).await.unwrap();
+        sends.push((send, recv));
+    }
+    let extra = tokio::spawn({
+        let conn = conn.clone();
+        async move {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            send.write_all(&[max as u8]).await.unwrap();
+            (send, recv)
+        }
+    });
+    let mut accepted = Vec::new();
+    for _ in 0..max {
+        let (_, mut s) = accept(&a).await;
+        let mut index = [0u8; 1];
+        timeout(WAIT, s.read_exact(&mut index))
+            .await
+            .unwrap()
+            .unwrap();
+        accepted.push((index[0], s));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!extra.is_finished(), "the 33rd open_bi waits");
+    // The raw side finishes a stream and A drops it. noq returns stream credit in batches, once
+    // more than 32 / 8 = 4 streams ended (`StreamsState::queue_max_stream_id`): after 4 the
+    // 33rd still waits, the 5th lets it through.
+    let mut end_stream = |index: u8| {
+        sends[index as usize].0.finish().unwrap();
+        let pos = accepted.iter().position(|(i, _)| *i == index).unwrap();
+        drop(accepted.remove(pos));
+    };
+    for index in 0..4 {
+        end_stream(index);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!extra.is_finished(), "4 ended streams give no credit yet");
+    end_stream(4);
+    let (_send, _recv) = timeout(WAIT, extra)
+        .await
+        .expect("the 33rd open_bi completes")
+        .unwrap();
+    let (_, mut s) = accept(&a).await;
+    let mut index = [0u8; 1];
+    timeout(WAIT, s.read_exact(&mut index))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(index[0] as usize, max);
+    drop((sends, accepted));
+    raw.close().await;
+    a.close().await;
 }
 
 // ---- hints (no network) ----
