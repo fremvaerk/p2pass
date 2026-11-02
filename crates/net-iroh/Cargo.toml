@@ -1,0 +1,32 @@
+[package]
+name = "p2pass-net-iroh"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# IrohTransport::{bind_with, endpoint, connection_count}. `endpoint()` gives the device key
+# (`Endpoint::secret_key`), so only this crate's tests and the dev harness turn it on.
+test-support = []
+dev-node = ["test-support", "p2pass-core/test-keystore"] # Task 7
+
+[dependencies]
+anyhow = "1"
+futures = "0.3"
+# Keep iroh's default features (tls-ring, portmapper, metrics, fast-apple-datapath).
+iroh = "1.4"
+iroh-mdns-address-lookup = "0.6"
+p2pass-core = { path = "../core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_bytes = "0.11.19"
+tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time", "io-util"] }
+tracing = "0.1"
+zeroize = "1.9.1"
+
+[dev-dependencies]
+iroh = { version = "1.4", features = ["test-utils"] }
+p2pass-core = { path = "../core", features = ["testutil"] } # Task 7 adds features
+p2pass-net-iroh = { path = ".", features = ["test-support"] } # the integration tests see test-support
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util"] }
