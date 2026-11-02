@@ -7,8 +7,14 @@
 //!
 //! Preference order before any cap: public IPv4 (QAD and port-mapped addresses included), then
 //! private IPv4 (10/8, 172.16/12, 192.168/16, 100.64/10), then global IPv6, then unique-local IPv6
-//! (fc00::/7), then loopback (only with `allow_loopback`). Never link-local, unspecified, multicast
-//! or broadcast. An address of one rank keeps its input order.
+//! (fc00::/7), then loopback (only with `allow_loopback`). Never port 0, link-local, unspecified,
+//! multicast, broadcast, 0.0.0.0/8, 240.0.0.0/4, the documentation ranges (192.0.2/24,
+//! 198.51.100/24, 203.0.113/24, 2001:db8::/32), the discard prefix 100::/64 or site-local
+//! fec0::/10. An address of one rank keeps its input order.
+//!
+//! A relay URL is kept only with scheme `https` and a host (an IP-literal host is allowed: a local
+//! test relay). An `http`/`ws` URL from a crafted invite would make this device send plaintext
+//! requests to any host:port on every dial.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -91,8 +97,9 @@ pub fn decode_hint(h: &AddrHint, allow_loopback: bool) -> Option<Vec<TransportAd
 
 /// Preference order and caps of Global Constraints; drops TransportAddr::Custom.
 ///
-/// The result lists the first `max_relay` relay URLs in input order, then the best `max_ip` IP
-/// addresses by rank (a stable sort, so one rank keeps the input order).
+/// The result lists the first `max_relay` relay URLs with scheme `https` and a host, in input
+/// order, then the best `max_ip` IP addresses by rank (a stable sort, so one rank keeps the input
+/// order). The caps count only the addresses that pass the filters.
 pub fn cap_addrs(
     addrs: impl IntoIterator<Item = TransportAddr>,
     max_relay: usize,
@@ -105,12 +112,12 @@ pub fn cap_addrs(
     for a in addrs {
         match a {
             TransportAddr::Relay(url) => {
-                if relays.len() < max_relay && !relays.contains(&url) {
+                if relays.len() < max_relay && relay_allowed(&url) && !relays.contains(&url) {
                     relays.push(url);
                 }
             }
             TransportAddr::Ip(s) => {
-                if let Some(rank) = rank(s.ip(), allow_loopback)
+                if let Some(rank) = rank(s, allow_loopback)
                     && seen.insert(s)
                 {
                     ips.push((rank, s));
@@ -131,12 +138,26 @@ pub fn cap_addrs(
         .collect()
 }
 
-/// The preference rank of an IP address (lower is better), or None for an address never used.
-fn rank(ip: IpAddr, allow_loopback: bool) -> Option<u8> {
-    match ip.to_canonical() {
+/// A relay URL a dial may use: TLS (`https`) to a named or IP-literal host.
+fn relay_allowed(url: &RelayUrl) -> bool {
+    url.scheme() == "https" && url.host_str().is_some_and(|h| !h.is_empty())
+}
+
+/// The preference rank of an address (lower is better), or None for an address never used.
+fn rank(addr: SocketAddr, allow_loopback: bool) -> Option<u8> {
+    if addr.port() == 0 {
+        return None;
+    }
+    match addr.ip().to_canonical() {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() {
+            let [a, b, c, _] = v4.octets();
+            let documentation = matches!((a, b, c), (192, 0, 2) | (198, 51, 100) | (203, 0, 113));
+            if a == 0 // 0.0.0.0/8, unspecified included
+                || a >= 240 // 240.0.0.0/4, broadcast included
+                || documentation
+                || v4.is_multicast()
+                || v4.is_link_local()
+            {
                 None
             } else if v4.is_loopback() {
                 allow_loopback.then_some(4)
@@ -147,12 +168,21 @@ fn rank(ip: IpAddr, allow_loopback: bool) -> Option<u8> {
             }
         }
         IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
-            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+            let seg = v6.segments();
+            let documentation = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
+            let discard = seg[0] == 0x0100 && seg[1..4] == [0, 0, 0]; // 100::/64
+            let site_local = seg[0] & 0xffc0 == 0xfec0; // fec0::/10
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || documentation
+                || discard
+                || site_local
+            {
                 None
             } else if v6.is_loopback() {
                 allow_loopback.then_some(4)
-            } else if first & 0xfe00 == 0xfc00 {
+            } else if seg[0] & 0xfe00 == 0xfc00 {
                 Some(3)
             } else {
                 Some(2)
@@ -167,7 +197,7 @@ mod tests {
 
     #[test]
     fn ranks() {
-        let r = |s: &str, lo: bool| rank(s.parse().unwrap(), lo);
+        let r = |s: &str, lo: bool| rank(SocketAddr::new(s.parse().unwrap(), 4433), lo);
         assert_eq!(r("1.2.3.4", false), Some(0));
         for private in [
             "10.1.2.3",
@@ -186,14 +216,36 @@ mod tests {
         for never in [
             "169.254.1.1",
             "0.0.0.0",
+            "0.1.2.3",
             "224.0.0.251",
+            "240.0.0.1",
+            "250.1.2.3",
             "255.255.255.255",
+            "192.0.2.1",
+            "198.51.100.7",
+            "203.0.113.9",
             "fe80::1",
             "::",
             "ff02::1",
+            "2001:db8::1",
+            "2001:db8:ffff::1",
+            "100::1",
+            "fec0::1",
+            "feff::1",
+            "::ffff:203.0.113.9",
         ] {
             assert_eq!(r(never, true), None, "{never}");
         }
+        // Next to the dropped ranges, still used.
+        assert_eq!(r("192.0.3.1", false), Some(0));
+        assert_eq!(r("203.0.114.1", false), Some(0));
+        assert_eq!(r("239.255.255.255", false), None); // multicast
+        assert_eq!(r("2001:db9::1", false), Some(2));
+        assert_eq!(r("100:0:0:1::1", false), Some(2));
+        assert_eq!(r("fe00::1", false), Some(2));
+        // Port 0 is never dialable.
+        assert_eq!(rank("1.2.3.4:0".parse().unwrap(), true), None);
+        assert_eq!(rank("[2a00::1]:0".parse().unwrap(), true), None);
         for lo in ["127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"] {
             assert_eq!(r(lo, false), None, "{lo}");
             assert_eq!(r(lo, true), Some(4), "{lo}");
@@ -201,6 +253,61 @@ mod tests {
         // An IPv4-mapped IPv6 address ranks as its IPv4 address.
         assert_eq!(r("::ffff:192.168.1.1", false), Some(1));
         assert_eq!(r("::ffff:169.254.1.1", true), None);
+    }
+
+    #[test]
+    fn relay_urls_only_https_with_a_host() {
+        let relay = |s: &str| TransportAddr::Relay(s.parse::<RelayUrl>().unwrap());
+        for refused in [
+            "http://relay.example.org./",
+            "ws://relay.example.org./",
+            "wss://relay.example.org./",
+            "http://10.0.0.1:8080/",
+            "file:///etc/passwd",
+            "unix:/run/relay.sock",
+            "data:text/plain,relay",
+        ] {
+            assert_eq!(cap_addrs([relay(refused)], 2, 8, true), vec![], "{refused}");
+        }
+        assert_eq!(
+            cap_addrs([relay("https://127.0.0.1:3340/")], 2, 8, true),
+            vec![relay("https://127.0.0.1:3340/")],
+            "an IP-literal host is allowed (local test relay)"
+        );
+        // The caps count only kept URLs.
+        let out = cap_addrs(
+            [
+                relay("http://a.example.org./"),
+                relay("ws://b.example.org./"),
+                relay("https://c.example.org./"),
+                relay("http://d.example.org./"),
+                relay("https://e.example.org./"),
+                relay("https://f.example.org./"),
+            ],
+            2,
+            8,
+            false,
+        );
+        assert_eq!(
+            out,
+            vec![
+                relay("https://c.example.org./"),
+                relay("https://e.example.org./")
+            ]
+        );
+        // Through a hint too.
+        let wire: WireV1 = (
+            1,
+            vec![
+                "http://internal.example.org.:8080/".into(),
+                "https://r.example.org./".into(),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            decode_hint(&AddrHint(to_canonical(&wire).unwrap()), false),
+            Some(vec![relay("https://r.example.org./")])
+        );
     }
 
     #[test]

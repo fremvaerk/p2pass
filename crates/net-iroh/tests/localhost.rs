@@ -36,13 +36,17 @@ fn new_secret() -> Zeroizing<[u8; 32]> {
     Zeroizing::new(iroh::SecretKey::generate().to_bytes())
 }
 
-/// An endpoint bound to 127.0.0.1 only.
-async fn local(cfg: IrohConfig) -> Arc<IrohTransport> {
-    IrohTransport::bind_with(new_secret(), cfg, |b| {
+/// An endpoint with the key `secret`, bound to 127.0.0.1 only.
+async fn local_with(secret: Zeroizing<[u8; 32]>, cfg: IrohConfig) -> Arc<IrohTransport> {
+    IrohTransport::bind_with(secret, cfg, |b| {
         b.clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
     })
     .await
     .unwrap()
+}
+
+async fn local(cfg: IrohConfig) -> Arc<IrohTransport> {
+    local_with(new_secret(), cfg).await
 }
 
 fn hint(t: &IrohTransport) -> AddrHint {
@@ -95,17 +99,13 @@ async fn close_all(ts: &[&IrohTransport]) {
 async fn endpoint_id_equals_peer_id_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let (core, ks, _clock) = p2pass_core::testutil::core_in(dir.path());
-    let t1 = IrohTransport::bind(core.transport_secret_key(), local_cfg())
-        .await
-        .unwrap();
+    let t1 = local_with(core.transport_secret_key(), local_cfg()).await;
     let peer = core.peer_id();
     assert_eq!(t1.local_peer_id(), peer);
     t1.close().await;
     drop(core);
     let core = p2pass_core::testutil::reopen(dir.path(), &ks);
-    let t2 = IrohTransport::bind(core.transport_secret_key(), local_cfg())
-        .await
-        .unwrap();
+    let t2 = local_with(core.transport_secret_key(), local_cfg()).await;
     assert_eq!(t2.local_peer_id(), peer);
     t2.close().await;
 }
@@ -183,19 +183,28 @@ async fn idle_connection_closes_after_last_stream() {
     })
     .await;
 
-    // A stream opened before the timer runs out keeps the connection.
-    let s3 = dial(&b, &a, PathPolicy::AllowRelay).await;
+    // A stream opened before the timer runs out keeps the connection. A 2 s idle close here, so
+    // the reuse below has a wide margin (a reuse is one open_bi on localhost: milliseconds).
+    let idle = Duration::from_secs(2);
+    let c = local(IrohConfig {
+        conn_idle_close: idle,
+        ..local_cfg()
+    })
+    .await;
+    let s3 = dial(&c, &a, PathPolicy::AllowRelay).await;
     let first = ekm(&*s3, &[1; 32]);
     drop(s3);
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let mut s4 = dial(&b, &a, PathPolicy::AllowRelay).await;
+    let dropped = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut s4 = dial(&c, &a, PathPolicy::AllowRelay).await;
     assert_eq!(ekm(&*s4, &[1; 32]), first, "s4 is on the connection of s3");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(b.connection_count(pa), 1);
+    // Past the deadline of the timer that s3's drop started.
+    tokio::time::sleep_until(dropped + idle + Duration::from_millis(800)).await;
+    assert_eq!(c.connection_count(pa), 1);
     s4.write_all(b"y").await.unwrap();
     // A gets the stream-less ends of s1..s3 (their FIN) and then s4 with its byte.
     let mut got = false;
-    for _ in 0..4 {
+    for _ in 0..6 {
         let (_, mut s) = accept(&a).await;
         let mut byte = [0u8; 1];
         if let Ok(Ok(1)) = timeout(WAIT, s.read(&mut byte)).await {
@@ -206,10 +215,11 @@ async fn idle_connection_closes_after_last_stream() {
     }
     assert!(got, "s4's byte reached A");
     drop(s4);
-    wait_until(Duration::from_secs(5), "idle close after s4", || {
-        b.connection_count(pa) == 0
+    wait_until(idle + Duration::from_secs(5), "idle close after s4", || {
+        c.connection_count(pa) == 0
     })
     .await;
+    c.close().await;
     close_all(&[&a, &b]).await;
 }
 
@@ -346,9 +356,9 @@ fn some_id() -> iroh::EndpointId {
 fn hint_roundtrip_and_garbage() {
     let addrs = vec![
         relay(1),
-        v4(203, 0, 113, 7, 4433),
+        v4(81, 2, 3, 4, 4433),
         v4(192, 168, 1, 20, 4433),
-        v6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 4434),
+        v6([0x2a01, 0x4f8, 0, 0, 0, 0, 0, 1], 4434),
         v6([0xfd00, 0, 0, 0, 0, 0, 0, 2], 4434),
     ];
     let hint = encode_hint(&EndpointAddr::from_parts(some_id(), addrs.clone()), false);
@@ -367,7 +377,7 @@ fn hint_roundtrip_and_garbage() {
     v2[1] = 0x02;
     assert_eq!(decode_hint(&AddrHint(v2), false), None);
     // Over the size limit, even when the content is a valid hint.
-    let many: Vec<TransportAddr> = (0..200u16).map(|i| v4(203, 0, 113, 7, i + 1)).collect();
+    let many: Vec<TransportAddr> = (0..200u16).map(|i| v4(81, 2, 3, 4, i + 1)).collect();
     let big = encode_like(&many);
     assert!(big.len() > MAX_HINT_BYTES);
     assert_eq!(decode_hint(&AddrHint(big), false), None);
@@ -421,12 +431,12 @@ impl XorShift {
 
 #[test]
 fn hint_caps_and_orders_addresses() {
-    let public_a = v4(203, 0, 113, 7, 1);
+    let public_a = v4(81, 2, 3, 4, 1);
     let public_b = v4(8, 8, 4, 4, 2);
     let private_a = v4(192, 168, 1, 20, 3);
     let private_b = v4(100, 64, 0, 9, 4);
     let global_a = v6([0x2a00, 0x1450, 0, 0, 0, 0, 0, 5], 5);
-    let global_b = v6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 6], 6);
+    let global_b = v6([0x2a01, 0x4f8, 0, 0, 0, 0, 0, 6], 6);
     let ula_a = v6([0xfd12, 0x3456, 0, 0, 0, 0, 0, 7], 7);
     let ula_b = v6([0xfc00, 0, 0, 0, 0, 0, 0, 8], 8);
     let ula_c = v6([0xfd00, 0, 0, 0, 0, 0, 0, 9], 9);
@@ -435,7 +445,7 @@ fn hint_caps_and_orders_addresses() {
     let custom = TransportAddr::Custom((7u64, &b"x"[..]).into());
 
     // 5 relay URLs + 300 IP addresses: the ones above in a mixed order, between link-local,
-    // unspecified and multicast ones.
+    // unspecified, multicast, documentation, reserved and port-0 ones.
     let mut input: Vec<TransportAddr> = (1..=5).map(relay).collect();
     let keep = [
         ula_a.clone(),
@@ -454,11 +464,15 @@ fn hint_caps_and_orders_addresses() {
     let mut junk = 0u16;
     let mut next_junk = || {
         junk += 1;
-        match junk % 5 {
+        match junk % 9 {
             0 => v4(169, 254, (junk >> 8) as u8, junk as u8, 9),
             1 => v6([0xfe80, 0, 0, 0, 0, 0, 0, junk], 9),
             2 => v4(0, 0, 0, 0, junk),
             3 => v4(224, 0, 0, 251, junk),
+            4 => v4(198, 51, 100, junk as u8, 9),
+            5 => v6([0x2001, 0xdb8, 0, 0, 0, 0, 0, junk], 9),
+            6 => v4(240, 0, (junk >> 8) as u8, junk as u8, 9),
+            7 => v4(9, 9, (junk >> 8) as u8, junk as u8, 0),
             _ => v6([0xff02, 0, 0, 0, 0, 0, 0, junk], 9),
         }
     };
@@ -503,7 +517,7 @@ fn hint_caps_and_orders_addresses() {
     assert_eq!(none, vec![]);
 
     // This device's own hint: 1 relay URL, 4 addresses. An EndpointAddr is a sorted set, so
-    // within a rank the order is the set's order (8.8.4.4 before 203.0.113.7, 100.64.0.9 before
+    // within a rank the order is the set's order (8.8.4.4 before 81.2.3.4, 100.64.0.9 before
     // 192.168.1.20).
     let addr = EndpointAddr::from_parts(some_id(), input.clone());
     let own = decode_hint(&encode_hint(&addr, false), true).unwrap();

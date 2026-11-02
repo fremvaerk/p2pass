@@ -169,13 +169,15 @@ impl Pool {
         remote: iroh::EndpointId,
         addrs: Vec<TransportAddr>,
     ) -> Dialed {
-        let mut done = {
+        let (id, mut done) = {
             let mut outgoing = lock(&self.outgoing);
             match outgoing.get(&key) {
                 Some(Entry::Open { conn, state }) if conn.close_reason().is_none() => {
                     return Ok((conn.clone(), state.clone()));
                 }
-                Some(Entry::Dialing { done, .. }) => done.clone(),
+                // A dial task swaps its entry before it sends and drops its sender, so a closed
+                // channel here is a task that ended without a result: dial again.
+                Some(Entry::Dialing { id, done }) if !done.is_closed() => (*id, done.clone()),
                 _ => {
                     let id = self.next_dial.fetch_add(1, Ordering::Relaxed);
                     let (tx, rx) = watch::channel(None);
@@ -187,14 +189,21 @@ impl Pool {
                         },
                     );
                     tokio::spawn(self.clone().dial(key, id, remote, addrs, tx));
-                    rx
+                    (id, rx)
                 }
             }
         };
         match done.wait_for(Option::is_some).await {
             Ok(result) => result.clone().unwrap_or(Err(TransportError::Unreachable)),
-            // The dial task ended without a result (runtime shutdown).
-            Err(_) => Err(TransportError::Unreachable),
+            // The dial task ended without a result (panic, abort, runtime shutdown): drop its
+            // entry, so the next `connect` dials again.
+            Err(_) => {
+                let mut outgoing = lock(&self.outgoing);
+                if matches!(outgoing.get(&key), Some(Entry::Dialing { id: i, .. }) if *i == id) {
+                    outgoing.remove(&key);
+                }
+                Err(TransportError::Unreachable)
+            }
         }
     }
 
@@ -377,6 +386,61 @@ mod tests {
         assert_eq!(state.stream_count(), 1);
         drop(b);
         assert_eq!(state.stream_count(), 0);
+    }
+
+    async fn loopback_endpoint() -> Endpoint {
+        Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dial_that_ends_without_a_result_is_dropped() {
+        let local = loopback_endpoint().await;
+        let target = loopback_endpoint().await;
+        let (accepted, _keep) = mpsc::channel(8);
+        tokio::spawn(Pool::new(target.clone(), Duration::from_secs(60)).accept_loop(accepted));
+        let pool = Pool::new(local.clone(), Duration::from_secs(60));
+        let key = Key::new(PeerId(*target.id().as_bytes()), PathPolicy::AllowRelay);
+        let addrs: Vec<TransportAddr> = target.addr().addrs.into_iter().collect();
+
+        // A caller waits on a dial whose task then ends without a result: Unreachable, and the
+        // entry goes.
+        let (tx, rx) = watch::channel(None);
+        lock(&pool.outgoing).insert(key, Entry::Dialing { id: 1000, done: rx });
+        let waiter = tokio::spawn({
+            let (pool, id, addrs) = (pool.clone(), target.id(), addrs.clone());
+            async move { pool.connection(key, id, addrs).await.map(|_| ()) }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tx);
+        assert_eq!(waiter.await.unwrap(), Err(TransportError::Unreachable));
+        assert!(lock(&pool.outgoing).get(&key).is_none());
+
+        // A dead entry found by a new caller: a new dial replaces it.
+        let (tx, rx) = watch::channel(None);
+        drop(tx);
+        lock(&pool.outgoing).insert(key, Entry::Dialing { id: 1001, done: rx });
+        let (conn, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.connection(key, target.id(), addrs),
+        )
+        .await
+        .expect("the new dial ends")
+        .expect("the new dial connects");
+        assert_eq!(conn.remote_id(), target.id());
+        assert!(matches!(
+            lock(&pool.outgoing).get(&key),
+            Some(Entry::Open { .. })
+        ));
+        local.close().await;
+        target.close().await;
     }
 
     #[test]

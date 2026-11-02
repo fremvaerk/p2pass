@@ -40,13 +40,36 @@ const ACCEPT_QUEUE: usize = 64;
 
 /// Which relay servers the endpoint uses.
 /// A self-hosted relay list from URLs: `RelayChoice::Custom(iroh::RelayMap::from_iter(urls))`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum RelayChoice {
     /// n0's public relays.
     Default,
     /// No relay: direct paths only (§2.2).
     Disabled,
     Custom(iroh::RelayMap),
+}
+
+/// Shows the relay URLs only: a `RelayConfig` can hold an `auth_token`, and a URL its userinfo.
+impl std::fmt::Debug for RelayChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RelayChoice::Default => f.write_str("Default"),
+            RelayChoice::Disabled => f.write_str("Disabled"),
+            RelayChoice::Custom(map) => {
+                let urls: Vec<String> = map
+                    .urls::<Vec<iroh::RelayUrl>>()
+                    .iter()
+                    .map(|relay| {
+                        let mut url = (**relay).clone();
+                        let _ = url.set_username("");
+                        let _ = url.set_password(None);
+                        url.to_string()
+                    })
+                    .collect();
+                f.debug_tuple("Custom").field(&urls).finish()
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -256,5 +279,33 @@ impl Transport for IrohTransport {
                 }
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_debug_shows_relay_urls_only() {
+        let urls: Vec<iroh::RelayUrl> = vec![
+            "https://relay.example.org./".parse().unwrap(),
+            "https://user:pw-in-url@other.example.org./"
+                .parse()
+                .unwrap(),
+        ];
+        let cfg = IrohConfig {
+            relay: RelayChoice::Custom(
+                iroh::RelayMap::from_iter(urls).with_auth_token("token-s3cret"),
+            ),
+            ..IrohConfig::default()
+        };
+        let shown = format!("{cfg:?}");
+        assert!(shown.contains("https://relay.example.org./"), "{shown}");
+        assert!(shown.contains("other.example.org."), "{shown}");
+        assert!(!shown.contains("token-s3cret"), "{shown}");
+        assert!(!shown.contains("pw-in-url"), "{shown}");
+        assert!(!shown.contains("user"), "{shown}");
+        assert_eq!(format!("{:?}", RelayChoice::Disabled), "Disabled");
     }
 }
