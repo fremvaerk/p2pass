@@ -121,24 +121,25 @@ pub(crate) struct Request {
     pub(crate) device_name: String,
 }
 
-/// The open confirm dialogs of a node, one answer channel each. The mutex is a leaf.
+/// The open confirm dialogs of a node: the vault and the answer channel of each. The mutex is a
+/// leaf.
 #[derive(Default)]
 pub(crate) struct Confirms {
     last: AtomicU64,
-    open: Mutex<HashMap<JoinRequestId, oneshot::Sender<bool>>>,
+    open: Mutex<HashMap<JoinRequestId, (VaultId, oneshot::Sender<bool>)>>,
 }
 
 impl Confirms {
-    fn open(&self) -> MutexGuard<'_, HashMap<JoinRequestId, oneshot::Sender<bool>>> {
+    fn open(&self) -> MutexGuard<'_, HashMap<JoinRequestId, (VaultId, oneshot::Sender<bool>)>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Opens a dialog. It closes when the returned `Dialog` drops, also when the task that
-    /// holds it is aborted.
-    fn begin(&self) -> (Dialog<'_>, oneshot::Receiver<bool>) {
+    /// Opens a dialog for a join to `vault`. It closes when the returned `Dialog` drops, also
+    /// when the task that holds it is aborted, and when `close_vault` runs for `vault`.
+    fn begin(&self, vault: VaultId) -> (Dialog<'_>, oneshot::Receiver<bool>) {
         let request = JoinRequestId(self.last.fetch_add(1, Ordering::Relaxed) + 1);
         let (tx, rx) = oneshot::channel();
-        self.open().insert(request, tx);
+        self.open().insert(request, (vault, tx));
         (
             Dialog {
                 confirms: self,
@@ -151,9 +152,15 @@ impl Confirms {
     /// The answer to `request` (`InviteApi::confirm`). A closed or unknown dialog takes none.
     pub(crate) fn answer(&self, request: JoinRequestId, allow: bool) {
         let waiting = self.open().remove(&request);
-        if let Some(tx) = waiting {
+        if let Some((_, tx)) = waiting {
             let _ = tx.send(allow);
         }
+    }
+
+    /// Closes every dialog of `vault` (Leave): a waiting handler reads no answer, emits
+    /// `JoinConfirmClosed` and rejects the join, and a later answer finds no dialog.
+    pub(crate) fn close_vault(&self, vault: VaultId) {
+        self.open().retain(|_, (v, _)| *v != vault);
     }
 }
 
@@ -202,7 +209,7 @@ pub(crate) async fn handle_join_request(
     let Some(claim) = claim(core, invites, peer, stream.as_ref(), &req) else {
         return reject(&mut stream).await;
     };
-    let (dialog, answer) = confirms.begin();
+    let (dialog, answer) = confirms.begin(req.vault);
     let request = dialog.request;
     core.broadcast(CoreEvent::JoinConfirm {
         request,
@@ -279,7 +286,8 @@ fn claim(
 }
 
 /// §6 step 4: seals the keys to the joiner, then commits its member record and device name in
-/// one transaction. `None` if nothing was committed (locked, a weak `enc_key`, a store error).
+/// one transaction. `None` if nothing was committed (locked, a weak `enc_key`, a leave deleted
+/// the vault, a store error).
 ///
 /// `with_unlocked` returns `Locked` also for a lock that comes after the commit. The member
 /// record is stored then and the membership stands, so the offer that the closure left is
@@ -311,6 +319,11 @@ fn admit(core: &Core, peer: PeerId, req: &Request) -> Option<Offer> {
             (meta, crypto::seal_to(&req.enc_key, &*material)?)
         };
         let (record, inserted) = core.commit_writes(u, |tx| {
+            // The reads above are over: a leave that deleted the vault since (it holds the same
+            // store mutex while it deletes) leaves nothing to join. Nothing is stored then.
+            if !Store::has_vault(tx, vault)? {
+                return Err(Error::NotFound);
+            }
             let hlc = core.stamp(tx)?;
             let record =
                 MemberRecord::sign(vault, peer, req.enc_key, Role::Full, hlc, core.identity());
@@ -1522,6 +1535,60 @@ mod tests {
             .find(|(v, _)| *v == vault)
             .expect("the vault has a topic")
             .1
+    }
+
+    #[tokio::test]
+    async fn leave_closes_an_open_join_confirm() {
+        let p = Pair::new();
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+
+        // The dialog is open when A leaves the vault.
+        p.a.leave(p.vault).await.unwrap();
+
+        confirm_closed(&mut events, c.request).await;
+        // A late answer finds no dialog.
+        p.a.invite().confirm(c.request, true);
+        assert!(matches!(
+            bounded("finish", js.finish()).await,
+            Err(Error::JoinRejected)
+        ));
+        assert!(!knows(p.b.core(), p.vault), "B holds nothing");
+        let rows = p.a.core().store().vault_row_counts(p.vault).unwrap();
+        assert!(
+            rows.values().all(|n| *n == 0),
+            "no member row of B: {rows:?}"
+        );
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admit_refuses_a_vault_that_a_leave_deleted_since_it_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = set_up(dir.path());
+        let (vault, control) = (
+            a.vault().create("Shared").unwrap(),
+            a.vault().create("Control").unwrap(),
+        );
+        let joiner = PeerId([0x55; 32]);
+        let request = |vault| Request {
+            vault,
+            proof: [0; 32],
+            enc_key: fresh_enc_key(),
+            device_name: "raw joiner".into(),
+        };
+        // Without a leave, `admit` admits.
+        assert!(admit(&a, joiner, &request(control)).is_some());
+        // The leave runs after `admit` read the vault and the key, and before its commit.
+        a.set_test_hook("write_before_store", move |core| {
+            core.leave_vault(vault).unwrap();
+        });
+        assert!(admit(&a, joiner, &request(vault)).is_none(), "no offer");
+        assert!(!knows(&a, vault), "the hook ran");
+        let rows = a.store().vault_row_counts(vault).unwrap();
+        assert!(rows.values().all(|n| *n == 0), "nothing stored: {rows:?}");
     }
 
     #[tokio::test]

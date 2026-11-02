@@ -390,6 +390,13 @@ impl State {
             .or_insert_with(|| Peer::new(Instant::now()))
     }
 
+    /// Whether `vault` is a vault of this node that no leave works on: it has a topic, and the
+    /// mark is not set. `hello` asks it under the lock that takes the slot, because the checks
+    /// before it ran without the lock.
+    fn serves(&self, vault: VaultId) -> bool {
+        !self.leaving.contains(&vault) && self.topics.iter().any(|(v, _)| *v == vault)
+    }
+
     /// Removes the slot `key` if it is still the one with `id`.
     fn take_slot(&mut self, key: (VaultId, PeerId), id: u64) -> Option<Slot> {
         if self.slots.get(&key).is_some_and(|s| s.id == id) {
@@ -583,6 +590,16 @@ fn verdict(outcome: &Outcome, completed: bool) -> Verdict {
     }
 }
 
+/// What `hello` made of an incoming `Hello` under the state lock.
+enum Claim {
+    /// A slot, its path watch and the guard of its task.
+    Open(u64, watch::Receiver<PathKind>, LiveGuard),
+    /// Answer with the refusal frame: the vault is gone or being left.
+    Refuse,
+    /// Close the stream without an answer (stopped, or our own dial wins).
+    Close,
+}
+
 pub(crate) struct Manager<T: Transport> {
     core: Core,
     transport: Arc<T>,
@@ -604,6 +621,15 @@ pub(crate) struct Manager<T: Transport> {
     confirms: Confirms,
     #[cfg(test)]
     dialed: Notify,
+    /// A pause for the next `Hello` between its checks and its slot (`pause_next_hello`).
+    #[cfg(test)]
+    hello_gate: Mutex<Option<HelloGate>>,
+}
+
+#[cfg(test)]
+struct HelloGate {
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 impl<T: Transport> Manager<T> {
@@ -632,6 +658,8 @@ impl<T: Transport> Manager<T> {
             confirms: Confirms::default(),
             #[cfg(test)]
             dialed: Notify::new(),
+            #[cfg(test)]
+            hello_gate: Mutex::new(None),
         });
         manager.spawn(Arc::clone(&manager).accept_loop());
         manager.spawn(Arc::clone(&manager).run(core_events, local_writes, transport_events));
@@ -1107,16 +1135,28 @@ impl<T: Transport> Manager<T> {
         };
         let key = (vault, peer);
         let allow_relay = self.core.store().allow_relay(vault).unwrap_or(false);
+        // A leave may run from here to the state lock below: the checks above ran without it.
+        #[cfg(test)]
+        self.hello_gap().await;
         let path_now = stream.path();
         if !allow_relay && path_now == PathKind::Relayed {
-            self.update(|st| st.relay_only(key));
+            self.update(|st| {
+                if st.serves(vault) {
+                    st.relay_only(key);
+                }
+            });
             return answer_and_close(&mut stream, &refusal()).await;
         }
         let policy = policy(allow_relay);
         let (cancel, cancelled) = oneshot::channel();
         let claimed = self.update(|st| {
-            if st.stopped || st.leaving.contains(&vault) {
-                return None;
+            if st.stopped {
+                return Claim::Close;
+            }
+            if !st.serves(vault) {
+                // A leave began or ended since the checks. It leaves nothing of the vault: no
+                // slot, no retry state, no row.
+                return Claim::Refuse;
             }
             let now = Instant::now();
             if peer > self.me
@@ -1126,7 +1166,7 @@ impl<T: Transport> Manager<T> {
                     .is_some_and(|s| s.dialer && !s.replaceable_at(now))
             {
                 // Our own dial to the peer wins (lower id): close without an answer.
-                return None;
+                return Claim::Close;
             }
             let id = st.take_id();
             let (path, rx) = watch::channel(path_now);
@@ -1147,11 +1187,13 @@ impl<T: Transport> Manager<T> {
             {
                 st.log.sessions_started += 1;
             }
-            Some((id, rx, Live::enter(&self.live, vault)))
+            Claim::Open(id, rx, Live::enter(&self.live, vault))
         });
         // Held until this stream is done: a leave waits for it.
-        let Some((id, path, _live)) = claimed else {
-            return;
+        let (id, path, _live) = match claimed {
+            Claim::Open(id, path, live) => (id, path, live),
+            Claim::Refuse => return answer_and_close(&mut stream, &refusal()).await,
+            Claim::Close => return,
         };
         self.seen(vault, peer, device_name);
         let manager = Arc::clone(&self);
@@ -1298,6 +1340,7 @@ impl<T: Transport> Manager<T> {
             st.slots.retain(|(v, _), _| *v != vault);
         });
         self.invites.burn_vault(vault);
+        self.confirms.close_vault(vault);
         match tokio::time::timeout(NETWORK_WAIT, self.live.idle(vault)).await {
             Ok(()) => Ok(()),
             Err(_) => {
@@ -1330,11 +1373,40 @@ impl<T: Transport> Manager<T> {
                 st.joined.remove(&topic);
             }
         });
-        // An invite made after `quiesce` burned the last one.
+        // An invite made after `quiesce` burned the last one, and a join it let in.
         self.invites.burn_vault(vault);
+        self.confirms.close_vault(vault);
     }
 
     // --- test hooks ---
+
+    /// Makes the next accepted `Hello` that passes its checks stop before it takes its slot.
+    /// Returns the receiver that fires when it has stopped, and the sender that lets it go on.
+    #[cfg(test)]
+    pub(crate) fn pause_next_hello(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, reached_rx) = oneshot::channel();
+        let (release_tx, release) = oneshot::channel();
+        *lock(&self.hello_gate) = Some(HelloGate { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    async fn hello_gap(&self) {
+        let gate = lock(&self.hello_gate).take();
+        if let Some(gate) = gate {
+            let _ = gate.reached.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    /// Whether the manager keeps any state of `vault`: a view, retry state or a slot.
+    #[cfg(test)]
+    pub(crate) fn tracks(&self, vault: VaultId) -> bool {
+        let st = self.state();
+        st.views.contains_key(&vault)
+            || st.peers.keys().any(|(v, _)| *v == vault)
+            || st.slots.keys().any(|(v, _)| *v == vault)
+    }
 
     /// A guard as a slot task of `vault` holds one: a leave of `vault` waits until it drops.
     #[cfg(test)]

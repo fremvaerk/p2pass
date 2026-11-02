@@ -106,8 +106,7 @@ impl<T: Transport> Node<T> {
     /// Errors, with nothing changed: `Locked` when the core is locked, `NotFound` for a vault
     /// this device does not hold, and `Transport(Timeout)` when a session task of the vault does
     /// not end in 30 s (the node syncs the vault again). A confirm dialog of a join to this
-    /// vault stays open until it is answered or times out; the join is then rejected, because
-    /// the vault is gone.
+    /// vault is closed (`CoreEvent::JoinConfirmClosed`) and the join is rejected.
     pub fn leave(&self, vault: VaultId) -> impl Future<Output = Result<()>> + Send + use<T> {
         let manager = Arc::clone(&self.handle.manager);
         async move {
@@ -1575,6 +1574,66 @@ mod tests {
         assert!(row_counts(&a, vault).values().all(|n| *n == 0));
         na.shutdown().await;
         nb.shutdown().await;
+    }
+
+    /// A member's `Hello` has passed its checks and waits before it takes its slot. The vault
+    /// is left in that gap: the `Hello` is refused, and the node keeps no state, no slot and
+    /// no row of the vault. Then the vault is installed again, and the members sync normally.
+    /// `relayed`: the `Hello` comes over a relay, which a direct-only vault answers by marking
+    /// the member relay-only.
+    async fn hello_in_flight_while_the_vault_is_left(relayed: bool) {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        a.entry().save(vault, &login("from a")).unwrap();
+        let net = MemNetwork::new();
+        if relayed {
+            net.set_path(pa, pb, PathKind::Relayed);
+        }
+        let na = start(&net, &a);
+        let topic = topic_of(&a, vault);
+        let (reached, release) = na.manager().pause_next_hello();
+        // B is a member and has no node: its Hello is a raw stream.
+        let first = hello(topic, "test device");
+        let client = answer_to(&net, pb, pa, PathPolicy::AllowRelay, &first);
+        tokio::pin!(client);
+        tokio::select! {
+            _ = &mut client => panic!("the Hello was answered before the gap"),
+            reached = reached => reached.unwrap(),
+        }
+
+        na.leave(vault).await.unwrap();
+        release.send(()).unwrap();
+
+        let bytes = bounded("the refusal", client).await;
+        assert_eq!(frames(&bytes), [refusal()], "the normal refusal");
+        assert_eq!(na.manager().sessions_started(), 0);
+        assert!(na.manager().open_sessions().is_empty());
+        assert!(
+            !na.manager().tracks(vault),
+            "no slot, no retry state, no mark"
+        );
+        assert!(row_counts(&a, vault).values().all(|n| *n == 0), "no row");
+        assert_eq!(na.sync_status(vault), SyncStatus::NoPeers);
+        // The vault comes back (B hands it over again), and the members sync as usual.
+        net.set_path(pa, pb, PathKind::Direct);
+        install_from(&b, &a, vault).unwrap();
+        let nb = start(&net, &b);
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        assert!(na.manager().sessions_started() > 0);
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn leave_between_hello_checks_and_slot_refuses_the_hello() {
+        hello_in_flight_while_the_vault_is_left(false).await;
+    }
+
+    #[tokio::test]
+    async fn leave_between_relayed_hello_checks_and_mark_leaves_no_mark() {
+        hello_in_flight_while_the_vault_is_left(true).await;
     }
 
     #[tokio::test]

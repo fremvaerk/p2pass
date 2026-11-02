@@ -199,6 +199,20 @@ impl Store {
             .transpose()
     }
 
+    /// Whether `vault` has a `vaults` row, read inside `tx`. A writer that stores rows of a
+    /// vault checks it in its own transaction: `delete_vault` (Leave) runs in a transaction
+    /// too, so the two cannot interleave.
+    pub fn has_vault(tx: &Transaction, vault: VaultId) -> Result<bool> {
+        Ok(tx
+            .query_row(
+                "SELECT 1 FROM vaults WHERE vault_id = ?1",
+                [vault.0],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// Every known vault, in id order.
     pub fn vault_ids(&self) -> Result<Vec<VaultId>> {
         let mut stmt = self
