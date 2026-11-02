@@ -697,7 +697,8 @@ impl Core {
     }
 
     /// The checkpoint of `vault` for a peer with no records (§5 step 3): per entry the record of
-    /// the highest version over the log and quarantine, in wire form. The second value counts
+    /// the highest version over the log and quarantine, among the records a receiver accepts
+    /// (below a forked author's fork `seq`, SQ40), in wire form. The second value counts
     /// records that did not decode (`Store::checkpoint_records`). Works while locked: it reads
     /// ciphertext only. An unknown vault gives an empty checkpoint.
     pub(crate) fn checkpoint_records(&self, vault: VaultId) -> Result<(Vec<Record>, usize)> {

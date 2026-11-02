@@ -2,9 +2,10 @@
 //! generations (§4.5).
 //!
 //! Records from other devices arrive through `ingest_records`, locked or unlocked: they are
-//! checked (size, forked author, signature, membership, clock) and stored, never decrypted,
-//! and flagged `unprocessed`. While unlocked, the entries with unprocessed records are
-//! processed at once; while locked, unlock does it. Local writes are never flagged.
+//! checked (size, record below the author's fork seq, signature, membership, clock) and
+//! stored, never decrypted, and flagged `unprocessed`. While unlocked, the entries with
+//! unprocessed records are processed at once; while locked, unlock does it. Local writes are
+//! never flagged.
 //!
 //! **Usable** (`usable`, the one rule): the record names the vault-key generation this device
 //! holds, and `Record::open` succeeds (AEAD, strict decode, `validate` with the id/kind
@@ -182,8 +183,9 @@ impl Core {
     }
 
     /// Stores records of `vault` from a peer (§4.4, §5). Each record, in order: wire size at
-    /// most 65,536 bytes (`TooLarge`), of this vault (`Protocol`), author not forked here
-    /// (`Forked` with the `seq` the author forked at), signature (`InvalidSignature`), author a
+    /// most 65,536 bytes (`TooLarge`), of this vault (`Protocol`), record below the author's
+    /// fork seq (`Forked` with the `seq` the author forked at; a forked author's records below
+    /// it are accepted, SQ40), signature (`InvalidSignature`), author a
     /// valid member now (`UnknownAuthor`; `NotFound` for an unknown vault), stamp at most one
     /// hour ahead (`ClockTooFarAhead`; the shared clock observes the stamp and is stored),
     /// then stored and flagged unprocessed: new bytes count as `stored`, the same bytes under a
@@ -192,7 +194,8 @@ impl Core {
     /// `Err` always means nothing of the batch was stored: the checks and the inserts are one
     /// transaction, and any error rolls it back. Different bytes under a held `(author, seq)`
     /// mean the author's identity runs on two computers (§5): the batch rolls back, the author
-    /// is marked forked at that `seq` in its own transaction, `ForkDetected` goes out, and the
+    /// is marked forked at that `seq` in its own transaction (a fork mark keeps the lowest
+    /// `seq`, so a conflict below a held mark lowers it), `ForkDetected` goes out, and the
     /// call returns `Error::Forked { author, seq }`.
     ///
     /// After the commit, while unlocked, every entry of the vault with an unprocessed record
@@ -238,10 +241,14 @@ impl Core {
                 if h.seq == 0 {
                     return Err(Error::Protocol("record seq 0".into()));
                 }
-                if let Some(&seq) = forked.get(&h.author) {
+                // A forked author's log is taken to end below its fork seq (SQ40): a record
+                // below it goes on to the checks and the insert, where a conflict lowers it.
+                if let Some(&fork_seq) = forked.get(&h.author)
+                    && h.seq >= fork_seq
+                {
                     return Err(Error::Forked {
                         author: h.author,
-                        seq,
+                        seq: fork_seq,
                     });
                 }
                 r.verify_sig()?;
@@ -1236,6 +1243,94 @@ mod tests {
         ));
         assert!(drain(&mut ev).is_empty(), "the fork is announced once");
         assert_eq!(f.c.vault().list().unwrap()[0].forked[0].peer, author);
+    }
+
+    /// The fixture's second member forked at seq 3: a1 (seq 1) and a3 (seq 3) are held, and
+    /// b3 (seq 3, other bytes) collided. Returns a1 and the event receiver subscribed before
+    /// the collision.
+    fn forked_at_three(f: &Fixture) -> (Record, broadcast::Receiver<CoreEvent>) {
+        let author = f.other.peer_id();
+        let a1 = theirs(f, &login("a1"), 1, TEST_NOW_MS, None);
+        let a3 = theirs(f, &login("a3"), 3, TEST_NOW_MS, None);
+        let b3 = theirs(f, &login("b3"), 3, TEST_NOW_MS, None);
+        assert_eq!(
+            counts(
+                f.c.ingest_records(f.v, vec![a1.clone(), a3], false)
+                    .unwrap()
+            ),
+            (2, 0)
+        );
+        let mut ev = f.c.events();
+        assert!(matches!(
+            f.c.ingest_records(f.v, vec![b3], false),
+            Err(Error::Forked { author: x, seq: 3 }) if x == author
+        ));
+        let forks = drain(&mut ev)
+            .into_iter()
+            .filter(|e| matches!(e, CoreEvent::ForkDetected { .. }))
+            .count();
+        assert_eq!(forks, 1);
+        assert_eq!(
+            store_at(f.dir.path()).forked_authors(f.v).unwrap(),
+            BTreeMap::from([(author, 3)])
+        );
+        (a1, ev)
+    }
+
+    #[test]
+    fn ingest_accepts_a_forked_authors_records_below_the_fork_seq() {
+        let f = fixture();
+        let author = f.other.peer_id();
+        let (a1, mut ev) = forked_at_three(&f);
+        // A new record below the fork seq is stored, and the fork is not announced again.
+        let a2 = theirs(&f, &login("a2"), 2, TEST_NOW_MS, None);
+        let stored = f.c.ingest_records(f.v, vec![a2], false).unwrap();
+        assert_eq!(counts(stored), (1, 0));
+        // A held record below the fork seq is a silent duplicate.
+        let again = f.c.ingest_records(f.v, vec![a1], false).unwrap();
+        assert_eq!(counts(again), (0, 1));
+        assert!(
+            !drain(&mut ev)
+                .iter()
+                .any(|e| matches!(e, CoreEvent::ForkDetected { .. })),
+            "no second ForkDetected"
+        );
+        assert_eq!(titles(&f, FolderFilter::All), ["a1", "a2", "a3"]);
+        let store = store_at(f.dir.path());
+        assert_eq!(store.contiguous_mark(f.v, author).unwrap(), 3);
+        assert_eq!(
+            store.forked_authors(f.v).unwrap(),
+            BTreeMap::from([(author, 3)])
+        );
+    }
+
+    #[test]
+    fn ingest_refuses_at_and_above_the_fork_seq() {
+        let f = fixture();
+        let author = f.other.peer_id();
+        let (_, mut ev) = forked_at_three(&f);
+        let c3 = theirs(&f, &login("c3"), 3, TEST_NOW_MS, None);
+        let c4 = theirs(&f, &login("c4"), 4, TEST_NOW_MS, None);
+        let c2 = theirs(&f, &login("c2"), 2, TEST_NOW_MS, None);
+        // Each error carries the fork seq, not the record's seq.
+        for r in [&c3, &c4] {
+            assert!(matches!(
+                f.c.ingest_records(f.v, vec![r.clone()], false),
+                Err(Error::Forked { author: x, seq: 3 }) if x == author
+            ));
+            assert!(records_of(&f, r.header.entry_id).is_empty());
+        }
+        // A batch with a record below the fork seq and one above it is rolled back whole.
+        assert!(matches!(
+            f.c.ingest_records(f.v, vec![c2.clone(), c4], false),
+            Err(Error::Forked { author: x, seq: 3 }) if x == author
+        ));
+        assert!(records_of(&f, c2.header.entry_id).is_empty());
+        assert!(drain(&mut ev).is_empty());
+        assert_eq!(
+            store_at(f.dir.path()).forked_authors(f.v).unwrap(),
+            BTreeMap::from([(author, 3)])
+        );
     }
 
     #[test]

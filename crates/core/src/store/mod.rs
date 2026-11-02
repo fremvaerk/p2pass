@@ -476,18 +476,25 @@ impl Store {
     /// The checkpoint of `vault` (§5 step 3): per entry, the record with the highest version
     /// `(wall_ms, counter, author)` over `records` and `quarantine`, then the highest `seq`,
     /// in entry id order. A quarantined record can be the highest, and is sent like the others
-    /// (SQ11). The scan reads header columns only; only the winning rows' `wire` is read. The
-    /// second value counts winning rows whose wire bytes do not decode (damage): the entry is
-    /// left out of the checkpoint and the backfill covers it. A damaged row that does not win
-    /// is not read and not counted.
+    /// (SQ11). Only the records a receiver accepts compete (SQ40): a record of a forked author
+    /// at or above its fork `seq` is left out first, so it never hides an older version of
+    /// its entry, and an entry with no other record is left out. The scan reads header
+    /// columns only; only the winning rows' `wire` is read. The second value counts winning
+    /// rows whose wire bytes do not decode (damage): the entry is left out of the checkpoint
+    /// and the backfill covers it. A damaged row that does not win is not read and not
+    /// counted.
     pub fn checkpoint_records(&self, vault: VaultId) -> Result<(Vec<Record>, usize)> {
         let mut stmt = self.conn.prepare(
             "WITH heads(quarantined, entry_id, wall_ms, counter, author, seq) AS (
-                 SELECT 0, entry_id, wall_ms, counter, author, seq FROM records
-                     WHERE vault_id = ?1
+                 SELECT 0, r.entry_id, r.wall_ms, r.counter, r.author, r.seq FROM records r
+                     LEFT JOIN peers p ON p.vault_id = r.vault_id AND p.peer_id = r.author
+                     WHERE r.vault_id = ?1
+                       AND (p.forked_at_seq IS NULL OR r.seq < p.forked_at_seq)
                  UNION ALL
-                 SELECT 1, entry_id, wall_ms, counter, author, seq FROM quarantine
-                     WHERE vault_id = ?1),
+                 SELECT 1, q.entry_id, q.wall_ms, q.counter, q.author, q.seq FROM quarantine q
+                     LEFT JOIN peers p ON p.vault_id = q.vault_id AND p.peer_id = q.author
+                     WHERE q.vault_id = ?1
+                       AND (p.forked_at_seq IS NULL OR q.seq < p.forked_at_seq)),
              best(quarantined, entry_id, author, seq, rank) AS (
                  SELECT quarantined, entry_id, author, seq,
                         ROW_NUMBER() OVER (PARTITION BY entry_id

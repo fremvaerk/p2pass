@@ -31,6 +31,16 @@
 //! frame of the peer must come within 30 s. A re-check vector that claims more of this
 //! device's records than it holds is a protocol error; the next session applies the rule.
 //!
+//! Forked authors (§5, SQ40). A forked author with lowest fork `seq` `s` is treated as if
+//! its log ended at `s - 1`: both vectors (the own one and the peer's) cap its mark at
+//! `s - 1` (`cap_forked`; a fork at 1 leaves the author out), and the checkpoint, the
+//! backfill and the incoming filter keep only its records below `s`. `Done` leaves forked
+//! authors out; the completion check also leaves out an author the peer's `Done` omits (the
+//! peer treats it as forked) when this side holds no more of it than the peer's first vector
+//! offered. Own pushes of a forked own author stay suppressed, and the own-author checks are
+//! skipped for it. A received `Forked` marks only a valid member at a `seq` in
+//! `1..=i64::MAX` (SQ41); any other is a protocol error.
+//!
 //! Structure. `tokio::io::split` gives a read half and a write half. The read half is in a
 //! `futures::stream::unfold` that keeps the frame being read in its own state, so dropping
 //! one `next()` in a `select!` never cuts a frame (`wire::read_msg` is not cancel-safe). The
@@ -41,7 +51,7 @@
 //! that awaits `run_session`. Any error ends the session and drops the stream; nothing reads
 //! from or writes to a stream after a cancelled read or write.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,7 +65,7 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::core::{Core, CoreEvent, LocalWrite, WriteBlock};
-use crate::members::MemberRecord;
+use crate::members::{MemberRecord, valid_peers};
 use crate::record::Record;
 use crate::store::Store;
 use crate::transport::{PathKind, PathPolicy, Stream, TransportError};
@@ -199,6 +209,7 @@ pub(crate) async fn run_session(
         got_members: false,
         got_vector: false,
         sent_done: None,
+        peer_first: Vector::new(),
         got_done: false,
         own_sent: 0,
         own_block: None,
@@ -322,10 +333,22 @@ fn to_wire(v: &Vector) -> Vec<(PeerId, u64)> {
     v.iter().map(|(a, m)| (*a, *m)).collect()
 }
 
-/// Without the forked authors and the zero marks (a zero mark and no mark are the same).
-fn comparable(v: &Vector, forked: &BTreeMap<PeerId, u64>) -> Vector {
+/// Caps the mark of each forked author at `fork_seq - 1`; a forked author with `fork_seq <= 1`
+/// (an empty prefix) is removed. Marks of other authors stay (SQ40).
+fn cap_forked(v: &mut Vector, forked: &BTreeMap<PeerId, u64>) {
+    for (author, &fork_seq) in forked {
+        if fork_seq <= 1 {
+            v.remove(author);
+        } else if let Some(mark) = v.get_mut(author) {
+            *mark = (*mark).min(fork_seq - 1);
+        }
+    }
+}
+
+/// Without the `skip` authors and the zero marks (a zero mark and no mark are the same).
+fn comparable(v: &Vector, skip: &BTreeSet<PeerId>) -> Vector {
     v.iter()
-        .filter(|(a, m)| **m > 0 && !forked.contains_key(a))
+        .filter(|(a, m)| **m > 0 && !skip.contains(a))
         .map(|(a, m)| (*a, *m))
         .collect()
 }
@@ -384,6 +407,8 @@ struct Session<'a, F> {
     got_vector: bool,
     /// The vector of the `Done` this side sent.
     sent_done: Option<Vector>,
+    /// The peer's first vector, forked authors capped (`on_done` reads it).
+    peer_first: Vector,
     got_done: bool,
     /// The highest own `seq` sent in a checkpoint or backfill. A local write at or below it
     /// existed at that read and was sent then, so it is not pushed again.
@@ -531,23 +556,22 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         Ok(())
     }
 
-    /// Steps 3 to 5, once, on the peer's first vector.
-    fn on_first_vector(&mut self, peer: Vector) -> Result<()> {
+    /// Steps 3 to 5, once, on the peer's first vector. Forked authors are capped in the
+    /// peer's vector too (SQ40), so the backfill starts a forked author at
+    /// `min(peer mark, s - 1) + 1`.
+    fn on_first_vector(&mut self, mut peer: Vector) -> Result<()> {
         let forked = self.forked()?;
-        let peer: Vector = peer
-            .into_iter()
-            .filter(|(a, _)| !forked.contains_key(a))
-            .collect();
+        cap_forked(&mut peer, &forked);
         self.got_vector = true;
-        self.own_author_rule(&peer)?;
+        // A forked own author: the peer's capped mark says nothing about a restore.
+        if !forked.contains_key(&self.me) {
+            self.own_author_rule(&peer)?;
+        }
         let mut sent = HashSet::new();
         if self.opts.send_checkpoint && is_fresh(&peer) {
+            // Holds only records below a forked author's fork seq (`checkpoint_records`).
             let (records, undecodable) = self.core.checkpoint_records(self.vault)?;
             self.outcome.degraded |= undecodable > 0;
-            let records: Vec<Record> = records
-                .into_iter()
-                .filter(|r| !forked.contains_key(&r.header.author))
-                .collect();
             sent.extend(records.iter().map(|r| (r.header.author, r.header.seq)));
             self.send_records(&records, true);
         }
@@ -558,11 +582,15 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         // published before the read (under the store mutex), so it goes out before `Done`.
         let own = self.vector()?;
         self.push_local(None)?;
-        let done = comparable(&pointwise_max(&own, &peer), &forked);
+        let done = comparable(
+            &pointwise_max(&own, &peer),
+            &forked.keys().copied().collect(),
+        );
         self.send(Msg::Done {
             vector: to_wire(&done),
         });
         self.sent_done = Some(done);
+        self.peer_first = peer;
         Ok(())
     }
 
@@ -588,19 +616,24 @@ impl<F: FnOnce() + Send> Session<'_, F> {
 
     /// Step 4 (and the answer to a re-check): for every author this side holds, the records
     /// from the peer's mark + 1 in `seq` order, the peer's own author first, one batch per
-    /// author that has any. `skip` holds the records the checkpoint just sent.
+    /// author that has any. A forked author's records stop below its fork seq (SQ40); one
+    /// with an empty prefix is not in the own vector, so it is not visited. `skip` holds the
+    /// records the checkpoint just sent.
     fn backfill(
         &mut self,
         peer: &Vector,
         skip: &HashSet<(PeerId, u64)>,
     ) -> Result<Vec<Vec<Record>>> {
+        let forked = self.forked()?;
         let mut authors: Vec<PeerId> = self.vector()?.into_keys().collect();
         // Stable: the peer, then the others in peer id order.
         authors.sort_by_key(|a| *a != self.peer);
         let mut batches = Vec::new();
         for author in authors {
             let from = peer.get(&author).map_or(1, |m| m.saturating_add(1));
-            if from > MAX_SEQ {
+            let fork_seq = forked.get(&author).copied();
+            // Nothing below the fork seq is left to send: do not read the rest.
+            if from > MAX_SEQ || fork_seq.is_some_and(|s| from >= s) {
                 continue;
             }
             let (records, undecodable) =
@@ -608,6 +641,7 @@ impl<F: FnOnce() + Send> Session<'_, F> {
             self.outcome.degraded |= undecodable > 0;
             let records: Vec<Record> = records
                 .into_iter()
+                .filter(|r| fork_seq.is_none_or(|s| r.header.seq < s))
                 .filter(|r| !skip.contains(&(r.header.author, r.header.seq)))
                 .collect();
             if !records.is_empty() {
@@ -624,13 +658,17 @@ impl<F: FnOnce() + Send> Session<'_, F> {
     /// peer does not know as a member yet. A vector that claims more of this device's records
     /// than it holds is a protocol error here: the write block belongs to the first exchange,
     /// and the next session applies the own-author rule.
-    fn on_recheck(&mut self, peer: Vector) -> Result<()> {
+    ///
+    /// Forked authors are capped in the peer's vector as in `on_first_vector`, so `ask`
+    /// compares capped marks: a peer that holds more of a forked author than the prefix does
+    /// not make this side ask on every re-check (SQ40). A forked own author skips the claim
+    /// check.
+    fn on_recheck(&mut self, mut peer: Vector) -> Result<()> {
         let forked = self.forked()?;
-        let peer: Vector = peer
-            .into_iter()
-            .filter(|(a, _)| !forked.contains_key(a))
-            .collect();
-        if peer.get(&self.me).copied().unwrap_or(0) > self.own_mark()? {
+        cap_forked(&mut peer, &forked);
+        if !forked.contains_key(&self.me)
+            && peer.get(&self.me).copied().unwrap_or(0) > self.own_mark()?
+        {
             return Err(protocol(
                 "a re-check vector claims records of this device that it does not hold",
             ));
@@ -666,9 +704,11 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         Ok(Flow::Go)
     }
 
-    /// Ingests a `Records` frame. Records of forked authors are dropped first (SQ40): ingest
-    /// refuses a whole batch that holds one. A fork found now is reported to the peer
-    /// (`Forked`, then close, SQ28); ingest has marked the author and sent `ForkDetected`.
+    /// Ingests a `Records` frame. Records of a forked author at or above its fork seq are
+    /// dropped first (SQ40): ingest refuses a whole batch that holds one. Its records below
+    /// the fork seq are ingested; one that conflicts with a held record lowers the fork seq.
+    /// A fork found now is reported to the peer (`Forked`, then close, SQ28); ingest has
+    /// marked the author and sent `ForkDetected`.
     fn on_records(&mut self, items: Vec<ByteBuf>, checkpoint: bool) -> Result<Flow> {
         let mut records = items
             .iter()
@@ -676,7 +716,11 @@ impl<F: FnOnce() + Send> Session<'_, F> {
             .collect::<Result<Vec<_>>>()
             .map_err(|_| protocol("malformed record"))?;
         let forked = self.forked()?;
-        records.retain(|r| !forked.contains_key(&r.header.author));
+        records.retain(|r| {
+            forked
+                .get(&r.header.author)
+                .is_none_or(|&s| r.header.seq < s)
+        });
         if records.is_empty() {
             return Ok(Flow::Go);
         }
@@ -696,8 +740,16 @@ impl<F: FnOnce() + Send> Session<'_, F> {
 
     /// Step 6. Every earlier frame of the peer is ingested by now (frames are processed in
     /// order). Complete when the peer's `Done`, this side's `Done` and this side's vector are
-    /// equal, without forked authors (SQ23, SQ29); the session then goes on. Otherwise it
-    /// ends: both `Done`s are out, and the manager retries with backoff.
+    /// equal, without forked authors (SQ23, SQ29) and without the authors the peer's `Done`
+    /// omits (SQ40); the session then goes on. Otherwise it ends: both `Done`s are out, and
+    /// the manager retries with backoff.
+    ///
+    /// A correct peer's `Done` holds every author of either vector unless it treats that
+    /// author as forked, so an omission means "forked at the peer". Such an author is left
+    /// out only when this side's `Done` mark for it is not above the peer's first vector:
+    /// a device that does not know of the fork and holds only the prefix completes, and one
+    /// that holds the author's records at or above the fork seq does not (it stays
+    /// "syncing").
     fn on_done(&mut self, peer_done: Vector) -> Result<Flow> {
         if self.got_done {
             return Err(protocol("a second Done"));
@@ -721,8 +773,18 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         }
         // The peer sent every own record it claims: own writes are safe again.
         self.own_block = None;
-        let sent = comparable(&sent, &forked);
-        let complete = comparable(&peer_done, &forked) == sent && sent == comparable(&own, &forked);
+        let omitted = sent.iter().filter(|(a, m)| {
+            **m > 0
+                && peer_done.get(a).copied().unwrap_or(0) == 0
+                && **m <= self.peer_first.get(a).copied().unwrap_or(0)
+        });
+        let skip: BTreeSet<PeerId> = forked
+            .keys()
+            .copied()
+            .chain(omitted.map(|(a, _)| *a))
+            .collect();
+        let sent = comparable(&sent, &skip);
+        let complete = comparable(&peer_done, &skip) == sent && sent == comparable(&own, &skip);
         if complete {
             self.outcome.complete = true;
             if let Some(on_complete) = self.on_complete.take() {
@@ -737,20 +799,33 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         })
     }
 
-    /// A received `Forked`: mark the author here too (records already held stay), tell the
-    /// UI, and end the session; the peer closes the stream after this frame.
+    /// A received `Forked`: mark the author here too (records already held stay; the lowest
+    /// `seq` is kept), tell the UI, and end the session; the peer closes the stream after
+    /// this frame. The frame carries no proof (SQ41): an author that is not a valid member of
+    /// the vault, or a `seq` outside `1..=i64::MAX`, is a protocol error, and nothing is
+    /// marked or announced then.
     fn on_forked(&mut self, author: PeerId, seq: u64) -> Error {
         let vault = self.vault;
-        if let Err(e) = self
-            .core
-            .store()
-            .tx(|tx| Store::mark_forked(tx, vault, author, seq))
-        {
+        if let Err(e) = self.mark_forked_by_peer(author, seq) {
             return e;
         }
         self.core
             .broadcast(CoreEvent::ForkDetected { vault, author });
         Error::Forked { author, seq }
+    }
+
+    /// The validity check and the mark of `on_forked`, under one hold of the store mutex.
+    fn mark_forked_by_peer(&self, author: PeerId, seq: u64) -> Result<()> {
+        let vault = self.vault;
+        let mut store = self.core.store();
+        let genesis = store.vault_genesis(vault)?.ok_or(Error::NotFound)?;
+        if !valid_peers(vault, &genesis, &store.members(vault)?.0).contains(&author) {
+            return Err(protocol("Forked for an author that is not a valid member"));
+        }
+        if seq == 0 || seq > MAX_SEQ {
+            return Err(protocol("Forked with a seq outside 1..=i64::MAX"));
+        }
+        store.tx(|tx| Store::mark_forked(tx, vault, author, seq))
     }
 
     /// Step 7: pushes the local writes of this vault that wait in the channel, `first` too.
@@ -772,7 +847,7 @@ impl<F: FnOnce() + Send> Session<'_, F> {
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
-        // A forked own author is not exchanged any more (SQ40).
+        // Own pushes of a forked own author stay suppressed (SQ40).
         if !batch.is_empty() && !self.forked()?.contains_key(&self.me) {
             self.send_records(&batch, false);
         }
@@ -826,13 +901,14 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         self.recheck_at = Instant::now() + self.opts.recheck_after.max(MIN_RECHECK);
     }
 
-    /// The own vector without forked authors (zero marks kept: such an author still has
-    /// out-of-order records to backfill).
+    /// The own vector, forked authors capped at their fork seq - 1 (`cap_forked`, SQ40).
+    /// Zero marks stay for the authors it does not remove: such an author still has
+    /// out-of-order records to backfill.
     fn vector(&mut self) -> Result<Vector> {
         let (mut vector, malformed) = self.core.store().version_vector(self.vault)?;
         self.outcome.degraded |= malformed > 0;
         let forked = self.forked()?;
-        vector.retain(|a, _| !forked.contains_key(a));
+        cap_forked(&mut vector, &forked);
         Ok(vector)
     }
 
@@ -2094,21 +2170,34 @@ mod tests {
         a.entry().save(vault, &login("after")).unwrap();
     }
 
-    /// B, C and C' with C's identity on C', all members of A's vault. C wrote X and C' wrote Y,
-    /// both as C's seq 1. B got X from C while a session with C' was open; C' then pushed Y,
-    /// B answered `Forked`, and both sessions ended.
+    /// B, C and C' with C's identity on C', all members of A's vault, and a fifth directory
+    /// for a device that joins later. With a prefix (`forked_vault_with_prefix(n)`, `n > 0`),
+    /// C first saved the entries e1..en and then an edit of e1 (C's seq 1..=n+1), and C' holds
+    /// the same records (a clone holds the same state). B got the prefix from C' while a
+    /// session with C' was open. C wrote X and C' wrote Y, both as C's next seq (1 without a
+    /// prefix, n+2 with one): B got X from C in a second session; C' then pushed Y, B answered
+    /// `Forked`, and both sessions ended.
     struct ForkedVault {
-        _dirs: [TempDir; 4],
+        dirs: [TempDir; 5],
         net: MemNetwork,
         a: Core,
         b: Core,
         c: Core,
         c2: Core,
         vault: VaultId,
+        /// e1..en as saved last (e1 holds its edit); empty without a prefix.
+        prefix: Vec<Entry>,
+        x: EntryId,
+        y: EntryId,
     }
 
+    /// The fork at C's seq 1: no common prefix.
     async fn forked_vault() -> ForkedVault {
-        let dirs: [TempDir; 4] = dirs();
+        forked_vault_with_prefix(0).await
+    }
+
+    async fn forked_vault_with_prefix(n: usize) -> ForkedVault {
+        let dirs: [TempDir; 5] = dirs();
         let (a, b, vault) = paired_cores(dirs[0].path(), dirs[1].path());
         let net = MemNetwork::new();
         let (c, _, _) = core_in(dirs[2].path());
@@ -2126,32 +2215,49 @@ mod tests {
         install_from(&a, &c2, vault).unwrap();
         let author = c.peer_id();
 
+        // The common prefix: C saves e1..en and an edit of e1; C' gets the same records.
+        let mut prefix = Vec::new();
+        if n > 0 {
+            for i in 1..=n {
+                let e = login(&format!("e{i}"));
+                c.entry().save(vault, &e).unwrap();
+                prefix.push(e);
+            }
+            prefix[0] = titled(&prefix[0], "e1 edited");
+            c.entry().save(vault, &prefix[0]).unwrap();
+            let records = c.store().records_from(vault, author, 1).unwrap().0;
+            c2.ingest_records(vault, records, false).unwrap();
+        }
+        let fork_seq = if n == 0 { 1 } else { n as u64 + 2 };
+        assert_eq!(mark(&c2, vault, author), fork_seq - 1);
+
         let live = start(&net, &b, &c2, Setup::default()).await;
         live.completed().await;
-        // B gets X (C's seq 1) from C in a second session.
+        assert_eq!(mark(&b, vault, author), fork_seq - 1);
+        // B gets X (C's seq `fork_seq`) from C in a second session.
         let x = c.entry().save(vault, &login("on c")).unwrap();
         let (ob, oc) = sync_once(&net, &b, &c).await.unwrap();
         assert!(ob.complete && oc.complete);
         assert!(b.entry().get(vault, x).is_ok());
-        // C' writes Y as C's seq 1 and pushes it on the open session.
+        // C' writes Y as C's seq `fork_seq` and pushes it on the open session.
         let mut events_b = b.events();
         let mut events_c2 = c2.events();
-        c2.entry().save(vault, &login("on c prime")).unwrap();
+        let y = c2.entry().save(vault, &login("on c prime")).unwrap();
         let [_, tap_c2] = live.taps();
         let [rb, rc2] = live.join().await;
         assert!(
-            matches!(rb, Err(Error::Forked { author: f, seq: 1 }) if f == author),
+            matches!(rb, Err(Error::Forked { author: f, seq }) if f == author && seq == fork_seq),
             "{rb:?}"
         );
         assert!(
-            matches!(rc2, Err(Error::Forked { author: f, seq: 1 }) if f == author),
+            matches!(rc2, Err(Error::Forked { author: f, seq }) if f == author && seq == fork_seq),
             "{rc2:?}"
         );
         assert_eq!(kinds_after_done(&tap_c2), ["Records"]);
         for (core, events) in [(&b, &mut events_b), (&c2, &mut events_c2)] {
             assert_eq!(
                 core.store().forked_authors(vault).unwrap(),
-                BTreeMap::from([(author, 1)])
+                BTreeMap::from([(author, fork_seq)])
             );
             let fork = std::iter::from_fn(|| events.try_recv().ok()).any(|e| {
                 matches!(e, CoreEvent::ForkDetected { vault: v, author: f } if v == vault && f == author)
@@ -2161,13 +2267,248 @@ mod tests {
         // Records already held stay.
         assert!(b.entry().get(vault, x).is_ok());
         ForkedVault {
-            _dirs: dirs,
+            dirs,
             net,
             a,
             b,
             c,
             c2,
             vault,
+            prefix,
+            x,
+            y,
+        }
+    }
+
+    /// The vectors of the `Done` (`done`) or `VersionVector` frames `tap` wrote.
+    fn vectors_of(tap: &Tap, done: bool) -> Vec<Vec<(PeerId, u64)>> {
+        tap.written()
+            .into_iter()
+            .filter_map(|m| match m {
+                Msg::Done { vector } if done => Some(vector),
+                Msg::VersionVector { vector } if !done => Some(vector),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn title(core: &Core, vault: VaultId, id: EntryId) -> String {
+        let entry = core.entry().get(vault, id).unwrap();
+        let EntryBody::Login(login) = &entry.body else {
+            panic!("not a login");
+        };
+        login.title.clone()
+    }
+
+    fn fork_events(events: &mut broadcast::Receiver<CoreEvent>, vault: VaultId) -> usize {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|e| matches!(e, CoreEvent::ForkDetected { vault: v, .. } if *v == vault))
+            .count()
+    }
+
+    /// A session of `core` with a hand-driven `raw` peer: the opening (the peer echoes the
+    /// vector of `core`), then `Forked { author, seq }`. Returns the session's result.
+    async fn send_forked(
+        net: &MemNetwork,
+        raw: &Core,
+        core: &Core,
+        vault: VaultId,
+        author: PeerId,
+        seq: u64,
+    ) -> Result<SessionOutcome> {
+        let mut s = start_raw(net, raw.peer_id(), core, vault).await;
+        let vector = s.raw.opening().await;
+        s.raw.send(members_of(raw, vault)).await;
+        s.raw.send(Msg::VersionVector { vector }).await;
+        s.raw.send(Msg::Forked { author, seq }).await;
+        bounded("the session ends", s.task).await.unwrap()
+    }
+
+    #[test]
+    fn cap_forked_caps_marks_and_removes_a_fork_at_one() {
+        let [a, c, e] = [1, 2, 3].map(|n| identity_n(n).peer_id());
+        let mut v = Vector::from([(a, 5), (c, 9), (e, 4)]);
+        cap_forked(&mut v, &BTreeMap::from([(c, 4), (e, 1)]));
+        assert_eq!(v, Vector::from([(a, 5), (c, 3)]));
+        // A mark below the cap and a zero mark stay; a forked author with no mark is not
+        // added.
+        let mut w = Vector::from([(a, 2), (c, 0)]);
+        cap_forked(&mut w, &BTreeMap::from([(a, 4), (c, 3), (e, 7)]));
+        assert_eq!(w, Vector::from([(a, 2), (c, 0)]));
+    }
+
+    #[tokio::test]
+    async fn forked_author_prefix_reaches_a_device_that_joins_after_the_fork() {
+        // C's prefix is seq 1..=3 (e1, e2, the edit of e1); the fork is at seq 4.
+        let f = forked_vault_with_prefix(2).await;
+        let (vault, author) = (f.vault, f.c.peer_id());
+        let (e1, e2) = (f.prefix[0].entry_id, f.prefix[1].entry_id);
+        // D joins after the fork.
+        let (d, _, _) = core_in(f.dirs[4].path());
+        d.setup(PAIRED_PASSWORD).unwrap();
+        add_peer_member(&f.a, &d, vault);
+        install_from(&f.a, &d, vault).unwrap();
+
+        let pair = start(&f.net, &f.b, &d, Setup::default()).await;
+        let [tap_b, _] = pair.taps();
+        let [ob, od] = pair.finish().await;
+        let (ob, od) = (ob.unwrap(), od.unwrap());
+        // D does not know of the fork and completes too.
+        assert!(ob.complete && od.complete, "{ob:?} {od:?}");
+        assert_eq!(title(&d, vault, e1), "e1 edited");
+        assert_eq!(title(&d, vault, e2), "e2");
+        assert!(d.entry().get(vault, f.x).is_err() && d.entry().get(vault, f.y).is_err());
+        assert_eq!(mark(&d, vault, author), 3);
+        assert!(d.store().forked_authors(vault).unwrap().is_empty());
+        // B's frames: its vector caps C at 3; every record of C it sent is below the fork seq
+        // (the checkpoint carries seq 2 and 3, the backfill seq 1); its Done leaves C out.
+        let vectors = vectors_of(&tap_b, false);
+        assert!(!vectors.is_empty());
+        for vector in &vectors {
+            assert!(vector.contains(&(author, 3)), "{vector:?}");
+        }
+        let seqs_of_c = |checkpoint: bool| -> Vec<u64> {
+            let mut seqs: Vec<u64> = records_frames(&tap_b)
+                .into_iter()
+                .filter(|(cp, _)| *cp == checkpoint)
+                .flat_map(|(_, ids)| ids)
+                .filter(|(p, _)| *p == author)
+                .map(|(_, seq)| seq)
+                .collect();
+            seqs.sort_unstable();
+            seqs
+        };
+        assert_eq!(seqs_of_c(true), [2, 3]);
+        assert_eq!(seqs_of_c(false), [1]);
+        let dones = vectors_of(&tap_b, true);
+        assert_eq!(dones.len(), 1);
+        assert!(dones[0].iter().all(|(p, _)| *p != author), "{dones:?}");
+        // A second session completes too.
+        let (ob, od) = sync_once(&f.net, &f.b, &d).await.unwrap();
+        assert!(ob.complete && od.complete, "{ob:?} {od:?}");
+        // B keeps X (records already held stay): its mark is 4, its vector says 3.
+        assert!(f.b.entry().get(vault, f.x).is_ok());
+        assert_eq!(mark(&f.b, vault, author), 4);
+
+        // C' knows of the fork: both sides cap C at 3, and the session completes.
+        let pair = start(&f.net, &f.b, &f.c2, Setup::default()).await;
+        let taps = pair.taps();
+        let [ob, oc2] = pair.finish().await;
+        let (ob, oc2) = (ob.unwrap(), oc2.unwrap());
+        assert!(ob.complete && oc2.complete, "{ob:?} {oc2:?}");
+        for tap in &taps {
+            for vector in vectors_of(tap, false) {
+                assert!(vector.contains(&(author, 3)), "{vector:?}");
+            }
+        }
+        assert!(f.b.entry().get(vault, f.y).is_err());
+        assert!(f.c2.entry().get(vault, f.x).is_err());
+
+        // C does not know of the fork and holds X at seq 4, above B's mark 3: B completes, C
+        // does not (the omitted-author rule must not hide the fork from it).
+        let (ob, oc) = sync_once(&f.net, &f.b, &f.c).await.unwrap();
+        assert!(ob.complete && !oc.complete, "{ob:?} {oc:?}");
+        assert!(f.c.store().forked_authors(vault).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn conflict_below_the_fork_seq_lowers_it() {
+        // B and C' hold C's seq 1..=3 (and X or Y at 4), with C forked at 4.
+        let f = forked_vault_with_prefix(2).await;
+        let (vault, author) = (f.vault, f.c.peer_id());
+        for core in [&f.b, &f.c2] {
+            assert_eq!(
+                core.store().forked_authors(vault).unwrap(),
+                BTreeMap::from([(author, 4)])
+            );
+        }
+        // Half 1: a hand-driven C' sends B another record as C's seq 2.
+        let vk = vault_key(&f.a, vault);
+        let rival = foreign_record(f.c.identity(), vault, &login("c two"), hlc(9), 2, None, &vk);
+        let mut events = f.b.events();
+        let mut s = start_raw(&f.net, author, &f.b, vault).await;
+        let vector = s.raw.opening().await;
+        s.raw.send(members_of(&f.c2, vault)).await;
+        s.raw.send(Msg::VersionVector { vector }).await;
+        s.raw.send(records_msg(&[&rival])).await;
+        let rb = bounded("B ends", s.task).await.unwrap();
+        assert!(
+            matches!(rb, Err(Error::Forked { author: x, seq: 2 }) if x == author),
+            "{rb:?}"
+        );
+        let (frames, _) = s.raw.rest().await;
+        assert!(
+            frames
+                .iter()
+                .any(|m| matches!(m, Msg::Forked { author: x, seq: 2 } if *x == author)),
+            "{:?}",
+            frames.iter().map(kind).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            f.b.store().forked_authors(vault).unwrap(),
+            BTreeMap::from([(author, 2)])
+        );
+        assert_eq!(fork_events(&mut events, vault), 1);
+
+        // Half 2: a hand-driven B sends C' `Forked { C, 2 }`.
+        let mut events = f.c2.events();
+        let rc2 = send_forked(&f.net, &f.b, &f.c2, vault, author, 2).await;
+        assert!(
+            matches!(rc2, Err(Error::Forked { author: x, seq: 2 }) if x == author),
+            "{rc2:?}"
+        );
+        assert_eq!(
+            f.c2.store().forked_authors(vault).unwrap(),
+            BTreeMap::from([(author, 2)])
+        );
+        assert_eq!(fork_events(&mut events, vault), 1);
+    }
+
+    #[tokio::test]
+    async fn forked_frame_for_a_non_member_or_bad_seq_is_protocol_error() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let me = a.peer_id();
+        // A member record signed by a stranger: B stores it, but its member is not valid.
+        let (stranger, unvouched) = (identity_n(0x5b), identity_n(0x5c));
+        let record = MemberRecord::sign(
+            vault,
+            unvouched.peer_id(),
+            unvouched.enc_public(),
+            Role::Full,
+            b.peek_stamp().unwrap(),
+            &stranger,
+        );
+        assert_eq!(b.ingest_members(vault, vec![record]).unwrap(), 0);
+        let (members, _) = b.store().members(vault).unwrap();
+        assert!(members.iter().any(|m| m.member == unvouched.peer_id()));
+        assert!(!is_member(&b, vault, unvouched.peer_id()));
+
+        let mut events = b.events();
+        for (author, seq) in [
+            (identity_n(0x5a).peer_id(), 1),
+            (unvouched.peer_id(), 1),
+            (me, 0),
+            (me, i64::MAX as u64 + 1),
+        ] {
+            let r = send_forked(&net, &a, &b, vault, author, seq).await;
+            assert!(matches!(r, Err(Error::Protocol(_))), "seq {seq}: {r:?}");
+            assert!(b.store().forked_authors(vault).unwrap().is_empty());
+            assert_eq!(fork_events(&mut events, vault), 0);
+        }
+        // Controls: a valid frame marks the author, and the lowest seq wins.
+        for seq in [i64::MAX as u64, 1] {
+            let r = send_forked(&net, &a, &b, vault, me, seq).await;
+            assert!(
+                matches!(r, Err(Error::Forked { author, seq: s }) if author == me && s == seq),
+                "{r:?}"
+            );
+            assert_eq!(
+                b.store().forked_authors(vault).unwrap(),
+                BTreeMap::from([(me, seq)])
+            );
+            assert_eq!(fork_events(&mut events, vault), 1);
         }
     }
 

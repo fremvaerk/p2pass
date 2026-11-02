@@ -591,6 +591,34 @@ fn checkpoint_records_count_undecodable_rows() {
 }
 
 #[test]
+fn checkpoint_picks_the_highest_record_the_receiver_accepts() {
+    let (_d, mut s) = open();
+    let v = test_vault_id();
+    let (a, c) = (identity_n(1), identity_n(2));
+    let (pa, pc) = (a.peer_id(), c.peer_id());
+    let (e, f, g) = (EntryId([1; 16]), EntryId([2; 16]), EntryId([3; 16]));
+    // Entry E: C seq 1 (older) and C seq 3 (newer).
+    add(&mut s, &rec_by(v, e, &c, 1, 1000, 0));
+    add(&mut s, &rec_by(v, e, &c, 3, 3000, 0));
+    // Entry F: only C seq 4.
+    add(&mut s, &rec_by(v, f, &c, 4, 4000, 0));
+    // Entry G: A seq 1, and a quarantined C seq 5 with a higher version.
+    add(&mut s, &rec_by(v, g, &a, 1, 1000, 0));
+    quarantine(&mut s, &rec_by(v, g, &c, 5, 5000, 0));
+    // Without a fork mark the newest version of each entry wins.
+    assert_eq!(picked(&s, v), [(e, pc, 3), (f, pc, 4), (g, pc, 5)]);
+    // C forked at 3: its records at seq 3 and above are left out before the pick.
+    s.tx(|tx| Store::mark_forked(tx, v, pc, 3)).unwrap();
+    assert_eq!(picked(&s, v), [(e, pc, 1), (g, pa, 1)]);
+    let (_, undecodable) = s.checkpoint_records(v).unwrap();
+    assert_eq!(undecodable, 0);
+    // The fork mark of another vault changes nothing here.
+    let other = VaultId([9; 32]);
+    add(&mut s, &rec_by(other, e, &c, 3, 3000, 0));
+    assert_eq!(picked(&s, other), [(e, pc, 3)]);
+}
+
+#[test]
 fn seq_is_per_vault() {
     let (_d, mut s) = open();
     let id = test_identity();
