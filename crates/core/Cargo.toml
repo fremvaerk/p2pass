@@ -43,3 +43,9 @@ tokio = { version = "1.54.1", features = ["test-util", "macros", "rt"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
+
+# Phase-1B acceptance over the in-memory transport. `cargo test --workspace` (no features)
+# skips it.
+[[test]]
+name = "two_cores"
+required-features = ["mem-transport"]
