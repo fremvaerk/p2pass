@@ -11,7 +11,8 @@
 //! 1. Claim (`Invites::claim`): the invite of the vault leaves the table, so it is single use;
 //!    it is dropped (burned, its secret zeroized) as soon as the code is derived. No invite, a
 //!    passed deadline, a locked core (the table alone is not trusted: its lock burn runs in a
-//!    task) or a wrong proof (`crypto::verify_hmac256`, constant time) → reject.
+//!    task), a relayed stream to a direct-only vault (§3.1, as for `Hello`) or a wrong proof
+//!    (`crypto::verify_hmac256`, constant time) → reject.
 //! 2. `CoreEvent::JoinConfirm` with the code; wait at most 2 minutes for
 //!    `InviteApi::confirm`, racing the lock watch and the end of the stream. "No", the timeout,
 //!    a lock or the end → `CoreEvent::JoinConfirmClosed` and reject.
@@ -58,7 +59,9 @@ use crate::model::Kind;
 use crate::record::Record;
 use crate::store::Store;
 use crate::sync::manager::{NETWORK_WAIT, answer_and_close, hello_name};
-use crate::transport::{AddrHint, PathPolicy, Stream, Transport, TransportError, classify};
+use crate::transport::{
+    AddrHint, PathKind, PathPolicy, Stream, Transport, TransportError, classify,
+};
 use crate::wire::{self, Msg};
 use crate::{EntryId, Error, PeerId, Result, VaultId};
 
@@ -239,8 +242,8 @@ async fn reject(stream: &mut Box<dyn Stream>) {
     answer_and_close(stream, &Msg::JoinRejected).await;
 }
 
-/// §6 step 3 up to the dialog: claims the invite of the vault, checks the lock state and the
-/// proof, derives the code and reads the vault name. The claimed invite is burned here in every
+/// §6 step 3 up to the dialog: claims the invite of the vault, checks the lock state, the relay
+/// policy of the vault and the proof, derives the code and reads the vault name. The claimed invite is burned here in every
 /// case (it left the table, and it drops); `None` → reject.
 fn claim(
     core: &Core,
@@ -252,6 +255,11 @@ fn claim(
     let invite = invites.claim(req.vault, Instant::now())?;
     let me = core.peer_id();
     if core.lock_state() != LockState::Unlocked || peer == me {
+        return None;
+    }
+    // §3.1: the join runs under the vault's relay policy, as `Hello` does (SQ39). A store
+    // error counts as "direct only".
+    if stream.path() == PathKind::Relayed && !core.store().allow_relay(req.vault).unwrap_or(false) {
         return None;
     }
     if !crypto::verify_hmac256(invite.secret(), &ids(me, peer), &req.proof) {
@@ -518,7 +526,9 @@ struct Checked {
 ///   record a valid member of `vault`; the inviter a member (the invite pinned it); this device
 ///   a member with its own `enc_key`; and, for a vault this device holds already, the genesis
 ///   it pinned then.
-/// - The keys: the box opens to 64 bytes, and the topic key is the one of the vault key.
+/// - The keys: the box opens to 64 bytes, the topic key is the one of the vault key, and for a
+///   vault this device holds already, the vault key is the one it holds (constant-time
+///   compare).
 /// - `VaultMeta`: a record of `vault` and its meta entry, by a member, signed, that opens to a
 ///   `VaultMeta` entry.
 fn check_offer(
@@ -568,6 +578,18 @@ fn check_offer(
     let vault_key = Box::new(VaultKey::from_bytes(*vk));
     let topic_key = crypto::topic_key(&vault_key);
     if topic_key.as_bytes()[..] != opened[32..] {
+        return None;
+    }
+    // v1 has no key rotation: a vault this device holds keeps its key. Else a member could
+    // replace it (and the topic key) with one of its own. Checked before any store write.
+    let same_key = core
+        .with_unlocked(|u| {
+            Ok(u.vault_keys()
+                .get(&vault)
+                .map(|held| crypto::ct_eq32(held.as_bytes(), vault_key.as_bytes())))
+        })
+        .ok()?;
+    if same_key == Some(false) {
         return None;
     }
 
@@ -851,9 +873,20 @@ mod tests {
 
     /// Opens a stream from `from` to `to` and sends `msg` on it.
     async fn send_raw(net: &MemNetwork, from: PeerId, to: PeerId, msg: &Msg) -> Box<dyn Stream> {
+        send_raw_via(net, from, to, PathPolicy::DirectOnly, msg).await
+    }
+
+    /// `send_raw` with the dial under `policy`.
+    async fn send_raw_via(
+        net: &MemNetwork,
+        from: PeerId,
+        to: PeerId,
+        policy: PathPolicy,
+        msg: &Msg,
+    ) -> Box<dyn Stream> {
         let mut stream = net
             .transport(from)
-            .connect(to, None, PathPolicy::DirectOnly)
+            .connect(to, None, policy)
             .await
             .expect("the dial opens a stream");
         wire::write_msg(&mut stream, msg).await.unwrap();
@@ -1234,6 +1267,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relayed_join_to_a_direct_only_vault_is_rejected_and_burned() {
+        // §3.1: the join runs under the vault's relay policy, as `Hello` does (SQ39).
+        let p = Pair::new();
+        let stranger = PeerId([0x55; 32]);
+        let key = fresh_enc_key();
+        p.net.set_path(stranger, p.a_id(), PathKind::Relayed);
+        let mut events = p.a.core().events();
+        let (_, invite) = p.invite();
+        let mut stream = send_raw_via(
+            &p.net,
+            stranger,
+            p.a_id(),
+            PathPolicy::AllowRelay,
+            &request(&invite, stranger, key),
+        )
+        .await;
+        assert_eq!(read_to_end(&mut stream).await, rejected_frame());
+        assert!(!p.a.has_pending_invite(p.vault), "burned");
+        assert!(!seen(&mut events, is_confirm), "no dialog");
+        // With relays allowed for the vault, the same relayed join reaches the dialog.
+        p.a.core().vault().set_allow_relay(p.vault, true).unwrap();
+        let (_, invite) = p.invite();
+        let mut stream = send_raw_via(
+            &p.net,
+            stranger,
+            p.a_id(),
+            PathPolicy::AllowRelay,
+            &request(&invite, stranger, key),
+        )
+        .await;
+        let c = next_join_confirm(&mut events).await;
+        p.a.invite().confirm(c.request, false);
+        assert_eq!(read_to_end(&mut stream).await, rejected_frame());
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn low_order_enc_key_rejected_and_burned() {
         let p = Pair::new();
         let stranger = PeerId([0x55; 32]);
@@ -1593,6 +1663,55 @@ mod tests {
         })
         .await;
         assert_refused(&f, vault, "the genesis record twice");
+    }
+
+    #[tokio::test]
+    async fn rejoin_with_a_substituted_vault_key_is_rejected() {
+        // The joiner holds the vault. The real genesis, a valid member, offers another vault
+        // key with a VaultMeta record under that key: every chain check passes, but v1 has no
+        // key rotation, so the key must be the one the joiner holds.
+        let (_dir, host, vault) = host();
+        let f = fake_join(&host, vault, host.peer_id(), |_| {}).await;
+        assert_eq!(f.result.as_ref().unwrap(), &vault);
+        let mine = f.joiner.entry().save(vault, &login("mine")).unwrap();
+        let wrapped = f.joiner.store().wrapped_keys(0).unwrap();
+        let topics = f.joiner.vault_topics().unwrap();
+        let (result, acked) = fake_join_on(&f.joiner, &host, vault, host.peer_id(), |o| {
+            let other = VaultKey::from_bytes([0x42; 32]);
+            let meta = Entry {
+                entry_id: EntryId::VAULT_META,
+                folder: None,
+                created_at: 1,
+                updated_at: 1,
+                deleted: false,
+                body: EntryBody::VaultMeta(VaultMeta {
+                    name: "Substituted".into(),
+                    created_by: host.peer_id(),
+                    created_at: 1,
+                }),
+            };
+            let hlc = o.chain[0].hlc;
+            o.meta = foreign_record(host.identity(), vault, &meta, hlc, 1000, None, &other);
+            o.key_material = [
+                other.as_bytes().as_slice(),
+                crypto::topic_key(&other).as_bytes().as_slice(),
+            ]
+            .concat();
+        })
+        .await;
+        assert!(matches!(result, Err(Error::JoinRejected)));
+        assert!(!acked);
+        assert!(
+            f.joiner.entry().get(vault, mine).is_ok(),
+            "the key in memory stays"
+        );
+        assert_eq!(f.joiner.store().wrapped_keys(0).unwrap(), wrapped);
+        assert_eq!(f.joiner.vault_topics().unwrap(), topics);
+        assert_eq!(vault_names(&f.joiner), ["Shared"]);
+        // The stored state too: after a lock and an unlock the entry still opens.
+        f.joiner.lock();
+        f.joiner.unlock(PAIRED_PASSWORD).unwrap();
+        assert!(f.joiner.entry().get(vault, mine).is_ok());
     }
 
     #[tokio::test]

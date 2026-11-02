@@ -280,6 +280,13 @@ pub fn topic(tk: &TopicKey) -> Topic {
     Topic(hmac256(&tk.0, TOPIC_INFO))
 }
 
+/// Whether two 32-byte keys are equal, in constant time: every byte is read, with no early
+/// exit (no new dependency for this one compare).
+pub(crate) fn ct_eq32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
 /// HMAC-SHA256 check of `tag` in constant time (`hmac::Mac::verify_slice`).
 pub fn verify_hmac256(key: &[u8], msg: &[u8], tag: &[u8; 32]) -> bool {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
@@ -691,6 +698,19 @@ mod tests {
         let sk = crypto_box::SecretKey::generate(&mut rand::rngs::OsRng);
         let ct = seal_to(sk.public_key().as_bytes(), b"vault key").unwrap();
         assert_eq!(&*open_sealed(&sk.to_bytes(), &ct).unwrap(), b"vault key");
+    }
+
+    #[test]
+    fn ct_eq32_compares_every_byte() {
+        let a = [7u8; 32];
+        assert!(ct_eq32(&a, &a));
+        for at in [0, 15, 31] {
+            for bit in [0x01, 0x80] {
+                let mut b = a;
+                b[at] ^= bit;
+                assert!(!ct_eq32(&a, &b), "byte {at}, bit {bit:#x}");
+            }
+        }
     }
 
     #[test]
