@@ -529,6 +529,10 @@ impl Slot {
 struct TestLog {
     dials: Vec<(VaultId, PeerId, Instant)>,
     sessions_started: u64,
+    /// `scan` calls.
+    scans: u64,
+    /// `TransportEvent::PeerSeen` events handled.
+    peer_seen: u64,
     /// Every settled slot outcome, in order.
     verdicts: Vec<(VaultId, PeerId, Verdict)>,
 }
@@ -589,6 +593,11 @@ impl State {
             .iter()
             .filter(|(vault, view)| self.serves(**vault) && view.members.contains(&peer))
             .count()
+    }
+
+    /// `peer` is a valid member of a vault in the last scan (in memory, no store read).
+    fn is_member(&self, peer: PeerId) -> bool {
+        self.views.values().any(|view| view.members.contains(&peer))
     }
 
     /// Removes the slot `key` if it is still the one with `id`.
@@ -1012,9 +1021,18 @@ impl<T: Transport> Manager<T> {
 
     fn on_transport_event(self: &Arc<Self>, event: TransportEvent) {
         match event {
+            // Anyone on the LAN can announce any id (mDNS is not authenticated): only a member
+            // of a vault in the last scan, or a peer whose relay-only gate this opened, costs a
+            // scan (which reads the store and checks every member signature).
             TransportEvent::PeerSeen { peer, .. } => {
-                self.lift_relay(Some(peer));
-                self.scan();
+                #[cfg(test)]
+                {
+                    self.state().log.peer_seen += 1;
+                }
+                let opened = self.lift_relay(Some(peer));
+                if opened || self.state().is_member(peer) {
+                    self.scan();
+                }
             }
             TransportEvent::PathChanged { peer, path } => {
                 self.update(|st| {
@@ -1071,13 +1089,18 @@ impl<T: Transport> Manager<T> {
     }
 
     /// Lifts the dial gate of the relay-only marks of `peer` (every peer for `None`).
-    fn lift_relay(&self, peer: Option<PeerId>) {
+    /// Opens the relay-only gate of `peer` (every peer for None) in every vault. Returns whether
+    /// a gate was closed before.
+    fn lift_relay(&self, peer: Option<PeerId>) -> bool {
         let mut st = self.state();
+        let mut opened = false;
         for ((_, p), state) in st.peers.iter_mut() {
             if state.relay_only && peer.is_none_or(|peer| peer == *p) {
+                opened |= !state.relay_retry;
                 state.relay_retry = true;
             }
         }
+        opened
     }
 
     fn has_idle_member(&self, vault: VaultId) -> bool {
@@ -1098,6 +1121,10 @@ impl<T: Transport> Manager<T> {
     /// slot and is dialable (`Peer::dialable`: due, and no closed relay-only gate). Reads the
     /// topics first when the last read failed.
     fn scan(self: &Arc<Self>) {
+        #[cfg(test)]
+        {
+            self.state().log.scans += 1;
+        }
         let stale = self.state().topics_stale;
         if stale {
             self.refresh_topics();
@@ -1770,6 +1797,18 @@ impl<T: Transport> Manager<T> {
     #[cfg(test)]
     pub(crate) fn sessions_started(&self) -> u64 {
         self.state().log.sessions_started
+    }
+
+    /// `scan` calls so far.
+    #[cfg(test)]
+    pub(crate) fn scans(&self) -> u64 {
+        self.state().log.scans
+    }
+
+    /// `PeerSeen` events handled so far.
+    #[cfg(test)]
+    pub(crate) fn peer_seen_handled(&self) -> u64 {
+        self.state().log.peer_seen
     }
 
     /// Tasks that have not been reaped yet.

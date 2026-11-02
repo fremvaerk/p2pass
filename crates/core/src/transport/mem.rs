@@ -224,6 +224,12 @@ impl MemNetwork {
     pub fn set_lan_blocked(&self, peer: PeerId, blocked: bool) {
         lock(&self.state).emit(peer, TransportEvent::LanBlocked { blocked });
     }
+
+    /// `to`, and only `to`, gets `TransportEvent::PeerSeen { peer: seen, topic }`, as from a LAN
+    /// announcement, which anyone can send with any id.
+    pub fn announce(&self, to: PeerId, seen: PeerId, topic: Option<Topic>) {
+        lock(&self.state).emit(to, TransportEvent::PeerSeen { peer: seen, topic });
+    }
 }
 
 /// One peer's endpoint of a [`MemNetwork`].

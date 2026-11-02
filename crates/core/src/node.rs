@@ -2294,6 +2294,47 @@ mod tests {
         nb.shutdown().await;
     }
 
+    /// Review (Task 5 fix round 1): mDNS is not authenticated, so a LAN host can announce any
+    /// number of fresh ids. A `PeerSeen` of a non-member costs no scan (no store read, no
+    /// signature check); a member's `PeerSeen` still opens its relay-only gate and dials it.
+    #[tokio::test(start_paused = true)]
+    async fn peer_seen_scans_only_for_a_member_or_an_opened_gate() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        let net = MemNetwork::new();
+        net.set_path(pa, pb, PathKind::Relayed);
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        paused(&na, vault, &[pb]).await;
+        // The `PeerSeen` of the second join lifts the gate once: let both settle.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let m = na.manager();
+        let (scans, seen, dials) = (m.scans(), m.peer_seen_handled(), m.dial_log().len());
+
+        // 100 fresh ids, with and without a topic of the vault: no scan, no dial.
+        let topic = topic_of(&a, vault);
+        for i in 0..100u32 {
+            let mut id = [0xee; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let stranger = PeerId(id);
+            net.announce(pa, stranger, (i % 2 == 0).then_some(topic));
+        }
+        settle_until("100 PeerSeen handled", || {
+            m.peer_seen_handled() == seen + 100
+        })
+        .await;
+        assert_eq!(m.scans(), scans, "no scan for a stranger");
+        assert_eq!(m.dial_log().len(), dials);
+
+        // The member B, marked relay-only: its gate opens and A dials it at once.
+        net.announce(pa, pb, Some(topic));
+        settle_until("A dials B", || m.dial_log().len() == dials + 1).await;
+        assert!(m.scans() > scans);
+        assert_eq!(m.dial_log()[dials].1, pb);
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
     /// A `MemTransport` whose `connect` to `stalled` waits until `released` holds `true`: a dial
     /// that stalls in `connect()`, as a QUIC dial to a stale address does.
     struct StallingTransport {
