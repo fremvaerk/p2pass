@@ -426,68 +426,8 @@ async fn direct_only_waits_for_upgrade() {
     close_all(&[&a, &b]).await;
 }
 
-/// Fail closed: B has no IP transport, so only the relay path exists. `DirectOnly` returns
-/// `RelayOnly` when the window runs out, and no stream of it ever reaches A.
-#[tokio::test]
-async fn direct_only_opens_no_stream_on_a_relay_path() {
-    let (map, url, _relay) = relay_server().await;
-    let a = relayed(&map, local_cfg()).await;
-    let window = Duration::from_secs(2);
-    let b = IrohTransport::bind_with(
-        new_secret(),
-        IrohConfig {
-            relay: RelayChoice::Custom(map.clone()),
-            direct_upgrade_window: window,
-            ..local_cfg()
-        },
-        |b| {
-            b.ca_tls_config(CaTlsConfig::insecure_skip_verify())
-                .clear_ip_transports()
-        },
-    )
-    .await
-    .unwrap();
-    timeout(WAIT, b.endpoint().online()).await.unwrap();
-    let start = Instant::now();
-    let dialed = timeout(
-        window + Duration::from_secs(1),
-        b.connect(
-            a.local_peer_id(),
-            Some(relay_hint(&a, &url)),
-            PathPolicy::DirectOnly,
-        ),
-    )
-    .await
-    .expect("connect returns within the window + 1 s");
-    assert_eq!(dialed.err(), Some(TransportError::RelayOnly));
-    assert!(start.elapsed() >= window, "waited for the window");
-    assert_eq!(
-        b.connection_count(a.local_peer_id()),
-        1,
-        "kept, stream-less"
-    );
-    assert!(
-        timeout(Duration::from_secs(1), a.accept()).await.is_err(),
-        "A got no stream"
-    );
-    // The AllowRelay connection to the same peer runs on the relay.
-    let mut s = timeout(
-        WAIT,
-        b.connect(
-            a.local_peer_id(),
-            Some(relay_hint(&a, &url)),
-            PathPolicy::AllowRelay,
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(s.path(), PathKind::Relayed);
-    s.write_all(b"r").await.unwrap();
-    let (_, sa) = accept(&a).await;
-    assert_eq!(sa.path(), PathKind::Relayed);
-    close_all(&[&a, &b]).await;
-}
+// The fail-closed case (B without UDP, so only a relay path exists) is
+// `relay_only_refused_under_direct_only` in `tests/relay.rs`.
 
 #[tokio::test]
 async fn accepted_stream_reports_direct_after_upgrade() {

@@ -29,4 +29,4 @@ iroh = { version = "1.4", features = ["test-utils"] }
 p2pass-core = { path = "../core", features = ["testutil"] } # Task 7 adds features
 p2pass-net-iroh = { path = ".", features = ["test-support"] } # the integration tests see test-support
 tempfile = "3"
-tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util", "test-util"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util", "net", "test-util"] }
