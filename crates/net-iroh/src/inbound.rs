@@ -18,6 +18,9 @@
 //! - its kind (LAN, internet, relayed): 64 / 128 each, so neither internet strangers nor
 //!   strangers through a relay can take the slots that LAN connections need;
 //! - internet IPv6 only, its /48 prefix: 8 / 16 (one tunnel-broker /48 holds 65,536 /64s);
+//! - LAN IPv6 only, its /64 prefix: 16 / 32 (LAN addresses count in full, so several member
+//!   devices on one home /64 do not block each other, but one device can mint many addresses in
+//!   its /64);
 //! - relayed ids this side never dialed, all together: 8 / 16 (a stranger can mint ids, but not
 //!   make this side dial them).
 //!
@@ -51,6 +54,10 @@ pub const MAX_OPEN_RELAYED_TOTAL: usize = 128;
 pub const MAX_INBOUND_PER_48: usize = 8;
 /// Open inbound connections from internet IPv6 sources of one /48, all together.
 pub const MAX_OPEN_PER_48: usize = 16;
+/// In-flight inbound connections from LAN IPv6 addresses of one /64, all together.
+pub const MAX_INBOUND_PER_LAN_64: usize = 16;
+/// Open inbound connections from LAN IPv6 addresses of one /64, all together.
+pub const MAX_OPEN_PER_LAN_64: usize = 32;
 /// In-flight inbound connections from relayed ids this side never dialed, all together.
 pub const MAX_INBOUND_UNKNOWN_RELAYED: usize = 8;
 /// Open inbound connections from relayed ids this side never dialed, all together.
@@ -116,6 +123,13 @@ impl Source {
                     MAX_INBOUND_LAN_TOTAL,
                     MAX_OPEN_LAN_TOTAL,
                 ));
+                if let IpAddr::V6(v6) = ip {
+                    buckets.push((
+                        Bucket::LanPrefix64(prefix(*v6, 64)),
+                        MAX_INBOUND_PER_LAN_64,
+                        MAX_OPEN_PER_LAN_64,
+                    ));
+                }
             }
             Source::Internet(ip) => {
                 buckets.push((Bucket::Internet(*ip), per_source.0, per_source.1));
@@ -168,6 +182,7 @@ enum Bucket {
     Relayed(iroh::EndpointId),
     Kind(Kind),
     Prefix48(u128),
+    LanPrefix64(u128),
     UnknownRelayed,
 }
 
@@ -192,7 +207,8 @@ impl Inbound {
     /// None when any bucket of `source` is at its cap: MAX_INBOUND_PER_SOURCE in flight or
     /// MAX_OPEN_PER_SOURCE open for the source; the in-flight or open total of its kind (LAN,
     /// internet, relayed: 64 / 128 each); for an internet IPv6 source, MAX_INBOUND_PER_48 or
-    /// MAX_OPEN_PER_48 for its /48; for a relayed id this side never dialed,
+    /// MAX_OPEN_PER_48 for its /48; for a LAN IPv6 source, MAX_INBOUND_PER_LAN_64 or
+    /// MAX_OPEN_PER_LAN_64 for its /64; for a relayed id this side never dialed,
     /// MAX_INBOUND_UNKNOWN_RELAYED or MAX_OPEN_UNKNOWN_RELAYED for all such ids.
     /// The in-flight guard drops at the first stream hand-off; the open guard lives with the
     /// connection.
@@ -537,6 +553,46 @@ mod tests {
         assert!(inbound.admit(ip("fd00::1")).is_none());
         let neighbour = inbound.admit(ip("fd00::2")).expect("another LAN source");
         drop((held, neighbour));
+        assert!(inbound.is_empty());
+    }
+
+    #[test]
+    fn lan_ipv6_is_capped_per_64() {
+        let lan6 = |n: usize| ip(&format!("fd00::{:x}", n + 1));
+        // 16 in flight from 16 addresses of one /64: the 17th address waits.
+        let inbound = Arc::new(Inbound::default());
+        let in_flight = fill(&inbound, (0..16).map(lan6), 1, true);
+        assert_eq!(in_flight.len(), MAX_INBOUND_PER_LAN_64);
+        assert!(
+            inbound.admit(lan6(16)).is_none(),
+            "17th in flight from one LAN /64"
+        );
+        let other_64 = inbound.admit(ip("fd00:0:0:1::1")).expect("another LAN /64");
+        let lan4 = inbound.admit(ip("192.168.1.9")).expect("IPv4 LAN");
+        drop((in_flight, other_64, lan4));
+        // 32 open from 32 addresses of one /64 (in flight dropped): the 33rd is refused.
+        let open = fill(&inbound, (0..32).map(lan6), 1, false);
+        assert_eq!(open.len(), MAX_OPEN_PER_LAN_64);
+        assert!(
+            inbound.admit(lan6(32)).is_none(),
+            "33rd open from one LAN /64"
+        );
+        let other_64 = inbound.admit(ip("fd00:0:0:1::1")).expect("another LAN /64");
+        let lan4 = inbound.admit(ip("192.168.1.9")).expect("IPv4 LAN");
+        // A global address in the local address's /64 belongs to that /64's aggregate.
+        let local: IpAddr = "2a01:4f8:1:2::1".parse().unwrap();
+        let near = |n: usize| {
+            Source::of_ip(
+                format!("2a01:4f8:1:2::{:x}", n + 2).parse().unwrap(),
+                Some(local),
+            )
+        };
+        let near_open = fill(&inbound, (0..32).map(near), 1, false);
+        assert!(
+            inbound.admit(near(32)).is_none(),
+            "33rd open from the local /64"
+        );
+        drop((open, other_64, lan4, near_open));
         assert!(inbound.is_empty());
     }
 
