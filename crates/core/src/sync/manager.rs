@@ -6,10 +6,11 @@
 //!   dialer never blocks the next one. The first frame of a stream comes before anything is
 //!   known of the dialer but its `PeerId`: it may be at most `FIRST_FRAME_LIMIT` bytes and
 //!   must come within `FIRST_FRAME_WAIT` (10 s). At most `HANDSHAKE_LIMIT` streams in all wait
-//!   for it at one time, and at most `PEER_HANDSHAKE_LIMIT` of a dialer that is not a valid
-//!   member of any vault this node serves (a stream above either limit is dropped at once,
-//!   before any read). A member counts in the total only: it dials every vault it shares at
-//!   once, one stream each, and the cap on strangers must not drop those;
+//!   for it at one time, and at most `peer_handshake_limit` of one dialer: 4 for a dialer that
+//!   is not a valid member of a vault this node serves, and for a member the number of vaults
+//!   they share plus 2 (a member dials every shared vault at once, one stream each), up to
+//!   half of `HANDSHAKE_LIMIT`, so one member cannot hold every slot either (a stream above
+//!   either limit is dropped at once, before any read);
 //! - the scheduler (`run`): reacts to the triggers of §5 and to its retry timer, and dials.
 //!   A member change sends `VaultsChanged` (`Core::members_changed`), so a new member is
 //!   dialed at once, and the open sessions of the vault send `Members` to their peers;
@@ -111,10 +112,19 @@ pub(crate) const FIRST_FRAME_LIMIT: usize = 4_096;
 pub(crate) const HANDSHAKE_LIMIT: usize = 64;
 /// Accepted streams of one dialer (the transport-authenticated `PeerId`) that may wait for
 /// their first frame at one time, so one stranger cannot hold every slot of
-/// `HANDSHAKE_LIMIT`. It limits only a dialer that is not a valid member of any vault this
-/// node serves (`State::is_member_anywhere`): a member dials all the vaults it shares at once.
-/// A stream above it is dropped at once.
+/// `HANDSHAKE_LIMIT`. It is the limit of a dialer that is not a valid member of a vault this
+/// node serves, and the least limit of a member (`peer_handshake_limit`). A stream above it is
+/// dropped at once.
 pub(crate) const PEER_HANDSHAKE_LIMIT: usize = 4;
+
+/// The accepted streams of one dialer that may wait for their first frame at one time, by the
+/// number of vaults this node serves in which it is a valid member (`State::shared_vaults`).
+/// A member dials every shared vault at once, one stream each, so `shared + 2` (but at least
+/// `PEER_HANDSHAKE_LIMIT`, which is also the limit of a non-member, `shared == 0`). At most
+/// half of `HANDSHAKE_LIMIT`: a buggy or compromised member cannot hold every slot.
+pub(crate) fn peer_handshake_limit(shared: usize) -> usize {
+    (shared + 2).clamp(PEER_HANDSHAKE_LIMIT, HANDSHAKE_LIMIT / 2)
+}
 /// How long an accepted stream may wait for its first frame (a `Hello` or a `JoinRequest`,
 /// under 1 KiB). The later waits keep `NETWORK_WAIT`.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(10);
@@ -258,9 +268,8 @@ impl Drop for LiveGuard {
     }
 }
 
-/// The accepted streams that wait for their first frame: in all (`HANDSHAKE_LIMIT`) and, for
-/// the dialers that are not members, per dialer (`PEER_HANDSHAKE_LIMIT`). The mutex is a leaf,
-/// never held across an `.await`.
+/// The accepted streams that wait for their first frame: in all (`HANDSHAKE_LIMIT`) and per
+/// dialer (`peer_handshake_limit`). The mutex is a leaf, never held across an `.await`.
 #[derive(Default)]
 struct Handshakes {
     waiting: Mutex<Waiting>,
@@ -269,42 +278,37 @@ struct Handshakes {
 #[derive(Default)]
 struct Waiting {
     total: usize,
-    /// Only non-members with a stream in the phase have an entry.
+    /// Only dialers with a stream in the phase have an entry.
     per_peer: HashMap<PeerId, usize>,
 }
 
 /// One accepted stream of `peer` in its first-frame phase. Dropping it (the frame came, the
-/// wait timed out, or the task was aborted) frees the slots it holds.
+/// wait timed out, or the task was aborted) frees both slots. The limit it was admitted under
+/// is not kept: every guard holds exactly one slot of the total and one of its dialer, so a
+/// change of membership meanwhile cannot unbalance the counts.
 struct HandshakeGuard {
     handshakes: Arc<Handshakes>,
     peer: PeerId,
-    /// The stream counts against `PEER_HANDSHAKE_LIMIT` too (its dialer was not a member when
-    /// it entered). Kept here, so a change of membership meanwhile cannot unbalance the counts.
-    per_peer: bool,
 }
 
 impl Handshakes {
     /// A guard for one more stream of `peer`; `None` when `HANDSHAKE_LIMIT` streams in all wait
-    /// already, or, unless `member`, when `PEER_HANDSHAKE_LIMIT` streams of `peer` do.
-    /// `member`: `peer` is a valid member of a vault this node serves.
-    fn enter(handshakes: &Arc<Handshakes>, peer: PeerId, member: bool) -> Option<HandshakeGuard> {
+    /// already, or `peer_limit` streams of `peer` do (`peer_handshake_limit`).
+    fn enter(
+        handshakes: &Arc<Handshakes>,
+        peer: PeerId,
+        peer_limit: usize,
+    ) -> Option<HandshakeGuard> {
         let mut w = lock(&handshakes.waiting);
-        if w.total >= HANDSHAKE_LIMIT {
+        let mine = w.per_peer.get(&peer).copied().unwrap_or(0);
+        if w.total >= HANDSHAKE_LIMIT || mine >= peer_limit {
             return None;
         }
-        let per_peer = !member;
-        if per_peer {
-            let mine = w.per_peer.get(&peer).copied().unwrap_or(0);
-            if mine >= PEER_HANDSHAKE_LIMIT {
-                return None;
-            }
-            w.per_peer.insert(peer, mine + 1);
-        }
         w.total += 1;
+        w.per_peer.insert(peer, mine + 1);
         Some(HandshakeGuard {
             handshakes: Arc::clone(handshakes),
             peer,
-            per_peer,
         })
     }
 }
@@ -313,9 +317,7 @@ impl Drop for HandshakeGuard {
     fn drop(&mut self) {
         let mut w = lock(&self.handshakes.waiting);
         w.total -= 1;
-        if self.per_peer
-            && let Some(n) = w.per_peer.get_mut(&self.peer)
-        {
+        if let Some(n) = w.per_peer.get_mut(&self.peer) {
             *n -= 1;
             if *n == 0 {
                 w.per_peer.remove(&self.peer);
@@ -527,13 +529,15 @@ impl State {
         !self.leaving.contains(&vault) && self.topics.iter().any(|(v, _)| *v == vault)
     }
 
-    /// Whether `peer` is a valid member of a vault this node serves, by the views the last scan
+    /// In how many vaults this node serves `peer` is a valid member, by the views the last scan
     /// read (a vault that is left has no view). A member that no scan has read yet counts as a
-    /// stranger, and a revoked one as a member, until the next scan (`VaultsChanged` starts it).
-    fn is_member_anywhere(&self, peer: PeerId) -> bool {
+    /// stranger (0), and a revoked one as a member, until the next scan (`VaultsChanged` starts
+    /// it).
+    fn shared_vaults(&self, peer: PeerId) -> usize {
         self.views
             .iter()
-            .any(|(vault, view)| self.serves(*vault) && view.members.contains(&peer))
+            .filter(|(vault, view)| self.serves(**vault) && view.members.contains(&peer))
+            .count()
     }
 
     /// Removes the slot `key` if it is still the one with `id`.
@@ -1231,11 +1235,12 @@ impl<T: Transport> Manager<T> {
         loop {
             match self.transport.accept().await {
                 Ok((peer, stream)) => {
-                    // Too many streams wait for their first frame (in all, or of this dialer
-                    // when it is not a member): drop this one now, before any read. A member
-                    // is told from the views under the state lock; the store is not read.
-                    let member = self.state().is_member_anywhere(peer);
-                    let Some(guard) = Handshakes::enter(&self.handshakes, peer, member) else {
+                    // Too many streams wait for their first frame (in all, or of this dialer):
+                    // drop this one now, before any read. The limit of the dialer comes from
+                    // the vaults it shares, counted in the views under the state lock; the
+                    // store is not read.
+                    let limit = peer_handshake_limit(self.state().shared_vaults(peer));
+                    let Some(guard) = Handshakes::enter(&self.handshakes, peer, limit) else {
                         drop(stream);
                         continue;
                     };
@@ -1698,6 +1703,12 @@ impl<T: Transport> Manager<T> {
     pub(crate) fn handshakes_in_flight(&self) -> usize {
         lock(&self.handshakes.waiting).total
     }
+
+    /// In how many vaults the last scan read `peer` as a valid member (`State::shared_vaults`).
+    #[cfg(test)]
+    pub(crate) fn shared_vaults(&self, peer: PeerId) -> usize {
+        self.state().shared_vaults(peer)
+    }
 }
 
 /// Spawns `task` into the manager's set, unless the manager stopped. Reaps finished tasks.
@@ -1784,32 +1795,96 @@ mod tests {
     }
 
     #[test]
-    fn a_member_counts_in_the_total_only_and_every_guard_frees_what_it_took() {
+    fn the_handshake_limit_of_a_dialer_follows_the_vaults_it_shares() {
+        // A non-member and a member of one or two vaults keep the least limit.
+        for (shared, limit) in [
+            (0, PEER_HANDSHAKE_LIMIT),
+            (1, PEER_HANDSHAKE_LIMIT),
+            (2, PEER_HANDSHAKE_LIMIT),
+            // shared + 2 above it: one stream per shared vault and 2 more.
+            (3, 5),
+            (6, 8),
+            // Half of the total at most, however many vaults it shares.
+            (HANDSHAKE_LIMIT / 2 - 2, HANDSHAKE_LIMIT / 2),
+            (HANDSHAKE_LIMIT / 2 - 1, HANDSHAKE_LIMIT / 2),
+            (1_000, HANDSHAKE_LIMIT / 2),
+        ] {
+            assert_eq!(peer_handshake_limit(shared), limit, "{shared} shared");
+        }
+    }
+
+    #[test]
+    fn shared_vaults_counts_the_served_vaults_that_hold_the_peer() {
+        let (v1, v2, v3, v4) = (
+            VaultId([1; 32]),
+            VaultId([2; 32]),
+            VaultId([3; 32]),
+            VaultId([4; 32]),
+        );
+        let (member, other, stranger) = (PeerId([1; 32]), PeerId([2; 32]), PeerId([3; 32]));
+        let view = |members: &[PeerId]| View {
+            topic: Topic([9; 32]),
+            allow_relay: false,
+            members: members.iter().copied().collect(),
+            names: BTreeMap::new(),
+            hints: BTreeMap::new(),
+        };
+        let mut st = State::default();
+        for (vault, members) in [
+            (v1, &[member, other][..]),
+            (v2, &[member][..]),
+            (v3, &[member][..]),
+            (v4, &[other][..]),
+        ] {
+            st.views.insert(vault, view(members));
+            st.topics.push((vault, Topic([9; 32])));
+        }
+        assert_eq!(st.shared_vaults(member), 3);
+        assert_eq!(st.shared_vaults(other), 2);
+        assert_eq!(st.shared_vaults(stranger), 0);
+        // A vault that is left does not count, nor one that a leave works on.
+        st.leaving.insert(v3);
+        assert_eq!(st.shared_vaults(member), 2);
+        st.topics.retain(|(vault, _)| *vault != v2);
+        assert_eq!(st.shared_vaults(member), 1);
+    }
+
+    #[test]
+    fn handshakes_are_limited_per_dialer_and_in_all_and_every_guard_frees_what_it_took() {
         let handshakes = Arc::<Handshakes>::default();
         let counts = || {
             let w = lock(&handshakes.waiting);
             (w.total, w.per_peer.len())
         };
         let (member, stranger) = (PeerId([1; 32]), PeerId([2; 32]));
-        // A member goes past the limit per peer, and leaves no entry per peer.
-        let members: Vec<_> = (0..PEER_HANDSHAKE_LIMIT + 3)
-            .map(|_| Handshakes::enter(&handshakes, member, true).expect("a member is not limited"))
+        // A member of 6 vaults may hold its limit, a stranger its own.
+        let member_limit = peer_handshake_limit(6);
+        assert!(member_limit > PEER_HANDSHAKE_LIMIT);
+        let members: Vec<_> = (0..member_limit)
+            .map(|_| Handshakes::enter(&handshakes, member, member_limit).expect("below the limit"))
             .collect();
-        assert_eq!(counts(), (PEER_HANDSHAKE_LIMIT + 3, 0));
-        // A stranger is limited, on top of the member streams that count in the total.
+        assert!(Handshakes::enter(&handshakes, member, member_limit).is_none());
+        assert_eq!(counts(), (member_limit, 1));
         let strangers: Vec<_> = (0..PEER_HANDSHAKE_LIMIT)
-            .map(|_| Handshakes::enter(&handshakes, stranger, false).expect("below the limit"))
+            .map(|_| {
+                Handshakes::enter(&handshakes, stranger, PEER_HANDSHAKE_LIMIT)
+                    .expect("below the limit")
+            })
             .collect();
-        assert!(Handshakes::enter(&handshakes, stranger, false).is_none());
-        assert_eq!(counts(), (2 * PEER_HANDSHAKE_LIMIT + 3, 1));
-        // The total still binds a member.
-        let rest: Vec<_> = (counts().0..HANDSHAKE_LIMIT)
-            .map(|_| Handshakes::enter(&handshakes, member, true).expect("below the total"))
+        assert!(Handshakes::enter(&handshakes, stranger, PEER_HANDSHAKE_LIMIT).is_none());
+        assert_eq!(counts(), (member_limit + PEER_HANDSHAKE_LIMIT, 2));
+        // The total binds everyone, however high the limit of the dialer.
+        let rest: Vec<_> = (0..HANDSHAKE_LIMIT - member_limit - PEER_HANDSHAKE_LIMIT)
+            .map(|n| {
+                let peer = PeerId([100 + n as u8; 32]);
+                Handshakes::enter(&handshakes, peer, PEER_HANDSHAKE_LIMIT).expect("below the total")
+            })
             .collect();
-        assert!(Handshakes::enter(&handshakes, member, true).is_none());
-        // Every path frees what the guard took.
-        drop(members);
+        assert_eq!(counts().0, HANDSHAKE_LIMIT);
+        assert!(Handshakes::enter(&handshakes, member, usize::MAX).is_none());
+        // Every path frees what the guard took, and an empty entry goes.
         drop(rest);
+        drop(members);
         assert_eq!(counts(), (PEER_HANDSHAKE_LIMIT, 1));
         drop(strangers);
         assert_eq!(counts(), (0, 0));

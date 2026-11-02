@@ -276,7 +276,9 @@ mod tests {
     use crate::keystore::KeyStore;
     use crate::model::{Entry, EntryBody, Login};
     use crate::store::Store;
-    use crate::sync::manager::{FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT, Verdict};
+    use crate::sync::manager::{
+        FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT, Verdict, peer_handshake_limit,
+    };
     use crate::testutil::{
         PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, install_from,
         paired_cores, vault_key,
@@ -2028,6 +2030,70 @@ mod tests {
         }
         na.shutdown().await;
         nb.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_member_holds_at_most_its_shared_vaults_plus_two_handshakes() {
+        let [da, db, dc] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (c, _, _) = core_in(dc.path());
+        c.setup(PAIRED_PASSWORD).unwrap();
+        add_peer_member(&a, &c, vault);
+        install_from(&a, &c, vault).unwrap();
+        let (pa, pb, pc) = (a.peer_id(), b.peer_id(), c.peer_id());
+        // A dials neither member for 5 minutes: B only opens silent streams, and C dials A once
+        // it starts.
+        for peer in [pb, pc] {
+            a.store()
+                .tx(|tx| Store::set_peer_backoff(tx, vault, peer, 0, TEST_NOW_MS + 300_000))
+                .unwrap();
+        }
+        let from_c = c.entry().save(vault, &login("from c")).unwrap();
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        let topic = topic_of(&a, vault);
+        // A has read that B shares one vault: B may hold max(4, 1 + 2) handshakes.
+        settle_until("A reads its views", || na.manager().shared_vaults(pb) == 1).await;
+        let limit = peer_handshake_limit(1);
+        assert_eq!(limit, PEER_HANDSHAKE_LIMIT);
+        let dialer = net.transport(pb);
+        let connect = || dialer.connect(pa, None, PathPolicy::DirectOnly);
+        let mut silent = Vec::new();
+        for _ in 0..limit {
+            silent.push(connect().await.unwrap());
+        }
+        settle_until("the silent streams wait for a first frame", || {
+            na.manager().handshakes_in_flight() == limit
+        })
+        .await;
+        // One more is dropped at once: its Hello gets nothing, not even the refusal.
+        let t0 = Instant::now();
+        let mut extra = connect().await.unwrap();
+        let _ = wire::write_msg(&mut extra, &hello(topic, "b")).await;
+        let mut bytes = Vec::new();
+        let _ = bounded("the node drops the stream", extra.read_to_end(&mut bytes)).await;
+        assert!(bytes.is_empty(), "no answer");
+        assert_eq!(Instant::now(), t0, "dropped at once");
+        assert_eq!(na.manager().handshakes_in_flight(), limit);
+        // The other member still syncs while B holds its slots.
+        let nc = start(&net, &c);
+        wait_until("C's entry reaches A", || has(&a, vault, from_c)).await;
+        assert_eq!(na.manager().open_sessions(), [(vault, pc, false)]);
+        assert_eq!(na.manager().handshakes_in_flight(), limit);
+        // When a silent stream of B ends, its slot is free again.
+        drop(silent.remove(0));
+        settle_until("one handshake ends", || {
+            na.manager().handshakes_in_flight() == limit - 1
+        })
+        .await;
+        silent.push(connect().await.unwrap());
+        settle_until("the freed slot is taken again", || {
+            na.manager().handshakes_in_flight() == limit
+        })
+        .await;
+        drop(silent);
+        na.shutdown().await;
+        nc.shutdown().await;
     }
 
     #[tokio::test]
