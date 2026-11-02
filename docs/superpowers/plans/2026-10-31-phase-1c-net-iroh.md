@@ -6,18 +6,22 @@
 
 **Architecture:** `IrohTransport` owns one `iroh::Endpoint` whose secret key is the device's Ed25519 key, so `EndpointId == PeerId` (§3.1). Every `connect` opens one QUIC connection with ALPN `p2pass/sync/1` and one bidirectional stream. A per-connection watcher follows iroh's selected path and turns a relayed path under `DirectOnly` into `RelayOnly`. Discovery: pkarr/DNS (internet) and mDNS (LAN), both keyed by endpoint id; topics are short tags in the discovery user data (SQ3).
 
-**Tech Stack:** iroh 1.4.x (`Endpoint`, `Connection::paths()` / `path_events()`, `RelayMode`, feature `test-utils` in dev), iroh-mdns-address-lookup 0.6.x, tokio, `p2pass-core`.
+**Tech Stack:** iroh 1.4.x (1.4.1 checked in Task 1: `Endpoint`, `Connection::paths()` / `path_events()`, `RelayMode`, feature `test-utils` in dev), iroh-mdns-address-lookup 0.6.x (0.6.1 checked), tokio, `p2pass-core`. iroh 1.4 runs on `noq` (n0's multipath fork of quinn): `iroh::endpoint::{SendStream, RecvStream, ConnectionError, ReadError, WriteError, VarInt}` are noq types re-exported by iroh.
 
 **Spec:** `docs/superpowers/specs/2026-08-23-p2pass-design.md` §2 (Reachability, Networking), §2.1, §2.2, §3.1, §12 (net-iroh); ADR 0002, 0003, 0021. Cross-plan API: `docs/superpowers/plans/2026-10-31-phase-1-index.md`.
 
 ## Global Constraints
 
 - Rust 1.99.1; package `p2pass-net-iroh`, `license = "GPL-3.0-or-later"`; conventional commits without AI co-author lines.
+- Dependencies (checked 2026-11-02, Task 1): `iroh = "1.4"` (1.4.1, `rust-version = 1.91`) and `iroh-mdns-address-lookup = "0.6"` (0.6.1, `rust-version = 1.91`); the highest `rust-version` in their dependency tree is 1.91, so the pinned 1.99.1 builds them. Keep iroh's default features (`tls-ring`, `portmapper`, `metrics`, `fast-apple-datapath`); do not enable `tls-aws-lc-rs`. `fast-apple-datapath` calls the private XNU `sendmsg_x`/`recvmsg_x` on Apple platforms: acceptable for the Developer ID build, re-check before any App Store build (macOS or iOS). Feature `test-utils` goes in `[dev-dependencies]` only: it pulls the relay server and axum, and `iroh::tls::CaTlsConfig::insecure_skip_verify()` exists only with it. A `cargo check` of iroh 1.4.1 with `test-utils` and the mDNS crate used 354 MB of `target/`; test builds need a few GB.
+- Keys cross the crate boundary as bytes only: core uses ed25519-dalek 2 / rand 0.8, iroh-base 1.4 uses ed25519-dalek 3 / rand 0.10. `iroh::SecretKey::from_bytes(&seed)` (infallible) and `PeerId(*endpoint_id.as_bytes())` / `iroh::PublicKey::from_bytes(&peer.0)` (fallible: an invalid point → `Unreachable`).
 - `p2pass-core` must not depend on iroh; only this crate does (§3, ADR 0003).
 - QUIC ALPN `b"p2pass/sync/1"`; mDNS discovery on; DNS/pkarr + relay discovery on (§3.1).
+- QUIC transport config (1B carry-forward): finite idle timeout with a shorter keep-alive, so an idle open session stays open and a vanished peer ends every stream to it within a bounded time (the session's live phase and the phase before `Done` have no timeout of their own, final M1). Defaults: `max_idle_timeout` 30 s, `keep_alive_interval` 5 s (iroh's own defaults; set them explicitly). One bidirectional stream per connection: `max_concurrent_bidi_streams(1)`, `max_concurrent_uni_streams(0)` (core starts one task per accepted stream). Built with `QuicTransportConfig::builder()` and passed to `Builder::transport_config`.
 - Application data crosses a relay only for a vault with "Allow relayed sync" on (§2, ADR 0002); `RelayMode::Disabled` stays a configuration option (§2.2).
 - The transport exposes no key material except `export_keying_material` (ADR 0003).
-- Remote-input limits (§3.1 amended 2026-11-01, SQ31): at most 2 relay URLs and 8 direct addresses per peer from any invite, hint or discovery record (the rest is dropped); at most 4 in-flight inbound connections per source IP address.
+- Logging (1B carry-forward, S1): never format a `p2pass_core::wire::Msg` with `Debug` (it derives `Debug`) and never log a join frame (`JoinRequest.proof` and `enc_key` are printable). net-iroh logs no stream bytes; the dev harness (Task 7) prints only the fields its output lines name.
+- Remote-input limits (§3.1 amended 2026-11-01, SQ31): at most 2 relay URLs and 8 direct addresses per peer from any invite, hint or discovery record (the rest is dropped); at most 4 in-flight inbound connections per source address. iroh's `AddrFilter` filters only what is published, never what a lookup returns, so the caps on discovery results need a wrapper around each lookup service (Task 5). "Source address" of an incoming connection (`Incoming::remote_addr()`): the IP of `IncomingAddr::Ip(addr)`; for `IncomingAddr::Relay { url, endpoint_id }` (the IP is hidden behind the relay) the relay-reported `endpoint_id`. Plan addition, not in the spec: at most 64 in-flight inbound connections in all (core's `HANDSHAKE_LIMIT`), so fresh endpoint ids through a relay are bounded too.
 - macOS Local Network permission (§3.1 amended, SQ32): a denial is detected and reported as `TransportEvent::LanBlocked { blocked: true }`; internet paths keep working. Command-line tools run from Terminal are allowed automatically (Apple TN3179, "macOS considerations"), so the tests in this plan do not prove the signed app — 1D Task 13 does.
 - Network-dependent tests that need multicast or the public internet are `#[ignore = "network"]` and listed in the manual checklist; everything else runs on localhost in `cargo test`.
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass after every task.
@@ -31,6 +35,8 @@
 5. **Same Wi-Fi, no internet** — mDNS alone finds the peer and sync runs. Test: Task 5 `mdns_discovers_without_hints` (`#[ignore = "network"]`, manual checklist item L1).
 6. **A crafted invite or discovery record with hundreds of addresses** — only 2 relay URLs and 8 direct addresses are used. Test: Task 2 `hint_caps_relay_and_direct_addresses`.
 7. **A LAN host opens many connections at once** — the fifth in-flight inbound connection from one source address is refused; others still connect. Test: Task 4 `inbound_limit_per_source`.
+8. **A peer vanishes (sleep, cable pulled)** — every stream to it ends with `Timeout` within the idle timeout, while an idle session to a live peer stays open. Tests: Task 3 `vanished_peer_times_out`, `idle_stream_survives_keep_alive`.
+9. **Last frame before a close** — a refusal `Hello`, a `Forked` frame or a `Done` written just before the stream is dropped reaches the peer. Test: Task 3 `last_frame_survives_drop`.
 
 ---
 
@@ -41,9 +47,10 @@ crates/net-iroh/Cargo.toml
 crates/net-iroh/src/lib.rs          # IrohTransport, IrohConfig
 crates/net-iroh/src/stream.rs       # IrohStream
 crates/net-iroh/src/path.rs         # path policy state machine (pure) + watcher task
-crates/net-iroh/src/discovery.rs    # topic tags, mDNS events
+crates/net-iroh/src/discovery.rs    # topic tags, mDNS events, `Capped` lookup wrapper (SQ31)
 crates/net-iroh/src/lan.rs          # macOS Local Network denial probe (SQ32)
-crates/net-iroh/src/hints.rs        # AddrHint <-> EndpointAddr
+crates/net-iroh/src/hints.rs        # AddrHint <-> EndpointAddr, address caps
+crates/net-iroh/src/inbound.rs      # in-flight inbound counter per source (SQ31)
 crates/net-iroh/src/bin/p2pass-node.rs   # dev-only two-process harness (feature dev-node)
 crates/net-iroh/tests/localhost.rs
 crates/net-iroh/tests/relay.rs
@@ -212,7 +219,44 @@ Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Carry-f
 - [ ] **Step 2:** Compare with every **Interfaces** block below and with the index. List differences (name, parameter, return type, error case).
 - [ ] **Step 3:** Fix this plan (and the index) to match the code, or — if the code is wrong against the spec — stop and report to the user. Do not write net-iroh code in this task.
 - [ ] **Step 4:** Read docs.rs for iroh 1.4 and iroh-mdns-address-lookup 0.6 and confirm these names, or fix them in this plan: `Endpoint::builder`, `presets::{N0, Minimal, N0DisableRelay}`, `Builder::{secret_key, alpns, relay_mode, address_lookup, clear_ip_transports, bind_addr}`, `Endpoint::{connect, accept, addr, id, set_user_data_for_address_lookup, close}`, `Connection::{open_bi, accept_bi, remote_id, paths, path_events, export_keying_material(output, label, context), close}`, `Path::{is_relay, is_ip, is_selected}`, `PathEvent::{Opened, Closed, Selected, Lagged}`, `RelayMode::{Disabled, Default, Custom}`, `test_utils::{run_relay_server, DnsPkarrServer}`, `MdnsAddressLookup::{builder, subscribe}`, and the maximum `UserData` length (the plan assumes 245 bytes; fix Task 5 if it differs).
-- [ ] **Step 5: Commit** `git commit -m "docs(plan): align phase 1c interfaces with core"` (only if something changed).
+- [ ] **Step 5: Commit** `git commit -m "docs(plan): align phase 1c interfaces with core and iroh 1.4"` (only if something changed).
+
+**Results (2026-11-02, base `b4a5156`).** The full list is in `.superpowers/sdd/2026-10-31-phase-1c-net-iroh/task-1-report.md`; the fixes are in Tasks 2–7 and in Global Constraints.
+
+- Core and index. `transport.rs`, the `lib.rs` exports, `Node` / `InviteApi` / `JoinSession`, `Core::{peer_id, transport_secret_key}`, `CoreConfig`, `KeyStore::InsecureFile` and the features `mem-transport`, `test-keystore`, `testutil` (= `mem-transport` + `pub mod testutil`) match the index. No cross-plan signature moved, so the index does not change. Facts the old plan text missed, now in the tasks:
+  - `testutil` has `core_in(dir) -> (Core, MemoryKeyStore, Arc<AtomicU64>)` and `reopen(dir, &ks) -> Core` (memory key store, manual clock), not `core_in_tempdir()` / `reopen(&core)` (Task 2).
+  - The accept loop of the sync manager returns on `Err(Closed)` and sleeps 1 s after any other `accept()` error (Task 4).
+  - Core writes a last frame, calls `shutdown()` and drops the stream (`answer_and_close`, `End::Flush`): a drop must not cut that frame (Task 3).
+  - The join dials with `addr_hints().first()` only; only the joiner stores a hint (the inviter's, in `peers.addr_hint`); the inviter never has one for the joiner (Tasks 5–6).
+  - `PathChanged { peer, .. }` updates the path of every open slot of that peer, and a `DirectOnly` session ends on `Relayed` (Task 4). `p2pass_core::classify` maps an io error without a `TransportError` inside to `Closed` only for `UnexpectedEof` / `BrokenPipe` / `ConnectionReset`, else `Other` (Task 3).
+  - `wire::FRAME_LIMIT` is 262,144 bytes (Task 3 test). The join's exporter call is `export_keying_material("p2pass/sas/v1", &vault_id.0, &mut [u8; 32])` (Task 3).
+- iroh 1.4.1 and iroh-mdns-address-lookup 0.6.1, read in the crate sources and compiled in a throwaway probe (`cargo check`, Rust 1.99.1). Confirmed as the plan used them: `Endpoint::builder(preset)`, `presets::{Minimal, N0, N0DisableRelay}`, `Builder::{secret_key, alpns, relay_mode, address_lookup, clear_ip_transports}`, `Endpoint::{connect(addr, alpn), accept, addr, id, set_user_data_for_address_lookup(Option<UserData>), close}`, `Connection::{open_bi, accept_bi, remote_id, paths, path_events, export_keying_material(output, label, context), close(VarInt, &[u8])}`, `Path::{is_relay, is_ip, is_selected}`, `PathEvent::{Opened, Closed, Selected, Lagged}`, `RelayMode::{Disabled, Default, Custom}`, `test_utils::{run_relay_server, DnsPkarrServer}`, `MdnsAddressLookup::{builder, subscribe}`, `UserData::MAX_LENGTH == 245` (Task 5 unchanged). Differences, fixed in the tasks:
+  - `Builder::bind_addr(addr)` returns `Result<Builder, InvalidSocketAddr>` and replaces the default bind of that address family (Task 2).
+  - `RelayMode::Custom` holds an `iroh::RelayMap`, not a URL list (`RelayMode::custom(urls)`; `RelayMap: FromIterator<RelayUrl>`); `RelayMode::Staging` also exists. `RelayChoice::Custom` now holds a `RelayMap` (Task 2).
+  - `PathEvent` and each of its variants are `#[non_exhaustive]`: match `PathEvent::Selected { remote_addr, .. }` and add a `_` arm. `Selected` carries `remote_addr: TransportAddr` (`is_relay()` / `is_ip()`). `Path<'_>` borrows the connection and cannot move into a task. iroh selects one path per remote endpoint and applies it to every connection to that endpoint (Task 4).
+  - `Endpoint::accept()` yields `Option<Incoming>` (`None` after `close`); `Incoming::{remote_addr() -> IncomingAddr, refuse(), ignore()}`, and awaiting an `Incoming` gives the `Connection`. `IncomingAddr::Relay { url, endpoint_id }` has no IP (Task 4, Global Constraints).
+  - The `run_relay_server()` relay (`-> Result<(RelayMap, RelayUrl, Server), _>`) has a self-signed certificate: each endpoint that uses it needs `.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())` (feature `test-utils`) (Tasks 4–6).
+  - `PkarrPublisher` publishes only relay URLs (default `AddrFilter::relay_only()`), and so does `DnsPkarrServer::preset()`: a lookup by id finds a relay URL, never a direct address; with `RelayChoice::Disabled` pkarr finds nothing. `AddrFilter` filters only what is published (Task 5).
+  - `MdnsAddressLookup` is built with `builder().build(endpoint.id())` and added with `endpoint.address_lookup()?.add(..)`, so a handle is kept for `subscribe()` (`async`; yields `DiscoveryEvent::{Discovered { endpoint_info, last_updated }, Expired { endpoint_id }}`, `#[non_exhaustive]`, only for passive discoveries and only when a peer's info changed) (Task 5).
+  - `SendStream` / `RecvStream` implement tokio `AsyncWrite` / `AsyncRead` (no fallback needed). Their io errors have kind `NotConnected` for a lost connection, which `classify` turns into `Other` (Task 3).
+  - `Endpoint::connect` gives up after about 10 s when no address answers (Task 6).
+
+**1B carry-forward** (`2026-11-02-phase-1b-execution-notes.md`, "Carry-forward to plan 1C"):
+
+| # | Item | Owning task | Requirement and test |
+|---|---|---|---|
+| 0 | N1 fixed in 1B (`97ea081`, `a3c5539`) | — | nothing to do |
+| 1 | `ConnectionLost` means no open connection to the peer remains; never for a local close or one stream's application close | Task 5 | count established and dialing connections per peer, network close reasons only; `one_closed_stream_is_not_connection_lost`, `connection_lost_only_when_last_connection_dies` |
+| 2 | Finite idle timeout, shorter keep-alive; a vanished peer ends every stream in bounded time (also deferred M1: no pre-`Done` deadline) | Global Constraints, Task 2 (`IrohConfig::{idle_timeout, keep_alive}`), Task 3 | `idle_stream_survives_keep_alive`, `vanished_peer_times_out` |
+| 3 | `classify` maps io `TimedOut` to `Other`: raise `io_error(TransportError::Timeout)` on read and connect timeouts; map quinn (noq) errors so `classify` gives a `Transport(_)` error | Task 3 (stream), Task 4 (connect) | `stream_errors_map_to_transport_errors`, `vanished_peer_times_out` |
+| 4 | The accepting side's `path()` shows the selected path after the upgrade (the responder checks it once, in `hello()`) | Task 4 | `accepted_stream_reports_direct_after_upgrade` |
+| 5 | `PathChanged` for each change of the selected path, per peer | Task 4 | `path_changed_only_for_selected_path` |
+| 6 | SQ31 limits, plus a limit on concurrent bi-streams per connection; the per-source limit is what stops a stranger with fresh ids (S4 residual) | Global Constraints, Task 2 (QUIC config), Task 4 | `inbound_limit_per_source`, `bi_streams_per_connection_limited_to_one`, `accept_survives_failed_incoming` |
+| 7 | Join relay policy: core checks `path()` once at claim; a path change during the 2-minute dialog is not re-checked | Task 4 (accepted `path()` right at claim), Task 7 (manual file) | `accepted_stream_reports_direct_after_upgrade`; note in `docs/testing/net-iroh-manual.md` |
+| 8 | A pair where only one side can dial the other (an incoming dial is refused while this side's own dial is in `connect()`) | Task 6 | `one_way_dial_converges` |
+| 9 | A stranger's `Hello` with an unknown topic re-reads the key store; the SQ31 limits control the rate | Task 4 | per-source and total in-flight limits; covered by `inbound_limit_per_source` |
+| 10 | `PeerSeen` must mean "newly seen", not each discovery refresh | Task 5 | `peer_seen_only_when_newly_seen` |
+| 11 | Never format a `Msg` with `Debug`; never log a join frame | Global Constraints, Task 7 | review item, no test |
 
 ### Task 2: Crate, endpoint, identity, address hints
 
@@ -221,48 +265,75 @@ Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Carry-f
 - Modify: root `Cargo.toml` (`members += "crates/net-iroh"`)
 
 **Interfaces:**
-- Consumes: `p2pass_core::{Core, PeerId, AddrHint, Transport, TransportError, TResult}`; `Core::transport_secret_key()`.
+- Consumes: `p2pass_core::{Core, PeerId, AddrHint, Transport, TransportError, TResult}`; `Core::transport_secret_key() -> zeroize::Zeroizing<[u8; 32]>` (the Ed25519 seed); `Core::peer_id()`. Tests: `p2pass_core::testutil::{core_in, reopen}` (`core_in(dir: &Path) -> (Core, MemoryKeyStore, Arc<AtomicU64>)`, `reopen(dir: &Path, ks: &MemoryKeyStore) -> Core`; memory key store, manual clock).
+- `Cargo.toml`: `[dependencies]` `p2pass-core = { path = "../core" }`, `iroh = "1.4"`, `iroh-mdns-address-lookup = "0.6"`, `tokio`, `futures`, `zeroize`, `anyhow`, `ciborium`, `tracing`; `[dev-dependencies]` `iroh = { version = "1.4", features = ["test-utils"] }`, `p2pass-core = { path = "../core", features = ["testutil"] }`, `tempfile`. Task 7 adds features to the dev-dependency.
 - Produces:
 
 ```rust
 pub const ALPN: &[u8] = b"p2pass/sync/1";
-pub enum RelayChoice { Default, Disabled, Custom(Vec<iroh::RelayUrl>) }
+/// A self-hosted relay list from URLs: `RelayChoice::Custom(iroh::RelayMap::from_iter(urls))`.
+pub enum RelayChoice { Default, Disabled, Custom(iroh::RelayMap) }
 pub struct IrohConfig {
     pub relay: RelayChoice,           // desktop: Default
     pub mdns: bool,                   // desktop: true
     pub pkarr_dns: bool,              // desktop: true
     pub bind_port: Option<u16>,       // None = ephemeral
     pub direct_upgrade_window: std::time::Duration, // default 10 s (Task 4)
+    pub idle_timeout: std::time::Duration,          // default 30 s: QUIC max_idle_timeout
+    pub keep_alive: std::time::Duration,            // default 5 s; must be shorter than idle_timeout
 }
-impl Default for IrohConfig { /* desktop values: Default relays, mdns and pkarr_dns on, ephemeral port, 10 s */ }
+impl Default for IrohConfig { /* desktop values: Default relays, mdns and pkarr_dns on, ephemeral port, 10 s, 30 s, 5 s */ }
 pub struct IrohTransport { /* Endpoint, state */ }
 impl IrohTransport {
     pub async fn bind(secret: zeroize::Zeroizing<[u8; 32]>, cfg: IrohConfig) -> anyhow::Result<std::sync::Arc<IrohTransport>>;
+    /// `bind` with `extra` applied last to the iroh builder. Tests and the dev harness only: the
+    /// local relay's CA (`ca_tls_config`), `DnsPkarrServer::preset()`, a loopback bind.
+    #[doc(hidden)]
+    pub async fn bind_with(
+        secret: zeroize::Zeroizing<[u8; 32]>,
+        cfg: IrohConfig,
+        extra: impl FnOnce(iroh::endpoint::Builder) -> iroh::endpoint::Builder,
+    ) -> anyhow::Result<std::sync::Arc<IrohTransport>>;
+    /// Tests and the dev harness: `online()`, `id()`, `addr()`.
+    #[doc(hidden)]
+    pub fn endpoint(&self) -> &iroh::Endpoint;
+    /// `Endpoint::close`: closes every connection with code 0 and waits for the acknowledgements
+    /// (about 3 s at most with bad connectivity).
     pub async fn close(&self);
 }
 // hints.rs
 pub fn encode_hint(addr: &iroh::EndpointAddr) -> AddrHint;      // ciborium of EndpointAddr's serde form
-pub fn decode_hint(h: &AddrHint) -> Option<iroh::EndpointAddr>;  // None for garbage, never panics; keeps ≤ 2 relay URLs, ≤ 8 direct addrs
+pub fn decode_hint(h: &AddrHint) -> Option<iroh::EndpointAddr>;  // None for garbage, never panics; keeps ≤ 2 relay URLs, ≤ 8 IP addrs, drops TransportAddr::Custom
 pub fn cap_addr(addr: iroh::EndpointAddr) -> iroh::EndpointAddr;  // same caps, also applied to discovery results (Task 5)
-pub const MAX_RELAY_URLS: usize = 2; pub const MAX_DIRECT_ADDRS: usize = 8; pub const MAX_INBOUND_PER_SOURCE: usize = 4;
+pub const MAX_RELAY_URLS: usize = 2; pub const MAX_DIRECT_ADDRS: usize = 8;
+pub const MAX_INBOUND_PER_SOURCE: usize = 4; pub const MAX_INBOUND_TOTAL: usize = 64;   // Task 4
 ```
 
-- `addr_hints()` returns one hint: the endpoint's current `EndpointAddr` (relay URL + at most 4 direct addresses).
+- `bind`: `iroh::Endpoint::builder(presets::Minimal)` (crypto provider only: no lookup, relay disabled), then `.secret_key(iroh::SecretKey::from_bytes(&secret))`, `.alpns(vec![ALPN.to_vec()])`, `.relay_mode(..)` (`Default` → `RelayMode::Default`, `Disabled` → `RelayMode::Disabled`, `Custom(map)` → `RelayMode::Custom(map)`), `.transport_config(..)` (Global Constraints: idle timeout, keep-alive, one bi stream, no uni stream). With `bind_port: Some(p)`: `.bind_addr((Ipv4Addr::UNSPECIFIED, p))?` and `.bind_addr_with_opts((Ipv6Addr::UNSPECIFIED, p), BindOpts::default().set_is_required(false))?` (each replaces the default ephemeral bind of its family; both return `Result`). The lookup services come in Task 5. Do not use `presets::N0`: it adds lookups without the SQ31 caps.
+- `local_peer_id()` is `PeerId(*endpoint.id().as_bytes())`.
+- `addr_hints()` returns one hint: `encode_hint` of the endpoint's current `EndpointAddr` (`Endpoint::addr()`, sync) with at most 1 relay URL and 4 direct addresses. Core's join uses `addr_hints().first()` only. Right after `bind` the address can lack the relay URL (home relay not connected yet); tests that need it await `endpoint().online()` first.
+- `connect` dials `EndpointAddr::from_parts(<peer as EndpointId>, <hint addrs>)`: the id inside a hint is ignored, so a hint cannot send a dial to another device. A `PeerId` that is no valid Ed25519 point (`PublicKey::from_bytes` fails) → `Err(Unreachable)`.
 
-- [ ] **Step 1: Write the failing tests** (`tests/localhost.rs`, `RelayChoice::Disabled`, `mdns: false`, `pkarr_dns: false`):
+- [ ] **Step 1: Write the failing tests** (`tests/localhost.rs`; `local_cfg()` = `RelayChoice::Disabled`, `mdns: false`, `pkarr_dns: false`, `direct_upgrade_window` 2 s; endpoints that connect are bound to loopback with `bind_with(secret, local_cfg(), |b| b.clear_ip_transports().bind_addr("127.0.0.1:0").unwrap())`, so no test traffic leaves the host; Tasks 3–6 use the same helper):
 
 ```rust
 #[tokio::test] async fn endpoint_id_equals_peer_id_across_restart() {
-    let (core, _d) = core_in_tempdir();                       // p2pass-core testutil, InsecureFile keystore
+    let dir = tempfile::tempdir().unwrap();
+    let (core, ks, _clock) = p2pass_core::testutil::core_in(dir.path());
     let t1 = IrohTransport::bind(core.transport_secret_key(), local_cfg()).await.unwrap();
-    assert_eq!(t1.local_peer_id(), core.peer_id()); t1.close().await;
-    let t2 = IrohTransport::bind(reopen(&core).transport_secret_key(), local_cfg()).await.unwrap();
-    assert_eq!(t2.local_peer_id(), core.peer_id());
+    let peer = core.peer_id();
+    assert_eq!(t1.local_peer_id(), peer); t1.close().await; drop(core);
+    let core = p2pass_core::testutil::reopen(dir.path(), &ks);
+    let t2 = IrohTransport::bind(core.transport_secret_key(), local_cfg()).await.unwrap();
+    assert_eq!(t2.local_peer_id(), peer);
 }
 #[tokio::test] async fn connect_accept_echo_with_hint() {}
-#[test] fn hint_roundtrip_and_garbage() { assert!(decode_hint(&AddrHint(vec![1, 2, 3])).is_none()); }
-#[test] fn hint_caps_relay_and_direct_addresses() { /* hint with 5 relay URLs and 300 direct addrs → 2 and 8 */ }
-#[tokio::test] async fn wrong_alpn_is_refused() {}
+#[tokio::test] async fn hint_of_another_peer_cannot_redirect() {
+    // B dials A's PeerId with C's hint: Err(_) (the TLS check of A's id fails at C), never a stream whose peer() != A.
+}
+#[test] fn hint_roundtrip_and_garbage() { assert!(decode_hint(&AddrHint(vec![1, 2, 3])).is_none()); /* and random bytes never panic */ }
+#[test] fn hint_caps_relay_and_direct_addresses() { /* hint with 5 relay URLs and 300 direct addrs → 2 and 8; a Custom addr is dropped */ }
+#[tokio::test] async fn wrong_alpn_is_refused() { /* a raw iroh endpoint dials with ALPN b"other": its connect fails */ }
 ```
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-net-iroh --test localhost`.
@@ -274,24 +345,51 @@ pub const MAX_RELAY_URLS: usize = 2; pub const MAX_DIRECT_ADDRS: usize = 8; pub 
 - Create: `crates/net-iroh/src/stream.rs`
 
 **Interfaces:**
-- Produces: `pub struct IrohStream { conn: iroh::endpoint::Connection, send: SendStream, recv: RecvStream, path: Arc<PathState> }` implementing `p2pass_core::Stream` and tokio `AsyncRead`/`AsyncWrite` (delegate to iroh's streams; if they do not implement the tokio traits in 1.4, implement `poll_read`/`poll_write` over their `read`/`write` futures). Before each poll it checks `PathState` (Task 4) and returns `io_error(RelayOnly)` when the policy is violated. `export_keying_material(label, context, out)` calls `conn.export_keying_material(out, label.as_bytes(), context)` — note iroh's argument order `(output, label, context)`. Dropping the stream closes the connection with application code 0.
+- Produces: `pub struct IrohStream { conn: iroh::endpoint::Connection, send: iroh::endpoint::SendStream, recv: iroh::endpoint::RecvStream, path: Arc<PathState> }` implementing `p2pass_core::Stream` and tokio `AsyncRead`/`AsyncWrite`, `Send + Unpin`. noq's `RecvStream` / `SendStream` implement the tokio traits (checked in Task 1): delegate to them. `poll_flush` is a no-op there; `poll_shutdown` is `SendStream::finish()`.
+- Before each poll it checks `PathState` (Task 4) and returns `io_error(RelayOnly)` when the policy is violated (this check comes first).
+- Error mapping (1B carry-forward: `classify` maps an io error without a `TransportError` inside to `Other`, except `UnexpectedEof` / `BrokenPipe` / `ConnectionReset`). noq's io errors carry kind `NotConnected` for a lost connection, so `IrohStream` maps every error itself into `io_error(..)`, through one pure function `fn transport_error(e: &ConnectionError) -> TransportError`, unit-tested:
+  - `ConnectionError::TimedOut` → `Timeout` (a vanished peer, after the idle timeout);
+  - `ApplicationClosed(_)`, `ConnectionClosed(_)`, `Reset`, `LocallyClosed` → `Closed`;
+  - any other (`TransportError(_)`, `VersionMismatch`, `CidsExhausted`; the enum is `#[non_exhaustive]`) → `Other(e.to_string())`.
+  - `ReadError::ConnectionLost(c)` and `WriteError::ConnectionLost(c)` → `transport_error(&c)`; `ReadError::Reset(_)`, `ReadError::ClosedStream`, `WriteError::Stopped(_)`, `WriteError::ClosedStream` → `Closed`; `ZeroRttRejected` cannot occur (no 0-RTT) → `Other`.
+  - A clean end of the peer's send half stays an end of file (`Ok(0)`), which `wire::read_msg` reports as `Closed`.
+- `export_keying_material(label, context, out)` calls `conn.export_keying_material(out, label.as_bytes(), context)` — iroh's argument order is `(output, label, context)`; its `ExportKeyingMaterialError` → `TransportError::Other`. Core's join calls it with label `"p2pass/sas/v1"`, the 32-byte vault id as context and a 32-byte output.
+- Drop: core writes a last frame, calls `shutdown()` and drops the stream (`answer_and_close` for a refusal `Hello`, `End::Flush` for `Done` / `Forked`). An immediate `Connection::close` lets the peer drop data it has not read yet. So `Drop` spawns a task on the runtime handle taken when the stream was made: `finish()` the send half if it is not finished, wait for `SendStream::stopped()` (the peer acknowledged all stream data or stopped the stream) for at most 3 s, then `conn.close(VarInt::from_u32(0), b"")`. Without a runtime (shutdown), close at once.
 
 - [ ] **Step 1: Write the failing tests**:
 
 ```rust
-#[tokio::test] async fn ekm_matches_on_both_ends() {}
+#[tokio::test] async fn ekm_matches_on_both_ends() { /* label "p2pass/sas/v1", context = 32-byte vault id, 32-byte output */ }
 #[tokio::test] async fn ekm_differs_between_connections() {}
-#[tokio::test] async fn large_frames_cross_intact() { /* 10 × 256 KiB frames via p2pass_core::wire */ }
+#[tokio::test] async fn large_frames_cross_intact() {
+    // 10 Msg::Records frames close to wire::FRAME_LIMIT (262,144 bytes), built with
+    // wire::pack_records over testutil::record_of_wire_size(60_000) records; both ends write and read at once.
+}
 #[tokio::test] async fn peer_is_remote_endpoint_id() {}
+#[test] fn stream_errors_map_to_transport_errors() {
+    // transport_error(TimedOut) == Timeout; ApplicationClosed / Reset / LocallyClosed == Closed;
+    // classify(&io_error(..)) of each mapped ReadError / WriteError gives the same TransportError.
+}
+#[tokio::test] async fn last_frame_survives_drop() {
+    // A writes a frame, shutdown(), drops the stream at once → B reads the whole frame, then Closed (end of file).
+}
+#[tokio::test] async fn idle_stream_survives_keep_alive() {
+    // idle_timeout 3 s, keep_alive 1 s on both ends: no byte for 10 s, then a frame still crosses.
+}
+#[tokio::test] async fn vanished_peer_times_out() {
+    // idle_timeout 3 s, keep_alive 1 s. B runs on its own runtime (a std thread); the test shuts that runtime down
+    // with Runtime::shutdown_background (no CONNECTION_CLOSE is sent). A's pending read ends within 3 s + 2 s
+    // with an error e where classify(&e) == TransportError::Timeout.
+}
 ```
 
-- [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-net-iroh stream`.
+- [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-net-iroh stream` (the tests live in `src/stream.rs`).
 - [ ] **Step 5: Commit** `git commit -m "feat(net-iroh): QUIC stream with TLS exporter"`
 
 ### Task 4: Path policy enforcement
 
 **Files:**
-- Create: `crates/net-iroh/src/path.rs`
+- Create: `crates/net-iroh/src/path.rs`, `crates/net-iroh/src/inbound.rs`
 - Modify: `crates/net-iroh/src/lib.rs` (`connect`, `accept`)
 
 **Interfaces:**
@@ -302,10 +400,25 @@ pub(crate) struct PathState { policy: Option<PathPolicy> /* None on the acceptin
 pub(crate) enum PathAction { Continue, Violate }
 /// Pure transition used by the watcher; unit-tested without a network.
 pub(crate) fn on_event(policy: Option<PathPolicy>, selected_is_relay: bool) -> PathAction;
+// inbound.rs: pure counter, unit-tested without a network.
+pub(crate) enum Source { Ip(std::net::IpAddr), Relayed(iroh::EndpointId) }   // from Incoming::remote_addr()
+pub(crate) struct Inbound { /* per-source and total in-flight counts */ }
+impl Inbound {
+    /// None when MAX_INBOUND_PER_SOURCE of `source` or MAX_INBOUND_TOTAL are in flight.
+    pub(crate) fn enter(self: &Arc<Self>, source: Source) -> Option<InboundGuard>;  // the guard's Drop frees the slot
+}
 ```
 
-- `connect(peer, hint, policy)`: dial (`hint` decoded, else by id via lookup), check ALPN. `AllowRelay` → open the bi stream now. `DirectOnly` → wait up to `direct_upgrade_window` for a selected path with `is_ip()`; none → close the connection, return `RelayOnly`. No bi stream is opened, so no application data is sent before the path is direct. Then spawn a watcher on `path_events()`: on `Selected` of a relay path under `DirectOnly`, set `violated` and close the connection (→ next read/write `RelayOnly`); emit `TransportEvent::PathChanged`.
-- `accept()`: refuse an incoming connection when 4 handshakes from the same source IP are already in flight (`MAX_INBOUND_PER_SOURCE`, SQ31; the counter drops when a handshake completes or fails); accept the connection, `accept_bi`, return `(remote_id, stream)` with `policy: None`; `path()` reports the selected path (core checks it against the vault's own policy, SQ5).
+- Path facts (iroh 1.4, Task 1): iroh selects one path per remote endpoint and applies it to every connection to it. `Connection::path_events()` is a `'static` stream of `PathEvent` (each variant `#[non_exhaustive]`: match `PathEvent::Selected { remote_addr, .. }`, add a `_` arm); `Selected.remote_addr.is_relay()` / `is_ip()` give the kind. On `PathEvent::Lagged { .. }` read `conn.paths()` again and take the path with `is_selected()`. Subscribe to `path_events()` before reading `paths()`, so no change falls between them. `Opened` / `Closed` change nothing.
+- `connect(peer, hint, policy)`: dial `EndpointAddr::from_parts(peer, decoded hint addrs)` (Task 2), else by id through the lookups; ALPN is checked by the TLS handshake. Map a connect error: `ConnectionError::TimedOut` inside → `Timeout` (1B carry-forward), anything else → `Unreachable`. `AllowRelay` → open the bi stream now. `DirectOnly` → wait up to `direct_upgrade_window` for a selected path with `is_ip()` (no selected path yet counts as not direct); none → close the connection, return `RelayOnly`. No bi stream is opened before the path is direct, and QUIC sends nothing of a stream before its first write, so no application data crosses the relay. Then spawn a watcher on `path_events()`: on `Selected` of a relay path under `DirectOnly`, set `violated` and close the connection (→ next read/write `RelayOnly`). Residual (spec §3.1 accepts it, "closed on the path-change event"): QUIC packets already in flight when iroh switches paths can be resent over the relay before the watcher closes the connection; they are TLS ciphertext of encrypted records.
+- `PathChanged` (1B carry-forward): only on `Selected`, and per peer: net-iroh keeps the last reported `PathKind` of each peer and emits `TransportEvent::PathChanged { peer, path }` only when it changes. Core sends a per-peer report to every open session of that peer and stops each `DirectOnly` session on `Relayed`, so never report an `Opened` / `Closed` path or a path that is not selected. A peer with no open connection left has no last kind; its next connection starts silently from its first `paths()` snapshot.
+- `accept()`, in-flight inbound limit (SQ31; 1B carry-forward: fresh peer ids are free, so this limit, not core's per-`PeerId` limit, stops a stranger; it also bounds how often a stranger's `Hello` with an unknown topic makes core re-read the key store):
+  - A background task takes each `Incoming` from `Endpoint::accept()` and computes `Source` from `Incoming::remote_addr()` (`IncomingAddr::Ip(addr)` → `addr.ip().to_canonical()`; `IncomingAddr::Relay { endpoint_id, .. }` → `Relayed(endpoint_id)`; the enum is `#[non_exhaustive]`, any other → refuse). When `Inbound::enter` gives no slot, it calls `Incoming::refuse()` (the dialer fails at once).
+  - The slot is held from the `Incoming` until the stream is handed to core (`accept()` returns it), or until the handshake, `accept_bi` or the wait fails. `accept_bi` returns only after the dialer's first write, and a `DirectOnly` dialer writes only after its upgrade window, so the `accept_bi` wait is `direct_upgrade_window + 10 s`. After the hand-off, core's limits apply (`HANDSHAKE_LIMIT` 64, 4 per non-member `PeerId`, first frame ≤ 4 KiB within 10 s).
+  - `accept()` reads the handed-over streams from a channel. It returns `Err(Closed)` only when the endpoint is closed (`Endpoint::accept()` yields `None`). It never returns an error for one failed incoming connection (wrong ALPN, failed handshake, timeout): core's accept loop sleeps 1 s after any error other than `Closed`, so a stranger could slow every accept.
+  - Accepted streams have `policy: None`; `path()` reports the selected path (core checks it against the vault's own policy, SQ5).
+  - Accepting side after an upgrade (1B carry-forward): the responder checks `path()` once, in `hello()` (also at claim of a join). The dialer writes only when its own selected path is direct, and this side may select the direct path a moment later. So before the hand-off, when the selected path is a relay path and the connection has an open IP path, wait up to 1 s for `Selected` of an IP path.
+  - Known cost: one QUIC connection per stream, and core dials every shared vault of a member at once. A member that shares 5 or more vaults with this device, from one IP address, has the dials above 4 refused while the first 4 are in flight (milliseconds on a LAN, up to the upgrade window on a relay-first path); they succeed on the retry (backoff 0.5–1 s). One connection per peer with many streams would remove this; it changes Tasks 2–4 and is an open decision for the user.
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -316,15 +429,39 @@ pub(crate) fn on_event(policy: Option<PathPolicy>, selected_is_relay: bool) -> P
     assert!(matches!(on_event(Some(PathPolicy::AllowRelay), true), PathAction::Continue));
     assert!(matches!(on_event(None, true), PathAction::Continue));
 }
-#[tokio::test] async fn direct_only_waits_for_upgrade() {
-    // local relay (test-utils run_relay_server) + both endpoints with IP transports on localhost,
-    // connect via relay-only hint (relay URL, no direct addrs) → Ok, path() == Direct
+#[test] fn inbound_counts_per_source_and_total() {
+    // 4 guards of Ip(127.0.0.1) → the 5th enter is None; Ip(127.0.0.2) still enters; dropping one guard frees a slot;
+    // Relayed(id) counts apart from Ip; 64 in all → None for any source.
 }
-#[tokio::test] async fn accepted_stream_reports_path() {}
-#[tokio::test] async fn inbound_limit_per_source() { /* 5 parallel dials from one socket address that stall the handshake → 5th refused; a 6th after one completes succeeds */ }
+#[tokio::test] async fn direct_only_waits_for_upgrade() {
+    // local relay (iroh::test_utils::run_relay_server; both endpoints with RelayChoice::Custom(relay map) and
+    // .ca_tls_config(CaTlsConfig::insecure_skip_verify()) via bind_with) + IP transports on loopback;
+    // connect via a relay-only hint (relay URL, no direct addrs) → Ok, path() == Direct
+}
+#[tokio::test] async fn accepted_stream_reports_direct_after_upgrade() {
+    // same setup: B dials A under DirectOnly with a relay-only hint; A's accepted stream has path() == Direct
+    // when accept() returns it, and still after A reads B's first frame.
+}
+#[tokio::test] async fn path_changed_only_for_selected_path() {
+    // same setup, AllowRelay, B's hint relay-only: A's events() show at most one PathChanged per change of the selected
+    // kind (Relayed then Direct), none for Opened/Closed paths; a second connection to the same peer adds no duplicate.
+}
+#[tokio::test] async fn inbound_limit_per_source() {
+    // 5 IrohTransports on 127.0.0.1 (one source IP) connect to A under AllowRelay and write nothing: 4 are in flight on A,
+    // the 5th connect fails (refused); after one of the 4 writes its first bytes and A's accept() returns it,
+    // a 6th connect succeeds.
+}
+#[tokio::test] async fn accept_survives_failed_incoming() {
+    // a raw iroh endpoint dials A with ALPN b"other", then 3 more do so; A's accept() returns no error and then
+    // returns the next good stream within 1 s.
+}
+#[tokio::test] async fn bi_streams_per_connection_limited_to_one() {
+    // a raw iroh endpoint with ALPN p2pass/sync/1: open_bi + write, then a second open_bi on the same connection
+    // does not complete within 1 s, and A's accept() yields exactly one stream.
+}
 ```
 
-- [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-net-iroh path`.
+- [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-net-iroh` (the tests live in `src/path.rs` and `src/inbound.rs`).
 - [ ] **Step 5: Commit** `git commit -m "feat(net-iroh): DirectOnly path enforcement (ADR 0002)"`
 
 ### Task 5: Discovery, topics and events
@@ -334,24 +471,48 @@ pub(crate) fn on_event(policy: Option<PathPolicy>, selected_is_relay: bool) -> P
 - Modify: `crates/net-iroh/src/lib.rs`
 
 **Interfaces:**
-- Produces: `join_topic` / `leave_topic` keep a set of topics and publish `user_data = "t=" + comma-joined first 4 bytes of each topic in lowercase hex` via `Endpoint::set_user_data_for_address_lookup` (≤ 245 bytes: `2 + 27 × 8 + 26 = 244`, so at most 27 tags; more vaults → the extra tags are left out and those vaults rely on dialing members by id, SQ3). `events()`: a new `tokio::sync::broadcast` subscription mapped to `TransportEvent` — `PeerSeen { peer, topic }` from mDNS `subscribe()` events (topic = our joined topic whose tag is in the peer's user data, else `None`), `PathChanged` from Task 4 watchers, `ConnectionLost { peer }` when no open connection to that peer remains (count open connections per peer): core ends every session slot of the peer, for all vaults, so never send it for a local close or for the application close of one stream.
-- With `mdns: true`, register `MdnsAddressLookup` (advertise on); with `pkarr_dns: true`, the N0 pkarr publish + DNS lookup services. Every discovered `EndpointAddr` passes through `cap_addr`.
-- LAN-blocked detection (SQ32), new file `crates/net-iroh/src/lan.rs`: `pub(crate) enum LanState { Unknown, Allowed, Denied }`; `pub(crate) enum Probe { #[cfg(target_os = "macos")] Network, #[cfg(test)] Fake(LanState) }`; `pub(crate) async fn probe(p: &Probe) -> LanState`. The macOS probe uses the Network framework C API (`nw_connection` to the mDNS group `224.0.0.251:5353` over UDP, `nw_path_get_unsatisfied_reason` == `nw_path_unsatisfied_reason_local_network_denied` → `Denied`, Apple TN3179 "Local network privacy and Network framework"). Run it at bind and every 60 s while mDNS is on; emit `TransportEvent::LanBlocked { blocked }` on change. The `TransportEvent` enum in `crates/core/src/transport.rs` gains `LanBlocked { blocked: bool }` (index).
+- Produces: `join_topic` / `leave_topic` keep a set of topics and publish `user_data = "t=" + comma-joined first 4 bytes of each topic in lowercase hex` via `Endpoint::set_user_data_for_address_lookup(Some(UserData))` (`UserData: FromStr`, at most `UserData::MAX_LENGTH` = 245 bytes, checked in Task 1; the mDNS TXT entry `user-data=` + 245 bytes is exactly 255): `2 + 27 × 8 + 26 = 244`, so at most 27 tags, in tag order; more vaults → the extra tags are left out and those vaults rely on dialing members by id, SQ3. No topic → `set_user_data_for_address_lookup(None)`.
+- `events()`: a new `tokio::sync::broadcast` subscription mapped to `TransportEvent` (a lagging subscriber skips, as in `mem`):
+  - `PeerSeen { peer, topic }` from the mDNS `subscribe()` stream (topic = our joined topic whose tag is in the peer's user data, else `None`). 1B carry-forward: `PeerSeen` means "newly seen", not a discovery refresh. iroh-mdns already sends `DiscoveryEvent::Discovered` only for a passive discovery whose `EndpointInfo` changed; net-iroh also keeps the set of peers seen and their matching topic, and emits `PeerSeen` only for a peer not in the set (first sight, or again after `DiscoveryEvent::Expired { endpoint_id }` removed it) or whose matching topic changed. One pure function, `discovery::on_mdns(&mut Seen, joined: &[Topic], ev: DiscoveryEvent) -> Option<TransportEvent>`.
+  - `PathChanged` from the Task 4 watchers (selected path only, per peer, on change).
+  - `ConnectionLost { peer }` (1B carry-forward): when no connection to that peer remains, counting established connections and dials in progress in `connect()`, and only when the last one ended for a network reason: `ConnectionError::TimedOut`, `Reset`, `ConnectionClosed(_)`, `TransportError(_)` and the other non-application reasons. Never for `LocallyClosed` (a local close or `close()`) or `ApplicationClosed(_)` (the peer dropped one stream, or quit): core ends every session slot of the peer for all vaults, a dial in progress included.
+- Lookup services (SQ31 caps on discovery results; `AddrFilter` filters only what is published): a wrapper `struct Capped<T>(T)` implements `iroh::address_lookup::AddressLookup` — `publish` delegates, `resolve` maps each `Item` to `Item::new(EndpointInfo::from_parts(id, EndpointData::new(≤ 2 relay + ≤ 8 IP addrs).with_user_data(..)), item.provenance(), item.last_updated())` (the same caps as `cap_addr`) — and `CappedBuilder<B>(B)` implements `AddressLookupBuilder` for a lookup builder (`into_address_lookup` → `Capped(..)`). Compiled in the Task 1 probe.
+  - `pkarr_dns: true`: `.address_lookup(PkarrPublisher::n0_dns())`, `.address_lookup(CappedBuilder(PkarrResolver::n0_dns()))`, `.address_lookup(CappedBuilder(DnsAddressLookup::n0_dns()))` on the builder (what `presets::N0` adds, with the caps). The publisher keeps iroh's default filter `AddrFilter::relay_only()`: a lookup by id finds this device's relay URL, never its IP addresses; with `RelayChoice::Disabled` it finds nothing (LAN: mDNS; internet without relay: the invite hint).
+  - `mdns: true`: after `bind`, `let mdns = MdnsAddressLookup::builder().build(endpoint.id())?` (advertise on; needs the tokio runtime), `endpoint.address_lookup()?.add(Capped(mdns.clone()))`, and `mdns.subscribe().await` for `PeerSeen`. A `build` error (no IPv4 and no IPv6 multicast socket) → log it and run without mDNS; internet paths keep working (SQ32).
+  - Hints decoded in `connect` already pass through `decode_hint` (Task 2).
+- LAN-blocked detection (SQ32), new file `crates/net-iroh/src/lan.rs`: `pub(crate) enum LanState { Unknown, Allowed, Denied }`; `pub(crate) enum Probe { #[cfg(target_os = "macos")] Network, #[cfg(test)] Fake(LanState) }`; `pub(crate) async fn probe(p: &Probe) -> LanState`. The macOS probe uses the Network framework C API (`nw_connection` to the mDNS group `224.0.0.251:5353` over UDP, `nw_path_get_unsatisfied_reason` == `nw_path_unsatisfied_reason_local_network_denied` → `Denied`, Apple TN3179 "Local network privacy and Network framework"). Run it at bind and every 60 s while mDNS is on; emit `TransportEvent::LanBlocked { blocked }` on change. `TransportEvent::LanBlocked { blocked: bool }` already exists in `crates/core/src/transport.rs` (1B); the sync manager turns it into `CoreEvent::LanBlocked` and `Node::lan_blocked()`. No core change.
 
 - [ ] **Step 1: Write the failing tests**:
 
 ```rust
-#[test] fn user_data_fits_and_truncates() { /* 30 topics → ≤ 245 bytes, 27 tags */ }
-#[test] fn discovery_results_are_capped() { /* cap_addr applied to a discovered EndpointAddr with 20 addrs → 8 */ }
+#[test] fn user_data_fits_and_truncates() { /* 30 topics → ≤ 245 bytes, 27 tags, parses as UserData */ }
+#[tokio::test] async fn discovery_results_are_capped() {
+    // Capped(iroh::address_lookup::MemoryLookup holding an EndpointInfo with 5 relay URLs and 20 IP addrs)
+    // .resolve(id) yields 2 relay URLs and 8 IP addrs, user data kept.
+}
+#[test] fn peer_seen_only_when_newly_seen() {
+    // on_mdns: Discovered(P, tag of T) → PeerSeen{P, Some(T)}; the same again → None; Discovered(P, other addrs) → None;
+    // Expired(P) → None, then Discovered(P) → PeerSeen again; Discovered(Q, no tag) → PeerSeen{Q, None}.
+}
 #[test] fn lan_denied_maps_to_lan_blocked_event() { /* lan::Probe::Fake(Denied) → TransportEvent::LanBlocked{blocked: true}; Allowed → false */ }
 #[cfg(target_os = "macos")] #[test] #[ignore = "needs a signed app with Local Network denied"] fn lan_probe_reports_denied() {}
 #[tokio::test] async fn stale_hint_falls_back_to_lookup() {
-    // test_utils::DnsPkarrServer; A publishes; B gets a hint with a dead port → connect by id succeeds
+    // iroh::test_utils::DnsPkarrServer::run() + a local relay; A and B with RelayChoice::Custom(relay) and
+    // bind_with(.. b.preset(dns.preset()).ca_tls_config(insecure_skip_verify())); A publishes (dns.on_endpoint(&a_id, 10 s));
+    // the record holds A's relay URL only (relay_only filter). B connects with a hint whose only address is a dead
+    // loopback port: AllowRelay → Ok; DirectOnly → Ok after the upgrade, path() == Direct.
 }
 #[tokio::test] #[ignore = "network"] async fn mdns_discovers_without_hints() { /* PeerSeen with our topic within 10 s */ }
 #[tokio::test] async fn one_closed_stream_is_not_connection_lost() { /* two vaults with one peer; the peer ends one session → the other session stays open, no ConnectionLost */ }
+#[tokio::test] async fn connection_lost_only_when_last_connection_dies() {
+    // A↔B, one connection: B drops its stream (ApplicationClosed) → no ConnectionLost on A; A closes a stream itself
+    // (LocallyClosed) → none. A new connection, then B vanishes as in Task 3 vanished_peer_times_out → exactly one
+    // ConnectionLost { peer: B } on A, after the idle timeout.
+}
 #[tokio::test] async fn node_sync_over_iroh_localhost() {
-    // two p2pass_core::Node<IrohTransport> on localhost, relay Disabled, paired via invite → entries converge
+    // two p2pass_core::Node<IrohTransport> on loopback, relay Disabled, mdns and pkarr off; paired via invite
+    // (B joins with A's code: the invite hint is A's addr_hints()[0]; both SAS equal) → entries converge.
+    // Only B stores a hint (A's); A's dials to B may fail (no address) — B's session carries the vault.
 }
 ```
 
@@ -364,9 +525,9 @@ pub(crate) fn on_event(policy: Option<PathPolicy>, selected_is_relay: bool) -> P
 - Create: `crates/net-iroh/tests/relay.rs`, `scripts/block-udp.sh`
 
 **Interfaces:**
-- Consumes: `iroh::test_utils::run_relay_server` (dev-dependency `iroh` with feature `test-utils`), `p2pass_core::Node`.
+- Consumes: `iroh::test_utils::run_relay_server() -> Result<(RelayMap, RelayUrl, Server), _>` (dev-dependency `iroh` with feature `test-utils`; keep the `Server` alive for the test), `iroh::tls::CaTlsConfig::insecure_skip_verify()`, `p2pass_core::Node`.
 
-- [ ] **Step 1: Write the failing tests.** Setup: local relay; endpoint B built with `clear_ip_transports()` so only a relayed path exists; both use `RelayChoice::Custom(local relay)`. A small TCP proxy between B and the relay records every forwarded byte.
+- [ ] **Step 1: Write the failing tests.** Setup: local relay and a small TCP proxy in front of its HTTPS address that records every forwarded byte. Both endpoints use `RelayChoice::Custom(RelayMap::from_iter([proxy_url]))` with `proxy_url = https://127.0.0.1:<proxy port>` (relayed data travels over this HTTPS link; the relay's QUIC port does only address discovery), and `bind_with(.., |b| b.ca_tls_config(CaTlsConfig::insecure_skip_verify()) ..)` (self-signed relay certificate). Endpoint B is built with `clear_ip_transports()`, so only a relayed path exists. Wait for `endpoint().online()` on both before an address is taken. `direct_upgrade_window` 2 s. The Node tests pair with `p2pass_core::testutil::paired_cores` (a join cannot run here: it is always `DirectOnly`, and B has no direct path), so no hint is stored; both endpoints also apply `DnsPkarrServer::preset()` (via `bind_with`), so a dial by id finds the peer's relay URL.
 
 ```rust
 #[tokio::test] async fn relay_only_refused_under_direct_only() {
@@ -378,6 +539,15 @@ pub(crate) fn on_event(policy: Option<PathPolicy>, selected_is_relay: bool) -> P
 #[tokio::test] async fn relay_sees_only_ciphertext() {
     // Login titled "CANARY-5b1e" with password "CANARY-PW-77" synced via relay; proxy bytes contain neither.
     // The relay link is TLS, so this proves only "no plaintext side channel"; the test doc says so.
+}
+#[tokio::test] async fn one_way_dial_converges() {
+    // 1B carry-forward: only one side can dial. Nodes on loopback paired with testutil::paired_cores, relay
+    // Disabled, mdns and pkarr off, both vaults DirectOnly. Each Node runs on a test-side `Steer<IrohTransport>` (implements Transport by
+    // delegation and replaces the addr_hint of connect): the higher-id side H gets the lower-id side L's real
+    // hint; L gets a hint for H that points at a bound UDP socket that never reads, so each dial of L stalls
+    // in connect() until iroh gives up (about 10 s; core's limit is NETWORK_WAIT, 30 s) and L refuses H's
+    // incoming Hello meanwhile (simultaneous-dial rule). Assert: a Login saved on L reaches H and one saved
+    // on H reaches L within 60 s; both statuses end InSync.
 }
 ```
 
@@ -406,10 +576,10 @@ p2pass-node --dir DIR [--relay default|disabled] [--password PW] <command>
   serve [--seconds N]          runs the Node, prints "status <vault> <SyncStatus>" on change
 ```
 
-`dev-dependencies`: `p2pass-core = { path = "../core", features = ["testutil", "test-keystore", "mem-transport"] }`.
+`dev-dependencies`: `p2pass-core = { path = "../core", features = ["testutil", "test-keystore", "mem-transport"] }` (`testutil` already enables `mem-transport`). The `dev-node` feature enables `p2pass-core/test-keystore` for the binary (`KeyStore::InsecureFile(dir)`, `CoreConfig { db_path, keystore, kdf, clock: Clock::System, device_name }`). The binary prints only the fields its output lines name: never a `Msg`, a join frame or an invite secret other than the code that `invite` prints (Global Constraints).
 
 - [ ] **Step 1: Write the failing test** `two_processes_pair_and_sync` (`#[cfg(feature = "dev-node")]`, binary from `env!("CARGO_BIN_EXE_p2pass-node")`, `--relay disabled`): A `init`, `create-vault Shared`, `invite --yes` (background); B `init`, `join CODE` → both print the same SAS; B `serve`; A `put-login … "GitHub" pw1`; within 20 s B `list` shows `GitHub`.
 - [ ] **Step 2: Run** `cargo test -p p2pass-net-iroh --features dev-node --test two_process` — Expected: FAIL, implement the binary, then PASS.
-- [ ] **Step 3: Write `docs/testing/net-iroh-manual.md`** with exact commands and expected output for: **L1** two Macs on one LAN, router uplink unplugged, `--relay disabled` → sync via mDNS; **L2** two Macs on different networks (one on a phone hotspot), `--relay default` → `status … InSync`, and `RUST_LOG=iroh=debug` shows a selected direct path; **L3** same as L2 with `scripts/block-udp.sh on` on one Mac → `status … Paused`, then `set_allow_relay` via `p2pass-node allow-relay VAULT_ID` on both → `InSync`; **L4** kill and restart one side mid-sync → converges; **L6** note in the file: these runs are from Terminal, which macOS allows automatically (TN3179), so they say nothing about the Local Network permission of the signed app (1D Task 13 D9). **L5** start a `serve` session on a direct path, then `scripts/block-udp.sh on` on one Mac → that session closes within seconds and status becomes `Paused` (§12 "path-change during a session under `DirectOnly` closes the stream"; the automated part is `policy_table` in Task 4).
+- [ ] **Step 3: Write `docs/testing/net-iroh-manual.md`** with exact commands and expected output for: **L1** two Macs on one LAN, router uplink unplugged, `--relay disabled` → sync via mDNS; **L2** two Macs on different networks (one on a phone hotspot), `--relay default` → `status … InSync`, and `RUST_LOG=iroh=debug` shows a selected direct path; **L3** same as L2 with `scripts/block-udp.sh on` on one Mac → `status … Paused`, then `set_allow_relay` via `p2pass-node allow-relay VAULT_ID` on both → `InSync`; **L4** kill and restart one side mid-sync → converges; **L6** note in the file: these runs are from Terminal, which macOS allows automatically (TN3179), so they say nothing about the Local Network permission of the signed app (1D Task 13 D9). Also note in the file (1B carry-forward): the inviter checks the join stream's path once, when it claims the request; a path change during the 2-minute confirm dialog is not checked again (1B ruling: metadata only). **L5** start a `serve` session on a direct path, then `scripts/block-udp.sh on` on one Mac → that session closes within seconds and status becomes `Paused` (§12 "path-change during a session under `DirectOnly` closes the stream"; the automated part is `policy_table` in Task 4).
 - [ ] **Step 4: Run** L1–L5 by hand if two Macs are available; record results (date, macOS versions, pass/fail) at the end of the manual file. If they are not available, write "not run" — 1D Task 12 runs them again with the app.
 - [ ] **Step 5: Commit** `git commit -m "test(net-iroh): two-process pairing and sync"`
