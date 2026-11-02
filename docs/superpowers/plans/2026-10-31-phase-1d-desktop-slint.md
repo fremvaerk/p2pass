@@ -64,6 +64,8 @@ docs/testing/desktop-manual.md              # §12 manual checklist + §13 accep
 
 ### Task 1: Re-check this plan's Interfaces against the real core and net-iroh API
 
+Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Carry-forward to plan 1D first (it also points to the 1A carry-forward); fold each item into the owning 1D task.
+
 **Files:**
 - Modify: this plan file, and the index if a signature moved.
 

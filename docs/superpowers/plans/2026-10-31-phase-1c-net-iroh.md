@@ -56,6 +56,8 @@ docs/testing/net-iroh-manual.md     # manual checklist L1–L4
 
 ### Task 1: Re-check this plan's Interfaces against the real core API
 
+Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Known issue N1 and Carry-forward to plan 1C first; fold each item into the owning 1C task.
+
 **Files:**
 - Modify: this plan file, and `docs/superpowers/plans/2026-10-31-phase-1-index.md` if a signature moved.
 
@@ -185,7 +187,7 @@ pub(crate) fn on_event(policy: Option<PathPolicy>, selected_is_relay: bool) -> P
 - Modify: `crates/net-iroh/src/lib.rs`
 
 **Interfaces:**
-- Produces: `join_topic` / `leave_topic` keep a set of topics and publish `user_data = "t=" + comma-joined first 4 bytes of each topic in lowercase hex` via `Endpoint::set_user_data_for_address_lookup` (≤ 245 bytes: `2 + 27 × 8 + 26 = 244`, so at most 27 tags; more vaults → the extra tags are left out and those vaults rely on dialing members by id, SQ3). `events()`: a new `tokio::sync::broadcast` subscription mapped to `TransportEvent` — `PeerSeen { peer, topic }` from mDNS `subscribe()` events (topic = our joined topic whose tag is in the peer's user data, else `None`), `PathChanged` from Task 4 watchers, `ConnectionLost` when a connection closes with an error.
+- Produces: `join_topic` / `leave_topic` keep a set of topics and publish `user_data = "t=" + comma-joined first 4 bytes of each topic in lowercase hex` via `Endpoint::set_user_data_for_address_lookup` (≤ 245 bytes: `2 + 27 × 8 + 26 = 244`, so at most 27 tags; more vaults → the extra tags are left out and those vaults rely on dialing members by id, SQ3). `events()`: a new `tokio::sync::broadcast` subscription mapped to `TransportEvent` — `PeerSeen { peer, topic }` from mDNS `subscribe()` events (topic = our joined topic whose tag is in the peer's user data, else `None`), `PathChanged` from Task 4 watchers, `ConnectionLost { peer }` when no open connection to that peer remains (count open connections per peer): core ends every session slot of the peer, for all vaults, so never send it for a local close or for the application close of one stream.
 - With `mdns: true`, register `MdnsAddressLookup` (advertise on); with `pkarr_dns: true`, the N0 pkarr publish + DNS lookup services. Every discovered `EndpointAddr` passes through `cap_addr`.
 - LAN-blocked detection (SQ32), new file `crates/net-iroh/src/lan.rs`: `pub(crate) enum LanState { Unknown, Allowed, Denied }`; `pub(crate) enum Probe { #[cfg(target_os = "macos")] Network, #[cfg(test)] Fake(LanState) }`; `pub(crate) async fn probe(p: &Probe) -> LanState`. The macOS probe uses the Network framework C API (`nw_connection` to the mDNS group `224.0.0.251:5353` over UDP, `nw_path_get_unsatisfied_reason` == `nw_path_unsatisfied_reason_local_network_denied` → `Denied`, Apple TN3179 "Local network privacy and Network framework"). Run it at bind and every 60 s while mDNS is on; emit `TransportEvent::LanBlocked { blocked }` on change. The `TransportEvent` enum in `crates/core/src/transport.rs` gains `LanBlocked { blocked: bool }` (index).
 
@@ -200,6 +202,7 @@ pub(crate) fn on_event(policy: Option<PathPolicy>, selected_is_relay: bool) -> P
     // test_utils::DnsPkarrServer; A publishes; B gets a hint with a dead port → connect by id succeeds
 }
 #[tokio::test] #[ignore = "network"] async fn mdns_discovers_without_hints() { /* PeerSeen with our topic within 10 s */ }
+#[tokio::test] async fn one_closed_stream_is_not_connection_lost() { /* two vaults with one peer; the peer ends one session → the other session stays open, no ConnectionLost */ }
 #[tokio::test] async fn node_sync_over_iroh_localhost() {
     // two p2pass_core::Node<IrohTransport> on localhost, relay Disabled, paired via invite → entries converge
 }
