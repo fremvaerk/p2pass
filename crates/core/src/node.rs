@@ -1,7 +1,7 @@
 //! `Node`: a [`Core`] on a network (plan 1B, index "`Node` and invites"). It runs the sync
 //! manager (`sync::manager`): the accept loop and the scheduler, on the caller's tokio runtime.
-//! `invite()` gives the inviter side of pairing (`invite`); plan 1B Task 7 adds `accept` and
-//! `confirm`, Task 8 `leave()`.
+//! `invite()` gives pairing: the inviter side (`invite`, `join::handle_join_request`) and the
+//! joiner side (`join::JoinSession`); plan 1B Task 8 adds `leave()`.
 
 use std::fmt;
 use std::future::Future;
@@ -12,8 +12,9 @@ use rand::rngs::OsRng;
 use serde_bytes::ByteArray;
 use tokio::time::Instant;
 
-use crate::core::{Core, SyncStatus};
+use crate::core::{Core, JoinRequestId, SyncStatus};
 use crate::invite::{INVITE_TTL, INVITE_TTL_MS, Invite};
+use crate::join::{self, JoinSession};
 use crate::sync::manager::Manager;
 use crate::transport::Transport;
 use crate::{Error, Result, VaultId};
@@ -85,7 +86,7 @@ impl<T: Transport> Node<T> {
         Arc::clone(&self.handle.manager).shutdown()
     }
 
-    /// The inviter side of pairing (§6).
+    /// Pairing (§6): invites of this device, and joins through invites of other devices.
     pub fn invite(&self) -> InviteApi<'_, T> {
         InviteApi { node: self }
     }
@@ -102,8 +103,8 @@ impl<T: Transport> Node<T> {
     }
 }
 
-/// Invites of a [`Node`]: `create` and `cancel` here; `accept` and `confirm` come with plan 1B
-/// Task 7.
+/// Pairing of a [`Node`] (§6): the inviter calls `create`, `cancel` and `confirm`, the joiner
+/// `accept`.
 pub struct InviteApi<'a, T: Transport> {
     node: &'a Node<T>,
 }
@@ -159,6 +160,29 @@ impl<T: Transport> InviteApi<'_, T> {
                 .cancel(invite.vault_id, &invite.secret);
         }
     }
+
+    /// The answer to `CoreEvent::JoinConfirm { request, .. }`: `allow` only if the joining
+    /// device shows the same code. An answer after the dialog closed
+    /// (`CoreEvent::JoinConfirmClosed`), or to an unknown request, does nothing.
+    pub fn confirm(&self, request: JoinRequestId, allow: bool) {
+        self.node.handle.manager.confirms().answer(request, allow);
+    }
+
+    /// Joins a vault through the invite `code` of another device (§6 steps 1–2): connects to
+    /// the inviter direct only, sends the join request and returns the session with its code
+    /// (`JoinSession::sas`). Show the code, then await `JoinSession::finish`.
+    ///
+    /// Errors: `Locked`, `Schema` for a `code` that is no invite, `JoinRejected` for an invite
+    /// of this device, `Transport(..)` when the inviter is not reachable (`RelayOnly`: only
+    /// through a relay, which a join never uses).
+    pub fn accept(&self, code: &str) -> impl Future<Output = Result<JoinSession>> + Send + use<T> {
+        let manager = Arc::clone(&self.node.handle.manager);
+        let invite = Invite::decode(code);
+        async move {
+            let invite = invite?;
+            join::accept(manager.core(), manager.transport().as_ref(), invite).await
+        }
+    }
 }
 
 /// What the inviter shows: the invite as text (and as a QR code), and when it expires.
@@ -185,7 +209,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use serde_bytes::ByteArray;
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt;
     use tokio::sync::broadcast::error::RecvError;
@@ -848,31 +871,6 @@ mod tests {
         assert!(has(&b, vault, x) && has(&b, vault, y));
         na.shutdown().await;
         nb.shutdown().await;
-    }
-
-    // Plan 1B Task 7 replaces the join branch and deletes this test.
-    #[tokio::test]
-    async fn join_request_gets_join_rejected_until_task_7() {
-        let [da, db] = dirs();
-        let (a, _b, vault) = paired_cores(da.path(), db.path());
-        let net = MemNetwork::new();
-        let na = start(&net, &a);
-        let request = Msg::JoinRequest {
-            vault_id: vault,
-            proof: ByteArray::new([1; 32]),
-            enc_key: ByteArray::new([2; 32]),
-            device_name: "joiner".into(),
-        };
-        let bytes = answer_to(
-            &net,
-            PeerId([0x55; 32]),
-            a.peer_id(),
-            PathPolicy::DirectOnly,
-            &request,
-        )
-        .await;
-        assert_eq!(frames(&bytes), [Msg::JoinRejected]);
-        na.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]

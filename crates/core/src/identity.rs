@@ -73,9 +73,8 @@ impl DeviceIdentity {
         })
     }
 
-    /// Opens a sealed box addressed to this device's encryption key. Used by the join flow
-    /// (plan 1B); unused until then.
-    #[allow(dead_code)]
+    /// Opens a sealed box addressed to this device's encryption key: the vault key and topic
+    /// key of a join (§6 step 5).
     pub(crate) fn open_sealed(&self, ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         crate::crypto::open_sealed(&self.enc, ct)
     }
@@ -124,7 +123,7 @@ mod tests {
     #[test]
     fn open_sealed_method_opens_box_for_enc_public() {
         let id = DeviceIdentity::generate();
-        let ct = crate::crypto::seal_to(&id.enc_public(), b"vault key material");
+        let ct = crate::crypto::seal_to(&id.enc_public(), b"vault key material").unwrap();
         assert_eq!(&*id.open_sealed(&ct).unwrap(), b"vault key material");
         let other = DeviceIdentity::generate();
         assert!(matches!(other.open_sealed(&ct), Err(Error::Crypto)));

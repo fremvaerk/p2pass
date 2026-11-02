@@ -85,7 +85,44 @@ pub enum CoreEvent {
     LanBlocked {
         blocked: bool,
     },
+    /// A device asks to join a vault through an invite of this device and proved the invite
+    /// secret (§6 step 3). Show the confirm dialog: "*device_name* wants to join *vault_name*.
+    /// Code: *sas* — does the joining device show the same code?" and answer with
+    /// `InviteApi::confirm(request, allow)` within 2 minutes. `device_name` comes from the
+    /// joining device.
+    JoinConfirm {
+        request: JoinRequestId,
+        device_name: String,
+        vault_name: String,
+        sas: Sas,
+    },
+    /// The dialog of `request` is over without an answer that counts: the joining device went
+    /// away, the 2 minutes passed, the core locked, or the answer was "no". Close it.
+    JoinConfirmClosed {
+        request: JoinRequestId,
+    },
+    /// `device_name` was added to `vault_name` but did not confirm that it got the key (§6
+    /// step 6): "*device_name* was added to *vault_name* but may not have received the key. If
+    /// it doesn't appear in sync, create a new invite."
+    JoinAdmittedNoAck {
+        device_name: String,
+        vault_name: String,
+    },
 }
+
+/// The short authentication string of a join (§6): six decimal digits, shown as `"123 456"`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sas(pub u32);
+
+impl std::fmt::Display for Sas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:03} {:03}", self.0 / 1000 % 1000, self.0 % 1000)
+    }
+}
+
+/// One confirm dialog of the inviter (`CoreEvent::JoinConfirm`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct JoinRequestId(pub u64);
 
 /// The sync state of one vault, as the vault list shows it (§5, ADR 0002).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -993,7 +1030,10 @@ mod tests {
             | CoreEvent::QuarantineChanged { .. }
             | CoreEvent::ForkDetected { .. }
             | CoreEvent::SyncStatus { .. }
-            | CoreEvent::LanBlocked { .. } => panic!("unexpected {e:?}"),
+            | CoreEvent::LanBlocked { .. }
+            | CoreEvent::JoinConfirm { .. }
+            | CoreEvent::JoinConfirmClosed { .. }
+            | CoreEvent::JoinAdmittedNoAck { .. } => panic!("unexpected {e:?}"),
         })
     }
 

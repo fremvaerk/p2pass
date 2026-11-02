@@ -12,6 +12,7 @@ mod ids;
 mod index;
 mod ingest;
 mod invite;
+mod join;
 pub mod keystore;
 pub mod lww;
 pub mod members;
@@ -32,7 +33,7 @@ pub mod transport;
 mod vault;
 pub mod wire;
 
-pub use crate::core::{Core, CoreConfig, CoreEvent, LockState, SyncStatus};
+pub use crate::core::{Core, CoreConfig, CoreEvent, JoinRequestId, LockState, Sas, SyncStatus};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
 pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
 pub use hlc::{Clock, Hlc};
@@ -40,6 +41,7 @@ pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};
 pub use ingest::QuarantineReason;
 pub use invite::Invite;
+pub use join::JoinSession;
 pub use node::{InviteApi, InviteTicket, Node};
 pub use settings::SettingsApi;
 pub use transport::{

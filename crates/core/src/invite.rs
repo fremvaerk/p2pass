@@ -3,8 +3,9 @@
 //! The payload is canonical CBOR in the text form `P2PASS1:` + RFC 4648 base32 without padding.
 //! Upper case only, so the QR code can use alphanumeric mode; `decode` accepts any case.
 //!
-//! The table lives in the sync manager (`Manager::invites`): the join handler of plan 1B
-//! Task 7 runs in its accept loop. One task of the manager (`Invites::watch`) burns invites:
+//! The table lives in the sync manager (`Manager::invites`): the join handler (`join`) runs in
+//! its accept loop and claims an invite with `Invites::claim`, which takes it out of the table
+//! (single use). One task of the manager (`Invites::watch`) burns invites:
 //! all of them on every change of the lock watch (`Core::lock_watch`), and each one when its
 //! local deadline comes, whatever its payload says. A burned invite is removed from the table
 //! at once and its secret is zeroized on drop. The table holds boxes, so growing or shrinking
@@ -112,27 +113,22 @@ impl Invite {
     }
 }
 
-/// Where an invite is in the join protocol (§6). Task 7 moves it along.
-// used by Task 7: it constructs the other states and reads them.
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum InviteState {
-    Pending,
-    Claimed,
-    Admitted,
-    Completed,
-    Burned,
-}
-
 /// An invite this device issued. Not `Clone`: its secret has one owner, and dropping it burns it.
+///
+/// In the table it is `Pending` (§6, ADR 0007). `Invites::claim` takes it out (`Claimed`): the
+/// join handler checks the proof, derives the code and drops it, so a claimed invite never
+/// comes back; the join then moves on without it (`Admitted`, `Completed`, see `join`).
 pub(crate) struct PendingInvite {
     secret: Zeroizing<[u8; 32]>,
     vault: VaultId,
-    // used by Task 7: it moves the state along.
-    #[allow(dead_code)]
-    state: InviteState,
     /// The local deadline (§6): `INVITE_TTL` after the invite was made.
     deadline: Instant,
+}
+
+impl PendingInvite {
+    pub(crate) fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
 }
 
 #[derive(Default)]
@@ -169,7 +165,6 @@ impl Invites {
             table.pending.push(Box::new(PendingInvite {
                 secret: Zeroizing::new(*secret),
                 vault,
-                state: InviteState::Pending,
                 deadline,
             }));
         }
@@ -184,6 +179,21 @@ impl Invites {
             .pending
             .retain(|p| p.vault != vault || p.secret.as_slice() != secret.as_slice());
         self.changed.notify_one();
+    }
+
+    /// Claims the invite of `vault` for one join request (§6 step 3): takes it out of the
+    /// table, under the table mutex, so a second request for it finds nothing. `None` if the
+    /// vault has no invite, or if its deadline is `now` or past (that one is burned here, also
+    /// before the watcher came to it). Dropping the returned invite burns it.
+    pub(crate) fn claim(&self, vault: VaultId, now: Instant) -> Option<Box<PendingInvite>> {
+        let claimed = {
+            let mut table = self.table();
+            let at = table.pending.iter().position(|p| p.vault == vault)?;
+            table.pending.swap_remove(at)
+        };
+        // The earliest deadline may have changed.
+        self.changed.notify_one();
+        (claimed.deadline > now).then_some(claimed)
     }
 
     /// Burns every invite.

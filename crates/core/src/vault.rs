@@ -216,14 +216,14 @@ impl Core {
     /// 2. The vault key joins the unlocked state.
     /// 3. The topic key goes to the key store.
     /// 4. `ingest_records` stores `vault_meta` and processes it, so the vault is listed with
-    ///    its name. A processing failure (`IngestReport::deferred`) is returned as the error
-    ///    here: `Ok` means the vault is listed and readable.
+    ///    its name. A failure of that processing (`IngestReport::deferred`) is not an error:
+    ///    everything is stored then, and the next ingest into the vault or the next unlock
+    ///    processes the record (until then the vault is listed without a name).
     ///
     /// Every step can run again, so a call that failed in step 3 or 4 is repeated with the same
-    /// arguments. The caller checked `members`: they are stored as given. `vault_meta` must be
-    /// the record of an author in `members`; `ingest_records` refuses it otherwise.
-    // Plan 1B Task 7: the joiner calls it. Tests use it through `testutil::paired_cores`.
-    #[allow(dead_code)]
+    /// arguments. The caller checked `members` (the joiner checks the whole chain, `join`): they
+    /// are stored as given. `vault_meta` must be the record of an author in `members`;
+    /// `ingest_records` refuses it otherwise.
     pub(crate) fn install_vault(
         &self,
         vault: VaultId,
@@ -246,13 +246,9 @@ impl Core {
             u.add_vault_key(vault, vault_key);
             self.keystore()
                 .put(&topic_key_account(vault), topic_key.as_bytes())?;
-            match self
-                .ingest_records(vault, vec![vault_meta], false)?
-                .deferred
-            {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            // A deferred processing step is healed later (see above).
+            self.ingest_records(vault, vec![vault_meta], false)?;
+            Ok(())
         })
     }
 
@@ -596,11 +592,13 @@ mod tests {
             1
         );
 
-        // An install whose last step fails leaves the row; the repeat finishes the job.
+        // An install whose processing step fails stores everything and returns Ok: the vault
+        // is listed without a name until the next processing (here a repeat) heals it.
         let (dc, c, _) = joiner(&a, v);
         crate::failpoint::arm("process_entries");
-        assert!(install_from(&a, &c, v).is_err());
+        install_from(&a, &c, v).unwrap();
         assert_eq!(store_at(dc.path()).vault_ids().unwrap(), [v]);
+        assert_eq!(names(c.vault().list()), [""]);
         install_from(&a, &c, v).unwrap();
         assert_eq!(names(c.vault().list()), ["Shared"]);
     }

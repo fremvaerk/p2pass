@@ -89,7 +89,7 @@ secret_key_type!(
     TopicKey
 );
 
-// Tests build fixed keys with these two; no release code path does.
+// Tests build fixed keys with this; no release code path does.
 impl LocalKey {
     #[allow(dead_code)]
     pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
@@ -98,7 +98,7 @@ impl LocalKey {
 }
 
 impl VaultKey {
-    #[allow(dead_code)]
+    /// A vault key that arrived in a join (`JoinSession::finish`), and fixed keys in tests.
     pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         Self(bytes)
     }
@@ -280,12 +280,68 @@ pub fn topic(tk: &TopicKey) -> Topic {
     Topic(hmac256(&tk.0, TOPIC_INFO))
 }
 
+/// HMAC-SHA256 check of `tag` in constant time (`hmac::Mac::verify_slice`).
+pub fn verify_hmac256(key: &[u8], msg: &[u8], tag: &[u8; 32]) -> bool {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(msg);
+    mac.verify_slice(tag).is_ok()
+}
+
+/// The X25519 public keys of small order, as libsodium refuses them: the blocklist of
+/// `has_small_order` in `src/libsodium/crypto_scalarmult/curve25519/ref10/x25519_ref10.c`.
+/// The u-coordinates 0, 1, the two points of order 8, p - 1, p and p + 1 (p = 2^255 - 19),
+/// little-endian. The compare ignores the top bit, as X25519 does. A box sealed to one of these
+/// keys is open to anybody: the shared secret takes a handful of values. RustCrypto's
+/// `crypto_box` does not check this, so `seal_to` does.
+const SMALL_ORDER: [[u8; 32]; 7] = [
+    [0; 32],
+    [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    small_order_near_p(0xec),
+    small_order_near_p(0xed),
+    small_order_near_p(0xee),
+];
+
+/// `p - 1`, `p` or `p + 1` (low byte `0xec`, `0xed`, `0xee`): `0xff` bytes and `0x7f` on top.
+const fn small_order_near_p(low: u8) -> [u8; 32] {
+    let mut k = [0xff; 32];
+    k[0] = low;
+    k[31] = 0x7f;
+    k
+}
+
+/// Whether `enc_pub` is all zero or a key of `SMALL_ORDER` (top bit ignored).
+fn is_weak_x25519_key(enc_pub: &[u8; 32]) -> bool {
+    let mut k = *enc_pub;
+    k[31] &= 0x7f;
+    *enc_pub == [0; 32] || SMALL_ORDER.contains(&k)
+}
+
 /// `crypto_box_seal` to a device encryption key (libsodium sealed box).
-pub fn seal_to(enc_pub: &[u8; 32], pt: &[u8]) -> Vec<u8> {
-    crypto_box::PublicKey::from_bytes(*enc_pub)
+///
+/// Refuses a small-order or all-zero `enc_pub` with `Error::Crypto` (the all-zero key and the
+/// points of libsodium's small-order blocklist, `SMALL_ORDER`), before sealing: a peer chooses
+/// that key (`JoinRequest.enc_key`).
+pub fn seal_to(enc_pub: &[u8; 32], pt: &[u8]) -> Result<Vec<u8>> {
+    if is_weak_x25519_key(enc_pub) {
+        return Err(Error::Crypto);
+    }
+    Ok(crypto_box::PublicKey::from_bytes(*enc_pub)
         .seal(&mut OsRng, pt)
         // Fails only when the plaintext exceeds the cipher's length limit.
-        .expect("sealing an in-memory buffer cannot fail")
+        .expect("sealing an in-memory buffer cannot fail"))
 }
 
 /// `crypto_box_seal_open`. Any failure, including input too short to hold a sealed box, is
@@ -573,10 +629,75 @@ mod tests {
     }
 
     #[test]
+    fn verify_hmac256_accepts_the_vector_proof_and_rejects_a_flipped_bit() {
+        let secret = hex_field("inputs.invite_secret");
+        let ids = [
+            hex_field("inputs.inviter_id"),
+            hex_field("inputs.joiner_id"),
+        ]
+        .concat();
+        let tag: [u8; 32] = arr("proof");
+        assert!(verify_hmac256(&secret, &ids, &tag));
+        assert_eq!(hmac256(&secret, &ids), tag);
+        for bit in [0, 7, 8, 100, 255] {
+            let mut t = tag;
+            t[bit / 8] ^= 1 << (bit % 8);
+            assert!(!verify_hmac256(&secret, &ids, &t), "bit {bit}");
+        }
+        // Another message or another key does not verify either.
+        let mut other_ids = ids.clone();
+        other_ids[63] ^= 1;
+        assert!(!verify_hmac256(&secret, &other_ids, &tag));
+        let mut other_key = secret.clone();
+        other_key[0] ^= 1;
+        assert!(!verify_hmac256(&other_key, &ids, &tag));
+    }
+
+    /// The seven encodings of libsodium's `has_small_order` blocklist
+    /// (`crypto_scalarmult/curve25519/ref10/x25519_ref10.c`), typed here from the source.
+    const LIBSODIUM_SMALL_ORDER: [&str; 7] = [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    ];
+
+    #[test]
+    fn seal_to_refuses_all_zero_and_small_order_keys() {
+        let order_8: [u8; 32] = hex::decode(LIBSODIUM_SMALL_ORDER[2])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        for key in [[0u8; 32], order_8] {
+            assert!(matches!(seal_to(&key, b"vault key"), Err(Error::Crypto)));
+        }
+        // Every encoding of the list, also with the top bit set (X25519 ignores that bit).
+        for hex_key in LIBSODIUM_SMALL_ORDER {
+            let mut key: [u8; 32] = hex::decode(hex_key).unwrap().try_into().unwrap();
+            assert!(
+                matches!(seal_to(&key, b"x"), Err(Error::Crypto)),
+                "{hex_key}"
+            );
+            key[31] |= 0x80;
+            assert!(
+                matches!(seal_to(&key, b"x"), Err(Error::Crypto)),
+                "{hex_key}"
+            );
+        }
+        // A normal key still round-trips.
+        let sk = crypto_box::SecretKey::generate(&mut rand::rngs::OsRng);
+        let ct = seal_to(sk.public_key().as_bytes(), b"vault key").unwrap();
+        assert_eq!(&*open_sealed(&sk.to_bytes(), &ct).unwrap(), b"vault key");
+    }
+
+    #[test]
     fn seal_to_round_trips_and_is_recipient_bound() {
         let sk = crypto_box::SecretKey::generate(&mut rand::rngs::OsRng);
         let other = crypto_box::SecretKey::generate(&mut rand::rngs::OsRng);
-        let ct = seal_to(sk.public_key().as_bytes(), b"hello");
+        let ct = seal_to(sk.public_key().as_bytes(), b"hello").unwrap();
         assert_eq!(&*open_sealed(&sk.to_bytes(), &ct).unwrap(), b"hello");
         assert!(matches!(
             open_sealed(&other.to_bytes(), &ct),

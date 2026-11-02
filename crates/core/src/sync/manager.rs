@@ -6,7 +6,7 @@
 //!   dialer never blocks the next one;
 //! - the scheduler (`run`): reacts to the triggers of §5 and to its retry timer, and dials;
 //! - one task per dial (connect, `Hello`, then the session) and per accepted stream (first
-//!   frame, `Hello`, then the session);
+//!   frame, then `Hello` and the session, or a join request: `join::handle_join_request`);
 //! - one task per `join_topic`;
 //! - the invite watcher (`Invites::watch`): burns pending invites on a lock and on their local
 //!   deadline (plan 1B Task 6).
@@ -69,6 +69,7 @@ use tokio::time::Instant;
 
 use crate::core::{Core, CoreEvent, LocalWrite, SyncStatus};
 use crate::invite::Invites;
+use crate::join::{self, Confirms};
 use crate::members::valid_peers;
 use crate::store::Store;
 use crate::sync::session::{SessionOpts, SessionOutcome, run_session};
@@ -102,7 +103,7 @@ fn jittered(base_ms: u64) -> u64 {
 }
 
 /// `name` cut to at most 512 bytes at a char boundary.
-fn hello_name(name: &str) -> String {
+pub(crate) fn hello_name(name: &str) -> String {
     let mut end = name.len().min(DEVICE_NAME_LIMIT);
     while !name.is_char_boundary(end) {
         end -= 1;
@@ -124,7 +125,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Sends `msg`, ends the write side, and lets the caller drop the stream. Best effort, bounded.
-async fn answer_and_close(stream: &mut Box<dyn Stream>, msg: &Msg) {
+pub(crate) async fn answer_and_close(stream: &mut Box<dyn Stream>, msg: &Msg) {
     let _ = tokio::time::timeout(NETWORK_WAIT, async {
         wire::write_msg(stream, msg).await?;
         stream
@@ -532,6 +533,8 @@ pub(crate) struct Manager<T: Transport> {
     wake: Notify,
     /// The invites this device issued and has not burned (plan 1B Task 6).
     invites: Invites,
+    /// The open confirm dialogs of joins to this device (`InviteApi::confirm`).
+    confirms: Confirms,
     #[cfg(test)]
     dialed: Notify,
 }
@@ -558,6 +561,7 @@ impl<T: Transport> Manager<T> {
             emit: Mutex::new(()),
             wake: Notify::new(),
             invites: Invites::default(),
+            confirms: Confirms::default(),
             #[cfg(test)]
             dialed: Notify::new(),
         });
@@ -578,6 +582,10 @@ impl<T: Transport> Manager<T> {
 
     pub(crate) fn invites(&self) -> &Invites {
         &self.invites
+    }
+
+    pub(crate) fn confirms(&self) -> &Confirms {
+        &self.confirms
     }
 
     pub(crate) fn sync_status(&self, vault: VaultId) -> SyncStatus {
@@ -954,8 +962,28 @@ impl<T: Transport> Manager<T> {
             return;
         };
         match first {
-            // Plan 1B Task 7 replaces this branch with `join::handle_join_request`.
-            Msg::JoinRequest { .. } => answer_and_close(&mut stream, &Msg::JoinRejected).await,
+            Msg::JoinRequest {
+                vault_id,
+                proof,
+                enc_key,
+                device_name,
+            } => {
+                let request = join::Request {
+                    vault: vault_id,
+                    proof: proof.into_array(),
+                    enc_key: enc_key.into_array(),
+                    device_name,
+                };
+                join::handle_join_request(
+                    &self.core,
+                    &self.invites,
+                    &self.confirms,
+                    peer,
+                    stream,
+                    request,
+                )
+                .await;
+            }
             Msg::Hello {
                 vaults,
                 device_name,
