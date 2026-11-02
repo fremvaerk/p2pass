@@ -4,26 +4,36 @@
 //! endpoint id is the device `PeerId`. Connections are pooled per (peer, `PathPolicy`) per
 //! direction, with one bidirectional stream per `connect` (see `conn`). Application data crosses a
 //! relay only under `PathPolicy::AllowRelay` (ADR 0002, see `path`); incoming connections are
-//! limited per source (see `inbound`). The transport exposes no
+//! limited per source (see `inbound`). Peers are found by id through pkarr/DNS and mDNS, and
+//! joined topics are published as short tags in the discovery user data (see [`discovery`]);
+//! every discovered address list is capped. Events: `PeerSeen` (mDNS), `PathChanged` (see
+//! `path`), `ConnectionLost` (see `conn`) and `LanBlocked` (see `lan`). The transport exposes no
 //! key material except [`Stream::export_keying_material`]; `endpoint()` and `bind_with` exist only
 //! with the `test-support` feature, because `Endpoint::secret_key()` is public.
 
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use futures::StreamExt;
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{BindOpts, Builder, IdleTimeout, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use p2pass_core::{
     AddrHint, PathPolicy, PeerId, Stream, TResult, Topic, Transport, TransportError, TransportEvent,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::AbortHandle;
+use tracing::warn;
 use zeroize::Zeroizing;
 
 mod conn;
+pub mod discovery;
 pub mod hints;
 mod inbound;
+mod lan;
 mod path;
 mod stream;
 
@@ -37,6 +47,7 @@ pub use inbound::{
 pub use stream::IrohStream;
 
 use crate::conn::{Accepted, Pool};
+use crate::discovery::{Capped, CappedBuilder, Seen, on_mdns, user_data_of};
 use crate::hints::{decode_hint, encode_hint};
 
 /// QUIC ALPN of p2pass sync.
@@ -86,9 +97,10 @@ impl std::fmt::Debug for RelayChoice {
 pub struct IrohConfig {
     /// Desktop: `Default`.
     pub relay: RelayChoice,
-    /// mDNS discovery on the LAN (Task 5). Desktop: true.
+    /// mDNS discovery on the LAN, and the macOS Local Network probe (`LanBlocked`). Desktop:
+    /// true.
     pub mdns: bool,
-    /// pkarr/DNS publish and lookup (Task 5). Desktop: true.
+    /// pkarr publish (relay URL only) and pkarr/DNS lookup by id on n0's servers. Desktop: true.
     pub pkarr_dns: bool,
     /// UDP port for IPv4 and IPv6; None = ephemeral.
     pub bind_port: Option<u16>,
@@ -134,7 +146,13 @@ pub struct IrohTransport {
     accepted: tokio::sync::Mutex<mpsc::Receiver<Accepted>>,
     events: broadcast::Sender<TransportEvent>,
     cfg: IrohConfig,
+    /// The joined topics; their tags are this device's discovery user data.
+    topics: Arc<Mutex<HashSet<Topic>>>,
+    /// The accept loop: aborted on drop (it holds the endpoint).
     accept_task: AbortHandle,
+    /// The mDNS event task and the LAN probe: aborted on close and drop (the first holds the
+    /// mDNS service).
+    discovery_tasks: Vec<AbortHandle>,
 }
 
 impl IrohTransport {
@@ -186,6 +204,21 @@ impl IrohTransport {
             .relay_mode(relay_mode)
             .transport_config(quic);
         drop(secret);
+        if cfg.pkarr_dns {
+            // What `presets::N0` adds, with the resolvers capped (SQ31). The publisher keeps its
+            // default filter (`AddrFilter::relay_only()`): a lookup by id finds this device's
+            // relay URL, never its IP addresses.
+            builder = builder
+                .address_lookup(PkarrPublisher::n0_dns())
+                .address_lookup(CappedBuilder::new(
+                    PkarrResolver::n0_dns(),
+                    cfg.allow_loopback,
+                ))
+                .address_lookup(CappedBuilder::new(
+                    DnsAddressLookup::n0_dns(),
+                    cfg.allow_loopback,
+                ));
+        }
         if let Some(port) = cfg.bind_port {
             builder = builder
                 .bind_addr((Ipv4Addr::UNSPECIFIED, port))?
@@ -200,13 +233,35 @@ impl IrohTransport {
         let pool = Pool::new(endpoint.clone(), &cfg, events.clone());
         let (accepted_tx, accepted_rx) = mpsc::channel(ACCEPT_QUEUE);
         let accept_task = tokio::spawn(pool.clone().accept_loop(accepted_tx)).abort_handle();
+        let topics = Arc::new(Mutex::new(HashSet::new()));
+        let mut discovery_tasks = Vec::new();
+        if cfg.mdns {
+            if let Some(task) = start_mdns(
+                &endpoint,
+                cfg.allow_loopback,
+                topics.clone(),
+                events.clone(),
+            )
+            .await
+            {
+                discovery_tasks.push(task);
+            }
+            if let Some(probe) = lan::system_probe() {
+                discovery_tasks.push(
+                    tokio::spawn(lan::watch(probe, lan::PROBE_INTERVAL, events.clone()))
+                        .abort_handle(),
+                );
+            }
+        }
         Ok(Arc::new(IrohTransport {
             endpoint,
             pool,
             accepted: tokio::sync::Mutex::new(accepted_rx),
             events,
             cfg,
+            topics,
             accept_task,
+            discovery_tasks,
         }))
     }
 
@@ -222,17 +277,83 @@ impl IrohTransport {
         self.pool.connection_count(peer)
     }
 
-    /// `Endpoint::close`: closes every connection with code 0 and waits for the acknowledgements
-    /// (about 3 s at most with bad connectivity).
+    /// Stops discovery (no more advertising and lookups), then `Endpoint::close`: closes every
+    /// connection with code 0 and waits for the acknowledgements (about 3 s at most with bad
+    /// connectivity).
     pub async fn close(&self) {
+        for task in &self.discovery_tasks {
+            task.abort();
+        }
+        if let Ok(lookups) = self.endpoint.address_lookup() {
+            lookups.clear();
+        }
         self.endpoint.close().await;
     }
+
+    /// Publishes the tags of `topics` as this device's discovery user data (none without a
+    /// topic). Called under the topics lock, so concurrent joins and leaves publish in order;
+    /// iroh republishes only when the data changed.
+    fn publish_topics(&self, topics: &HashSet<Topic>) {
+        self.endpoint
+            .set_user_data_for_address_lookup(user_data_of(topics));
+    }
+}
+
+/// mDNS on the LAN (advertise on): the service resolves ids for the endpoint (capped), and its
+/// events become `PeerSeen` (see `discovery::on_mdns`). A service that cannot start (no IPv4
+/// and no IPv6 multicast socket) is logged and left out; the other paths keep working (SQ32).
+async fn start_mdns(
+    endpoint: &Endpoint,
+    allow_loopback: bool,
+    topics: Arc<Mutex<HashSet<Topic>>>,
+    events: broadcast::Sender<TransportEvent>,
+) -> Option<AbortHandle> {
+    let mdns = match MdnsAddressLookup::builder().build(endpoint.id()) {
+        Ok(mdns) => mdns,
+        Err(e) => {
+            warn!(error = %e, "mDNS unavailable: running without it");
+            return None;
+        }
+    };
+    let lookups = match endpoint.address_lookup() {
+        Ok(lookups) => lookups,
+        Err(e) => {
+            warn!(error = %e, "mDNS not added: endpoint closed");
+            return None;
+        }
+    };
+    lookups.add(Capped::new(mdns.clone(), allow_loopback));
+    // Subscribed before `bind` returns, so no discovery after it is missed.
+    let mut discovered = mdns.subscribe().await;
+    let task = tokio::spawn(async move {
+        // Holds `mdns`: the service stops when this task and the endpoint's lookups drop it.
+        let _mdns = mdns;
+        let mut seen = Seen::default();
+        // iroh-mdns drops events for a full subscriber (20 slots): no await in this loop but
+        // the next event.
+        while let Some(event) = discovered.next().await {
+            let joined: Vec<Topic> = topics
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .copied()
+                .collect();
+            if let Some(seen) = on_mdns(&mut seen, &joined, event) {
+                let _ = events.send(seen);
+            }
+        }
+    });
+    Some(task.abort_handle())
 }
 
 impl Drop for IrohTransport {
     fn drop(&mut self) {
-        // The accept task holds the endpoint; without this it would live on after the transport.
+        // The tasks hold the endpoint and the mDNS service; without this they would live on
+        // after the transport.
         self.accept_task.abort();
+        for task in &self.discovery_tasks {
+            task.abort();
+        }
     }
 }
 
@@ -247,12 +368,22 @@ impl Transport for IrohTransport {
         vec![encode_hint(&self.endpoint.addr(), self.cfg.allow_loopback)]
     }
 
-    /// Topics come with discovery (Task 5).
-    async fn join_topic(&self, _topic: Topic) -> TResult<()> {
+    /// Adds `topic` to this device's discovery user data (its tag; at most
+    /// `discovery::MAX_TAGS` tags are published, the lowest ones). Peers seen on the LAN with
+    /// the tag come as `PeerSeen { topic: Some(topic) }`.
+    async fn join_topic(&self, topic: Topic) -> TResult<()> {
+        let mut topics = self.topics.lock().unwrap_or_else(PoisonError::into_inner);
+        if topics.insert(topic) {
+            self.publish_topics(&topics);
+        }
         Ok(())
     }
 
-    async fn leave_topic(&self, _topic: Topic) -> TResult<()> {
+    async fn leave_topic(&self, topic: Topic) -> TResult<()> {
+        let mut topics = self.topics.lock().unwrap_or_else(PoisonError::into_inner);
+        if topics.remove(&topic) {
+            self.publish_topics(&topics);
+        }
         Ok(())
     }
 

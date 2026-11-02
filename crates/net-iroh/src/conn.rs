@@ -16,9 +16,15 @@
 //! - Each connection counts its open streams ([`StreamSlot`], RAII). A connection with no open
 //!   stream for `conn_idle_close` is closed with code 0, on both sides; the timer runs from the
 //!   connection's start and again from every drop of the count to 0.
+//! - `ConnectionLost` ([`PeerGuards`], RAII; connection model I1): per peer, one guard per dial
+//!   in progress and one per open connection, both directions, all policies (an incoming one
+//!   from the end of its handshake). A dial's guard passes to the connection it made. When the
+//!   peer's last guard drops and it was a connection that ended with an error ([`is_lost`]: not
+//!   a local close and not the peer's application close), `ConnectionLost { peer }` goes out:
+//!   no open connection to the peer remains, and the network ended the last one.
 //!
 //! Locks: `std::sync::Mutex` only, never held across an `.await`. Order: `outgoing`, then
-//! `peers`; the `ConnState` watch, `dialed` and `Inbound` are leaves.
+//! `peers`; the `ConnState` watch, `dialed`, `Inbound` and `PeerGuards` are leaves.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -105,15 +111,18 @@ impl ConnState {
         self.live.borrow().selected
     }
 
+    /// The peer's last reported path is a relay path.
+    fn peer_relayed(&self) -> bool {
+        self.peer_relayed
+            .get()
+            .is_some_and(|r| r.load(Ordering::Acquire))
+    }
+
     /// `Direct` only when this connection's selected path is direct and the peer's last reported
     /// path is not a relay path: another connection's watcher can report the peer's relay
     /// selection before this connection's watcher has seen it.
     pub(crate) fn path(&self) -> PathKind {
-        let peer_relayed = self
-            .peer_relayed
-            .get()
-            .is_some_and(|r| r.load(Ordering::Acquire));
-        if self.selected() == Selected::Direct && !peer_relayed {
+        if self.selected() == Selected::Direct && !self.peer_relayed() {
             PathKind::Direct
         } else {
             PathKind::Relayed
@@ -168,11 +177,18 @@ impl StreamSlot {
         }
     }
 
-    /// A slot for a `DirectOnly` stream: only while the selected path is direct and the
-    /// connection is not violated, checked under the lock that the watcher's decision takes.
+    /// A slot for a `DirectOnly` stream: only while the selected path is direct, the peer's last
+    /// reported path is not a relay path (another connection's watcher can report the relay
+    /// selection before this connection's own watcher has stored it) and the connection is not
+    /// violated, checked under the lock that the watcher's decision takes. A stream counted here
+    /// before a relay selection is stored is violated by that store (`set_selected`). The
+    /// upgrade wait (`direct_slot`) wakes on this connection's own changes only: when only the
+    /// peer's report goes back to direct, it opens at the connection's next change or returns
+    /// `RelayOnly` after its window (fail closed); that report also sends `PathChanged
+    /// { Direct }`, on which core dials again.
     fn direct(state: &Arc<ConnState>) -> Option<StreamSlot> {
         let added = state.live.send_if_modified(|l| {
-            if l.selected != Selected::Direct || state.violated() {
+            if l.selected != Selected::Direct || state.peer_relayed() || state.violated() {
                 return false;
             }
             l.streams += 1;
@@ -194,6 +210,91 @@ impl Drop for StreamSlot {
         self.state
             .live
             .send_modify(|l| l.streams = l.streams.saturating_sub(1));
+    }
+}
+
+/// Whether a connection that ended with `e` was lost to the network: anything but a local close
+/// (`close()`, the idle close, a policy violation, the endpoint's close) and the peer's
+/// application close (its idle close, or the peer quit). The enum is `#[non_exhaustive]`: a new
+/// reason counts as lost.
+pub(crate) fn is_lost(e: &ConnectionError) -> bool {
+    !matches!(
+        e,
+        ConnectionError::LocallyClosed | ConnectionError::ApplicationClosed(_)
+    )
+}
+
+/// Per peer, the guards of the dials in progress and of the open connections (module doc).
+pub(crate) struct PeerGuards {
+    counts: Mutex<HashMap<PeerId, usize>>,
+    events: broadcast::Sender<TransportEvent>,
+}
+
+impl PeerGuards {
+    pub(crate) fn new(events: broadcast::Sender<TransportEvent>) -> Arc<PeerGuards> {
+        Arc::new(PeerGuards {
+            counts: Mutex::new(HashMap::new()),
+            events,
+        })
+    }
+
+    /// A guard of `peer`, for a dial that starts or a connection whose handshake ended.
+    pub(crate) fn hold(self: &Arc<Self>, peer: PeerId) -> PeerGuard {
+        *lock(&self.counts).entry(peer).or_insert(0) += 1;
+        PeerGuard {
+            guards: self.clone(),
+            peer,
+            lost: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self, peer: PeerId) -> usize {
+        lock(&self.counts).get(&peer).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        lock(&self.counts).is_empty()
+    }
+}
+
+/// One dial in progress or one open connection of a peer. Dropped as it is (a dial that ended,
+/// a task that was aborted), it never emits; [`PeerGuard::closed`] gives the connection's close
+/// reason.
+pub(crate) struct PeerGuard {
+    guards: Arc<PeerGuards>,
+    peer: PeerId,
+    /// The connection ended with an error.
+    lost: bool,
+}
+
+impl PeerGuard {
+    /// The connection of this guard ended with `reason`. If it was the peer's last guard and
+    /// `reason` is an error, `ConnectionLost { peer }` goes out.
+    pub(crate) fn closed(mut self, reason: &ConnectionError) {
+        self.lost = is_lost(reason);
+    }
+}
+
+impl Drop for PeerGuard {
+    fn drop(&mut self) {
+        let mut counts = lock(&self.guards.counts);
+        let Some(count) = counts.get_mut(&self.peer) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.peer);
+            if self.lost {
+                debug!("last connection to the peer lost");
+                // Under the lock, so a guard taken after this drop cannot come first.
+                let _ = self
+                    .guards
+                    .events
+                    .send(TransportEvent::ConnectionLost { peer: self.peer });
+            }
+        }
     }
 }
 
@@ -262,6 +363,8 @@ pub(crate) struct Pool {
     dialed: Mutex<HashSet<PeerId>>,
     next_dial: AtomicU64,
     inbound: Arc<Inbound>,
+    /// Dials in progress and open connections per peer (`ConnectionLost`).
+    pub(crate) guards: Arc<PeerGuards>,
     events: broadcast::Sender<TransportEvent>,
 }
 
@@ -281,6 +384,7 @@ impl Pool {
             dialed: Mutex::new(HashSet::new()),
             next_dial: AtomicU64::new(0),
             inbound: Arc::new(Inbound::default()),
+            guards: PeerGuards::new(events.clone()),
             events,
         })
     }
@@ -407,7 +511,10 @@ impl Pool {
                             done: rx.clone(),
                         },
                     );
-                    tokio::spawn(self.clone().dial(key, id, remote, addrs, tx));
+                    // The guard moves into the task: it drops exactly once, also when the
+                    // task is aborted or never runs.
+                    let guard = self.guards.hold(key.peer);
+                    tokio::spawn(self.clone().dial(key, id, remote, addrs, tx, guard));
                     (id, rx)
                 }
             }
@@ -433,6 +540,7 @@ impl Pool {
         remote: iroh::EndpointId,
         addrs: Vec<TransportAddr>,
         done: watch::Sender<Option<Dialed>>,
+        guard: PeerGuard,
     ) {
         let dialed = self
             .endpoint
@@ -451,7 +559,7 @@ impl Pool {
                     // Registered (and its selected path read) under the same lock, so a
                     // `connect` that finds the entry also finds the connection counted and its
                     // path known. Lock order: `outgoing`, then `peers`.
-                    self.track(conn.clone(), state.clone(), key.peer, None);
+                    self.track(conn.clone(), state.clone(), key.peer, None, guard);
                     if ours {
                         outgoing.insert(
                             key,
@@ -517,13 +625,14 @@ impl Pool {
 
     /// Counts `conn` as open to `peer` from now until it closes, starts its path watcher (after
     /// the first snapshot of its selected path) and runs its idle timer. `open` (an incoming
-    /// connection's slot) drops when the connection closes.
+    /// connection's slot) drops when the connection closes; `guard` gets the close reason then.
     fn track(
         self: &Arc<Self>,
         conn: Connection,
         state: Arc<ConnState>,
         peer: PeerId,
         open: Option<OpenGuard>,
+        guard: PeerGuard,
     ) {
         let (registered, peer_relayed) = Registered::new(self.clone(), peer);
         let _ = state.peer_relayed.set(peer_relayed);
@@ -547,6 +656,8 @@ impl Pool {
         let idle = self.idle_close;
         tokio::spawn(async move {
             close_when_idle(&conn, &state, idle).await;
+            // Closed: this resolves at once, with `LocallyClosed` after a local close.
+            let reason = conn.closed().await;
             drop(open);
             if let Some(policy) = state.policy {
                 registered
@@ -554,6 +665,7 @@ impl Pool {
                     .forget(Key::new(peer, policy), conn.stable_id());
             }
             drop(registered);
+            guard.closed(&reason);
         });
     }
 
@@ -581,7 +693,8 @@ impl Pool {
         }
         let peer = PeerId(*conn.remote_id().as_bytes());
         let state = ConnState::new(None);
-        self.track(conn.clone(), state.clone(), peer, Some(open));
+        let guard = self.guards.hold(peer);
+        self.track(conn.clone(), state.clone(), peer, Some(open), guard);
 
         // The first stream exists for this side only after the dialer's first write.
         let first_wait = self.upgrade_window + FIRST_STREAM_EXTRA;
@@ -912,6 +1025,228 @@ mod tests {
         assert!(dialed.is_err());
         assert!(lock(&pool.dialed).contains(&peer));
         local.close().await;
+    }
+
+    fn app_close() -> ConnectionError {
+        ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+            error_code: VarInt::from_u32(0),
+            reason: Default::default(),
+        })
+    }
+
+    fn quic_error() -> iroh::endpoint::TransportError {
+        iroh::endpoint::TransportError::new(
+            iroh::endpoint::TransportErrorCode::PROTOCOL_VIOLATION,
+            "bad frame".into(),
+        )
+    }
+
+    #[test]
+    fn conn_guards_are_raii() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let guards = PeerGuards::new(tx);
+        let (p, q) = (PeerId([1; 32]), PeerId([2; 32]));
+        let lost = |peer| TransportEvent::ConnectionLost { peer };
+
+        // A cancelled dial: its guard drops, count 0, no event.
+        drop(guards.hold(p));
+        assert_eq!(guards.count(p), 0);
+        assert!(rx.try_recv().is_err());
+
+        // A dial's guard passes to the connection it made; that connection times out.
+        let dial = guards.hold(p);
+        assert_eq!(guards.count(p), 1);
+        let conn = dial;
+        conn.closed(&ConnectionError::TimedOut);
+        assert_eq!(guards.count(p), 0);
+        assert_eq!(rx.try_recv().unwrap(), lost(p));
+        assert!(rx.try_recv().is_err(), "one event");
+
+        // Two connections: the first ends with an error, the second with the peer's close.
+        let (c1, c2) = (guards.hold(p), guards.hold(p));
+        c1.closed(&ConnectionError::Reset);
+        assert!(rx.try_recv().is_err(), "another connection remains");
+        c2.closed(&app_close());
+        assert!(rx.try_recv().is_err(), "the peer's close is no error");
+        assert_eq!(guards.count(p), 0);
+
+        // A local close never emits, also for the last connection.
+        guards.hold(p).closed(&ConnectionError::LocallyClosed);
+        assert!(rx.try_recv().is_err());
+
+        // A dial in progress holds the count: the connection's error is not the last word.
+        let dialing = guards.hold(p);
+        guards.hold(p).closed(&ConnectionError::TimedOut);
+        assert!(rx.try_recv().is_err());
+        drop(dialing);
+        assert!(rx.try_recv().is_err(), "a dial guard never emits");
+
+        // Peers are counted apart.
+        let held_q = guards.hold(q);
+        guards
+            .hold(p)
+            .closed(&ConnectionError::ConnectionClosed(quic_error().into()));
+        assert_eq!(rx.try_recv().unwrap(), lost(p));
+        assert_eq!(guards.count(q), 1);
+        held_q.closed(&ConnectionError::TransportError(quic_error()));
+        assert_eq!(rx.try_recv().unwrap(), lost(q));
+        assert!(guards.is_empty());
+
+        // The close reasons that are errors.
+        for e in [
+            ConnectionError::TimedOut,
+            ConnectionError::Reset,
+            ConnectionError::ConnectionClosed(quic_error().into()),
+            ConnectionError::TransportError(quic_error()),
+            ConnectionError::VersionMismatch,
+            ConnectionError::CidsExhausted,
+        ] {
+            assert!(is_lost(&e), "{e}");
+        }
+        for e in [ConnectionError::LocallyClosed, app_close()] {
+            assert!(!is_lost(&e), "{e}");
+        }
+    }
+
+    /// Controller note 5 (Task 4 review): the peer's last reported path counts too, so a
+    /// `DirectOnly` stream is not opened in the gap between another connection's relay report
+    /// and this connection's own watcher.
+    #[test]
+    fn direct_streams_refused_while_the_peer_is_relayed() {
+        let state = ConnState::new(Some(PathPolicy::DirectOnly));
+        let relayed = Arc::new(AtomicBool::new(true));
+        assert!(state.peer_relayed.set(relayed.clone()).is_ok());
+        state.set_selected(Selected::Direct);
+        assert!(
+            StreamSlot::direct(&state).is_none(),
+            "own path direct, the peer's report relayed"
+        );
+        assert_eq!(state.stream_count(), 0);
+        relayed.store(false, Ordering::Release);
+        assert!(StreamSlot::direct(&state).is_some());
+    }
+
+    /// A dial holds one guard of its peer while it runs, also when its caller is gone, and
+    /// drops it when it ends.
+    #[tokio::test]
+    async fn a_dial_holds_its_guard_until_it_ends() {
+        let local = loopback_endpoint().await;
+        let (tx, mut rx) = broadcast::channel(8);
+        let pool = Pool::new(local.clone(), &IrohConfig::default(), tx);
+        // A UDP socket that never reads: the dial waits for an answer.
+        let hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = PeerId(*iroh::SecretKey::generate().public().as_bytes());
+        let caller = tokio::spawn({
+            let (pool, addr) = (pool.clone(), hole.local_addr().unwrap());
+            async move {
+                let _ = pool
+                    .open_stream(peer, vec![TransportAddr::Ip(addr)], PathPolicy::AllowRelay)
+                    .await;
+            }
+        });
+        let start = tokio::time::Instant::now();
+        while pool.guards.count(peer) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the dial starts");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        caller.abort();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            pool.guards.count(peer),
+            1,
+            "the dial runs on without its caller"
+        );
+        assert_eq!(pool.connection_count(peer), 0, "a dial is no connection");
+        local.close().await;
+        let start = tokio::time::Instant::now();
+        while pool.guards.count(peer) != 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the dial ends");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rx.try_recv().is_err(), "a dial never emits ConnectionLost");
+
+        // A dial that fails at once (no address) leaves no count either.
+        let other = loopback_endpoint().await;
+        let pool = Pool::new(
+            other.clone(),
+            &IrohConfig::default(),
+            broadcast::channel(8).0,
+        );
+        assert!(
+            pool.open_stream(peer, Vec::new(), PathPolicy::DirectOnly)
+                .await
+                .is_err()
+        );
+        assert!(pool.guards.is_empty());
+        other.close().await;
+    }
+
+    async fn wait_count(guards: &PeerGuards, peer: PeerId, want: usize) {
+        let start = tokio::time::Instant::now();
+        while guards.count(peer) != want {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "count {} is not {want}",
+                guards.count(peer)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Both directions count: each incoming connection holds a guard of its peer from its
+    /// handshake until it closes, as each outgoing one does.
+    #[tokio::test]
+    async fn incoming_connections_hold_guards() {
+        let (a_end, b_end) = (loopback_endpoint().await, loopback_endpoint().await);
+        let (a_tx, mut a_rx) = broadcast::channel(8);
+        let a = Pool::new(a_end.clone(), &IrohConfig::default(), a_tx);
+        let (b_tx, mut b_rx) = broadcast::channel(8);
+        let b = Pool::new(b_end.clone(), &IrohConfig::default(), b_tx);
+        let (accepted, mut a_streams) = mpsc::channel(8);
+        tokio::spawn(a.clone().accept_loop(accepted));
+        let (pa, pb) = (
+            PeerId(*a_end.id().as_bytes()),
+            PeerId(*b_end.id().as_bytes()),
+        );
+        let addrs: Vec<TransportAddr> = a_end.addr().addrs.into_iter().collect();
+        let mut held = Vec::new();
+        for policy in [PathPolicy::AllowRelay, PathPolicy::DirectOnly] {
+            let mut s = tokio::time::timeout(
+                Duration::from_secs(10),
+                b.open_stream(pa, addrs.clone(), policy),
+            )
+            .await
+            .expect("connect ends")
+            .expect("B connects");
+            tokio::io::AsyncWriteExt::write_all(&mut s, b"x")
+                .await
+                .unwrap();
+            let (from, sa, _in_flight) =
+                tokio::time::timeout(Duration::from_secs(10), a_streams.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(from, pb);
+            held.push((s, sa));
+        }
+        wait_count(&a.guards, pb, 2).await;
+        assert_eq!(b.guards.count(pa), 2);
+        assert_eq!(a.connection_count(pb), 2);
+        // B quits: B's connections close locally, A reads the peer's close (no error); every
+        // guard goes, and neither side sends ConnectionLost.
+        b_end.close().await;
+        wait_count(&a.guards, pb, 0).await;
+        wait_count(&b.guards, pa, 0).await;
+        assert!(
+            a_rx.try_recv().is_err(),
+            "a peer that quit is no ConnectionLost"
+        );
+        assert!(
+            b_rx.try_recv().is_err(),
+            "this side's own close is no ConnectionLost"
+        );
+        drop(held);
+        a_end.close().await;
     }
 
     #[test]

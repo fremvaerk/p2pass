@@ -8,13 +8,18 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::future::join_all;
+use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{RelayMode, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{EndpointAddr, RelayMap, RelayUrl, TransportAddr};
+use p2pass_core::model::{Entry, EntryBody, Login};
+use p2pass_core::testutil::PAIRED_PASSWORD;
 use p2pass_core::wire::{self, Msg};
 use p2pass_core::{
-    AddrHint, PathKind, PathPolicy, PeerId, Stream, Transport, TransportError, TransportEvent,
+    AddrHint, CoreEvent, Node, PathKind, PathPolicy, PeerId, Stream, Topic, Transport,
+    TransportError, TransportEvent,
 };
+use p2pass_net_iroh::discovery::CappedBuilder;
 use p2pass_net_iroh::hints::{
     HINT_DIRECT_ADDRS, HINT_RELAY_URLS, MAX_DIRECT_ADDRS, MAX_HINT_BYTES, MAX_RELAY_URLS,
     cap_addrs, decode_hint, encode_hint,
@@ -1051,4 +1056,516 @@ fn hint_caps_and_orders_addresses() {
         decode_hint(&looped_hint, true),
         Some(vec![loop_4.clone(), loop_6.clone()])
     );
+}
+
+// ---- Task 5: topics, connection events, a Node on iroh ----
+
+/// Every user data the endpoint publishes to its lookup services, in order.
+#[derive(Debug, Default, Clone)]
+struct Published(Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+impl iroh::address_lookup::AddressLookup for Published {
+    fn publish(&self, data: &iroh::address_lookup::EndpointData) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(data.user_data().map(|u| u.to_string()));
+    }
+}
+
+impl Published {
+    fn last(&self) -> Option<Option<String>> {
+        self.0.lock().unwrap().last().cloned()
+    }
+}
+
+#[tokio::test]
+async fn topics_are_published_as_user_data() {
+    let a = local(local_cfg()).await;
+    let published = Published::default();
+    a.endpoint()
+        .address_lookup()
+        .unwrap()
+        .add(published.clone());
+    let (t1, t2) = (Topic([0xab; 32]), Topic([0x01; 32]));
+    a.join_topic(t1).await.unwrap();
+    a.join_topic(t2).await.unwrap();
+    a.join_topic(t1).await.unwrap();
+    let both = Some(Some("t=01010101,abababab".to_string()));
+    wait_until(WAIT, "both tags published, in tag order", || {
+        published.last() == both
+    })
+    .await;
+    a.leave_topic(t2).await.unwrap();
+    let one = Some(Some("t=abababab".to_string()));
+    wait_until(WAIT, "t2's tag gone", || published.last() == one).await;
+    a.leave_topic(t1).await.unwrap();
+    wait_until(WAIT, "no user data without a topic", || {
+        published.last() == Some(None)
+    })
+    .await;
+    a.close().await;
+}
+
+/// The next `ConnectionLost` within `limit`, or None.
+async fn next_connection_lost(
+    events: &mut (impl futures::Stream<Item = TransportEvent> + Unpin),
+    limit: Duration,
+) -> Option<PeerId> {
+    timeout(limit, async {
+        while let Some(event) = events.next().await {
+            if let TransportEvent::ConnectionLost { peer } = event {
+                return Some(peer);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tokio::test]
+async fn one_closed_stream_is_not_connection_lost() {
+    let a = local(local_cfg()).await;
+    let b = local(local_cfg()).await;
+    let (pa, pb) = (a.local_peer_id(), b.local_peer_id());
+    let (mut a_events, mut b_events) = (a.events(), b.events());
+    // Two sessions (two vaults shared with one peer): two streams on one connection.
+    let mut s1 = dial(&b, &a, PathPolicy::AllowRelay).await;
+    s1.write_all(b"1").await.unwrap();
+    let (_, mut r1) = accept(&a).await;
+    let mut s2 = dial(&b, &a, PathPolicy::AllowRelay).await;
+    s2.write_all(b"2").await.unwrap();
+    let (_, mut r2) = accept(&a).await;
+    let mut one = [0u8; 1];
+    timeout(WAIT, r2.read_exact(&mut one))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&one, b"2");
+    assert_eq!((a.connection_count(pb), b.connection_count(pa)), (1, 1));
+
+    // The peer ends one session: its stream ends, the other session goes on.
+    drop(s1);
+    let mut rest = Vec::new();
+    timeout(WAIT, r1.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rest, b"1");
+    s2.write_all(b"x").await.unwrap();
+    timeout(WAIT, r2.read_exact(&mut one))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&one, b"x");
+    r2.write_all(b"y").await.unwrap();
+    timeout(WAIT, s2.read_exact(&mut one))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&one, b"y");
+    assert_eq!((a.connection_count(pb), b.connection_count(pa)), (1, 1));
+    assert_eq!(
+        next_connection_lost(&mut a_events, Duration::from_secs(1)).await,
+        None
+    );
+    assert_eq!(
+        next_connection_lost(&mut b_events, Duration::from_millis(100)).await,
+        None
+    );
+    drop((s2, r1, r2));
+    close_all(&[&a, &b]).await;
+}
+
+/// QUIC idle timeout 3 s with a 1 s keep-alive: a vanished peer times out within seconds.
+fn short_idle(cfg: IrohConfig) -> IrohConfig {
+    IrohConfig {
+        idle_timeout: Duration::from_secs(3),
+        keep_alive: Duration::from_secs(1),
+        ..cfg
+    }
+}
+
+/// B on its own runtime in a std thread; B dials A. First B opens a connection with one stream,
+/// drops the stream and lets its idle close (1 s) end the connection. Then, on `second`, B opens
+/// a new connection with a stream that it writes once and keeps. On `vanish` B's runtime is
+/// shut down with `shutdown_background` and nothing of B is dropped, so no CONNECTION_CLOSE ever
+/// leaves B (as in `vanished_peer_times_out`).
+struct VanishingDialer {
+    id: PeerId,
+    first_closed: tokio::sync::oneshot::Receiver<()>,
+    second: tokio::sync::oneshot::Sender<()>,
+    vanish: std::sync::mpsc::Sender<()>,
+    gone: tokio::sync::oneshot::Receiver<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+async fn vanishing_dialer(a: &IrohTransport) -> VanishingDialer {
+    let (pa, a_hint) = (a.local_peer_id(), hint(a));
+    let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+    let (first_tx, first_closed) = tokio::sync::oneshot::channel();
+    let (second, second_rx) = tokio::sync::oneshot::channel::<()>();
+    let (vanish, vanish_rx) = std::sync::mpsc::channel::<()>();
+    let (gone_tx, gone) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let held = rt.block_on(async move {
+            let b = local(short_idle(IrohConfig {
+                conn_idle_close: Duration::from_secs(1),
+                ..local_cfg()
+            }))
+            .await;
+            id_tx.send(b.local_peer_id()).unwrap();
+            let mut s = b
+                .connect(pa, Some(a_hint.clone()), PathPolicy::AllowRelay)
+                .await
+                .unwrap();
+            s.write_all(b"1").await.unwrap();
+            drop(s);
+            wait_until(WAIT, "B's idle close", || b.connection_count(pa) == 0).await;
+            first_tx.send(()).unwrap();
+            second_rx.await.unwrap();
+            let mut s = b
+                .connect(pa, Some(a_hint), PathPolicy::AllowRelay)
+                .await
+                .unwrap();
+            s.write_all(b"2").await.unwrap();
+            (b, s)
+        });
+        vanish_rx.recv().unwrap();
+        rt.shutdown_background();
+        // B's handles are never dropped: a drop could send a close or need the runtime.
+        std::mem::forget(held);
+        gone_tx.send(()).unwrap();
+    });
+    let id = timeout(WAIT, id_rx).await.unwrap().unwrap();
+    VanishingDialer {
+        id,
+        first_closed,
+        second,
+        vanish,
+        gone,
+        thread,
+    }
+}
+
+#[tokio::test]
+async fn connection_lost_only_when_last_connection_dies() {
+    // A keeps the default 60 s idle close: the first connection is closed by B (A reads
+    // ApplicationClosed), and A's own idle close never fires in this test.
+    let a = local(short_idle(local_cfg())).await;
+    let mut events = a.events();
+    let b = vanishing_dialer(&a).await;
+
+    // 1. B's streams end and B's idle close closes the connection: no ConnectionLost.
+    let (from, mut s1) = accept(&a).await;
+    assert_eq!(from, b.id);
+    let mut rest = Vec::new();
+    timeout(WAIT, s1.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rest, b"1");
+    timeout(WAIT, b.first_closed).await.unwrap().unwrap();
+    wait_until(WAIT, "A sees B's close", || a.connection_count(b.id) == 0).await;
+    assert_eq!(
+        next_connection_lost(&mut events, Duration::from_secs(1)).await,
+        None,
+        "a peer's close is no ConnectionLost"
+    );
+
+    // 2. A new connection with a stream that A keeps open (a read pending on it), then B
+    // vanishes: exactly one ConnectionLost, after the idle timeout.
+    b.second.send(()).unwrap();
+    let (from, mut s2) = accept(&a).await;
+    assert_eq!(from, b.id);
+    let mut one = [0u8; 1];
+    timeout(WAIT, s2.read_exact(&mut one))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&one, b"2");
+    let read = tokio::spawn(async move { s2.read_exact(&mut one).await.map(|_| ()) });
+    assert_eq!(a.connection_count(b.id), 1);
+    b.vanish.send(()).unwrap();
+    timeout(WAIT, b.gone).await.unwrap().unwrap();
+    b.thread.join().unwrap();
+    let gone = Instant::now();
+    assert_eq!(
+        next_connection_lost(&mut events, Duration::from_secs(3 + 2)).await,
+        Some(b.id),
+        "ConnectionLost within the idle timeout + 2 s"
+    );
+    eprintln!(
+        "connection_lost_only_when_last_connection_dies: ConnectionLost after {:?}",
+        gone.elapsed()
+    );
+    assert!(
+        gone.elapsed() >= Duration::from_secs(2),
+        "not before the idle timeout: {:?}",
+        gone.elapsed()
+    );
+    let err = timeout(WAIT, read)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("the pending read fails");
+    assert_eq!(
+        p2pass_core::classify(&err),
+        TransportError::Timeout,
+        "{err}"
+    );
+    assert_eq!(a.connection_count(b.id), 0);
+    assert_eq!(
+        next_connection_lost(&mut events, Duration::from_secs(2)).await,
+        None,
+        "exactly one ConnectionLost"
+    );
+    a.close().await;
+}
+
+fn login(title: &str) -> Entry {
+    Entry::new(EntryBody::Login(Login {
+        title: title.into(),
+        username: "user".into(),
+        password: "pw".into(),
+        urls: vec![],
+        totp_secret: None,
+        notes: String::new(),
+    }))
+}
+
+/// Two `Node<IrohTransport>` on loopback (relay off, mDNS and pkarr off) pair through an invite
+/// and sync both ways. Only B stores a hint (A's, from the invite): A's dials to B fail (no
+/// address, no lookup), and B's session carries the vault.
+#[tokio::test]
+async fn node_sync_over_iroh_localhost() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _, _) = p2pass_core::testutil::core_in(da.path());
+    let (b, _, _) = p2pass_core::testutil::core_in(db.path());
+    a.setup(PAIRED_PASSWORD).unwrap();
+    b.setup(PAIRED_PASSWORD).unwrap();
+    let vault = a.vault().create("Shared").unwrap();
+    let ta = local_with(a.transport_secret_key(), local_cfg()).await;
+    let tb = local_with(b.transport_secret_key(), local_cfg()).await;
+    let na = Node::start(a.clone(), ta.clone());
+    let nb = Node::start(b.clone(), tb.clone());
+
+    let mut a_events = a.events();
+    let ticket = na.invite().create(vault).unwrap();
+    let join = timeout(WAIT, nb.invite().accept(&ticket.code))
+        .await
+        .expect("join request within 10 s")
+        .expect("B reaches A");
+    let (request, sas) = timeout(WAIT, async {
+        loop {
+            match a_events.recv().await {
+                Ok(CoreEvent::JoinConfirm { request, sas, .. }) => return (request, sas),
+                Ok(_) => {}
+                Err(e) => panic!("core events: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("JoinConfirm on A");
+    assert_eq!(sas, join.sas(), "both sides show the same code");
+    na.invite().confirm(request, true);
+    assert_eq!(timeout(WAIT, join.finish()).await.unwrap().unwrap(), vault);
+
+    let sync = Duration::from_secs(20);
+    let from_a = a.entry().save(vault, &login("from A")).unwrap();
+    let from_b = b.entry().save(vault, &login("from B")).unwrap();
+    wait_until(sync, "A's login reaches B", || {
+        b.entry().get(vault, from_a).is_ok()
+    })
+    .await;
+    wait_until(sync, "B's login reaches A", || {
+        a.entry().get(vault, from_b).is_ok()
+    })
+    .await;
+    na.shutdown().await;
+    nb.shutdown().await;
+    close_all(&[&ta, &tb]).await;
+}
+
+// ---- Task 5: lookups ----
+
+/// The origin of the local DNS server (`DnsPkarrServer`).
+const DNS_ORIGIN: &str = "dns.p2pass.test";
+
+/// An endpoint on 127.0.0.1 with the local relay and the local pkarr/DNS servers, built as
+/// `pkarr_dns: true` builds it with n0's servers: a pkarr publisher (its default filter publishes
+/// the relay URL only) and the pkarr and DNS resolvers, each inside `CappedBuilder`.
+async fn with_lookups(
+    map: &RelayMap,
+    dns: &iroh::test_utils::DnsPkarrServer,
+) -> Arc<IrohTransport> {
+    let cfg = IrohConfig {
+        relay: RelayChoice::Custom(map.clone()),
+        ..local_cfg()
+    };
+    let t = IrohTransport::bind_with(new_secret(), cfg, |b| {
+        b.ca_tls_config(CaTlsConfig::insecure_skip_verify())
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .dns_resolver(dns.dns_resolver())
+            .address_lookup(PkarrPublisher::builder(dns.pkarr_url().clone()))
+            .address_lookup(CappedBuilder::new(
+                PkarrResolver::builder(dns.pkarr_url().clone()),
+                true,
+            ))
+            .address_lookup(CappedBuilder::new(
+                DnsAddressLookup::builder(DNS_ORIGIN.to_string()),
+                true,
+            ))
+    })
+    .await
+    .unwrap();
+    timeout(WAIT, t.endpoint().online())
+        .await
+        .expect("online within 10 s");
+    t
+}
+
+#[tokio::test]
+async fn stale_hint_falls_back_to_lookup() {
+    let (map, url, _relay) = relay_server().await;
+    let dns = iroh::test_utils::DnsPkarrServer::run_with_origin(DNS_ORIGIN.to_string())
+        .await
+        .unwrap();
+    let a = with_lookups(&map, &dns).await;
+    let b = with_lookups(&map, &dns).await;
+    let a_id = a.endpoint().id();
+    dns.on_endpoint(&a_id, WAIT).await.expect("A publishes");
+
+    // The record holds A's relay URL only (the publisher's relay-only filter); B finds it
+    // through its capped lookups.
+    let found = timeout(WAIT, async {
+        let mut results = b.endpoint().address_lookup().unwrap().resolve(a_id);
+        while let Some(result) = results.next().await {
+            if let Ok(Ok(item)) = result {
+                return item.addrs().cloned().collect::<Vec<_>>();
+            }
+        }
+        panic!("no lookup result for A");
+    })
+    .await
+    .expect("lookup within 10 s");
+    assert_eq!(found, vec![TransportAddr::Relay(url.clone())]);
+
+    // A hint whose only address is a dead port: a bound UDP socket that never reads.
+    let hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let stale = encode_hint(
+        &EndpointAddr::from_parts(a_id, [TransportAddr::Ip(hole.local_addr().unwrap())]),
+        true,
+    );
+    let start = Instant::now();
+    let mut s = timeout(
+        WAIT,
+        b.connect(
+            a.local_peer_id(),
+            Some(stale.clone()),
+            PathPolicy::AllowRelay,
+        ),
+    )
+    .await
+    .expect("connect within 10 s")
+    .expect("AllowRelay connects through the lookup");
+    eprintln!(
+        "stale_hint_falls_back_to_lookup: AllowRelay after {:?}",
+        start.elapsed()
+    );
+    s.write_all(b"r").await.unwrap();
+    let (from, _sa) = accept(&a).await;
+    assert_eq!(from, b.local_peer_id());
+
+    let start = Instant::now();
+    let mut d = timeout(
+        UPGRADE_WAIT,
+        b.connect(a.local_peer_id(), Some(stale), PathPolicy::DirectOnly),
+    )
+    .await
+    .expect("connect within the window")
+    .expect("DirectOnly connects after the upgrade");
+    eprintln!(
+        "stale_hint_falls_back_to_lookup: DirectOnly after {:?}",
+        start.elapsed()
+    );
+    assert_eq!(d.path(), PathKind::Direct);
+    d.write_all(b"d").await.unwrap();
+    let (from, sd) = accept(&a).await;
+    assert_eq!(from, b.local_peer_id());
+    assert_eq!(sd.path(), PathKind::Direct);
+    drop((s, d, sd));
+    close_all(&[&a, &b]).await;
+}
+
+/// Manual checklist L1 (needs multicast on a real interface; may ask for the Local Network
+/// permission). Two transports with mDNS and nothing else: B sees A with their shared topic and
+/// dials A by id only.
+#[tokio::test]
+#[ignore = "network"]
+async fn mdns_discovers_without_hints() {
+    let cfg = IrohConfig {
+        relay: RelayChoice::Disabled,
+        mdns: true,
+        pkarr_dns: false,
+        ..IrohConfig::default()
+    };
+    let a = IrohTransport::bind(new_secret(), cfg.clone())
+        .await
+        .unwrap();
+    let b = IrohTransport::bind(new_secret(), cfg).await.unwrap();
+    let mut events = b.events();
+    let topic = Topic(rand_bytes());
+    b.join_topic(topic).await.unwrap();
+    a.join_topic(topic).await.unwrap();
+    let start = Instant::now();
+    // A failure here with `lan_blocked` true is the Local Network denial of the app that runs
+    // the test (TN3179), not a defect of discovery.
+    let mut lan_blocked = false;
+    let want = TransportEvent::PeerSeen {
+        peer: a.local_peer_id(),
+        topic: Some(topic),
+    };
+    let seen = timeout(WAIT, async {
+        while let Some(event) = events.next().await {
+            match event {
+                TransportEvent::LanBlocked { blocked } => lan_blocked = blocked,
+                event if event == want => return,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        seen.is_ok(),
+        "PeerSeen {{ A, topic }} within 10 s (LanBlocked {{ blocked: true }} seen: {lan_blocked})"
+    );
+    eprintln!(
+        "mdns_discovers_without_hints: PeerSeen after {:?}",
+        start.elapsed()
+    );
+    let mut s = timeout(
+        WAIT,
+        b.connect(a.local_peer_id(), None, PathPolicy::DirectOnly),
+    )
+    .await
+    .expect("connect within 10 s")
+    .expect("B dials A by id through mDNS");
+    s.write_all(b"x").await.unwrap();
+    let (from, _sa) = accept(&a).await;
+    assert_eq!(from, b.local_peer_id());
+    close_all(&[&a, &b]).await;
+}
+
+fn rand_bytes() -> [u8; 32] {
+    iroh::SecretKey::generate().to_bytes()
 }
