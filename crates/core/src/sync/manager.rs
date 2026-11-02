@@ -11,6 +11,12 @@
 //! - the invite watcher (`Invites::watch`): burns pending invites on a lock and on their local
 //!   deadline (plan 1B Task 6).
 //!
+//! Leave (plan 1B Task 8). `quiesce` marks the vault as leaving, drops its slots (which cancels
+//! their tasks), burns its invite and waits until its slot tasks are gone (`Live`). A leaving
+//! vault gets no view, no dial and no `Hello` answer. `forget` then drops what the manager keeps
+//! of the vault, and `resume` clears the mark when the leave failed. `Node::leave` runs them
+//! around `Core::leave_vault`.
+//!
 //! State. One std `Mutex<State>`, never held across an `.await` and never held while the store
 //! mutex, the key store or the transport is used. Each (vault, peer) has at most one `Slot`: a
 //! dial in progress or an open session. A slot carries an id; a task reports its outcome only
@@ -134,6 +140,60 @@ pub(crate) async fn answer_and_close(stream: &mut Box<dyn Stream>, msg: &Msg) {
             .map_err(|e| Error::Transport(crate::transport::classify(&e)))
     })
     .await;
+}
+
+/// How many tasks of each vault own a session slot: a dial, or an accepted stream that passed
+/// the `Hello` checks. A task holds a [`LiveGuard`] from the moment its slot exists until its
+/// future is gone, finished or dropped by a cancel. A poll that runs finishes before its future
+/// drops, so when `idle(vault)` returns no task of the vault writes the store any more (Leave).
+/// A leaf lock of its own: a guard may drop anywhere, also with the state lock held.
+#[derive(Default)]
+struct Live {
+    counts: Mutex<HashMap<VaultId, usize>>,
+    ended: Notify,
+}
+
+/// A running slot task of a vault (see [`Live`]).
+pub(crate) struct LiveGuard {
+    live: Arc<Live>,
+    vault: VaultId,
+}
+
+impl Live {
+    fn enter(live: &Arc<Live>, vault: VaultId) -> LiveGuard {
+        *lock(&live.counts).entry(vault).or_default() += 1;
+        LiveGuard {
+            live: Arc::clone(live),
+            vault,
+        }
+    }
+
+    /// Returns when no slot task of `vault` lives.
+    async fn idle(&self, vault: VaultId) {
+        loop {
+            // Before the check: an end after the check wakes this future.
+            let ended = self.ended.notified();
+            if !lock(&self.counts).contains_key(&vault) {
+                return;
+            }
+            ended.await;
+        }
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        {
+            let mut counts = lock(&self.live.counts);
+            if let Some(n) = counts.get_mut(&self.vault) {
+                *n -= 1;
+                if *n == 0 {
+                    counts.remove(&self.vault);
+                }
+            }
+        }
+        self.live.ended.notify_waiters();
+    }
 }
 
 /// What the scheduler knows of one vault, read from the store at each scan.
@@ -303,6 +363,11 @@ struct State {
     topics: Vec<(VaultId, Topic)>,
     /// Topics joined, or being joined.
     joined: HashSet<Topic>,
+    /// Vaults a `Node::leave` works on: no view, no dial, no `Hello` answer.
+    leaving: HashSet<VaultId>,
+    /// Counts the vaults forgotten (`Manager::forget`). A scan or a topic read that started
+    /// before a forget and ends after it holds stale data and is dropped.
+    forgets: u64,
     views: BTreeMap<VaultId, View>,
     peers: HashMap<(VaultId, PeerId), Peer>,
     slots: HashMap<(VaultId, PeerId), Slot>,
@@ -531,6 +596,8 @@ pub(crate) struct Manager<T: Transport> {
     emit: Mutex<()>,
     /// Scheduler trigger: `sync_now` and every outcome that changes a due time.
     wake: Notify,
+    /// The slot tasks that live, per vault (Leave waits on it).
+    live: Arc<Live>,
     /// The invites this device issued and has not burned (plan 1B Task 6).
     invites: Invites,
     /// The open confirm dialogs of joins to this device (`InviteApi::confirm`).
@@ -560,6 +627,7 @@ impl<T: Transport> Manager<T> {
             }),
             emit: Mutex::new(()),
             wake: Notify::new(),
+            live: Arc::default(),
             invites: Invites::default(),
             confirms: Confirms::default(),
             #[cfg(test)]
@@ -731,10 +799,19 @@ impl<T: Transport> Manager<T> {
         }
     }
 
-    /// The topics of every vault, from the key store. A failure keeps the last list.
+    /// The topics of every vault, from the key store. A failure keeps the last list. A list
+    /// read while a leave finished is stale (it may name the vault): it is read again.
     fn refresh_topics(&self) {
-        if let Ok(topics) = self.core.vault_topics() {
-            self.state().topics = topics;
+        loop {
+            let forgets = self.state().forgets;
+            let Ok(topics) = self.core.vault_topics() else {
+                return;
+            };
+            let mut st = self.state();
+            if st.forgets == forgets {
+                st.topics = topics;
+                return;
+            }
         }
     }
 
@@ -765,15 +842,27 @@ impl<T: Transport> Manager<T> {
     /// Reads the vaults from the store, joins new topics, and dials every member that has no
     /// slot, is not relay-only and is due.
     fn scan(self: &Arc<Self>) {
-        let topics = self.state().topics.clone();
+        let (topics, forgets) = {
+            let st = self.state();
+            (st.topics.clone(), st.forgets)
+        };
         let read: Vec<(VaultId, Option<View>)> = topics
             .iter()
             .map(|(vault, topic)| (*vault, self.read_view(*vault, *topic).ok()))
             .collect();
         let now = Instant::now();
         self.update(|st| {
+            if st.forgets != forgets {
+                // A leave finished while this scan read the store: a view of the left vault may
+                // be among them. Scan again.
+                self.wake.notify_one();
+                return;
+            }
             let mut views = BTreeMap::new();
             for (vault, view) in read {
+                if st.leaving.contains(&vault) {
+                    continue;
+                }
                 // A failed read keeps the last view of the vault.
                 if let Some(view) = view.or_else(|| st.views.remove(&vault)) {
                     views.insert(vault, view);
@@ -784,8 +873,8 @@ impl<T: Transport> Manager<T> {
             if st.stopped {
                 return;
             }
-            for (_, topic) in &topics {
-                if st.joined.insert(*topic) {
+            for (vault, topic) in &topics {
+                if !st.leaving.contains(vault) && st.joined.insert(*topic) {
                     let manager = Arc::clone(self);
                     let topic = *topic;
                     spawn_in(st, async move { manager.join(topic).await });
@@ -807,6 +896,7 @@ impl<T: Transport> Manager<T> {
             }
             for (key, topic, policy, hint) in dials {
                 let id = st.take_id();
+                let live = Live::enter(&self.live, key.0);
                 let (cancel, cancelled) = oneshot::channel();
                 st.peer(key);
                 st.slots.insert(
@@ -824,6 +914,7 @@ impl<T: Transport> Manager<T> {
                 spawn_in(
                     st,
                     cancellable(cancelled, async move {
+                        let _live = live;
                         manager.dial(key, id, topic, policy, hint).await;
                     }),
                 );
@@ -868,6 +959,10 @@ impl<T: Transport> Manager<T> {
         let joined = tokio::time::timeout(NETWORK_WAIT, self.transport.join_topic(topic)).await;
         if !matches!(joined, Ok(Ok(()))) {
             self.state().joined.remove(&topic);
+        } else if !self.state().joined.contains(&topic) {
+            // A leave forgot the topic while this join ran, and its `leave_topic` may have
+            // come first: leave it again.
+            let _ = tokio::time::timeout(NETWORK_WAIT, self.transport.leave_topic(topic)).await;
         }
     }
 
@@ -1004,9 +1099,9 @@ impl<T: Transport> Manager<T> {
         let [topic] = *vaults else {
             return;
         };
-        let vault = self
-            .vault_of(topic)
-            .filter(|vault| peer != self.me && self.is_member(*vault, peer));
+        let vault = self.vault_of(topic).filter(|vault| {
+            peer != self.me && self.is_member(*vault, peer) && !self.state().leaving.contains(vault)
+        });
         let Some(vault) = vault else {
             return answer_and_close(&mut stream, &refusal()).await;
         };
@@ -1020,7 +1115,7 @@ impl<T: Transport> Manager<T> {
         let policy = policy(allow_relay);
         let (cancel, cancelled) = oneshot::channel();
         let claimed = self.update(|st| {
-            if st.stopped {
+            if st.stopped || st.leaving.contains(&vault) {
                 return None;
             }
             let now = Instant::now();
@@ -1052,9 +1147,10 @@ impl<T: Transport> Manager<T> {
             {
                 st.log.sessions_started += 1;
             }
-            Some((id, rx))
+            Some((id, rx, Live::enter(&self.live, vault)))
         });
-        let Some((id, path)) = claimed else {
+        // Held until this stream is done: a leave waits for it.
+        let Some((id, path, _live)) = claimed else {
             return;
         };
         self.seen(vault, peer, device_name);
@@ -1189,7 +1285,62 @@ impl<T: Transport> Manager<T> {
             .tx(|tx| Store::upsert_peer_seen(tx, vault, peer, Some(device_name), None, now));
     }
 
+    // --- leave ---
+
+    /// Leave (a): stops everything of `vault` and returns when no slot task of it lives, so no
+    /// session writes into the vault afterwards. The vault is marked as leaving first: it gets
+    /// no view, no dial and no `Hello` answer, and its slots and its pending invite go. Waits at
+    /// most `NETWORK_WAIT`; on a timeout the mark is cleared again (`Transport(Timeout)`).
+    pub(crate) async fn quiesce(&self, vault: VaultId) -> Result<()> {
+        self.update(|st| {
+            st.leaving.insert(vault);
+            st.views.remove(&vault);
+            st.slots.retain(|(v, _), _| *v != vault);
+        });
+        self.invites.burn_vault(vault);
+        match tokio::time::timeout(NETWORK_WAIT, self.live.idle(vault)).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.resume(vault);
+                Err(Error::Transport(TransportError::Timeout))
+            }
+        }
+    }
+
+    /// The leave of `vault` failed before it deleted anything: clears the mark, and the next
+    /// scan dials the members again.
+    pub(crate) fn resume(&self, vault: VaultId) {
+        self.update(|st| {
+            st.leaving.remove(&vault);
+        });
+        self.wake.notify_one();
+    }
+
+    /// Leave (d), after the vault is deleted: drops what the manager keeps of it (view, retry
+    /// state, topic and its pending invite), so no `SyncStatus` is sent for it and
+    /// `sync_status(vault)` is `NoPeers`. `topic` is the topic of the vault, if it had one.
+    pub(crate) fn forget(&self, vault: VaultId, topic: Option<Topic>) {
+        self.update(|st| {
+            st.leaving.remove(&vault);
+            st.forgets += 1;
+            st.views.remove(&vault);
+            st.peers.retain(|(v, _), _| *v != vault);
+            st.topics.retain(|(v, _)| *v != vault);
+            if let Some(topic) = topic {
+                st.joined.remove(&topic);
+            }
+        });
+        // An invite made after `quiesce` burned the last one.
+        self.invites.burn_vault(vault);
+    }
+
     // --- test hooks ---
+
+    /// A guard as a slot task of `vault` holds one: a leave of `vault` waits until it drops.
+    #[cfg(test)]
+    pub(crate) fn hold_task(&self, vault: VaultId) -> LiveGuard {
+        Live::enter(&self.live, vault)
+    }
 
     #[cfg(test)]
     fn log_dial(&self, (vault, peer): (VaultId, PeerId)) {

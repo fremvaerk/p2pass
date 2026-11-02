@@ -1437,6 +1437,93 @@ mod tests {
         nb.shutdown().await;
     }
 
+    /// A full join of B into the vault of A: invite, accept, confirm, finish.
+    async fn join_b(p: &Pair) {
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        p.a.invite().confirm(c.request, true);
+        assert_eq!(bounded("finish", js.finish()).await.unwrap(), p.vault);
+    }
+
+    async fn wait_for_entry(core: &Core, vault: VaultId, entry: EntryId) {
+        bounded("the entry arrives", async {
+            while core.entry().get(vault, entry).is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rejoin_after_leave_works() {
+        let p = Pair::new();
+        let b = p.b.core();
+        join_b(&p).await;
+        wait_for_entry(b, p.vault, p.entry).await;
+        // B writes before it leaves, and A holds the record.
+        let mine = b.entry().save(p.vault, &login("from b")).unwrap();
+        wait_for_entry(p.a.core(), p.vault, mine).await;
+
+        p.b.leave(p.vault).await.unwrap();
+        assert!(vault_names(b).is_empty());
+        assert!(!knows(b, p.vault));
+        assert!(b.entry().get(p.vault, p.entry).is_err());
+        // A still lists B, and B takes part in nothing.
+        assert!(members(p.a.core(), p.vault).contains(&p.b_id()));
+
+        // A fresh invite, the same steps: the leave deleted the `vaults` row, so the join
+        // inserts it again, and the topic is joined again.
+        join_b(&p).await;
+        assert_eq!(vault_names(b), ["Shared"]);
+        let mut both = vec![p.a_id(), p.b_id()];
+        both.sort();
+        for core in [p.a.core(), b] {
+            let mut got = members(core, p.vault);
+            got.sort();
+            assert_eq!(got, both);
+        }
+        let transport = p.net.transport(p.b_id());
+        let topic = core_topic(b, p.vault);
+        bounded("B joins the topic again", async {
+            while !transport.has_topic(topic) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        // Everything comes back from A, B's own record too.
+        wait_for_entry(b, p.vault, p.entry).await;
+        wait_for_entry(b, p.vault, mine).await;
+        // B writes again once it has its own history (the own-author rule holds writes until
+        // then), and A takes the record: no fork.
+        let again = bounded("B can write", async {
+            loop {
+                match b.entry().save(p.vault, &login("after the rejoin")) {
+                    Ok(id) => return id,
+                    Err(Error::OwnHistoryBehind) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        })
+        .await;
+        wait_for_entry(p.a.core(), p.vault, again).await;
+        assert!(p.a.core().vault().list().unwrap()[0].forked.is_empty());
+        assert!(b.vault().list().unwrap()[0].forked.is_empty());
+        p.shutdown().await;
+    }
+
+    fn core_topic(core: &Core, vault: VaultId) -> crate::Topic {
+        core.vault_topics()
+            .unwrap()
+            .into_iter()
+            .find(|(v, _)| *v == vault)
+            .expect("the vault has a topic")
+            .1
+    }
+
     #[tokio::test]
     async fn joiner_on_relay_only_path_gets_relay_only() {
         let p = Pair::new();

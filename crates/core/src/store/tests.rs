@@ -727,6 +727,78 @@ fn vaults_and_genesis_roundtrip() {
     assert_eq!(s.vault_ids().unwrap(), [a, b]);
 }
 
+/// One row in every table that holds rows of `vault`.
+fn seed_vault(s: &mut Store, vault: VaultId) {
+    use crate::members::{MemberRecord, Role};
+    let a = test_identity();
+    let b = identity_n(0x55);
+    let hlc = Hlc {
+        wall_ms: 10,
+        counter: 0,
+    };
+    let entry_id = EntryId([7; 16]);
+    s.tx(|tx| {
+        Store::insert_vault(tx, vault, a.peer_id())?;
+        Store::put_wrapped_key(tx, vault, 0, &[1, 2, 3])?;
+        Store::insert_record(tx, &rec_by(vault, entry_id, &a, 1, 10, 0))?;
+        Store::insert_quarantine(tx, &rec_by(vault, entry_id, &a, 2, 11, 0), "reason")?;
+        Store::put_index_row(tx, vault, entry_id, (0, 0), (10, 0, a.peer_id()), &[9])?;
+        let member = MemberRecord::sign(vault, b.peer_id(), b.enc_public(), Role::Full, hlc, &a);
+        Store::insert_member(tx, &member)?;
+        Store::upsert_peer_seen(tx, vault, b.peer_id(), Some("b"), None, 1)?;
+        Store::set_allow_relay(tx, vault, true)?;
+        Store::dismiss_lost(tx, vault, entry_id, &[(a.peer_id(), 5)])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn delete_vault_clears_every_table_of_that_vault_only() {
+    let (_d, mut s) = open();
+    let (x, y) = (VaultId([1; 32]), VaultId([2; 32]));
+    seed_vault(&mut s, x);
+    seed_vault(&mut s, y);
+    s.tx(|tx| Store::set_setting(tx, "keep", "me")).unwrap();
+    // The seed fills each of the nine tables, and no other table has a `vault_id` column.
+    let before = s.vault_row_counts(y).unwrap();
+    assert_eq!(
+        before.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "dismissed_lost",
+            "entry_index",
+            "members",
+            "peers",
+            "quarantine",
+            "records",
+            "vault_settings",
+            "vaults",
+            "wrapped_keys"
+        ]
+    );
+    assert!(before.values().all(|n| *n > 0), "{before:?}");
+    assert_eq!(s.vault_row_counts(x).unwrap(), before);
+
+    s.tx(|tx| Store::delete_vault(tx, x)).unwrap();
+    assert!(
+        s.vault_row_counts(x).unwrap().values().all(|n| *n == 0),
+        "{:?}",
+        s.vault_row_counts(x)
+    );
+    assert_eq!(s.vault_row_counts(y).unwrap(), before, "the other vault");
+    assert_eq!(s.vault_genesis(x).unwrap(), None);
+    assert_eq!(s.vault_ids().unwrap(), [y]);
+    assert_eq!(s.setting("keep").unwrap().as_deref(), Some("me"));
+    // The vault is new again: a join inserts its row.
+    assert!(
+        s.tx(|tx| Store::insert_vault(tx, x, PeerId([9; 32])))
+            .unwrap()
+    );
+    // A vault the store does not hold is not an error.
+    s.tx(|tx| Store::delete_vault(tx, VaultId([8; 32])))
+        .unwrap();
+}
+
 #[test]
 fn members_dedupe_by_member_and_adder() {
     use crate::members::{MemberRecord, Role};

@@ -1,7 +1,7 @@
 //! `Node`: a [`Core`] on a network (plan 1B, index "`Node` and invites"). It runs the sync
 //! manager (`sync::manager`): the accept loop and the scheduler, on the caller's tokio runtime.
 //! `invite()` gives pairing: the inviter side (`invite`, `join::handle_join_request`) and the
-//! joiner side (`join::JoinSession`); plan 1B Task 8 adds `leave()`.
+//! joiner side (`join::JoinSession`). `leave()` removes a vault from this device.
 
 use std::fmt;
 use std::future::Future;
@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use crate::core::{Core, JoinRequestId, SyncStatus};
 use crate::invite::{INVITE_TTL, INVITE_TTL_MS, Invite};
 use crate::join::{self, JoinSession};
-use crate::sync::manager::Manager;
+use crate::sync::manager::{Manager, NETWORK_WAIT};
 use crate::transport::Transport;
 use crate::{Error, Result, VaultId};
 
@@ -84,6 +84,56 @@ impl<T: Transport> Node<T> {
     /// stopped. The node does nothing after this. A second call returns at once.
     pub fn shutdown(&self) -> impl Future<Output = ()> + Send + use<T> {
         Arc::clone(&self.handle.manager).shutdown()
+    }
+
+    /// Leaves `vault` (§6 Leave): this device deletes the vault and stops syncing it. The other
+    /// devices still list this device as a member and dial it, and it answers their `Hello`
+    /// without the topic, so nothing is exchanged.
+    ///
+    /// In this order:
+    ///
+    /// 1. The node stops the vault: no dial, no `Hello` answer, its sessions end, its pending
+    ///    invite is burned, and the call waits (at most 30 s) until no session task of the vault
+    ///    lives. So no session writes into the vault after step 2.
+    /// 2. `Core::leave_vault`: one transaction deletes the rows, then the key and the index rows
+    ///    leave memory, the topic key leaves the key store and `VaultsChanged` goes out.
+    /// 3. The node drops its state of the vault (no more `SyncStatus` for it), and the transport
+    ///    leaves the topic (at most 30 s).
+    ///
+    /// A transport that fails to leave the topic does not undo step 2: the local data is gone, so
+    /// the call returns `Ok`. A device that stays on the topic holds no vault and answers nobody.
+    ///
+    /// Errors, with nothing changed: `Locked` when the core is locked, `NotFound` for a vault
+    /// this device does not hold, and `Transport(Timeout)` when a session task of the vault does
+    /// not end in 30 s (the node syncs the vault again). A confirm dialog of a join to this
+    /// vault stays open until it is answered or times out; the join is then rejected, because
+    /// the vault is gone.
+    pub fn leave(&self, vault: VaultId) -> impl Future<Output = Result<()>> + Send + use<T> {
+        let manager = Arc::clone(&self.handle.manager);
+        async move {
+            let core = manager.core();
+            core.with_unlocked(|_| Ok(()))?;
+            if core.store().vault_genesis(vault)?.is_none() {
+                return Err(Error::NotFound);
+            }
+            // Before step 2 deletes the topic key. A vault without a topic key has no topic.
+            let topic = core
+                .vault_topics()?
+                .into_iter()
+                .find(|(v, _)| *v == vault)
+                .map(|(_, topic)| topic);
+            manager.quiesce(vault).await?;
+            if let Err(e) = core.leave_vault(vault) {
+                manager.resume(vault);
+                return Err(e);
+            }
+            manager.forget(vault, topic);
+            if let Some(topic) = topic {
+                let _ = tokio::time::timeout(NETWORK_WAIT, manager.transport().leave_topic(topic))
+                    .await;
+            }
+            Ok(())
+        }
     }
 
     /// Pairing (§6): invites of this device, and joins through invites of other devices.
@@ -211,19 +261,22 @@ mod tests {
 
     use tempfile::TempDir;
     use tokio::io::AsyncReadExt;
-    use tokio::sync::broadcast::error::RecvError;
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError as EventTryRecvError};
     use tokio::sync::oneshot::error::TryRecvError;
     use tokio::time::Instant;
 
     use super::*;
     use crate::core::CoreEvent;
+    use crate::hlc::Hlc;
     use crate::model::{Entry, EntryBody, Login};
     use crate::store::Store;
     use crate::testutil::{
-        PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, install_from, paired_cores,
+        PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, install_from,
+        paired_cores, vault_key,
     };
     use crate::transport::mem::{MemNetwork, MemTransport};
     use crate::transport::{PathKind, PathPolicy};
+    use crate::vault::topic_key_account;
     use crate::wire::{self, Msg};
     use crate::{EntryId, PeerId, Topic, codec, failpoint};
 
@@ -1082,5 +1135,466 @@ mod tests {
         })
         .await;
         nb.shutdown().await;
+    }
+
+    // --- leave ---
+
+    /// The nine tables that hold rows of a vault.
+    const VAULT_TABLES: [&str; 9] = [
+        "dismissed_lost",
+        "entry_index",
+        "members",
+        "peers",
+        "quarantine",
+        "records",
+        "vault_settings",
+        "vaults",
+        "wrapped_keys",
+    ];
+
+    /// Rows of `vault` in every table with a `vault_id` column.
+    fn row_counts(core: &Core, vault: VaultId) -> std::collections::BTreeMap<String, i64> {
+        core.store().vault_row_counts(vault).unwrap()
+    }
+
+    fn topic_key_item(core: &Core, vault: VaultId) -> Option<Vec<u8>> {
+        core.keystore()
+            .get(&topic_key_account(vault))
+            .unwrap()
+            .map(|item| item.to_vec())
+    }
+
+    /// Whether `events` holds an event that `pred` picks.
+    fn seen(
+        events: &mut tokio::sync::broadcast::Receiver<CoreEvent>,
+        pred: impl Fn(&CoreEvent) -> bool,
+    ) -> bool {
+        let mut found = false;
+        loop {
+            match events.try_recv() {
+                Ok(e) => found |= pred(&e),
+                Err(EventTryRecvError::Empty | EventTryRecvError::Closed) => return found,
+                Err(EventTryRecvError::Lagged(_)) => panic!("core events lagged"),
+            }
+        }
+    }
+
+    /// Puts at least one row of `vault` into each of the nine tables of `core`. `other` is a
+    /// member of the vault; its identity authors the quarantined record.
+    fn fill_every_table(core: &Core, other: &Core, vault: VaultId) {
+        let id = core.entry().save(vault, &login("one")).unwrap();
+        let author = other.identity();
+        let quarantined = foreign_record(
+            author,
+            vault,
+            &login("quarantined"),
+            Hlc {
+                wall_ms: TEST_NOW_MS,
+                counter: 0,
+            },
+            1,
+            None,
+            &vault_key(core, vault),
+        );
+        core.store()
+            .tx(|tx| {
+                Store::insert_quarantine(tx, &quarantined, "test")?;
+                Store::dismiss_lost(tx, vault, id, &[(author.peer_id(), 9)])?;
+                Store::upsert_peer_seen(tx, vault, other.peer_id(), Some("other"), None, 1)
+            })
+            .unwrap();
+        core.vault().set_allow_relay(vault, true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn leave_removes_every_row_and_topic_key() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        fill_every_table(&a, &b, vault);
+        let before = row_counts(&a, vault);
+        assert_eq!(
+            before.keys().map(String::as_str).collect::<Vec<_>>(),
+            VAULT_TABLES,
+            "the schema has no other table with a vault_id"
+        );
+        assert!(before.values().all(|n| *n > 0), "{before:?}");
+        assert!(topic_key_item(&a, vault).is_some());
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        let mut events = a.events();
+
+        na.leave(vault).await.unwrap();
+
+        let after = row_counts(&a, vault);
+        assert!(after.values().all(|n| *n == 0), "{after:?}");
+        assert_eq!(a.store().vault_genesis(vault).unwrap(), None);
+        assert_eq!(topic_key_item(&a, vault), None);
+        assert!(a.vault_topics().unwrap().is_empty());
+        assert!(matches!(a.vault().members(vault), Err(Error::NotFound)));
+        assert!(seen(&mut events, |e| matches!(e, CoreEvent::VaultsChanged)));
+        // The node keeps no state of the vault.
+        assert_eq!(na.sync_status(vault), SyncStatus::NoPeers);
+        na.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn leave_purges_vault_key_and_index_rows_in_memory() {
+        let [da, db] = dirs();
+        let (a, _b, vault) = paired_cores(da.path(), db.path());
+        let other = a.vault().create("other").unwrap();
+        let in_vault = a.entry().save(vault, &login("in the vault")).unwrap();
+        let in_other = a.entry().save(other, &login("in the other vault")).unwrap();
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        assert_eq!(a.vault().list().unwrap().len(), 2);
+        assert_eq!(a.search("the vault").unwrap().len(), 1);
+
+        na.leave(vault).await.unwrap();
+
+        let listed: Vec<VaultId> = a.vault().list().unwrap().iter().map(|v| v.id).collect();
+        assert_eq!(listed, [other]);
+        assert!(a.search("in the vault").unwrap().is_empty());
+        assert_eq!(a.search("other vault").unwrap().len(), 1);
+        assert!(matches!(
+            a.entry().get(vault, in_vault),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            a.entry().list(vault, crate::FolderFilter::All),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            a.entry().save(vault, &login("late")),
+            Err(Error::NotFound)
+        ));
+        // Not only hidden: the key and the index rows are gone from memory.
+        a.with_unlocked(|u| {
+            assert!(!u.vault_keys().contains_key(&vault));
+            assert!(u.vault_keys().contains_key(&other));
+            assert!(u.index().rows().iter().all(|r| r.vault != vault));
+            assert!(u.index().rows().iter().any(|r| r.vault == other));
+            Ok(())
+        })
+        .unwrap();
+        assert!(has(&a, other, in_other));
+        // A lock and an unlock read the disk: the vault stays gone.
+        a.lock();
+        a.unlock(PAIRED_PASSWORD).unwrap();
+        assert_eq!(a.vault().list().unwrap().len(), 1);
+        na.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn left_device_exchanges_nothing() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        a.entry().save(vault, &login("from a")).unwrap();
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        let topic = topic_of(&b, vault);
+        let started = nb.manager().sessions_started();
+
+        nb.leave(vault).await.unwrap();
+
+        // A still lists B, and B holds nothing of the vault.
+        assert!(
+            a.vault()
+                .members(vault)
+                .unwrap()
+                .iter()
+                .any(|m| m.peer == pb)
+        );
+        assert!(row_counts(&b, vault).values().all(|n| *n == 0));
+        // B answers a Hello for the old topic as a device that never held the vault.
+        let bytes = answer_to(
+            &net,
+            pa,
+            pb,
+            PathPolicy::DirectOnly,
+            &hello(topic, "test device"),
+        )
+        .await;
+        assert_eq!(frames(&bytes), [refusal()], "no Members, no Records");
+        // The dials of A get the same refusal: A sees no peer, and nothing crosses.
+        let dialed = na.manager().dial_log().len();
+        dials(&na, dialed + 1).await;
+        wait_status(&na, vault, "A sees no peer", |s| *s == SyncStatus::NoPeers).await;
+        a.entry().save(vault, &login("after the leave")).unwrap();
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert_eq!(
+            nb.manager().sessions_started(),
+            started,
+            "B opens no session"
+        );
+        assert!(nb.manager().open_sessions().is_empty());
+        assert!(na.manager().open_sessions().is_empty());
+        assert!(row_counts(&b, vault).values().all(|n| *n == 0));
+        assert!(b.vault_topics().unwrap().is_empty());
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn other_vaults_untouched_by_leave() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        // A second vault shared by both devices.
+        let other = a.vault().create("other").unwrap();
+        add_peer_member(&a, &b, other);
+        install_from(&a, &b, other).unwrap();
+        let from_a = a.entry().save(other, &login("a, other vault")).unwrap();
+        let from_b = b.entry().save(other, &login("b, other vault")).unwrap();
+        let in_leaving = b.entry().save(vault, &login("b, left vault")).unwrap();
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        for vault in [vault, other] {
+            in_sync(&na, vault).await;
+            in_sync(&nb, vault).await;
+        }
+        wait_until("every entry crosses", || {
+            has(&a, other, from_b) && has(&b, other, from_a) && has(&a, vault, in_leaving)
+        })
+        .await;
+        let (rows_other, rows_a) = (row_counts(&b, other), row_counts(&a, vault));
+        let topic_other = topic_key_item(&b, other);
+        assert!(topic_other.is_some());
+        let sessions = nb.manager().open_sessions();
+        assert_eq!(sessions.len(), 2, "one session per vault");
+
+        nb.leave(vault).await.unwrap();
+
+        assert_eq!(row_counts(&b, other), rows_other);
+        assert_eq!(topic_key_item(&b, other), topic_other);
+        assert_eq!(b.vault_topics().unwrap().len(), 1);
+        assert_eq!(b.vault().list().unwrap()[0].id, other);
+        assert!(has(&b, other, from_a) && has(&b, other, from_b));
+        assert!(!has(&b, vault, in_leaving));
+        // The other device keeps its copy of the left vault.
+        assert_eq!(row_counts(&a, vault), rows_a);
+        // The session of the other vault lives on, and live pushes still cross.
+        assert_eq!(
+            nb.manager().open_sessions(),
+            sessions
+                .into_iter()
+                .filter(|(v, _, _)| *v == other)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(nb.sync_status(other), SyncStatus::InSync);
+        let later = a.entry().save(other, &login("after the leave")).unwrap();
+        wait_until("the push crosses", || has(&b, other, later)).await;
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn leave_cancels_open_sessions_and_burns_the_pending_invite() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let other = b.vault().create("other").unwrap();
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        // Slots that no task serves, so a cancel shows: one of the vault, one of another vault.
+        let ghost = PeerId([0x66; 32]);
+        let (_, mut leaving_slot) = nb.manager().insert_open_slot((vault, ghost), true);
+        let (_, mut other_slot) = nb.manager().insert_open_slot((other, ghost), true);
+        nb.invite().create(vault).unwrap();
+        let kept = nb.invite().create(other).unwrap();
+        assert!(nb.has_pending_invite(vault) && nb.has_pending_invite(other));
+        assert!(
+            nb.manager()
+                .open_sessions()
+                .iter()
+                .any(|(v, p, _)| (*v, *p) == (vault, a.peer_id()))
+        );
+
+        let mut events = b.events();
+        nb.leave(vault).await.unwrap();
+
+        assert!(!nb.has_pending_invite(vault), "the invite is burned");
+        assert!(nb.has_pending_invite(other), "another vault's invite stays");
+        assert!(matches!(leaving_slot.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(other_slot.try_recv(), Err(TryRecvError::Empty)));
+        assert!(
+            nb.manager()
+                .open_sessions()
+                .iter()
+                .all(|(v, _, _)| *v != vault)
+        );
+        assert_eq!(nb.sync_status(vault), SyncStatus::NoPeers);
+        // A's session ends, because B closed its stream.
+        wait_until("A's session ended", || {
+            na.manager()
+                .open_sessions()
+                .iter()
+                .all(|(v, _, _)| *v != vault)
+        })
+        .await;
+        // The left vault sends no more sync status.
+        nb.sync_now();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!seen(&mut events, |e| matches!(
+            e,
+            CoreEvent::SyncStatus { vault: v, .. } if *v == vault
+        )));
+        nb.invite().cancel(&kept);
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn leave_needs_unlocked_and_a_known_vault() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        let rows = row_counts(&a, vault);
+        let sessions = na.manager().open_sessions();
+        assert_eq!(sessions.len(), 1);
+
+        // Sessions work while locked; a refused leave leaves them and the data alone.
+        a.lock();
+        assert!(matches!(na.leave(vault).await, Err(Error::Locked)));
+        assert_eq!(row_counts(&a, vault), rows);
+        assert_eq!(na.manager().open_sessions(), sessions);
+        assert!(topic_key_item(&a, vault).is_some());
+        a.unlock(PAIRED_PASSWORD).unwrap();
+
+        // A vault this device does not hold.
+        assert!(matches!(
+            na.leave(VaultId([9; 32])).await,
+            Err(Error::NotFound)
+        ));
+        assert_eq!(na.manager().open_sessions(), sessions);
+        assert_eq!(row_counts(&a, vault), rows);
+
+        na.leave(vault).await.unwrap();
+        assert!(row_counts(&a, vault).values().all(|n| *n == 0));
+        // Gone is unknown.
+        assert!(matches!(na.leave(vault).await, Err(Error::NotFound)));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn leave_waits_for_the_tasks_of_the_vault_before_it_deletes() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        // A slot task that is still running: it holds a guard.
+        let task = na.manager().hold_task(vault);
+        let leaving = tokio::spawn(na.leave(vault));
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!leaving.is_finished(), "leave waits for the task");
+        assert!(a.store().vault_genesis(vault).unwrap().is_some());
+        assert!(topic_key_item(&a, vault).is_some());
+        // While it waits, the vault answers no Hello, though the sender is a member.
+        let bytes = answer_to(
+            &net,
+            b.peer_id(),
+            a.peer_id(),
+            PathPolicy::DirectOnly,
+            &hello(topic_of(&a, vault), "test device"),
+        )
+        .await;
+        assert_eq!(frames(&bytes), [refusal()]);
+        assert!(na.manager().open_sessions().is_empty());
+        drop(task);
+        bounded("the leave ends", leaving).await.unwrap().unwrap();
+        assert!(a.store().vault_genesis(vault).unwrap().is_none());
+        na.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leave_that_cannot_stop_the_tasks_changes_nothing_and_sync_resumes() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        let rows = row_counts(&a, vault);
+        let task = na.manager().hold_task(vault);
+        let started = na.manager().sessions_started();
+
+        let leaving = tokio::spawn(na.leave(vault));
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(!leaving.is_finished());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(matches!(
+            leaving.await.unwrap(),
+            Err(Error::Transport(crate::TransportError::Timeout))
+        ));
+
+        assert_eq!(row_counts(&a, vault), rows);
+        assert!(topic_key_item(&a, vault).is_some());
+        // The mark is gone: the vault gets sessions again.
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        assert!(na.manager().sessions_started() > started);
+        drop(task);
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leave_refused_after_the_wait_changes_nothing_and_sync_resumes() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        let rows = row_counts(&a, vault);
+        let task = na.manager().hold_task(vault);
+        let leaving = tokio::spawn(na.leave(vault));
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        // The lock comes while the call waits for the tasks of the vault.
+        a.lock();
+        drop(task);
+        assert!(matches!(leaving.await.unwrap(), Err(Error::Locked)));
+        assert_eq!(row_counts(&a, vault), rows);
+        assert!(topic_key_item(&a, vault).is_some());
+        a.unlock(PAIRED_PASSWORD).unwrap();
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        na.leave(vault).await.unwrap();
+        assert!(row_counts(&a, vault).values().all(|n| *n == 0));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn leave_leaves_the_topic_and_does_not_join_it_again() {
+        let [da, db] = dirs();
+        let (a, _b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let topic = topic_of(&a, vault);
+        let transport = net.transport(a.peer_id());
+        let na = start(&net, &a);
+        wait_until("the node joins the topic", || transport.has_topic(topic)).await;
+
+        na.leave(vault).await.unwrap();
+
+        assert!(!transport.has_topic(topic));
+        na.sync_now();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!transport.has_topic(topic), "a scan does not join it again");
+        na.shutdown().await;
     }
 }

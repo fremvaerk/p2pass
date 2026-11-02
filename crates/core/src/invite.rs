@@ -196,6 +196,12 @@ impl Invites {
         (claimed.deadline > now).then_some(claimed)
     }
 
+    /// Burns the invite of `vault`, if it has one (Leave).
+    pub(crate) fn burn_vault(&self, vault: VaultId) {
+        self.table().pending.retain(|p| p.vault != vault);
+        self.changed.notify_one();
+    }
+
     /// Burns every invite.
     pub(crate) fn burn_all(&self) {
         self.table().pending.clear();

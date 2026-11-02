@@ -57,7 +57,8 @@ pub enum LockState {
 pub enum CoreEvent {
     Locked,
     Unlocked,
-    /// The vault list changed: a vault was created or renamed, or its relay setting changed.
+    /// The vault list changed: a vault was created, joined, renamed or left, or its relay
+    /// setting changed.
     VaultsChanged,
     /// Entries of this vault changed: saved or deleted on this device, or arrived from another
     /// device while unlocked.
@@ -259,6 +260,18 @@ impl Unlocked {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(vault, key);
+    }
+
+    /// Forgets the key of `vault` and what processing found about it (Leave). The key zeroizes
+    /// as it drops. `unreadable_vaults` is a snapshot of the unlock and does not change.
+    pub(crate) fn remove_vault_key(&self, vault: VaultId) {
+        self.vault_keys
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&vault);
+        let mut diagnostics = self.diagnostics();
+        diagnostics.damaged_vaults.remove(&vault);
+        diagnostics.damaged_entries.retain(|(v, _)| *v != vault);
     }
 
     pub(crate) fn index(&self) -> RwLockReadGuard<'_, Index> {

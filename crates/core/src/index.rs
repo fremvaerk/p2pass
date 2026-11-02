@@ -52,6 +52,11 @@ impl Index {
     pub(crate) fn rows(&self) -> &[IndexRow] {
         &self.rows
     }
+
+    /// Drops every row of `vault` from memory (Leave). The strings zeroize as the rows drop.
+    pub(crate) fn remove_vault(&mut self, vault: VaultId) {
+        self.rows.retain(|r| r.vault != vault);
+    }
 }
 
 /// What search shows of one entry (§4.5): never a field value. A `Folder` row's title is its

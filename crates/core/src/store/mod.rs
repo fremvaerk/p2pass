@@ -21,6 +21,20 @@ const SCHEMA_V1: &str = include_str!("schema.sql");
 /// The schema version this build writes.
 const SCHEMA_VERSION: i64 = 1;
 
+/// The tables that hold rows of a vault, keyed by `vault_id`, in the order `delete_vault` clears
+/// them (`vaults` last). `devices` and `settings` are the only other tables and are device-wide.
+const VAULT_TABLES: [&str; 9] = [
+    "wrapped_keys",
+    "records",
+    "quarantine",
+    "entry_index",
+    "members",
+    "peers",
+    "vault_settings",
+    "dismissed_lost",
+    "vaults",
+];
+
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         Error::Storage(e.to_string())
@@ -128,6 +142,49 @@ impl Store {
             params![vault.0, genesis.0],
         )?;
         Ok(n == 1)
+    }
+
+    /// Deletes everything this device stores of `vault` (§6 Leave): the wrapped keys, records,
+    /// quarantine, entry index rows, member records, peer rows, relay setting and dismissed
+    /// lost versions, and last the `vaults` row, so `vault_genesis` is `None` again and a later
+    /// join of the vault inserts it anew. Other vaults and the device tables stay. Phase 2 adds
+    /// the connected-app ACL rows here. Call it inside the transaction of the leave.
+    pub fn delete_vault(tx: &Transaction, vault: VaultId) -> Result<()> {
+        for table in VAULT_TABLES {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE vault_id = ?1"),
+                params![vault.0],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Rows of `vault` in every table that has a `vault_id` column, found from the schema, so
+    /// a table added later is counted too (tests of Leave).
+    #[cfg(test)]
+    pub(crate) fn vault_row_counts(&self, vault: VaultId) -> Result<BTreeMap<String, i64>> {
+        let tables: Vec<String> = self
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut out = BTreeMap::new();
+        for table in tables {
+            let has_vault_id = self
+                .conn
+                .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .any(|c| c.is_ok_and(|c| c == "vault_id"));
+            if has_vault_id {
+                let n = self.conn.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE vault_id = ?1"),
+                    params![vault.0],
+                    |r| r.get(0),
+                )?;
+                out.insert(table, n);
+            }
+        }
+        Ok(out)
     }
 
     pub fn vault_genesis(&self, vault: VaultId) -> Result<Option<PeerId>> {

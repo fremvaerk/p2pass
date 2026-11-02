@@ -252,6 +252,49 @@ impl Core {
         })
     }
 
+    /// The local part of Leave (§6): deletes everything this device stores of `vault`, forgets
+    /// its key and index rows in memory, removes its topic key from the key store and sends
+    /// `VaultsChanged`. `Node::leave` does the rest (sessions, invite, topic).
+    ///
+    /// Needs the unlocked state (`Error::Locked`, nothing changed). `Error::NotFound` for a vault
+    /// this device has not created or joined; the test is the `vaults` row, so a vault whose
+    /// key did not unwrap can be left too. One transaction (`Store::delete_vault`) deletes the
+    /// rows. The vault key and the index rows leave memory while the store mutex is still held,
+    /// so a write cannot use the key after the rows are gone, and an unlock sees either all or
+    /// nothing of the vault. Then the topic key is deleted. A failure of that delete is not an
+    /// error: the vault is gone, `vault_topics` lists only vaults with a row, and a later join
+    /// of the vault writes the item again.
+    ///
+    /// A `lock()` after the commit does not turn the result into `Locked`: the vault is gone, so
+    /// the call returns `Ok`.
+    pub(crate) fn leave_vault(&self, vault: VaultId) -> Result<()> {
+        let mut deleted = false;
+        let out = self.with_unlocked(|u| {
+            let mut store = self.store();
+            // Like `commit_writes`: a session that a lock replaced must not delete, because the
+            // new session already read the vault.
+            if !self.is_live(u) {
+                return Err(Error::Locked);
+            }
+            known(&store, vault)?;
+            store.tx(|tx| Store::delete_vault(tx, vault))?;
+            deleted = true;
+            u.remove_vault_key(vault);
+            u.index_mut().remove_vault(vault);
+            // Best effort, as after a password change: the freed pages and the old versions of
+            // them in the log would keep the wrapped key and the records until a checkpoint.
+            let _ = store.checkpoint();
+            Ok(())
+        });
+        if !deleted {
+            return out;
+        }
+        // A stale item is harmless (see above).
+        let _ = self.keystore().delete(&topic_key_account(vault));
+        self.broadcast(CoreEvent::VaultsChanged);
+        Ok(())
+    }
+
     fn member_info(&self, peer: PeerId, names: &BTreeMap<PeerId, String>) -> MemberInfo {
         let is_self = peer == self.peer_id();
         let name = names

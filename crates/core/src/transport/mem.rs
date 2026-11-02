@@ -290,6 +290,12 @@ impl MemTransport {
         Ok(Box::new(dialer))
     }
 
+    /// Whether this peer has joined `topic` (and not left it).
+    #[cfg(test)]
+    pub(crate) fn has_topic(&self, topic: Topic) -> bool {
+        lock(&self.net).peer_mut(self.peer).topics.contains(&topic)
+    }
+
     fn join_now(&self, topic: Topic) {
         let mut net = lock(&self.net);
         if !net.peer_mut(self.peer).topics.insert(topic) {
