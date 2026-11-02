@@ -34,11 +34,14 @@
 //!
 //! Simultaneous dials: the session dialed by the lower `PeerId` stays. A responder refuses an
 //! incoming `Hello` (it closes the stream without an answer) only when the dialer has the
-//! higher id and this side has its own dial to it: in progress, or open for at most
-//! `NETWORK_WAIT`. Otherwise the incoming session replaces whatever slot exists: the peer dials
-//! only when it has no session, so an open session it dials again is stale (after 30 s also
-//! one this side dialed: a peer that restarted is not locked out by a session whose stream has
-//! not failed yet here). The losing dialer reads `Closed` and counts one failure, which the
+//! higher id and this side has its own dial to it with a stream: its `connect` returned (the
+//! `Hello` is on the way), or its session is open for at most `NETWORK_WAIT`. Otherwise the
+//! incoming session replaces whatever slot exists, which ends that slot's task. A dial still
+//! in `connect` is replaced too: a dial to a stale address can stall there up to the QUIC
+//! handshake timeout, and the peer that reached this side must not wait that long. The peer
+//! dials only when it has no session, so an open session it dials again is stale (after 30 s
+//! also one this side dialed: a peer that restarted is not locked out by a session whose stream
+//! has not failed yet here). The losing dialer reads `Closed` and counts one failure, which the
 //! session that stays resets when it succeeds. `TransportEvent::ConnectionLost` ends every slot
 //! of that peer at once, with the outcome of a session the network ended.
 //!
@@ -55,7 +58,11 @@
 //! either side. `VaultsChanged`, `PathChanged { Direct }` and `PeerSeen` lift the dial gate of
 //! a mark: the member is dialed again, and the mark stays shown until that attempt decides (a
 //! session that starts clears it; another refusal keeps it). So the status does not flash
-//! `NoPeers` between the trigger and the answer.
+//! `NoPeers` between the trigger and the answer. A relay-only peer may never send a trigger,
+//! so the gate also opens `RELAY_ONLY_RETRY` (5 min) after the mark was set: one dial with the
+//! vault's policy, shown as `Paused` too until it decides. Another `RelayOnly` result sets the
+//! mark again, so a (vault, peer) gets at most one dial per 5 minutes without a trigger. The
+//! mark lives in memory only.
 //!
 //! Backoff, per (vault, peer), decided by `verdict`: a failure is a connect error other than
 //! `RelayOnly`, a failed handshake, or a session that ends incomplete, degraded or with an
@@ -102,6 +109,9 @@ pub(crate) const NETWORK_WAIT: Duration = Duration::from_secs(30);
 const BACKOFF_MIN_MS: u64 = 1_000;
 /// The highest retry base (§5: 1 s → 5 min).
 const BACKOFF_MAX_MS: u64 = 300_000;
+/// How long a relay-only mark closes the dial gate of its (vault, peer) when no trigger lifts
+/// it: then one dial tries again (a relay-only peer may never send a trigger).
+pub(crate) const RELAY_ONLY_RETRY: Duration = Duration::from_secs(300);
 /// `write_msg` refuses a longer `device_name`.
 const DEVICE_NAME_LIMIT: usize = 512;
 /// The largest first frame of an accepted stream: a `Hello` or a `JoinRequest`, read before
@@ -367,6 +377,9 @@ struct Peer {
     /// A session with the peer completed since it became reachable.
     synced: bool,
     relay_only: bool,
+    /// When the relay-only mark was last set; its dial gate opens `RELAY_ONLY_RETRY` later.
+    /// Means nothing while `relay_only` is false.
+    relay_only_at: Instant,
     /// A trigger lifted the dial gate of the relay-only mark; the next attempt decides.
     relay_retry: bool,
 }
@@ -379,6 +392,7 @@ impl Peer {
             reach: Reach::Unknown,
             synced: false,
             relay_only: false,
+            relay_only_at: due,
             relay_retry: false,
         }
     }
@@ -391,11 +405,19 @@ impl Peer {
         self.relay_retry = false;
     }
 
-    fn mark_relay_only(&mut self) {
+    /// Sets the relay-only mark at `now`: its dial gate opens on a trigger or at
+    /// `now + RELAY_ONLY_RETRY`.
+    fn mark_relay_only(&mut self, now: Instant) {
         self.reach = Reach::Unknown;
         self.synced = false;
         self.relay_only = true;
+        self.relay_only_at = now;
         self.relay_retry = false;
+    }
+
+    /// When the relay-only mark opens its dial gate without a trigger.
+    fn relay_retry_at(&self) -> Instant {
+        self.relay_only_at + RELAY_ONLY_RETRY
     }
 
     /// One more failure; returns what to persist.
@@ -419,7 +441,7 @@ impl Peer {
     fn apply(&mut self, verdict: Verdict, now: Instant, wall_ms: u64) -> Option<(u64, u64)> {
         match verdict {
             Verdict::RelayOnly => {
-                self.mark_relay_only();
+                self.mark_relay_only(now);
                 None
             }
             Verdict::Unreachable => {
@@ -441,13 +463,26 @@ impl Peer {
         }
     }
 
+    /// Due, and no relay-only mark closes the gate: none, lifted by a trigger, or older than
+    /// `RELAY_ONLY_RETRY`.
     fn dialable(&self, now: Instant) -> bool {
-        (!self.relay_only || self.relay_retry) && self.due <= now
+        (!self.relay_only || self.relay_retry || now >= self.relay_retry_at()) && self.due <= now
+    }
+
+    /// When the scheduler may dial the peer next (a slot aside): `due`, and for a relay-only
+    /// mark without a lift not before its gate opens.
+    fn next_dial(&self) -> Instant {
+        if self.relay_only && !self.relay_retry {
+            self.due.max(self.relay_retry_at())
+        } else {
+            self.due
+        }
     }
 }
 
 enum Phase {
-    Dialing,
+    /// `connected`: the `connect` returned and this side sends its `Hello` on the stream.
+    Dialing { connected: bool },
     Open {
         path: watch::Sender<PathKind>,
         policy: PathPolicy,
@@ -475,6 +510,17 @@ impl Slot {
     fn replaceable_at(&self, now: Instant) -> bool {
         matches!(self.phase, Phase::Open { .. }) && now.duration_since(self.since) > NETWORK_WAIT
     }
+
+    /// Whether this slot wins over an incoming `Hello` of a peer with a higher id (the
+    /// simultaneous-dial rule): a dial of this side with a stream, whose `connect` returned or
+    /// whose session is open and not `replaceable_at(now)`. A dial still in `connect` loses.
+    fn holds_against_incoming(&self, now: Instant) -> bool {
+        self.dialer
+            && match self.phase {
+                Phase::Dialing { connected } => connected,
+                Phase::Open { .. } => !self.replaceable_at(now),
+            }
+    }
 }
 
 #[cfg(test)]
@@ -491,8 +537,12 @@ struct State {
     stopped: bool,
     tasks: JoinSet<()>,
     next_id: u64,
-    /// `Core::vault_topics`, refreshed on start, `VaultsChanged`, a lag and an unknown topic.
+    /// `Core::vault_topics`, read on start, on `VaultsChanged`, on a lag of core events, and by
+    /// the next scan after a read failed (`topics_stale`). An unknown topic in a `Hello` does
+    /// not read it again (`Manager::vault_of`).
     topics: Vec<(VaultId, Topic)>,
+    /// The last read of `topics` failed: the next scan reads them again.
+    topics_stale: bool,
     /// Topics joined, or being joined.
     joined: HashSet<Topic>,
     /// Vaults a `Node::leave` works on: no view, no dial, no `Hello` answer.
@@ -581,7 +631,7 @@ impl State {
                         && *path.borrow() == PathKind::Relayed
                         && self.views.get(vault).is_some_and(|v| !v.allow_relay)
                 }
-                Phase::Dialing => false,
+                Phase::Dialing { .. } => false,
             })
             .map(|(key, _)| *key)
             .collect();
@@ -590,9 +640,11 @@ impl State {
         }
     }
 
-    /// The earliest due time of a member without a slot whose dial gate is open. A time that
-    /// has passed counts too: every member that was due when the last scan ran got a slot then,
-    /// so a passed time here fell between that scan and now, and the timer fires at once.
+    /// The earliest time a member without a slot may be dialed (`Peer::next_dial`): its due
+    /// time, and for a relay-only mark without a lift not before `relay_only_at +
+    /// RELAY_ONLY_RETRY`. A time that has passed counts too: every member that was dialable
+    /// when the last scan ran got a slot then, so a passed time here fell between that scan and
+    /// now, and the timer fires at once.
     fn next_due(&self) -> Option<Instant> {
         if self.stopped {
             return None;
@@ -602,8 +654,7 @@ impl State {
             .flat_map(|(vault, view)| view.members.iter().map(move |p| (*vault, *p)))
             .filter(|key| !self.slots.contains_key(key))
             .filter_map(|key| self.peers.get(&key))
-            .filter(|p| !p.relay_only || p.relay_retry)
-            .map(|p| p.due)
+            .map(Peer::next_dial)
             .min()
     }
 
@@ -645,7 +696,7 @@ impl State {
                 Phase::Open { .. } => {
                     Outcome::Session(Err(Error::Transport(TransportError::Closed)))
                 }
-                Phase::Dialing => Outcome::Unreachable,
+                Phase::Dialing { .. } => Outcome::Unreachable,
             };
             if let Some(retry) = self.settle(key, &slot, &outcome, now, wall_ms) {
                 persist.push((key, retry));
@@ -659,7 +710,7 @@ impl State {
     /// relay has no session of its own: the slot is stale, as in `Manager::hello`).
     fn relay_only(&mut self, key: (VaultId, PeerId)) {
         self.slots.remove(&key);
-        self.peer(key).mark_relay_only();
+        self.peer(key).mark_relay_only(Instant::now());
     }
 }
 
@@ -843,7 +894,8 @@ impl<T: Transport> Manager<T> {
 
     /// Makes every member without a slot due now and wakes the scheduler, which dials them. The
     /// backoff base stays, so a failure of that dial grows from it; a relay-only mark stays
-    /// too (its gate opens on `VaultsChanged`, `PathChanged { Direct }` and `PeerSeen`).
+    /// too (its gate opens on `VaultsChanged`, `PathChanged { Direct }` and `PeerSeen`, or
+    /// `RELAY_ONLY_RETRY` after the mark).
     pub(crate) fn sync_now(&self) {
         let now = Instant::now();
         {
@@ -994,18 +1046,25 @@ impl<T: Transport> Manager<T> {
         }
     }
 
-    /// The topics of every vault, from the key store. A failure keeps the last list. A list
-    /// read while a leave finished is stale (it may name the vault): it is read again.
+    /// The topics of every vault, from the key store. A failure keeps the last list and sets
+    /// `topics_stale`, so the next scan reads them again. A list read while a leave finished is
+    /// stale (it may name the vault): it is read again.
     fn refresh_topics(&self) {
         loop {
             let forgets = self.state().forgets;
-            let Ok(topics) = self.core.vault_topics() else {
-                return;
-            };
+            let read = self.core.vault_topics();
             let mut st = self.state();
-            if st.forgets == forgets {
-                st.topics = topics;
-                return;
+            match read {
+                Err(_) => {
+                    st.topics_stale = true;
+                    return;
+                }
+                Ok(topics) if st.forgets == forgets => {
+                    st.topics = topics;
+                    st.topics_stale = false;
+                    return;
+                }
+                Ok(_) => {}
             }
         }
     }
@@ -1035,8 +1094,13 @@ impl<T: Transport> Manager<T> {
     }
 
     /// Reads the vaults from the store, joins new topics, and dials every member that has no
-    /// slot, is not relay-only and is due.
+    /// slot and is dialable (`Peer::dialable`: due, and no closed relay-only gate). Reads the
+    /// topics first when the last read failed.
     fn scan(self: &Arc<Self>) {
+        let stale = self.state().topics_stale;
+        if stale {
+            self.refresh_topics();
+        }
         let (topics, forgets) = {
             let st = self.state();
             (st.topics.clone(), st.forgets)
@@ -1099,7 +1163,7 @@ impl<T: Transport> Manager<T> {
                     Slot {
                         id,
                         dialer: true,
-                        phase: Phase::Dialing,
+                        phase: Phase::Dialing { connected: false },
                         since: now,
                         completed: false,
                         _cancel: cancel,
@@ -1181,6 +1245,22 @@ impl<T: Transport> Manager<T> {
             Ok(Err(TransportError::RelayOnly)) => return self.finish(key, id, Outcome::RelayOnly),
             Ok(Err(_)) | Err(_) => return self.finish(key, id, Outcome::Unreachable),
         };
+        // From now on this dial wins over an incoming `Hello` of a higher id (`hello`). A slot
+        // that an incoming session replaced meanwhile ends here: the stream drops before any
+        // `Hello` goes out.
+        let current = {
+            let mut st = self.state();
+            match st.slots.get_mut(&key) {
+                Some(slot) if slot.id == id => {
+                    slot.phase = Phase::Dialing { connected: true };
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !current {
+            return;
+        }
         let hello = Msg::Hello {
             vaults: vec![topic],
             device_name: self.hello_name.clone(),
@@ -1354,7 +1434,7 @@ impl<T: Transport> Manager<T> {
                 && st
                     .slots
                     .get(&key)
-                    .is_some_and(|s| s.dialer && !s.replaceable_at(now))
+                    .is_some_and(|s| s.holds_against_incoming(now))
             {
                 // Our own dial to the peer wins (lower id): close without an answer.
                 return Claim::Close;
@@ -1411,19 +1491,16 @@ impl<T: Transport> Manager<T> {
         .await;
     }
 
-    /// The vault of `topic`; an unknown topic reads the topics again once.
+    /// The vault of `topic` in the topics read last (`State::topics`). An unknown topic is
+    /// `None` without a key store read, so a stranger's `Hello` with a random topic costs no
+    /// read. A vault created or joined a moment ago, before the scheduler handled its
+    /// `VaultsChanged`, is refused once; the peer retries with backoff.
     fn vault_of(&self, topic: Topic) -> Option<VaultId> {
-        let find = |st: &State| {
-            st.topics
-                .iter()
-                .find(|(_, t)| *t == topic)
-                .map(|(vault, _)| *vault)
-        };
-        if let Some(vault) = find(&self.state()) {
-            return Some(vault);
-        }
-        self.refresh_topics();
-        find(&self.state())
+        self.state()
+            .topics
+            .iter()
+            .find(|(_, t)| *t == topic)
+            .map(|(vault, _)| *vault)
     }
 
     /// Whether `peer` is a valid member of `vault` now (§4.2). A store error is "no".
@@ -1969,10 +2046,20 @@ mod tests {
             Some(due),
             "the timer fires at once, not never"
         );
-        // No timer for a member with a slot, for a relay-only mark without a lift, or once
-        // stopped.
+        // A relay-only mark without a lift has its timer `RELAY_ONLY_RETRY` after the mark (or
+        // at `due`, if that is later). No timer for a member with a slot, or once stopped.
         st.peer(key).relay_only = true;
-        assert_eq!(st.next_due(), None);
+        let marked = Instant::now();
+        st.peer(key).relay_only_at = marked;
+        assert_eq!(
+            st.next_due(),
+            Some(due.max(marked + RELAY_ONLY_RETRY)),
+            "the mark expires"
+        );
+        let later = marked + RELAY_ONLY_RETRY + Duration::from_secs(1);
+        st.peer(key).due = later;
+        assert_eq!(st.next_due(), Some(later), "a later due time wins");
+        st.peer(key).due = due;
         st.peer(key).relay_retry = true;
         assert_eq!(st.next_due(), Some(due));
         let (cancel, _cancelled) = oneshot::channel();
@@ -1981,7 +2068,7 @@ mod tests {
             Slot {
                 id: 1,
                 dialer: true,
-                phase: Phase::Dialing,
+                phase: Phase::Dialing { connected: false },
                 since: Instant::now(),
                 completed: false,
                 _cancel: cancel,

@@ -18,6 +18,9 @@ pub struct MemoryKeyStore {
     /// Accounts whose `get` fails (unit tests only).
     #[cfg(test)]
     failing_reads: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Counts every `get`, a failed one too (unit tests only).
+    #[cfg(test)]
+    reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MemoryKeyStore {
@@ -29,6 +32,21 @@ impl MemoryKeyStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(account.to_owned());
+    }
+
+    /// Makes `get` read every account again (undoes `fail_reads_of`).
+    #[cfg(test)]
+    pub(crate) fn heal_reads(&self) {
+        self.failing_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// How many `get` calls this store and its clones took so far.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Every stored account name, sorted.
@@ -77,21 +95,24 @@ impl KeyStore {
     /// The secret stored for `account`, or `None` if there is none.
     pub fn get(&self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         match self {
-            #[cfg(test)]
-            KeyStore::Memory(m)
-                if m.failing_reads
+            KeyStore::Memory(m) => {
+                #[cfg(test)]
+                {
+                    m.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if m.failing_reads
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains(account)
+                    {
+                        return Err(Error::KeyStore("injected read failure".into()));
+                    }
+                }
+                Ok(m.items
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .contains(account) =>
-            {
-                Err(Error::KeyStore("injected read failure".into()))
+                    .get(account)
+                    .cloned())
             }
-            KeyStore::Memory(m) => Ok(m
-                .items
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(account)
-                .cloned()),
             #[cfg(target_os = "macos")]
             KeyStore::Keychain { service } => {
                 match security_framework::passwords::get_generic_password(service, account) {

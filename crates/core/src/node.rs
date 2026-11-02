@@ -277,14 +277,15 @@ mod tests {
     use crate::model::{Entry, EntryBody, Login};
     use crate::store::Store;
     use crate::sync::manager::{
-        FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT, Verdict, peer_handshake_limit,
+        FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT, RELAY_ONLY_RETRY, Verdict,
+        peer_handshake_limit,
     };
     use crate::testutil::{
         PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, install_from,
         paired_cores, vault_key,
     };
     use crate::transport::mem::{MemNetwork, MemTransport};
-    use crate::transport::{PathKind, PathPolicy};
+    use crate::transport::{AddrHint, PathKind, PathPolicy, Stream, TResult, TransportEvent};
     use crate::vault::topic_key_account;
     use crate::wire::{self, Msg};
     use crate::{EntryId, PeerId, Topic, codec, failpoint};
@@ -791,9 +792,22 @@ mod tests {
         assert_eq!(log.len(), before + 1, "A dials once after its opt-in");
         assert_eq!(paused_peers(&na.sync_status(vault)), Some(vec![pb]));
         assert_eq!(paused_peers(&nb.sync_status(vault)), Some(vec![pa]));
-        // It stays that way.
+        // It stays that way. Without another trigger A dials again only when its mark expires:
+        // at most one dial per `RELAY_ONLY_RETRY` (at about 5 and 10 minutes here).
         tokio::time::sleep(Duration::from_secs(600)).await;
-        assert_eq!(na.manager().dial_log().len(), before + 1);
+        let log = na.manager().dial_log();
+        assert!(
+            log.len() <= before + 1 + 2,
+            "{} dials after the opt-in",
+            log.len() - before
+        );
+        for pair in log[before..].windows(2) {
+            assert!(
+                pair[1].2 - pair[0].2 >= RELAY_ONLY_RETRY,
+                "dials {:?} apart",
+                pair[1].2 - pair[0].2
+            );
+        }
         assert_eq!(paused_peers(&na.sync_status(vault)), Some(vec![pb]));
         assert_eq!(paused_peers(&nb.sync_status(vault)), Some(vec![pa]));
         assert!(!has(&b, vault, x), "nothing crossed");
@@ -2226,6 +2240,315 @@ mod tests {
             .unwrap();
         assert!(matches!(first, Msg::Hello { vaults, .. } if vaults == [topic_of(&a, vault)]));
         drop(stream);
+        na.shutdown().await;
+    }
+
+    // --- a real transport (plan 1C Task 1a) ---
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_only_mark_expires_after_five_minutes() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        let net = MemNetwork::new();
+        // Before the start, and never again: its `PathChanged` would lift the gate and hide the
+        // expiry.
+        net.set_path(pa, pb, PathKind::Relayed);
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        paused(&na, vault, &[pb]).await;
+        paused(&nb, vault, &[pa]).await;
+        // The `PeerSeen` of the second join lifts the gate once: let both settle.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let log = na.manager().dial_log();
+        let before = log.len();
+        // A's dials end with `RelayOnly` at once (the connect refuses DirectOnly over a relay):
+        // the last dial is the time of the mark.
+        let t0 = log.last().expect("A dialed B").2;
+        let verdicts = na.manager().verdicts();
+        assert_eq!(verdicts.len(), before, "every dial ended");
+        assert_eq!(verdicts.last(), Some(&(vault, pb, Verdict::RelayOnly)));
+        // No dial before the mark is 5 minutes old.
+        tokio::time::sleep_until(t0 + RELAY_ONLY_RETRY - Duration::from_secs(1)).await;
+        assert_eq!(na.manager().dial_log().len(), before);
+        // At 5 minutes: exactly one dial. It ends `RelayOnly` again: still paused.
+        let log = dials(&na, before + 1).await;
+        assert_eq!(log[before], (vault, pb, t0 + RELAY_ONLY_RETRY));
+        settle_until("the dial ends", || {
+            na.manager().verdicts().len() == before + 1
+        })
+        .await;
+        assert_eq!(
+            na.manager().verdicts()[before],
+            (vault, pb, Verdict::RelayOnly)
+        );
+        assert_eq!(paused_peers(&na.sync_status(vault)), Some(vec![pb]));
+        // The next dial comes only 5 minutes after that one.
+        tokio::time::sleep_until(t0 + 2 * RELAY_ONLY_RETRY - Duration::from_secs(1)).await;
+        assert_eq!(na.manager().dial_log().len(), before + 1);
+        let log = dials(&na, before + 2).await;
+        assert_eq!(log[before + 1], (vault, pb, t0 + 2 * RELAY_ONLY_RETRY));
+        assert_eq!(paused_peers(&na.sync_status(vault)), Some(vec![pb]));
+        assert_eq!(paused_peers(&nb.sync_status(vault)), Some(vec![pa]));
+        assert!(na.manager().open_sessions().is_empty());
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    /// A `MemTransport` whose `connect` to `stalled` waits until `released` holds `true`: a dial
+    /// that stalls in `connect()`, as a QUIC dial to a stale address does.
+    struct StallingTransport {
+        inner: Arc<MemTransport>,
+        stalled: PeerId,
+        released: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl Transport for StallingTransport {
+        fn local_peer_id(&self) -> PeerId {
+            self.inner.local_peer_id()
+        }
+
+        fn addr_hints(&self) -> Vec<AddrHint> {
+            self.inner.addr_hints()
+        }
+
+        async fn join_topic(&self, topic: Topic) -> TResult<()> {
+            self.inner.join_topic(topic).await
+        }
+
+        async fn leave_topic(&self, topic: Topic) -> TResult<()> {
+            self.inner.leave_topic(topic).await
+        }
+
+        async fn connect(
+            &self,
+            peer: PeerId,
+            addr_hint: Option<AddrHint>,
+            policy: PathPolicy,
+        ) -> TResult<Box<dyn Stream>> {
+            if peer == self.stalled {
+                let mut released = self.released.clone();
+                let _ = released.wait_for(|open| *open).await;
+            }
+            self.inner.connect(peer, addr_hint, policy).await
+        }
+
+        async fn accept(&self) -> TResult<(PeerId, Box<dyn Stream>)> {
+            self.inner.accept().await
+        }
+
+        fn events(&self) -> impl futures::Stream<Item = TransportEvent> + Send + Unpin + 'static {
+            self.inner.events()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incoming_hello_wins_over_a_dial_still_in_connect() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (lo, hi) = if a.peer_id() < b.peer_id() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (pl, ph) = (lo.peer_id(), hi.peer_id());
+        let net = MemNetwork::new();
+        // L's dial to H stalls in connect().
+        let (release, released) = tokio::sync::watch::channel(false);
+        let nl = Node::start(
+            lo.clone(),
+            Arc::new(StallingTransport {
+                inner: net.transport(pl),
+                stalled: ph,
+                released,
+            }),
+        );
+        settle_until("L dials H", || nl.manager().dial_log().len() == 1).await;
+        // H dials L: L's own slot has no stream yet, so H's Hello wins and replaces it.
+        let nh = start(&net, &hi);
+        settle_until("L opens H's session", || {
+            nl.manager().sessions_started() == 1
+        })
+        .await;
+        wait_until("both in sync", || {
+            nl.sync_status(vault) == SyncStatus::InSync
+                && nh.sync_status(vault) == SyncStatus::InSync
+        })
+        .await;
+        assert_eq!(nl.manager().open_sessions(), [(vault, ph, false)]);
+        assert_eq!(nh.manager().open_sessions(), [(vault, pl, true)]);
+        assert_eq!(nh.manager().dial_log().len(), 1, "H's first dial got in");
+        // L's connect returns now: its dial went with its slot, so nothing changes.
+        release.send_replace(true);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            (
+                nl.manager().sessions_started(),
+                nh.manager().sessions_started()
+            ),
+            (1, 1),
+            "no second session"
+        );
+        assert_eq!(nl.manager().open_sessions(), [(vault, ph, false)]);
+        assert_eq!(nh.manager().open_sessions(), [(vault, pl, true)]);
+        assert_eq!(nl.manager().verdicts(), [], "no failure verdict");
+        assert_eq!(nh.manager().verdicts(), []);
+        assert_eq!(nl.manager().dial_log().len(), 1);
+        nl.shutdown().await;
+        nh.shutdown().await;
+
+        // Control: a dial whose connect returned (its Hello is on the way) still wins over the
+        // Hello of a higher id, which is closed without an answer.
+        let [dc, dd] = dirs();
+        let (c, d, vault) = paired_cores(dc.path(), dd.path());
+        let (lo, hi) = if c.peer_id() < d.peer_id() {
+            (c, d)
+        } else {
+            (d, c)
+        };
+        let (pl, ph) = (lo.peer_id(), hi.peer_id());
+        let topic = topic_of(&hi, vault);
+        let net = MemNetwork::new();
+        // H's endpoint, driven by hand: it takes L's dial and never answers it.
+        let th = net.transport(ph);
+        let nl = start(&net, &lo);
+        let (from, mut dialed) = bounded("L dials H", th.accept()).await.unwrap();
+        assert_eq!(from, pl);
+        let first = bounded("L's Hello", wire::read_msg(&mut dialed))
+            .await
+            .unwrap();
+        assert!(matches!(first, Msg::Hello { .. }));
+        let bytes = answer_to(
+            &net,
+            ph,
+            pl,
+            PathPolicy::DirectOnly,
+            &hello(topic, "test device"),
+        )
+        .await;
+        assert!(bytes.is_empty(), "closed without an answer");
+        assert_eq!(nl.manager().sessions_started(), 0);
+        drop(dialed);
+        nl.shutdown().await;
+    }
+
+    /// How many key store reads `core` made so far.
+    fn keystore_reads(core: &Core) -> usize {
+        match core.keystore() {
+            KeyStore::Memory(ks) => ks.reads(),
+            #[allow(unreachable_patterns)]
+            _ => panic!("test cores use the memory key store"),
+        }
+    }
+
+    /// Sends `from`'s `Hello` for `topic` to `to` by hand; returns the answer and the stream,
+    /// which stays open.
+    async fn hello_answer(
+        net: &MemNetwork,
+        from: PeerId,
+        to: PeerId,
+        topic: Topic,
+    ) -> (Msg, Box<dyn Stream>) {
+        let mut stream = net
+            .transport(from)
+            .connect(to, None, PathPolicy::DirectOnly)
+            .await
+            .expect("the dial opens a stream");
+        wire::write_msg(&mut stream, &hello(topic, "member"))
+            .await
+            .unwrap();
+        let reply = bounded("the answer", wire::read_msg(&mut stream))
+            .await
+            .unwrap();
+        (reply, stream)
+    }
+
+    #[tokio::test]
+    async fn stranger_hello_with_unknown_topic_does_not_read_the_keystore() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        // The node has the higher id: a dial of its own never closes the member's Hello.
+        let (node, member) = if a.peer_id() > b.peer_id() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (pn, pm) = (node.peer_id(), member.peer_id());
+        // The node does not dial the member for 5 minutes.
+        node.store()
+            .tx(|tx| Store::set_peer_backoff(tx, vault, pm, 0, TEST_NOW_MS + 300_000))
+            .unwrap();
+        let topic = topic_of(&node, vault);
+        let net = MemNetwork::new();
+        let transport = net.transport(pn);
+        let nn = start(&net, &node);
+        wait_until("the node has read its topics", || {
+            transport.has_topic(topic)
+        })
+        .await;
+        let before = keystore_reads(&node);
+        let stranger = PeerId([0x77; 32]);
+        for n in 0..10 {
+            let mut random = [0u8; 32];
+            OsRng.fill_bytes(&mut random);
+            let bytes = answer_to(
+                &net,
+                stranger,
+                pn,
+                PathPolicy::DirectOnly,
+                &hello(Topic(random), "stranger"),
+            )
+            .await;
+            assert_eq!(frames(&bytes), [refusal()], "Hello {n}");
+        }
+        assert_eq!(
+            keystore_reads(&node),
+            before,
+            "an unknown topic reads no key store item"
+        );
+        // The member's Hello with the vault's topic opens a session.
+        let (reply, first) = hello_answer(&net, pm, pn, topic).await;
+        assert!(matches!(reply, Msg::Hello { vaults, .. } if vaults == [topic]));
+        assert_eq!(nn.manager().sessions_started(), 1);
+        // A vault the node creates after its start: `VaultsChanged` brings its topic.
+        let second = node.vault().create("second").unwrap();
+        let topic2 = topic_of(&node, second);
+        wait_until("the node has read the new topic", || {
+            transport.has_topic(topic2)
+        })
+        .await;
+        add_peer_member(&node, &member, second);
+        install_from(&node, &member, second).unwrap();
+        let (reply, other) = hello_answer(&net, pm, pn, topic2).await;
+        assert!(matches!(reply, Msg::Hello { vaults, .. } if vaults == [topic2]));
+        assert_eq!(nn.manager().sessions_started(), 2);
+        drop((first, other));
+        nn.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_topic_read_is_read_again_by_the_next_scan() {
+        let [da, db] = dirs();
+        let (a, _b, vault) = paired_cores(da.path(), db.path());
+        let topic = topic_of(&a, vault);
+        let keystore = match a.keystore() {
+            KeyStore::Memory(ks) => ks.clone(),
+            #[allow(unreachable_patterns)]
+            _ => panic!("test cores use the memory key store"),
+        };
+        keystore.fail_reads_of(&topic_key_account(vault));
+        let net = MemNetwork::new();
+        let transport = net.transport(a.peer_id());
+        let na = start(&net, &a);
+        // The read at start fails: no topic, nothing joined.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!transport.has_topic(topic));
+        // The key store reads again. The next scan (here from `sync_now`) reads the topics,
+        // with no `VaultsChanged`.
+        keystore.heal_reads();
+        na.sync_now();
+        wait_until("the node joins the topic", || transport.has_topic(topic)).await;
         na.shutdown().await;
     }
 }
