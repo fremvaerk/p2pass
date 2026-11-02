@@ -4,9 +4,10 @@
 //! Tasks, all in one `JoinSet` that `shutdown` aborts and awaits:
 //! - the accept loop: `Transport::accept`, then one handshake task per stream, so a silent
 //!   dialer never blocks the next one. The first frame of a stream comes before anything is
-//!   known of the dialer: it may be at most `FIRST_FRAME_LIMIT` bytes, and at most
-//!   `HANDSHAKE_LIMIT` streams wait for it at one time (a stream above that is dropped at
-//!   once);
+//!   known of the dialer but its `PeerId`: it may be at most `FIRST_FRAME_LIMIT` bytes and
+//!   must come within `FIRST_FRAME_WAIT` (10 s), and at most `HANDSHAKE_LIMIT` streams in all
+//!   and `PEER_HANDSHAKE_LIMIT` per dialer wait for it at one time (a stream above either is
+//!   dropped at once, before any read);
 //! - the scheduler (`run`): reacts to the triggers of §5 and to its retry timer, and dials.
 //!   A member change sends `VaultsChanged` (`Core::members_changed`), so a new member is
 //!   dialed at once, and the open sessions of the vault send `Members` to their peers;
@@ -66,7 +67,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -107,6 +107,13 @@ pub(crate) const FIRST_FRAME_LIMIT: usize = 4_096;
 /// Accepted streams that may wait for their first frame at one time. A stream above it is
 /// dropped at once.
 pub(crate) const HANDSHAKE_LIMIT: usize = 64;
+/// Accepted streams of one dialer (the transport-authenticated `PeerId`) that may wait for
+/// their first frame at one time, so one peer cannot hold every slot of `HANDSHAKE_LIMIT`. A
+/// stream above it is dropped at once.
+pub(crate) const PEER_HANDSHAKE_LIMIT: usize = 4;
+/// How long an accepted stream may wait for its first frame (a `Hello` or a `JoinRequest`,
+/// under 1 KiB). The later waits keep `NETWORK_WAIT`.
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(10);
 /// What a peer's device name becomes when nothing of it is left to show.
 pub(crate) const UNNAMED_DEVICE: &str = "Unnamed device";
 
@@ -247,31 +254,55 @@ impl Drop for LiveGuard {
     }
 }
 
-/// Counts the accepted streams that wait for their first frame (`HANDSHAKE_LIMIT`).
+/// The accepted streams that wait for their first frame: in all (`HANDSHAKE_LIMIT`) and per
+/// dialer (`PEER_HANDSHAKE_LIMIT`). The mutex is a leaf, never held across an `.await`.
 #[derive(Default)]
 struct Handshakes {
-    count: AtomicUsize,
+    waiting: Mutex<Waiting>,
 }
 
-/// One accepted stream in its first-frame phase; dropping it ends the phase.
-struct HandshakeGuard(Arc<Handshakes>);
+#[derive(Default)]
+struct Waiting {
+    total: usize,
+    /// Only dialers with a stream in the phase have an entry.
+    per_peer: HashMap<PeerId, usize>,
+}
+
+/// One accepted stream of `peer` in its first-frame phase. Dropping it (the frame came, the
+/// wait timed out, or the task was aborted) frees both slots.
+struct HandshakeGuard {
+    handshakes: Arc<Handshakes>,
+    peer: PeerId,
+}
 
 impl Handshakes {
-    /// A guard for one more stream; `None` when `HANDSHAKE_LIMIT` streams wait already.
-    fn enter(handshakes: &Arc<Handshakes>) -> Option<HandshakeGuard> {
-        handshakes
-            .count
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < HANDSHAKE_LIMIT).then_some(n + 1)
-            })
-            .ok()?;
-        Some(HandshakeGuard(Arc::clone(handshakes)))
+    /// A guard for one more stream of `peer`; `None` when `HANDSHAKE_LIMIT` streams in all or
+    /// `PEER_HANDSHAKE_LIMIT` streams of `peer` wait already.
+    fn enter(handshakes: &Arc<Handshakes>, peer: PeerId) -> Option<HandshakeGuard> {
+        let mut w = lock(&handshakes.waiting);
+        let mine = w.per_peer.get(&peer).copied().unwrap_or(0);
+        if w.total >= HANDSHAKE_LIMIT || mine >= PEER_HANDSHAKE_LIMIT {
+            return None;
+        }
+        w.total += 1;
+        w.per_peer.insert(peer, mine + 1);
+        Some(HandshakeGuard {
+            handshakes: Arc::clone(handshakes),
+            peer,
+        })
     }
 }
 
 impl Drop for HandshakeGuard {
     fn drop(&mut self) {
-        self.0.count.fetch_sub(1, Ordering::SeqCst);
+        let mut w = lock(&self.handshakes.waiting);
+        w.total -= 1;
+        if let Some(n) = w.per_peer.get_mut(&self.peer) {
+            *n -= 1;
+            if *n == 0 {
+                w.per_peer.remove(&self.peer);
+            }
+        }
     }
 }
 
@@ -1173,8 +1204,9 @@ impl<T: Transport> Manager<T> {
         loop {
             match self.transport.accept().await {
                 Ok((peer, stream)) => {
-                    // Too many streams wait for their first frame: drop this one now.
-                    let Some(guard) = Handshakes::enter(&self.handshakes) else {
+                    // Too many streams (in all, or of this dialer) wait for their first
+                    // frame: drop this one now, before any read.
+                    let Some(guard) = Handshakes::enter(&self.handshakes, peer) else {
                         drop(stream);
                         continue;
                     };
@@ -1197,10 +1229,11 @@ impl<T: Transport> Manager<T> {
         // Not cancel-safe: on a timeout the stream is dropped. A `Hello` or a `JoinRequest` is
         // far below the limit; a longer length ends the stream before its body is read.
         let first = tokio::time::timeout(
-            NETWORK_WAIT,
+            FIRST_FRAME_WAIT,
             wire::read_msg_limited(&mut stream, FIRST_FRAME_LIMIT),
         )
         .await;
+        // The first-frame phase is over: both slots are free again.
         drop(handshake);
         let Ok(Ok(first)) = first else {
             return;
@@ -1634,7 +1667,7 @@ impl<T: Transport> Manager<T> {
     /// Accepted streams that wait for their first frame now.
     #[cfg(test)]
     pub(crate) fn handshakes_in_flight(&self) -> usize {
-        self.handshakes.count.load(Ordering::SeqCst)
+        lock(&self.handshakes.waiting).total
     }
 }
 

@@ -276,7 +276,7 @@ mod tests {
     use crate::keystore::KeyStore;
     use crate::model::{Entry, EntryBody, Login};
     use crate::store::Store;
-    use crate::sync::manager::{FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT};
+    use crate::sync::manager::{FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT};
     use crate::testutil::{
         PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, install_from,
         paired_cores, vault_key,
@@ -1863,13 +1863,15 @@ mod tests {
         let net = MemNetwork::new();
         let na = start(&net, &a);
         let topic = topic_of(&a, vault);
-        let stranger = PeerId([0x77; 32]);
-        let dialer = net.transport(stranger);
-        // 64 silent streams wait for their first frame.
+        // 64 strangers, one silent stream each (one peer holds at most 4): 64 streams wait for
+        // their first frame.
+        let strangers: Vec<PeerId> = (0..=HANDSHAKE_LIMIT as u8)
+            .map(|n| PeerId([0x80 + n; 32]))
+            .collect();
         let mut silent = Vec::new();
-        for _ in 0..HANDSHAKE_LIMIT {
+        for stranger in &strangers[..HANDSHAKE_LIMIT] {
             silent.push(
-                dialer
+                net.transport(*stranger)
                     .connect(a.peer_id(), None, PathPolicy::DirectOnly)
                     .await
                     .unwrap(),
@@ -1879,9 +1881,12 @@ mod tests {
             na.manager().handshakes_in_flight() == HANDSHAKE_LIMIT
         })
         .await;
-        // The 65th is dropped at once: its Hello gets nothing, not even the refusal.
+        // The 65th, from a 65th peer, is dropped at once: its Hello gets nothing, not even the
+        // refusal.
+        let last = strangers[HANDSHAKE_LIMIT];
         let t0 = Instant::now();
-        let mut extra = dialer
+        let mut extra = net
+            .transport(last)
             .connect(a.peer_id(), None, PathPolicy::DirectOnly)
             .await
             .unwrap();
@@ -1899,7 +1904,7 @@ mod tests {
         .await;
         let bytes = answer_to(
             &net,
-            stranger,
+            last,
             a.peer_id(),
             PathPolicy::DirectOnly,
             &hello(topic, "stranger"),
@@ -1907,6 +1912,75 @@ mod tests {
         .await;
         assert_eq!(frames(&bytes), [refusal()]);
         na.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_peer_holds_at_most_four_handshakes_and_a_silent_one_ends_after_10_s() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        // A does not dial B for 5 minutes: the A–B session comes from B's dial.
+        a.store()
+            .tx(|tx| Store::set_peer_backoff(tx, vault, pb, 0, TEST_NOW_MS + 300_000))
+            .unwrap();
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        let topic = topic_of(&a, vault);
+        let stranger = PeerId([0x77; 32]);
+        let dialer = net.transport(stranger);
+        let connect = || dialer.connect(pa, None, PathPolicy::DirectOnly);
+        // The stranger opens 4 silent streams: all wait for their first frame.
+        let t0 = Instant::now();
+        let mut silent = Vec::new();
+        for _ in 0..PEER_HANDSHAKE_LIMIT {
+            silent.push(connect().await.unwrap());
+        }
+        settle_until("4 streams wait for a first frame", || {
+            na.manager().handshakes_in_flight() == PEER_HANDSHAKE_LIMIT
+        })
+        .await;
+        // Its 5th is dropped at once: its Hello gets nothing, not even the refusal.
+        let mut fifth = connect().await.unwrap();
+        let _ = wire::write_msg(&mut fifth, &hello(topic, "stranger")).await;
+        let mut bytes = Vec::new();
+        let _ = bounded("the node drops the stream", fifth.read_to_end(&mut bytes)).await;
+        assert!(bytes.is_empty(), "no answer");
+        assert_eq!(Instant::now(), t0, "dropped at once");
+        assert_eq!(na.manager().handshakes_in_flight(), PEER_HANDSHAKE_LIMIT);
+        // A member's stream is still taken while the stranger holds its 4, and syncs.
+        let nb = start(&net, &b);
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        assert_eq!(na.manager().open_sessions(), [(vault, pb, false)]);
+        let x = b.entry().save(vault, &login("from b")).unwrap();
+        wait_until("B's entry reaches A", || has(&a, vault, x)).await;
+        assert_eq!(na.manager().handshakes_in_flight(), PEER_HANDSHAKE_LIMIT);
+        // A silent stream ends 10 s after it was opened, not after 30 s.
+        let mut bytes = Vec::new();
+        let _ = bounded(
+            "the node closes a silent stream",
+            silent[0].read_to_end(&mut bytes),
+        )
+        .await;
+        assert!(bytes.is_empty(), "no answer");
+        assert_eq!(Instant::now() - t0, Duration::from_secs(10));
+        settle_until("the stranger's handshakes end", || {
+            na.manager().handshakes_in_flight() == 0
+        })
+        .await;
+        // Its slots are free again: a Hello of the stranger gets its answer.
+        let bytes = answer_to(
+            &net,
+            stranger,
+            pa,
+            PathPolicy::DirectOnly,
+            &hello(topic, "stranger"),
+        )
+        .await;
+        assert_eq!(frames(&bytes), [refusal()]);
+        drop(silent);
+        na.shutdown().await;
+        nb.shutdown().await;
     }
 
     #[tokio::test]
