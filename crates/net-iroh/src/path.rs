@@ -5,10 +5,10 @@
 //! selected path carries the data; QUIC keeps the others as backups). A watcher per connection
 //! follows that selection ([`watch`]):
 //! - it keeps `ConnState`'s selected path current (`IrohStream::path()` reads it);
-//! - on a relay selection it closes a `DirectOnly` outgoing connection that has streams, after it
-//!   set `violated` (its streams then fail with `RelayOnly`); a stream-less `DirectOnly`
-//!   connection (after `RelayOnly`) stays, an `AllowRelay` or incoming connection is never closed
-//!   for its path ([`on_event`]);
+//! - on a relay selection it closes a `DirectOnly` outgoing connection that has carried a stream
+//!   (open or ended), after it set `violated` (its streams then fail with `RelayOnly`); a
+//!   never-used `DirectOnly` connection (after `RelayOnly`) stays, an `AllowRelay` or incoming
+//!   connection is never closed for its path ([`on_event`]);
 //! - it reports the selected path per peer (`PathChanged`, only when the peer's kind changes).
 //!
 //! The decision and the stream count share one lock (`ConnState::set_selected`, `StreamSlot::direct`),
@@ -37,13 +37,14 @@ pub(crate) enum PathAction {
 }
 
 /// Pure transition used by the watcher. `policy` is None for an incoming connection;
-/// `has_streams` is false for a stream-less (kept) connection.
+/// `has_carried_streams` is true once the connection carried a stream (open or ended: an ended
+/// stream's unacknowledged data is still queued), false only for a never-used (kept) connection.
 pub(crate) fn on_event(
     policy: Option<PathPolicy>,
-    has_streams: bool,
+    has_carried_streams: bool,
     selected_is_relay: bool,
 ) -> PathAction {
-    if policy == Some(PathPolicy::DirectOnly) && has_streams && selected_is_relay {
+    if policy == Some(PathPolicy::DirectOnly) && has_carried_streams && selected_is_relay {
         PathAction::Violate
     } else {
         PathAction::Continue
@@ -87,9 +88,10 @@ impl Selected {
     }
 }
 
-/// Applies a change of `conn`'s selected path: `ConnState` first (and the violation, under the
-/// same lock), then the close, then the per-peer report. Takes the pool's `outgoing` lock on a
-/// violation, so never call it under that lock.
+/// Applies a change of `conn`'s selected path: the per-peer report first (so `path()` of every
+/// connection to the peer reads `Relayed` at once, and `Direct` only after the report), then
+/// `ConnState` (and the violation, under the same lock), then the close. Takes the pool's
+/// `outgoing` lock on a violation, so never call it under that lock.
 pub(crate) fn on_selected(
     pool: &Pool,
     conn: &Connection,
@@ -97,13 +99,13 @@ pub(crate) fn on_selected(
     peer: PeerId,
     selected: Selected,
 ) {
+    if let Some(kind) = selected.kind() {
+        pool.report_path(peer, kind, false);
+    }
     if state.set_selected(selected) == PathAction::Violate {
         // `violated` is set: no stream of this connection writes again.
         conn.close(0u32.into(), b"");
         pool.forget_violated(peer, conn.stable_id());
-    }
-    if let Some(kind) = selected.kind() {
-        pool.report_path(peer, kind, false);
     }
 }
 

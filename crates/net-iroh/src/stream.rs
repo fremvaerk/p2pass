@@ -14,7 +14,9 @@
 //! - Drop (connection model I1): the connection stays. The send half is finished and waits in a
 //!   task for the peer's acknowledgement (at most [`FINISH_WAIT`]) before the connection's stream
 //!   count goes down, so a last frame is not cut by the idle close. The receive half stops at
-//!   once.
+//!   once. A stream dropped without a clean `shutdown()` while its path is a relay path is reset
+//!   instead: an aborted session's buffered frames (a `DirectOnly` session stopped on a relay
+//!   selection) do not cross the relay.
 
 use std::io;
 use std::pin::Pin;
@@ -24,7 +26,7 @@ use std::time::Duration;
 
 use iroh::endpoint::{
     ConnectError, ConnectingError, Connection, ConnectionError, ReadError, RecvStream, SendStream,
-    WriteError,
+    VarInt, WriteError,
 };
 use p2pass_core::{PathKind, PeerId, Stream, TResult, TransportError, io_error};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -32,7 +34,6 @@ use tokio::runtime::Handle;
 use tokio::time::Sleep;
 
 use crate::conn::{ConnState, StreamSlot};
-use crate::path::Selected;
 
 /// How long a dropped stream waits for the peer to acknowledge its data (or to stop the stream)
 /// before its connection's stream count goes down.
@@ -268,19 +269,24 @@ impl AsyncWrite for IrohStream {
 }
 
 impl Drop for IrohStream {
-    /// Never closes the connection. Finishes the send half if `shutdown()` did not, then moves it
-    /// into a task that waits for `SendStream::stopped()` (the peer acknowledged all stream data,
-    /// or stopped the stream, or the connection is gone) for at most [`FINISH_WAIT`], and only
-    /// then lowers the stream count (which can start the connection's idle timer). The receive
-    /// half drops at once (noq sends STOP_SENDING if it was not read to the end). Without a
-    /// runtime (shutdown) the count goes down at once.
+    /// Never closes the connection. If `shutdown()` did not finish the send half, finishes it on
+    /// a direct path and resets it (code 0: unsent data is discarded) on a relay path. Then moves
+    /// it into a task that waits for `SendStream::stopped()` (the peer acknowledged all stream
+    /// data or the reset, or stopped the stream, or the connection is gone) for at most
+    /// [`FINISH_WAIT`], and only then lowers the stream count (which can start the connection's
+    /// idle timer). The receive half drops at once (noq sends STOP_SENDING if it was not read to
+    /// the end). Without a runtime (shutdown) the count goes down at once.
     fn drop(&mut self) {
         let (Some(mut send), Some(slot)) = (self.send.take(), self.slot.take()) else {
             return;
         };
         if !self.finished {
-            // Err: already finished or reset; nothing to finish.
-            let _ = send.finish();
+            // Err: already finished or reset; nothing to do.
+            if self.state.path() == PathKind::Relayed {
+                let _ = send.reset(VarInt::from_u32(0));
+            } else {
+                let _ = send.finish();
+            }
         }
         match &self.runtime {
             // On a runtime that is shut down the task is dropped unpolled, which drops the slot.
@@ -305,14 +311,11 @@ impl Stream for IrohStream {
         self.peer
     }
 
-    /// `Direct` when the connection's selected path (kept by the path watcher) is an IP path;
-    /// `Relayed` for a relay path and while no path is selected (the conservative answer for
-    /// `DirectOnly`).
+    /// `Direct` when the connection's selected path (kept by the path watcher) is an IP path and
+    /// the peer's last reported path is not a relay path; `Relayed` otherwise, also while no path
+    /// is selected (the conservative answer for `DirectOnly`).
     fn path(&self) -> PathKind {
-        match self.state.selected() {
-            Selected::Direct => PathKind::Direct,
-            Selected::Relayed | Selected::None => PathKind::Relayed,
-        }
+        self.state.path()
     }
 
     /// TLS 1.3 exporter of the connection: two streams on one connection give the same bytes.
@@ -850,9 +853,12 @@ mod tests {
         assert_eq!(direct.path(), PathKind::Direct);
         assert_eq!(a.connection_count(pb), 2);
 
-        for s in [&direct, &relay] {
-            path::on_selected(&a.pool, &s.conn, &s.state, pb, Selected::Relayed);
-        }
+        // The AllowRelay connection's watcher sees the selection first: the peer's report makes
+        // the DirectOnly stream read `Relayed` before its own watcher ran (M1).
+        path::on_selected(&a.pool, &relay.conn, &relay.state, pb, Selected::Relayed);
+        assert_eq!(direct.path(), PathKind::Relayed);
+        assert!(!direct.state.violated(), "its own watcher has not run yet");
+        path::on_selected(&a.pool, &direct.conn, &direct.state, pb, Selected::Relayed);
         assert!(direct.state.violated());
         assert!(direct.conn.close_reason().is_some(), "closed");
         assert_eq!(
@@ -890,6 +896,137 @@ mod tests {
             assert!(start.elapsed() < WAIT, "the violated connection is gone");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+
+        // I1: a DirectOnly connection whose only stream ended is closed on a relay selection too
+        // (the stream was finished, not reset: its unacknowledged data could cross the relay).
+        let c = local(local_cfg()).await;
+        let pc = c.local_peer_id();
+        let addrs = decode_hint(&hint(&c), true).unwrap();
+        let mut used = timeout(WAIT, a.pool.open_stream(pc, addrs, PathPolicy::DirectOnly))
+            .await
+            .unwrap()
+            .unwrap();
+        used.write_all(&[4]).await.unwrap();
+        let (conn, state) = (used.conn.clone(), used.state.clone());
+        drop(used);
+        let start = Instant::now();
+        while state.stream_count() > 0 {
+            assert!(start.elapsed() < WAIT, "the dropped stream ends");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        path::on_selected(&a.pool, &conn, &state, pc, Selected::Relayed);
+        assert!(state.violated());
+        assert!(conn.close_reason().is_some(), "closed");
+        close_all(&[&a, &b, &c]).await;
+    }
+
+    /// S8: a relay selection on an incoming connection is reported once, the accepted stream
+    /// reads `Relayed`, and the connection stays (incoming connections have no policy).
+    #[tokio::test]
+    async fn relay_selection_on_an_incoming_connection_is_reported() {
+        use futures::StreamExt;
+
+        use crate::path::{self, Selected};
+
+        let a = local(local_cfg()).await;
+        let b = local(local_cfg()).await;
+        let pb = b.local_peer_id();
+        let mut events = a.events();
+        let mut sb = timeout(
+            WAIT,
+            b.connect(a.local_peer_id(), Some(hint(&a)), PathPolicy::DirectOnly),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        sb.write_all(&[1]).await.unwrap();
+        let (from, mut sa, in_flight) =
+            timeout(WAIT, async { a.accepted.lock().await.recv().await })
+                .await
+                .unwrap()
+                .unwrap();
+        drop(in_flight);
+        assert_eq!(from, pb);
+        assert_eq!(sa.path(), PathKind::Direct);
+
+        path::on_selected(&a.pool, &sa.conn, &sa.state, pb, Selected::Relayed);
+        assert_eq!(sa.path(), PathKind::Relayed);
+        assert!(!sa.state.violated());
+        assert!(
+            sa.conn.close_reason().is_none(),
+            "an incoming connection stays"
+        );
+        let changes: Vec<_> = futures::stream::unfold(&mut events, |events| async move {
+            match timeout(Duration::from_millis(500), events.next()).await {
+                Ok(Some(ev)) => Some((ev, events)),
+                _ => None,
+            }
+        })
+        .collect()
+        .await;
+        assert_eq!(
+            changes,
+            vec![p2pass_core::TransportEvent::PathChanged {
+                peer: pb,
+                path: PathKind::Relayed
+            }]
+        );
+        let mut one = [0u8; 1];
+        timeout(WAIT, sa.read_exact(&mut one))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one, [1]);
+        close_all(&[&a, &b]).await;
+    }
+
+    /// M3: a stream dropped without `shutdown()` is reset on a relay path (its buffered frames do
+    /// not cross the relay) and finished on a direct path; after a clean `shutdown()` it is
+    /// finished on any path.
+    #[tokio::test]
+    async fn drop_resets_on_a_relay_path_unless_shut_down() {
+        use crate::path::{self, Selected};
+
+        let a = local(local_cfg()).await;
+        let b = local(local_cfg()).await;
+        let pb = b.local_peer_id();
+        let b_hint = hint(&b);
+
+        /// B's view of one stream: every byte to the end, or the error that ended it.
+        async fn read_all(b: &IrohTransport) -> io::Result<Vec<u8>> {
+            let (_, mut s) = timeout(WAIT, b.accept()).await.unwrap().unwrap();
+            let mut all = Vec::new();
+            timeout(WAIT, s.read_to_end(&mut all))
+                .await
+                .expect("the stream ends")
+                .map(|_| all)
+        }
+
+        // Direct path, no shutdown: finished, B reads everything and the end.
+        let mut s = open(&a, pb, &b_hint).await;
+        s.write_all(b"direct").await.unwrap();
+        drop(s);
+        assert_eq!(read_all(&b).await.unwrap(), b"\x07direct");
+
+        // The peer's path is a relay path now (as the watcher records it; AllowRelay: no
+        // violation).
+        let s = open(&a, pb, &b_hint).await;
+        path::on_selected(&a.pool, &s.conn, &s.state, pb, Selected::Relayed);
+        assert_eq!(s.path(), PathKind::Relayed);
+        assert!(!s.state.violated());
+        // Relay path, no shutdown: reset, B never sees an end of stream.
+        let mut s2 = s;
+        s2.write_all(b"relay").await.unwrap();
+        drop(s2);
+        let err = read_all(&b).await.expect_err("reset, not finished");
+        assert_eq!(classify(&err), TransportError::Closed, "{err}");
+
+        // Relay path after a clean shutdown: finished.
+        let mut s = open(&a, pb, &b_hint).await;
+        s.write_all(b"clean").await.unwrap();
+        s.shutdown().await.unwrap();
+        drop(s);
+        assert_eq!(read_all(&b).await.unwrap(), b"\x07clean");
         close_all(&[&a, &b]).await;
     }
 

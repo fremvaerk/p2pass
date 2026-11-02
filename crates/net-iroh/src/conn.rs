@@ -9,8 +9,8 @@
 //!   returns `RelayOnly` with no stream opened, so no application byte crosses the relay. The
 //!   stream-less connection stays until it closes (the accepting side closes it after its
 //!   first-stream wait); an upgrade on it is reported as `PathChanged { Direct }` (see `path`).
-//! - Incoming: the accept loop counts each `Incoming` by source (see `inbound`) and refuses it
-//!   above a limit. One task per admitted connection awaits the handshake and hands every bi
+//! - Incoming: the accept loop counts each `Incoming` by source (see `inbound`; a relayed id is
+//!   "known" once this side dialed it) and refuses it above a limit. One task per admitted connection awaits the handshake and hands every bi
 //!   stream the peer opens to the accept channel; the first one only after the dialer's first
 //!   write (`direct_upgrade_window + 10 s` at most, else the connection is closed).
 //! - Each connection counts its open streams ([`StreamSlot`], RAII). A connection with no open
@@ -18,14 +18,16 @@
 //!   connection's start and again from every drop of the count to 0.
 //!
 //! Locks: `std::sync::Mutex` only, never held across an `.await`. Order: `outgoing`, then
-//! `peers`; the `ConnState` watch and `Inbound` are leaves.
+//! `peers`; the `ConnState` watch, `dialed` and `Inbound` are leaves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, ConnectionError, Incoming, IncomingAddr, VarInt};
+use iroh::endpoint::{
+    Connection, ConnectionError, Incoming, IncomingAddr, LocalTransportAddr, VarInt,
+};
 use iroh::{Endpoint, EndpointAddr, TransportAddr};
 use p2pass_core::{PathKind, PathPolicy, PeerId, TResult, TransportError, TransportEvent};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -72,10 +74,13 @@ pub(crate) struct ConnState {
     /// every change, and one lock covers the watcher's violation decision and the count of a new
     /// `DirectOnly` stream (`set_selected`, `StreamSlot::direct`).
     live: watch::Sender<Live>,
-    /// The connection's path policy was violated (a `DirectOnly` connection with streams on a
-    /// relay path). The watcher sets it (under the `live` lock) before it closes the connection;
-    /// from then on every stream of the connection fails with `RelayOnly`.
+    /// The connection's path policy was violated (a `DirectOnly` connection that has carried a
+    /// stream, on a relay path). The watcher sets it (under the `live` lock) before it closes the
+    /// connection; from then on every stream of the connection fails with `RelayOnly`.
     pub(crate) violated: AtomicBool,
+    /// The peer's last reported path is a relay path (shared by every connection to the peer;
+    /// set when the connection is registered).
+    peer_relayed: OnceLock<Arc<AtomicBool>>,
 }
 
 impl ConnState {
@@ -88,6 +93,7 @@ impl ConnState {
                 selected: Selected::None,
             }),
             violated: AtomicBool::new(false),
+            peer_relayed: OnceLock::new(),
         })
     }
 
@@ -99,14 +105,32 @@ impl ConnState {
         self.live.borrow().selected
     }
 
+    /// `Direct` only when this connection's selected path is direct and the peer's last reported
+    /// path is not a relay path: another connection's watcher can report the peer's relay
+    /// selection before this connection's watcher has seen it.
+    pub(crate) fn path(&self) -> PathKind {
+        let peer_relayed = self
+            .peer_relayed
+            .get()
+            .is_some_and(|r| r.load(Ordering::Acquire));
+        if self.selected() == Selected::Direct && !peer_relayed {
+            PathKind::Direct
+        } else {
+            PathKind::Relayed
+        }
+    }
+
     /// Records the selected path and decides, under the same lock as the stream count, whether
-    /// the policy is violated; a violation sets `violated` before the lock is released.
+    /// the policy is violated; a violation sets `violated` before the lock is released. The
+    /// decision counts every stream the connection ever carried (`opened`), not only the open
+    /// ones: a dropped stream's unacknowledged data stays queued in QUIC (its drop finishes it)
+    /// and would be resent over the relay path.
     pub(crate) fn set_selected(&self, selected: Selected) -> PathAction {
         let mut action = PathAction::Continue;
         self.live.send_if_modified(|live| {
             let changed = live.selected != selected;
             live.selected = selected;
-            action = on_event(self.policy, live.streams > 0, selected == Selected::Relayed);
+            action = on_event(self.policy, live.opened > 0, selected == Selected::Relayed);
             if action == PathAction::Violate {
                 self.violated.store(true, Ordering::Release);
             }
@@ -217,6 +241,8 @@ enum Entry {
 struct PeerPaths {
     /// Open connections, both directions, all policies.
     conns: usize,
+    /// `last == Some(Relayed)`, shared with the peer's `ConnState`s (`ConnState::path`).
+    relayed: Arc<AtomicBool>,
     /// The path kind last reported (or first seen) for the peer.
     last: Option<PathKind>,
 }
@@ -231,6 +257,9 @@ pub(crate) struct Pool {
     outgoing: Mutex<HashMap<Key, Entry>>,
     /// Peers with open connections. A peer without one has no entry, so no last path kind.
     peers: Mutex<HashMap<PeerId, PeerPaths>>,
+    /// Peers this side dialed since it started: their relayed incoming connections are "known"
+    /// (see `inbound`). Only this side's own dials add to it, never a peer's connection.
+    dialed: Mutex<HashSet<PeerId>>,
     next_dial: AtomicU64,
     inbound: Arc<Inbound>,
     events: broadcast::Sender<TransportEvent>,
@@ -249,6 +278,7 @@ impl Pool {
             upgrade_window: cfg.direct_upgrade_window,
             outgoing: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
+            dialed: Mutex::new(HashSet::new()),
             next_dial: AtomicU64::new(0),
             inbound: Arc::new(Inbound::default()),
             events,
@@ -269,6 +299,7 @@ impl Pool {
         let remote =
             iroh::PublicKey::from_bytes(&peer.0).map_err(|_| TransportError::Unreachable)?;
         let key = Key::new(peer, policy);
+        lock(&self.dialed).insert(peer);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -467,17 +498,20 @@ impl Pool {
         let Some(p) = peers.get_mut(&peer) else {
             return;
         };
-        match p.last {
-            Some(last) if last == kind => {}
-            None if snapshot => p.last = Some(kind),
-            _ => {
-                p.last = Some(kind);
-                debug!(?kind, "selected path changed");
-                // Under the lock, so the events keep the order of `last`.
-                let _ = self
-                    .events
-                    .send(TransportEvent::PathChanged { peer, path: kind });
-            }
+        let report = match p.last {
+            Some(last) if last == kind => return,
+            None if snapshot => false,
+            _ => true,
+        };
+        p.last = Some(kind);
+        p.relayed
+            .store(kind == PathKind::Relayed, Ordering::Release);
+        if report {
+            debug!(?kind, "selected path changed");
+            // Under the lock, so the events keep the order of `last`.
+            let _ = self
+                .events
+                .send(TransportEvent::PathChanged { peer, path: kind });
         }
     }
 
@@ -491,17 +525,18 @@ impl Pool {
         peer: PeerId,
         open: Option<OpenGuard>,
     ) {
-        let registered = Registered::new(self.clone(), peer);
+        let (registered, peer_relayed) = Registered::new(self.clone(), peer);
+        let _ = state.peer_relayed.set(peer_relayed);
         // Subscribe before the snapshot, so no change falls between them.
         let events = conn.path_events();
         let first = Selected::of_paths(&conn.paths());
+        if let Some(kind) = first.kind() {
+            self.report_path(peer, kind, true);
+        }
         // A new connection has no stream, so this cannot be a violation (and `on_selected` must
         // not run here: `dial` holds the `outgoing` lock).
         let action = state.set_selected(first);
         debug_assert_eq!(action, PathAction::Continue);
-        if let Some(kind) = first.kind() {
-            self.report_path(peer, kind, true);
-        }
         tokio::spawn(path::watch(
             self.clone(),
             conn.clone(),
@@ -598,9 +633,16 @@ impl Pool {
                         }
                         continue;
                     }
-                    Source::of(addr.ip())
+                    let local = match incoming.local_addr() {
+                        LocalTransportAddr::Ip(local) => local,
+                        _ => None,
+                    };
+                    Source::of_ip(addr.ip(), local)
                 }
-                IncomingAddr::Relay { endpoint_id, .. } => Source::Relayed(endpoint_id),
+                IncomingAddr::Relay { endpoint_id, .. } => Source::Relayed {
+                    id: endpoint_id,
+                    known: lock(&self.dialed).contains(&PeerId(*endpoint_id.as_bytes())),
+                },
                 _ => {
                     incoming.refuse();
                     continue;
@@ -632,15 +674,19 @@ struct Registered {
 }
 
 impl Registered {
-    fn new(pool: Arc<Pool>, peer: PeerId) -> Registered {
-        lock(&pool.peers)
-            .entry(peer)
-            .or_insert(PeerPaths {
+    /// The registration and the peer's shared "last reported path is a relay path" flag.
+    fn new(pool: Arc<Pool>, peer: PeerId) -> (Registered, Arc<AtomicBool>) {
+        let relayed = {
+            let mut peers = lock(&pool.peers);
+            let p = peers.entry(peer).or_insert_with(|| PeerPaths {
                 conns: 0,
+                relayed: Arc::new(AtomicBool::new(false)),
                 last: None,
-            })
-            .conns += 1;
-        Registered { pool, peer }
+            });
+            p.conns += 1;
+            p.relayed.clone()
+        };
+        (Registered { pool, peer }, relayed)
     }
 }
 
@@ -711,7 +757,16 @@ mod tests {
         drop(slot);
         assert_eq!(state.stream_count(), 0);
 
-        // Stream-less: the relay selection keeps the connection; no stream until direct again.
+        // Used, its last stream ended: still violated (a dropped stream is finished, not reset,
+        // so its unacknowledged data stays queued and would be resent over the relay).
+        let used = ConnState::new(Some(PathPolicy::DirectOnly));
+        used.set_selected(Selected::Direct);
+        drop(StreamSlot::direct(&used).expect("direct"));
+        assert_eq!(used.stream_count(), 0);
+        assert_eq!(used.set_selected(Selected::Relayed), PathAction::Violate);
+        assert!(used.violated());
+
+        // Never used: the relay selection keeps the connection; no stream until direct again.
         let kept = ConnState::new(Some(PathPolicy::DirectOnly));
         kept.set_selected(Selected::Direct);
         assert_eq!(kept.set_selected(Selected::Relayed), PathAction::Continue);
@@ -834,6 +889,29 @@ mod tests {
         ));
         local.close().await;
         target.close().await;
+    }
+
+    /// Only this side's own dials make a relayed id "known" (`inbound`).
+    #[tokio::test]
+    async fn a_dialed_peer_is_known() {
+        let local = loopback_endpoint().await;
+        let pool = Pool::new(
+            local.clone(),
+            &IrohConfig::default(),
+            broadcast::channel(8).0,
+        );
+        let peer = PeerId(*iroh::SecretKey::generate().public().as_bytes());
+        assert!(!lock(&pool.dialed).contains(&peer));
+        // No address and no lookup: the dial fails at once, the peer is known all the same.
+        let dialed = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.open_stream(peer, Vec::new(), PathPolicy::AllowRelay),
+        )
+        .await
+        .expect("the dial ends");
+        assert!(dialed.is_err());
+        assert!(lock(&pool.dialed).contains(&peer));
+        local.close().await;
     }
 
     #[test]
