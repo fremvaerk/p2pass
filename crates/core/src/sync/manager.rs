@@ -32,18 +32,19 @@
 //! while its slot still has that id, so a replaced slot's task changes nothing. Dropping a slot
 //! drops its `cancel` sender, which ends the task that owns it (and drops its stream).
 //!
-//! Simultaneous dials: the session dialed by the lower `PeerId` stays. A responder refuses an
-//! incoming `Hello` (it closes the stream without an answer) only when the dialer has the
-//! higher id and this side has its own dial to it with a stream: its `connect` returned (the
-//! `Hello` is on the way), or its session is open for at most `NETWORK_WAIT`. Otherwise the
-//! incoming session replaces whatever slot exists, which ends that slot's task. A dial still
-//! in `connect` is replaced too: a dial to a stale address can stall there up to the QUIC
-//! handshake timeout, and the peer that reached this side must not wait that long. The peer
-//! dials only when it has no session, so an open session it dials again is stale (after 30 s
-//! also one this side dialed: a peer that restarted is not locked out by a session whose stream
-//! has not failed yet here). The losing dialer reads `Closed` and counts one failure, which the
-//! session that stays resets when it succeeds. `TransportEvent::ConnectionLost` ends every slot
-//! of that peer at once, with the outcome of a session the network ended.
+//! Simultaneous dials: the session dialed by the lower `PeerId` stays, unless that dial is
+//! still in `connect`. A responder refuses an incoming `Hello` (it closes the stream without an
+//! answer) only when the dialer has the higher id and this side has its own dial to it with a
+//! stream: its `connect` returned (the `Hello` is on the way), or its session is open for at
+//! most `NETWORK_WAIT`. Otherwise the incoming session replaces whatever slot exists, which
+//! ends that slot's task. A dial still in `connect` loses because a dial to a stale address can
+//! stall there up to the QUIC handshake timeout, and the peer that reached this side must not
+//! wait that long. The peer dials only when it has no session, so an open session it dials
+//! again is stale (after 30 s also one this side dialed: a peer that restarted is not locked
+//! out by a session whose stream has not failed yet here). The losing dialer reads `Closed` and
+//! counts one failure, which the session that stays resets when it succeeds.
+//! `TransportEvent::ConnectionLost` ends every slot of that peer at once, with the outcome of a
+//! session the network ended.
 //!
 //! Status, per vault, over its valid members (`SyncStatus`):
 //! - `Paused { relay_only }` when a member is marked relay-only;
@@ -807,8 +808,8 @@ pub(crate) struct Manager<T: Transport> {
     /// change is broadcast, so `SyncStatus` events go out in the order they were computed.
     /// Nothing else is taken while it is held.
     emit: Mutex<()>,
-    /// Scheduler trigger: `sync_now` (after it made the idle members due) and every outcome
-    /// that changes a due time.
+    /// Scheduler trigger: `sync_now` (after it made the idle members due), every outcome that
+    /// changes a due time, and a relay-only mark set outside the scheduler (`hello`).
     wake: Notify,
     /// The slot tasks that live, per vault (Leave waits on it).
     live: Arc<Live>,
@@ -1411,11 +1412,19 @@ impl<T: Transport> Manager<T> {
         self.hello_gap().await;
         let path_now = stream.path();
         if !allow_relay && path_now == PathKind::Relayed {
-            self.update(|st| {
-                if st.serves(vault) {
+            let marked = self.update(|st| {
+                let serves = st.serves(vault);
+                if serves {
                     st.relay_only(key);
                 }
+                serves
             });
+            if marked {
+                // The scheduler computed its timer before the mark, maybe without this peer (it
+                // had a slot then): the mark's `RELAY_ONLY_RETRY` timer needs a new one. A mark
+                // that does not change the status sends no event that would do it.
+                self.wake.notify_one();
+            }
             return answer_and_close(&mut stream, &refusal()).await;
         }
         let policy = policy(allow_relay);

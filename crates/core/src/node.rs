@@ -73,7 +73,7 @@ impl<T: Transport> Node<T> {
     /// A scheduler trigger (§5): dial every member that has no open session now, also one whose
     /// retry time has not come (the user asked). The backoff base of each member stays, so a
     /// dial that fails waits longer than the last one. A relay-only member is not dialed (turn
-    /// on "Allow relayed sync").
+    /// on "Allow relayed sync"); the 5-minute retry of its relay-only mark dials it again.
     pub fn sync_now(&self) {
         self.handle.manager.sync_now();
     }
@@ -2429,6 +2429,87 @@ mod tests {
         assert_eq!(nl.manager().sessions_started(), 0);
         drop(dialed);
         nl.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_refusal_by_the_responder_arms_the_retry_timer() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        let topic = topic_of(&a, vault);
+        let net = MemNetwork::new();
+        // B's endpoint, driven by hand: no trigger reaches A from it. The path is relayed before
+        // A starts, so A hears no `PathChanged`.
+        let tb = net.transport(pb);
+        net.set_path(pa, pb, PathKind::Relayed);
+        // A's dial to B stalls in connect(): while it runs, B has a slot on A and no timer.
+        let (release, released) = tokio::sync::watch::channel(false);
+        let na = Node::start(
+            a.clone(),
+            Arc::new(StallingTransport {
+                inner: net.transport(pa),
+                stalled: pb,
+                released,
+            }),
+        );
+        settle_until("A dials B", || na.manager().dial_log().len() == 1).await;
+        // B dials A over the relay; A (direct only) refuses it, drops its own dial and marks B.
+        let t0 = Instant::now();
+        let bytes = answer_to(
+            &net,
+            pb,
+            pa,
+            PathPolicy::AllowRelay,
+            &hello(topic, "test device"),
+        )
+        .await;
+        assert_eq!(frames(&bytes), [refusal()]);
+        assert_eq!(Instant::now(), t0, "the mark is set at t0");
+        assert_eq!(paused_peers(&na.sync_status(vault)), Some(vec![pb]));
+        assert_eq!(
+            na.manager().verdicts(),
+            [],
+            "the only mark is the refusal's"
+        );
+        // With no other trigger, A dials B again when the mark is 5 minutes old. That dial
+        // stalls in connect() too.
+        tokio::time::sleep_until(t0 + RELAY_ONLY_RETRY - Duration::from_secs(1)).await;
+        assert_eq!(na.manager().dial_log().len(), 1);
+        let log = dials_of(&na, 2).await;
+        assert_eq!(log[1], (vault, pb, t0 + RELAY_ONLY_RETRY));
+        // B dials over the relay again while that dial runs: the refusal marks B again, and the
+        // status (`Paused`) does not change, so no `SyncStatus` event wakes the scheduler.
+        let t1 = Instant::now();
+        let bytes = answer_to(
+            &net,
+            pb,
+            pa,
+            PathPolicy::AllowRelay,
+            &hello(topic, "test device"),
+        )
+        .await;
+        assert_eq!(frames(&bytes), [refusal()]);
+        assert_eq!(Instant::now(), t1, "the mark is set at t1");
+        assert_eq!(paused_peers(&na.sync_status(vault)), Some(vec![pb]));
+        assert_eq!(na.manager().verdicts(), [], "the refusal dropped the dial");
+        // Later connects return at once (`RelayOnly`, DirectOnly over a relay).
+        release.send_replace(true);
+        tokio::time::sleep_until(t1 + RELAY_ONLY_RETRY - Duration::from_secs(1)).await;
+        assert_eq!(na.manager().dial_log().len(), 2);
+        let log = dials_of(&na, 3).await;
+        assert_eq!(log[2], (vault, pb, t1 + RELAY_ONLY_RETRY));
+        settle_until("the dial ends", || na.manager().verdicts().len() == 1).await;
+        assert_eq!(na.manager().verdicts(), [(vault, pb, Verdict::RelayOnly)]);
+        assert_eq!(paused_peers(&na.sync_status(vault)), Some(vec![pb]));
+        drop(tb);
+        na.shutdown().await;
+    }
+
+    /// `dials` for a node on any transport.
+    async fn dials_of<T: Transport>(node: &Node<T>, n: usize) -> Vec<(VaultId, PeerId, Instant)> {
+        tokio::time::timeout(Duration::from_secs(600), node.manager().wait_dials(n))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for dial {n}"))
     }
 
     /// How many key store reads `core` made so far.
