@@ -1,6 +1,6 @@
 # 0012 — Per-author `seq` reconciliation, members first, checkpoint-first transfer
 
-Status: accepted · Date: 2026-08-24 (checkpoint), revised 2026-09-20 (seq), 2026-11-01 (forked authors, own-author rule, re-check, optional checkpoint)
+Status: accepted · Date: 2026-08-24 (checkpoint), revised 2026-09-20 (seq), 2026-11-01 (forked authors, own-author rule, re-check, optional checkpoint), 2026-11-02 (forked-author prefix, write-block release, `Members` resend)
 
 ## Context
 PearPass reports slow onboarding for large vaults (full history replay).
@@ -61,3 +61,38 @@ second record was dropped silently and one device's edits never arrived.
   backfill alone.
 - Later design item: re-signing a device's own colliding records with new
   `seq` values.
+
+## Amendment 2026-11-02: forked-author prefix, write-block release, `Members` resend
+Source: phase-1B execution; spec §5 and review log 2026-11-02; index SQ40–SQ44.
+This amendment replaces two sentences of the 2026-11-01 amendment above and adds
+four rules. Nothing else in the decision changes.
+
+- Forked author: "further records from it are refused" becomes: records at or
+  above the lowest conflicting `seq` `s` are refused, records below `s` stay
+  exchangeable. The author is treated as if its log ended at `s - 1`: its vector
+  mark is capped at `s - 1` (a fork at `seq` 1 leaves it out), backfill and
+  checkpoint send `seq < s`, and the checkpoint picks the highest usable record
+  per entry among the records the receiver accepts. A conflict below `s` lowers
+  `s`. Refusing everything lost data: a device that joined after the fork never
+  got the entries whose latest version the forked author wrote before the
+  clone. `Done` still leaves forked authors out. A side that does not know of
+  the fork also leaves out an author that the peer's `Done` omits, but only
+  when its own mark for that author is not above the mark the peer's
+  `VersionVector` carried, so a device that joined after the fork completes
+  and a device that holds the author's records at or above the fork `seq`
+  does not, as before.
+- Own-author rule: "refuse local writes ... until the session ends" becomes:
+  the write block ends when the peer's `Done` passes the claim check, at the
+  latest when the session ends. While it is held, each frame wait is at most
+  30 s. A re-check `VersionVector` that claims more of this device's own
+  records than it holds is a protocol error; the next session applies the full
+  rule.
+- A received `Forked { author, seq }` whose author is not a valid member, or
+  whose `seq` is 0 or above `i64::MAX`, is a protocol error. The frame carries
+  no proof; a version that carries both conflicting signed records waits for
+  the revocation work (ADR 0008).
+- `Members` is sent again when the member set changes on an open session and
+  before every re-check `VersionVector`, so a new member does not stay out of
+  sync with three or more devices.
+- The checkpoint goes to a peer whose marks sum to at most 1 (a fresh joiner
+  holds its `VaultMeta` record, so its vector is never empty).

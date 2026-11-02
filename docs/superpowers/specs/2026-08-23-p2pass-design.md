@@ -211,8 +211,11 @@ it accepts at most 4 in-flight inbound connections per source address.
   OS's own (LAContext / BiometricPrompt lock after repeated failures) — the app
   does not count attempts. Reboot invalidation: the cache item records the
   boot session (`kern.boottime`); on unlock, a mismatch discards it and
-  requires the password. A master-password change deletes the item before the
-  new generation is committed (§7).
+  requires the password. A master-password change deletes the item after the
+  new generation is committed (§7; amended 2026-11-02, SQ38). Deleting first
+  and then failing the commit would lose the cache for nothing, and the
+  generation check (open and unlock reject an item whose generation differs
+  from `devices.key_generation`) makes "after" safe.
 
 ### 4.2 Vault, genesis, and membership
 
@@ -476,31 +479,77 @@ when one device identity runs on two computers (Migration Assistant to a new
 Mac while the old one stays in use, or a Time Machine restore that reuses
 `seq` numbers). A record whose `(vault_id, author, seq)` is already held with
 a **different** `record_hash` is not dropped: the receiver marks that author
-`forked` for that vault (device-local, in `peers`), refuses every further
-record from that author, tells the other side with a `Forked { author, seq }`
-frame before it closes the stream, and shows a per-vault warning: "This
-device identity is in use on two computers. Remove p2pass data on one of them
-and pair it again." A forked author is left out of the `Done` comparison
-(step 6), so the vault shows the fork warning, not "syncing". Re-signing a
-device's own colliding records with new `seq` values is a later design item.
+`forked` for that vault (device-local, in `peers`) at the lowest conflicting
+`seq` `s`, refuses every record of that author at or above `s` (records below
+`s` stay exchangeable; amended 2026-11-02, SQ40), tells the other side with a
+`Forked { author, seq }` frame before it closes the stream, and shows a
+per-vault warning: "This device identity is in use on two computers. Remove
+p2pass data on one of them and pair it again." A forked author is left out of
+the `Done` comparison (step 6), so the vault shows the fork warning, not
+"syncing". Re-signing a device's own colliding records with new `seq` values
+is a later design item.
+
+*Common prefix* (amended 2026-11-02, SQ40). A forked author with lowest fork
+`seq` `s` is treated as if its log ended at `s - 1`. Its `VersionVector` mark
+is capped at `s - 1` (a fork at `seq` 1 has an empty prefix, so the author is
+left out of the vector). Backfill and checkpoint include its records with
+`seq < s`; the checkpoint picks the highest usable record per entry among the
+records the receiver accepts, so a record of the forked author at or above
+`s` never hides an older version. An incoming `Records` batch drops only the
+records of the forked author at or above `s`. A record below `s` that
+conflicts with a held record goes through the same collision path and lowers
+`s`; both sides keep the lowest. Own pushes of a forked own author stay
+suppressed. Reason: refusing every record of the author lost data, because a
+device that joined after the fork never received the entries whose latest
+version the forked author wrote before the clone.
+
+*`Forked` validity* (amended 2026-11-02, SQ41). A received `Forked { author,
+seq }` whose author is not a valid member of the vault, or whose `seq` is 0
+or greater than `i64::MAX`, is a protocol error (close the stream; a failed
+session for backoff) and marks nothing. The frame carries no proof, so any
+valid member can mark another valid author forked on this device. That is
+accepted under the v1 trust model (every member is the user's own device). A
+`Forked` that carries both conflicting signed records is deferred to the
+revocation work (ADR 0008), when members may no longer be fully trusted.
 
 **Own-author rule** (added 2026-11-01). If a peer's `VersionVector` has a
 higher mark for **my own** author than I hold, my store is older than the
 vault (a restore). I backfill my own records first, move my next `seq` above
 that mark, and refuse local writes to that vault until this finishes. The
-write block ends when that session ends, with or without success. A peer
+write block ends when the peer's `Done` passes the check below (my own mark is
+at least the mark the peer claims for my author), and at the latest when the
+session ends, with or without success (amended 2026-11-02, SQ43). While the
+block is held, every wait for the peer's next frame is at most 30 s. A peer
 whose `Done` mark for my author is higher than what it backfilled is a
-protocol error (close the stream; a failed session for backoff). Writes made
+protocol error (close the stream; a failed session for backoff). So is a
+re-check `VersionVector` (step 8) that claims more of this device's own
+records than it holds; the next session applies the full rule. Writes made
 before that first sync can still collide; fork detection catches them.
 
 **Session** (one QUIC stream per shared vault):
 
-1. `Hello { vaults: [topic] }` both ways; the intersection is synced.
+1. `Hello { vaults: [topic] }` both ways; the intersection is synced. A
+   responder whose vault policy is `DirectOnly` and whose stream path is
+   relayed (ADR 0002) answers `Hello { vaults: [] }`, the frame a non-member
+   gets, and closes (amended 2026-11-02, SQ39). A dialer that holds the peer
+   as a valid member and reads this frame on a relayed path marks the peer
+   relay-only and shows `Paused`. No message type is added. v1 has no member
+   removal (ADR 0008 is deferred), so the only "removed member" case is a
+   device that left (§6 Leave); on a relayed path it shows `Paused` until a
+   direct path appears. Revisit when ADR 0008 adds removal: a distinct
+   refusal frame, sent only after the member check, carries no oracle.
 2. `Members` — every member record the sender holds for the vault. Received
    member records are validated (§4.2) before anything else is accepted.
+   `Members` is sent again when the vault's member set changes while the
+   session is open, and before every re-check `VersionVector` (step 8); a
+   member change emits `VaultsChanged` (amended 2026-11-02, SQ44). Without
+   this, with three or more devices a new member could stay out of sync
+   without bound.
 3. `VersionVector` both ways.
-4. **Checkpoint phase** (only when the receiver's vector is empty for this
-   vault, i.e. a fresh joiner): sender streams the current (highest usable)
+4. **Checkpoint phase** (only when the marks of the receiver's vector sum to
+   at most 1 for this vault, i.e. a fresh joiner, which holds at most its
+   `VaultMeta` record; amended 2026-11-02, SQ42, a false positive only
+   re-sends idempotent records): sender streams the current (highest usable)
    record for every entry plus all tombstones, marked `Checkpoint`. The
    receiver stores them as out-of-order records and immediately materialises
    a usable vault. The checkpoint is **optional for the sender** (added
@@ -509,10 +558,17 @@ before that first sync can still collide; fork detection catches them.
 5. **Backfill phase**: for each author, sender streams records from the
    receiver's contiguous mark upwards in `seq` order; out-of-order records
    already held are skipped by the unique index and the contiguous mark
-   advances over them.
+   advances over them. For a forked author only the records below its fork
+   `seq` are sent (amended 2026-11-02, SQ40).
 6. `Done { vector }` from each side once it has nothing more to send. A sync is
    **complete** when both `Done` vectors are equal, leaving out forked
-   authors. An interrupted session
+   authors. A side that does not know of a fork also leaves out an author
+   whose mark is missing from the peer's `Done`, but only when its own mark
+   for that author is not above the mark the peer's `VersionVector` carried
+   (the peer treats that author as forked; amended 2026-11-02, SQ40). So a
+   device that joined after the fork completes, and a device that holds the
+   author's records at or above the fork `seq` does not: it stays "syncing".
+   An interrupted session
    leaves the store consistent: the contiguous marks reflect exactly what is
    held, and the next session resumes from them (a partially received
    checkpoint is simply completed by backfill).
@@ -521,7 +577,8 @@ before that first sync can still collide; fork detection catches them.
 8. **Periodic re-check** (added 2026-11-01; any-sync re-runs head sync every
    20 s as a safety net for lost pushes): on an open session, each side sends
    `VersionVector` again after 5 minutes without traffic; a difference starts
-   backfill. This is allowed after `Done`.
+   backfill. This is allowed after `Done`. Each re-check `VersionVector`
+   follows a `Members` frame (amended 2026-11-02, SQ44).
 
 **Triggers and retry**: app start, unlock, transport connectivity/discovery
 events, local write. Additionally, per peer: a failed connection attempt or a
@@ -1344,3 +1401,23 @@ Each phase gets its own implementation plan.
   consensus and coordinator nodes (they need servers; ADR 0001, 0002), and a
   per-object DAG with a CRDT (ADR 0004 reasons still hold; `base` gives the
   detection part).
+- 2026-11-02: phase-1B execution, SQ38–SQ44 decided (the user delegated the
+  choice): §4.1, §5 (steps 1, 2, 4, 5, 6, 8, the forked-author and own-author
+  paragraphs), ADR 0012.
+  - SQ38: the biometric cache item is deleted after the new generation is
+    committed (§4.1 now follows §7).
+  - SQ39: relay refusal is `Hello { vaults: [] }`; the dialer shows `Paused`;
+    revisit with ADR 0008 member removal.
+  - SQ40: changed; a forked author's records below the fork `seq` are
+    exchanged (common prefix), the records at or above it are refused. Added
+    with it (not in the decision): a side that does not know of the fork skips
+    an author the peer's `Done` omits, if it holds no more of it than the
+    peer's vector offered.
+  - SQ41: a `Forked` for a non-member or a `seq` outside 1..=`i64::MAX` is a
+    protocol error; proof-carrying `Forked` waits for ADR 0008.
+  - SQ42: the checkpoint goes to a peer whose marks sum to at most 1.
+  - SQ43: the own-author write block ends when the peer's `Done` passes the
+    claim check; frame waits at most 30 s; an over-claiming re-check vector is
+    a protocol error.
+  - SQ44: `Members` is sent again on a member-set change and before every
+    re-check `VersionVector`; a member change emits `VaultsChanged`.
