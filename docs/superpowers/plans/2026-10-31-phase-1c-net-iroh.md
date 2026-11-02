@@ -54,6 +54,153 @@ docs/testing/net-iroh-manual.md     # manual checklist L1–L4
 
 ---
 
+### Task 0: 1B carry-forward — forked author prefix exchange (SQ40) and `Forked` validity check (SQ41)
+
+Implements the 2026-11-02 SQ40/SQ41 decisions (index; spec §5 "Forked author", "Common prefix", "`Forked` validity"). Core only, no net-iroh code; it runs first so Task 1 compares this plan with the final core. Why: as built in 1B a forked author's records are dropped everywhere (vector, checkpoint, backfill, incoming) and `ingest_records` refuses every record of that author, so a device that joins after the fork never receives the entries whose latest version the forked author wrote before the clone. The new rule treats a forked author with lowest fork `seq` `s` as if its log ended at `s − 1`. No public API changes, so Task 1 needs no signature fix from this task.
+
+**Files:**
+- Modify: `crates/core/src/ingest.rs` (fork guard in `ingest_records`; the doc comments at the top of the file and on `ingest_records`)
+- Modify: `crates/core/src/store/mod.rs` (`checkpoint_records` query filter)
+- Modify: `crates/core/src/sync/session.rs` (`comparable`, `vector`, `on_first_vector`, `on_recheck`, `backfill`, `on_records`, `on_done`, `on_forked`; a new `cap_forked`; the `(SQ40)` comments)
+- Tests: `crates/core/src/ingest.rs`, `crates/core/src/store/tests.rs`, `crates/core/src/sync/session.rs` (next to the `forked_vault` fixture). `node.rs` and `manager.rs` do not change.
+
+**Interfaces:**
+- Consumes (unchanged): `Store::forked_authors(&self, vault) -> Result<BTreeMap<PeerId, u64>>` (lowest fork `seq` per author); `Store::mark_forked(tx, vault, author, seq)` keeps the lowest `seq` (`MIN`); `Core::checkpoint_records(&self, vault: VaultId) -> Result<(Vec<Record>, usize)>`; `Store::records_from(&self, vault, author, from_seq) -> Result<(Vec<Record>, usize)>`; `Store::members(&self, vault) -> Result<(Vec<MemberRecord>, usize)>`; `Store::vault_genesis(&self, vault) -> Result<Option<PeerId>>`; `members::valid_peers(vault, &genesis, &records) -> BTreeSet<PeerId>`.
+- Current (1B) and new:
+
+```rust
+// ingest.rs, ingest_records, today: every record of a forked author is refused.
+if let Some(&seq) = forked.get(&h.author) {
+    return Err(Error::Forked { author: h.author, seq });
+}
+// new: only the records at or above the fork seq; the error still carries the fork seq.
+if let Some(&fork_seq) = forked.get(&h.author)
+    && h.seq >= fork_seq
+{
+    return Err(Error::Forked { author: h.author, seq: fork_seq });
+}
+// A record below fork_seq goes on to the signature, membership and insert checks. A hash
+// conflict there takes the existing collision path (mark_forked keeps the lowest seq).
+
+// session.rs, today
+fn comparable(v: &Vector, forked: &BTreeMap<PeerId, u64>) -> Vector;   // drops zero marks and forked authors
+fn vector(&mut self) -> Result<Vector>;                                // drops forked authors
+fn on_forked(&mut self, author: PeerId, seq: u64) -> Error;            // marks, broadcasts ForkDetected, returns Error::Forked
+// session.rs, new
+/// Caps the mark of each forked author at `fork_seq - 1`; a forked author with `fork_seq <= 1`
+/// (an empty prefix) is removed. Marks of other authors stay.
+fn cap_forked(v: &mut Vector, forked: &BTreeMap<PeerId, u64>);
+fn comparable(v: &Vector, skip: &BTreeSet<PeerId>) -> Vector;          // drops zero marks and `skip` authors
+fn vector(&mut self) -> Result<Vector>;                                // forked authors capped by `cap_forked`
+fn on_forked(&mut self, author: PeerId, seq: u64) -> Error;            // same signature; the validity check comes first
+
+// store/mod.rs: signature unchanged. The query reads the fork marks itself (as
+// `forked_authors` does): both halves of the `heads` UNION ALL (records, quarantine) `LEFT JOIN`
+// `peers` on (vault_id, author) (an author without a `peers` row, the own author too, stays) and keep a row only when `peers.forked_at_seq IS NULL OR
+// row.seq < peers.forked_at_seq`, so the per-entry winner is chosen among the records the
+// receiver accepts.
+pub fn checkpoint_records(&self, vault: VaultId) -> Result<(Vec<Record>, usize)>;
+```
+
+- Per-function behaviour in `session.rs` (`forked` = `self.forked()?`):
+  - `vector()`: `cap_forked(&mut vector, &forked)` instead of `retain(!forked)`. Zero marks stay for authors that are not removed.
+  - `on_first_vector` and `on_recheck`: `cap_forked(&mut peer, &forked)` instead of the `filter(!forked)`. Then `backfill` starts a forked author at `min(peer mark, s − 1) + 1` and `ask` in `on_recheck` compares capped marks, so a peer that holds more of the forked author than the prefix does not make this side ask on every re-check.
+  - `on_first_vector`, checkpoint: delete the `.filter(|r| !forked.contains_key(..))` after `checkpoint_records` (the query already excludes `seq ≥ s`; the post-filter would drop a whole entry whose winner is a forked record).
+  - `backfill`: after `records_from`, keep a record of a forked author only when `r.header.seq < s` (`forked.get(&author).is_none_or(|&s| r.header.seq < s)`). The author list comes from `vector()`, so a forked author with an empty prefix is not visited.
+  - `on_records`: `records.retain(|r| forked.get(&r.header.author).is_none_or(|&s| r.header.seq < s))`; the ingest error path (`Forked` frame, flush, end) stays.
+  - Own author forked (`forked.contains_key(&self.me)`): keep today's effect, now explicit. `own_author_rule` and the `on_recheck` claim check (`peer.get(&self.me) > own_mark`) are skipped (before, the stripped peer vector made them no-ops); `on_done` already skips its claim check; `push_local` still suppresses own pushes. Without this skip a forked own author would block its own writes or end sessions with a false protocol error.
+  - `on_done`: authors are compared without `skip = forked authors ∪ omitted`, where `omitted` = authors `a` with `sent_done[a] > 0`, no mark (or 0) in `peer_done`, and `sent_done[a] <= peer_first[a]`. `peer_first` is the peer's first `VersionVector` after `cap_forked`; store it in `on_first_vector`. A correct peer's `Done` holds every author of either vector unless it treats that author as forked, so an omission means "forked at the peer". The rule is needed because `Done` leaves forked authors out (kept): a device that does not know of the fork (D below) holds the prefix, so its own `Done` holds the author, the forking peer's does not, and without `omitted` D's session would never complete. The last condition keeps the warning sign for a device that holds more of the author than the peer offered: the original device C holds X at seq 4 and B's vector says 3, so C is not complete and stays "syncing" (as in 1B) instead of showing "in sync" while B drops its records. `sent_done`, `peer_done` and the own vector all go through `comparable(.., &skip)`; no mark changes.
+  - `on_forked(author, seq)`: before anything is marked, return `protocol("Forked for an author that is not a valid member")` when `author` is not in `valid_peers(vault, &genesis, &members)` (genesis from `vault_genesis`, members from `members(vault)?.0`, as `ingest_records` does), and `protocol("Forked with a seq outside 1..=i64::MAX")` when `seq == 0 || seq > MAX_SEQ`. Nothing is marked and no `ForkDetected` goes out in these cases. A store error stays what it is. A valid frame behaves as today.
+- Known cost (accepted): a device that does not know of the fork and holds the author's records at or above `s` sends them again on each re-check answer; the forking peer drops them before ingest. Its session with the forking peer never completes (as in 1B) until that device meets the conflicting record and shows the fork warning.
+
+- [ ] **Step 1: Write the failing tests**
+
+`ingest.rs` (fixture `fixture()`, `theirs(&f, &login(..), seq, wall_ms, base)`, author `f.other`):
+
+```rust
+#[test] fn ingest_accepts_a_forked_authors_records_below_the_fork_seq() {
+    // ingest a1 (seq 1) and a3 (seq 3); a different-bytes b3 (seq 3) → Err(Forked { seq: 3 }),
+    // forked_authors == {author: 3}.
+    // a2 (seq 2, new) → Ok, counts (1, 0), no second ForkDetected; a1 again → Ok, counts (0, 1);
+    // titles show a1, a2, a3; store.contiguous_mark(author) == 3.
+}
+#[test] fn ingest_refuses_at_and_above_the_fork_seq() {
+    // same fork at 3. A new record at seq 3 and one at seq 4 → Err(Forked { author, seq: 3 })
+    // (the fork seq, not the record's seq), nothing stored, drain(&mut ev).is_empty().
+    // A batch [new seq 2, seq 4] → Err(Forked { seq: 3 }) and the seq-2 record is not stored (whole
+    // batch rolled back). forked_authors still {author: 3}.
+}
+```
+
+`store/tests.rs`:
+
+```rust
+#[test] fn checkpoint_picks_the_highest_record_the_receiver_accepts() {
+    // author C forked at 3. Entry E: C seq 1 (older) and C seq 3 (newer) → the checkpoint holds
+    // seq 1. Entry F: only C seq 4 → absent. Entry G: author A seq 1, and a quarantined C seq 5 with a
+    // higher version → A seq 1 wins. Without the fork mark the same data gives C seq 3, C seq 4, C seq 5.
+}
+```
+
+`session.rs` (extend the fixture: `forked_vault_with_prefix(n)` does what `forked_vault` does, with a fifth directory for D, after C saved the entries e1..en and then an edit of e1 — the prefix is C seq 1..=n+1 and the fork is at seq n+2; `forked_vault()` stays the zero-prefix case so its tests do not change):
+
+```rust
+#[test] fn cap_forked_caps_marks_and_removes_a_fork_at_one() {
+    // v = {A: 5, C: 9, E: 4}, forked = {C: 4, E: 1} → {A: 5, C: 3}.
+}
+
+#[tokio::test] async fn forked_author_prefix_reaches_a_device_that_joins_after_the_fork() {
+    // Nodes (MemNetwork): A creates the vault, B and D are members, C's identity runs on C and C'.
+    // forked_vault_with_prefix(2): 1. C saves e1 (C seq 1), e2 (seq 2), then an edit of e1 (seq 3).
+    //    The records go to C' (a clone holds the same state):
+    //    c2.ingest_records(vault, c.store().records_from(vault, C, 1).0, false).
+    // 2. A live B↔C' session gives B C's seq 1..=3. C saves X (seq 4); sync_once(B, C) gives B X.
+    //    C' saves Y (seq 4, other bytes) on the live session → B answers Forked; both mark C at 4.
+    // 3. D is set up (setup(PAIRED_PASSWORD)), add_peer_member(&a, &d, vault), install_from(&a, &d, vault).
+    //    Run B↔D with start(&net, &b, &d, Setup::default()), taps() and finish() to read the frames.
+    // Assert: both outcomes complete (also D, which does not know of the fork); a second
+    //   B↔D session completes too.
+    // D holds e1 (edit applied) and e2; D holds neither X nor Y; mark(D, C) == 3;
+    //   d.store().forked_authors(vault) is empty.
+    // Frames from B: its VersionVector holds (C, 3); every Records item of C has seq ≤ 3 (the
+    //   checkpoint carries seq 2 and 3, the backfill seq 1); B's Done has no entry for C.
+    // B still holds X (records already held stay); mark(B, C) == 4 but B's vector says 3.
+    // sync_once(B, C') also completes with the same vector rule on both sides.
+    // sync_once(B, C): B's outcome is complete, C's is not (it holds X at seq 4, above B's mark 3):
+    //   the omitted-author rule must not hide the fork from the original device.
+}
+
+#[tokio::test] async fn conflict_below_the_fork_seq_lowers_it() {
+    // forked_vault_with_prefix(2): B and C' hold C seq 1..=3 and have C forked at 4.
+    // Half 1: a hand-driven C' (start_raw(&f.net, C, &f.b, vault); opening, members_of(&f.c2), the
+    //   opening vector, then records_msg of foreign_record(C identity, seq 2, other bytes))
+    //   → B's session ends Err(Error::Forked { author: C, seq: 2 }); the raw side reads
+    //   Msg::Forked { author: C, seq: 2 }; b.store().forked_authors == {C: 2}; one ForkDetected.
+    // Half 2: a hand-driven B (start_raw(&f.net, B's id, &f.c2, vault)) sends Msg::Forked { author:
+    //   C, seq: 2 } after the opening → c2's session ends Err(Error::Forked { seq: 2 });
+    //   c2.store().forked_authors == {C: 2} (it was 4).
+}
+
+#[tokio::test] async fn forked_frame_for_a_non_member_or_bad_seq_is_protocol_error() {
+    // paired_cores(A, B); for each frame a new start_raw(&net, A's id, &b, vault) session, the opening
+    // as in unknown_author_closes_session, then the frame; the session returns Err(Error::Protocol(_)),
+    // b.store().forked_authors(vault) is empty, no ForkDetected event:
+    //   Forked { author: identity_n(0x5a).peer_id(), seq: 1 }        // not a member
+    //   Forked { author: <member record stored but not valid>, seq: 1 } // signed by a stranger
+    //   Forked { author: A, seq: 0 }
+    //   Forked { author: A, seq: i64::MAX as u64 + 1 }
+    // Controls, in this order, each in a new session → Err(Error::Forked { .. }): seq i64::MAX as u64
+    // gives forked_authors == {A: i64::MAX as u64}; then seq 1 gives {A: 1} (the lowest wins).
+}
+```
+
+Existing fork tests stay green with no assertion change: `forked_author_reported_and_excluded_from_done` and `forked_author_records_are_dropped_before_ingest_in_the_next_session` fork at seq 1 (empty prefix, so the author is left out of every vector, as their assertions say); `different_bytes_same_seq_marks_author_forked` refuses a seq-2 record at fork seq 1; `list_reports_forked_authors` and the `store/tests.rs` fork tests do not touch the changed code. If one fails, change only an assertion that encodes "no record of a forked author is exchanged" and say so in the commit body.
+
+- [ ] **Step 2: Run (FAIL)** `cargo test -p p2pass-core --features mem-transport fork`. Expected: `ingest_accepts_a_forked_authors_records_below_the_fork_seq`, `checkpoint_picks_the_highest_record_the_receiver_accepts`, `forked_author_prefix_reaches_a_device_that_joins_after_the_fork`, `conflict_below_the_fork_seq_lowers_it` and `forked_frame_for_a_non_member_or_bad_seq_is_protocol_error` fail (the last: the stranger is marked forked); `cap_forked_...` does not compile yet; `ingest_refuses_at_and_above_the_fork_seq` passes before and after (regression guard).
+- [ ] **Step 3: Implement** the changes under **Interfaces**; update the `(SQ40)` comments in `session.rs` and the fork wording in `ingest.rs` ("author not forked here" → "record below the author's fork seq").
+- [ ] **Step 4: Run (PASS)** `cargo test -p p2pass-core --features mem-transport fork`, then `scripts/check.sh` (fmt, clippy `-D warnings`, `cargo test --workspace`, and the `mem-transport` run).
+- [ ] **Step 5: Commit** `git commit -m "fix(core): exchange a forked author's common prefix and check Forked frames"`
+
 ### Task 1: Re-check this plan's Interfaces against the real core API
 
 Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Carry-forward to plan 1C first; fold each item into the owning 1C task.
