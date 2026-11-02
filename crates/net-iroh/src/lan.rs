@@ -43,7 +43,7 @@ pub(crate) enum LanState {
 }
 
 /// How the transport finds the Local Network permission.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Probe {
     /// The Network framework probe (module doc).
     #[cfg(target_os = "macos")]
@@ -51,6 +51,9 @@ pub(crate) enum Probe {
     /// A fixed answer, for tests.
     #[cfg(test)]
     Fake(LanState),
+    /// Answers in this order, for tests; the last one again and again.
+    #[cfg(test)]
+    Seq(std::sync::Arc<std::sync::Mutex<Vec<LanState>>>),
 }
 
 /// The probe used while mDNS is on; None where there is no probe (not macOS).
@@ -67,6 +70,7 @@ pub(crate) fn system_probe() -> Option<Probe> {
 
 /// Runs `p` once.
 pub(crate) async fn probe(p: &Probe) -> LanState {
+    // `*p`: where `Probe` has no variant (not macOS, no test) the match is empty.
     match *p {
         #[cfg(target_os = "macos")]
         Probe::Network => tokio::task::spawn_blocking(|| macos::probe(PROBE_WAIT))
@@ -74,6 +78,15 @@ pub(crate) async fn probe(p: &Probe) -> LanState {
             .unwrap_or(LanState::Unknown),
         #[cfg(test)]
         Probe::Fake(state) => state,
+        #[cfg(test)]
+        Probe::Seq(ref states) => {
+            let mut states = states.lock().unwrap();
+            if states.len() > 1 {
+                states.remove(0)
+            } else {
+                states.first().copied().unwrap_or(LanState::Unknown)
+            }
+        }
     }
 }
 
@@ -105,24 +118,34 @@ impl Reported {
 }
 
 /// Runs `p` now and then every `interval`, and sends each change. `events` has no replay, so a
-/// change that no subscriber received is sent again at a later probe, after
-/// [`UNDELIVERED_RETRY`] for the first [`FAST_RETRIES`] times.
+/// change that no subscriber received is sent again at a later probe: while it is pending (an
+/// `Unknown` result keeps it pending), the next probe comes after [`UNDELIVERED_RETRY`], for the
+/// first [`FAST_RETRIES`] times.
 pub(crate) async fn watch(p: Probe, interval: Duration, events: broadcast::Sender<TransportEvent>) {
     let mut reported = Reported::default();
     let mut fast_retries = FAST_RETRIES;
+    let mut pending = false;
     loop {
         let state = probe(&p).await;
         tracing::debug!(?state, "local network probe");
-        let mut wait = interval;
-        if let Some(event) = reported.on_probe(state)
-            && events.send(event).is_err()
-        {
-            reported.unsent();
-            if fast_retries > 0 {
-                fast_retries -= 1;
-                wait = interval.min(UNDELIVERED_RETRY);
+        match reported.on_probe(state) {
+            Some(event) => {
+                pending = events.send(event).is_err();
+                if pending {
+                    reported.unsent();
+                }
             }
+            // No answer: a pending change stays pending.
+            None if state == LanState::Unknown => {}
+            // The state is the reported one again: nothing to send.
+            None => pending = false,
         }
+        let wait = if pending && fast_retries > 0 {
+            fast_retries -= 1;
+            interval.min(UNDELIVERED_RETRY)
+        } else {
+            interval
+        };
         tokio::time::sleep(wait).await;
     }
 }
@@ -292,6 +315,31 @@ mod tests {
             rx.try_recv().unwrap(),
             TransportEvent::LanBlocked { blocked: true },
             "within the 1 s retry"
+        );
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert!(rx.try_recv().is_err(), "sent once");
+        task.abort();
+    }
+
+    /// Review (fix round 1): an `Unknown` result while a change waits for a subscriber keeps
+    /// the 1 s retry (it does not fall back to the 60 s interval).
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_probe_keeps_the_fast_retry() {
+        let tx = broadcast::channel(8).0;
+        let states = vec![LanState::Denied, LanState::Unknown, LanState::Denied];
+        let task = tokio::spawn(watch(
+            Probe::Seq(std::sync::Arc::new(std::sync::Mutex::new(states))),
+            Duration::from_secs(60),
+            tx.clone(),
+        ));
+        // t = 0: Denied, nobody listens; t = 1 s: Unknown; t = 2 s: Denied again.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut rx = tx.subscribe();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TransportEvent::LanBlocked { blocked: true },
+            "at the 1 s retry after the Unknown"
         );
         tokio::time::sleep(Duration::from_secs(300)).await;
         assert!(rx.try_recv().is_err(), "sent once");

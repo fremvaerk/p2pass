@@ -10,6 +10,10 @@
 //!   expired), or whose matching topic changed. A refresh says nothing: core lifts its relay
 //!   gate on every `PeerSeen` without a backoff. iroh-mdns sends `Discovered` only when a peer's
 //!   record changed, and never for a peer that a lookup (a dial by id) waits for at that time.
+//!   mDNS is not authenticated, so at most [`MAX_SEEN`] peers are kept: a new id above that is
+//!   ignored until an expiry frees a place.
+//! - mDNS service name [`MDNS_SERVICE`] (`_p2pass._udp.local`), not iroh's default `irohv1`: other
+//!   iroh apps on the LAN are neither announced to nor seen.
 //! - Caps ([`Capped`], [`CappedBuilder`]): iroh's `AddrFilter` filters only what this device
 //!   publishes. Each lookup service that resolves (mDNS, pkarr, DNS) is wrapped, so every
 //!   discovered address list passes through `hints::cap_addrs` (2 https relay URLs, 8 direct
@@ -25,13 +29,22 @@ use iroh::address_lookup::{
     AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData, EndpointInfo,
     Error as LookupError, Item, UserData,
 };
-use iroh_mdns_address_lookup::DiscoveryEvent;
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup, MdnsAddressLookupBuilder};
 use p2pass_core::{PeerId, Topic, TransportEvent};
 
 use crate::hints::{MAX_DIRECT_ADDRS, MAX_RELAY_URLS, cap_addrs};
 
 /// The most topic tags in this device's user data.
 pub(crate) const MAX_TAGS: usize = 27;
+/// The most peers that mDNS shows at once (`Seen`).
+pub(crate) const MAX_SEEN: usize = 512;
+/// The mDNS service name of p2pass.
+pub(crate) const MDNS_SERVICE: &str = "p2pass";
+
+/// The mDNS service builder: advertise on, the p2pass service name.
+pub(crate) fn mdns_builder() -> MdnsAddressLookupBuilder {
+    MdnsAddressLookup::builder().service_name(MDNS_SERVICE)
+}
 
 /// The tag of `topic`: its first 4 bytes in lowercase hex.
 fn tag(topic: &Topic) -> String {
@@ -68,12 +81,14 @@ fn matching_topic(joined: &[Topic], data: Option<&UserData>) -> Option<Topic> {
         .copied()
 }
 
-/// The peers mDNS shows now, each with its matching topic when it was last reported.
+/// The peers mDNS shows now (at most [`MAX_SEEN`]), each with its matching topic when it was
+/// last reported.
 #[derive(Default)]
 pub(crate) struct Seen(HashMap<PeerId, Option<Topic>>);
 
 /// The `PeerSeen` for one mDNS event: only for a peer not in `seen` (first sight, or again after
-/// it expired) or whose matching topic changed; `Expired` forgets the peer.
+/// it expired) or whose matching topic changed; `Expired` forgets the peer. A new peer while
+/// `seen` holds [`MAX_SEEN`] peers is ignored (not kept, no event).
 pub(crate) fn on_mdns(
     seen: &mut Seen,
     joined: &[Topic],
@@ -83,6 +98,9 @@ pub(crate) fn on_mdns(
         DiscoveryEvent::Discovered { endpoint_info, .. } => {
             let peer = PeerId(*endpoint_info.endpoint_id.as_bytes());
             let topic = matching_topic(joined, endpoint_info.data.user_data());
+            if seen.0.len() >= MAX_SEEN && !seen.0.contains_key(&peer) {
+                return None;
+            }
             match seen.0.insert(peer, topic) {
                 Some(last) if last == topic => None,
                 _ => Some(TransportEvent::PeerSeen { peer, topic }),
@@ -308,6 +326,65 @@ mod tests {
                 .resolve(other)
                 .is_none()
         );
+    }
+
+    /// Review (fix round 1): a LAN host can announce any number of fresh ids; `Seen` keeps at
+    /// most `MAX_SEEN` and ignores new ones above that, while the known ones still report.
+    #[test]
+    fn seen_is_capped() {
+        let joined = [topic([0xab, 0xcd, 0x01, 0x23])];
+        let mut seen = Seen::default();
+        let ids: Vec<iroh::EndpointId> = (0..MAX_SEEN)
+            .map(|_| iroh::SecretKey::generate().public())
+            .collect();
+        for id in &ids {
+            assert!(on_mdns(&mut seen, &joined, discovered(*id, 1, None)).is_some());
+        }
+        assert_eq!(seen.0.len(), MAX_SEEN);
+        let late = iroh::SecretKey::generate().public();
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(late, 1, None)),
+            None,
+            "full: a new id is ignored"
+        );
+        assert_eq!(seen.0.len(), MAX_SEEN);
+        assert!(!seen.0.contains_key(&PeerId(*late.as_bytes())));
+        // A known peer's topic change still reports.
+        assert_eq!(
+            on_mdns(
+                &mut seen,
+                &joined,
+                discovered(ids[0], 1, Some("t=abcd0123"))
+            ),
+            Some(TransportEvent::PeerSeen {
+                peer: PeerId(*ids[0].as_bytes()),
+                topic: Some(joined[0])
+            })
+        );
+        // An expiry frees a place.
+        on_mdns(
+            &mut seen,
+            &joined,
+            DiscoveryEvent::Expired {
+                endpoint_id: ids[1],
+            },
+        );
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(late, 1, None)),
+            Some(TransportEvent::PeerSeen {
+                peer: PeerId(*late.as_bytes()),
+                topic: None
+            })
+        );
+        assert_eq!(seen.0.len(), MAX_SEEN);
+    }
+
+    /// p2pass announces and looks for `_p2pass._udp.local`, not iroh's `irohv1`.
+    #[test]
+    fn mdns_uses_the_p2pass_service_name() {
+        let shown = format!("{:?}", mdns_builder());
+        assert!(shown.contains("service_name: \"p2pass\""), "{shown}");
+        assert!(shown.contains("advertise: true"), "{shown}");
     }
 
     /// `CappedBuilder` wraps the service it builds: a lookup through the endpoint's own

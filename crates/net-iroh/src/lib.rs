@@ -20,7 +20,6 @@ use futures::StreamExt;
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{BindOpts, Builder, IdleTimeout, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
-use iroh_mdns_address_lookup::MdnsAddressLookup;
 use p2pass_core::{
     AddrHint, PathPolicy, PeerId, Stream, TResult, Topic, Transport, TransportError, TransportEvent,
 };
@@ -47,7 +46,7 @@ pub use inbound::{
 pub use stream::IrohStream;
 
 use crate::conn::{Accepted, Pool};
-use crate::discovery::{Capped, CappedBuilder, Seen, on_mdns, user_data_of};
+use crate::discovery::{Capped, CappedBuilder, Seen, mdns_builder, on_mdns, user_data_of};
 use crate::hints::{decode_hint, encode_hint};
 
 /// QUIC ALPN of p2pass sync.
@@ -299,16 +298,17 @@ impl IrohTransport {
     }
 }
 
-/// mDNS on the LAN (advertise on): the service resolves ids for the endpoint (capped), and its
-/// events become `PeerSeen` (see `discovery::on_mdns`). A service that cannot start (no IPv4
-/// and no IPv6 multicast socket) is logged and left out; the other paths keep working (SQ32).
+/// mDNS on the LAN (advertise on, service `_p2pass._udp.local`): the service resolves ids for
+/// the endpoint (capped), and its events become `PeerSeen` (see `discovery::on_mdns`). A service
+/// that cannot start (no IPv4 and no IPv6 multicast socket) is logged and left out; the other
+/// paths keep working (SQ32).
 async fn start_mdns(
     endpoint: &Endpoint,
     allow_loopback: bool,
     topics: Arc<Mutex<HashSet<Topic>>>,
     events: broadcast::Sender<TransportEvent>,
 ) -> Option<AbortHandle> {
-    let mdns = match MdnsAddressLookup::builder().build(endpoint.id()) {
+    let mdns = match mdns_builder().build(endpoint.id()) {
         Ok(mdns) => mdns,
         Err(e) => {
             warn!(error = %e, "mDNS unavailable: running without it");

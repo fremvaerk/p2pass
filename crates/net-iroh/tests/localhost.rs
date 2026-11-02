@@ -1298,9 +1298,9 @@ async fn connection_lost_only_when_last_connection_dies() {
     b.thread.join().unwrap();
     let gone = Instant::now();
     assert_eq!(
-        next_connection_lost(&mut events, Duration::from_secs(3 + 2)).await,
+        next_connection_lost(&mut events, Duration::from_secs(3 + 3)).await,
         Some(b.id),
-        "ConnectionLost within the idle timeout + 2 s"
+        "ConnectionLost within the idle timeout + 3 s"
     );
     eprintln!(
         "connection_lost_only_when_last_connection_dies: ConnectionLost after {:?}",

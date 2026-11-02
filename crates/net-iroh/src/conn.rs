@@ -84,9 +84,9 @@ pub(crate) struct ConnState {
     /// stream, on a relay path). The watcher sets it (under the `live` lock) before it closes the
     /// connection; from then on every stream of the connection fails with `RelayOnly`.
     pub(crate) violated: AtomicBool,
-    /// The peer's last reported path is a relay path (shared by every connection to the peer;
-    /// set when the connection is registered).
-    peer_relayed: OnceLock<Arc<AtomicBool>>,
+    /// The peer's last reported path is a relay path (one watch for every connection to the
+    /// peer, set when the connection is registered; a change wakes the upgrade waits).
+    peer_relayed: OnceLock<watch::Receiver<bool>>,
 }
 
 impl ConnState {
@@ -113,9 +113,7 @@ impl ConnState {
 
     /// The peer's last reported path is a relay path.
     fn peer_relayed(&self) -> bool {
-        self.peer_relayed
-            .get()
-            .is_some_and(|r| r.load(Ordering::Acquire))
+        self.peer_relayed.get().is_some_and(|r| *r.borrow())
     }
 
     /// `Direct` only when this connection's selected path is direct and the peer's last reported
@@ -182,10 +180,7 @@ impl StreamSlot {
     /// selection before this connection's own watcher has stored it) and the connection is not
     /// violated, checked under the lock that the watcher's decision takes. A stream counted here
     /// before a relay selection is stored is violated by that store (`set_selected`). The
-    /// upgrade wait (`direct_slot`) wakes on this connection's own changes only: when only the
-    /// peer's report goes back to direct, it opens at the connection's next change or returns
-    /// `RelayOnly` after its window (fail closed); that report also sends `PathChanged
-    /// { Direct }`, on which core dials again.
+    /// upgrade wait ([`StreamSlot::wait_direct`]) wakes on both changes.
     fn direct(state: &Arc<ConnState>) -> Option<StreamSlot> {
         let added = state.live.send_if_modified(|l| {
             if l.selected != Selected::Direct || state.peer_relayed() || state.violated() {
@@ -198,6 +193,37 @@ impl StreamSlot {
         added.then(|| StreamSlot {
             state: state.clone(),
         })
+    }
+
+    /// Waits until [`StreamSlot::direct`] gives a slot. It checks again on every change of the
+    /// connection (`live`) and of the peer's last report, so a report that goes back to direct
+    /// while this connection's own path is direct already ends the wait at once.
+    async fn wait_direct(state: &Arc<ConnState>) -> StreamSlot {
+        let mut live = state.live.subscribe();
+        let mut peer = state.peer_relayed.get().cloned();
+        if let Some(p) = peer.as_mut() {
+            p.mark_unchanged();
+        }
+        loop {
+            if let Some(slot) = StreamSlot::direct(state) {
+                return slot;
+            }
+            // The `live` sender lives in `state`, which this function holds: never an error. The
+            // peer's sender goes when no connection to the peer remains: then only `live`.
+            let peer_gone = match peer.as_mut() {
+                Some(p) => tokio::select! {
+                    _ = live.changed() => false,
+                    changed = p.changed() => changed.is_err(),
+                },
+                None => {
+                    let _ = live.changed().await;
+                    false
+                }
+            };
+            if peer_gone {
+                peer = None;
+            }
+        }
     }
 
     pub(crate) fn state(&self) -> &Arc<ConnState> {
@@ -342,8 +368,9 @@ enum Entry {
 struct PeerPaths {
     /// Open connections, both directions, all policies.
     conns: usize,
-    /// `last == Some(Relayed)`, shared with the peer's `ConnState`s (`ConnState::path`).
-    relayed: Arc<AtomicBool>,
+    /// `last == Some(Relayed)`, watched by the peer's `ConnState`s (`ConnState::path`,
+    /// `StreamSlot::wait_direct`).
+    relayed: watch::Sender<bool>,
     /// The path kind last reported (or first seen) for the peer.
     last: Option<PathKind>,
 }
@@ -461,25 +488,15 @@ impl Pool {
     /// Waits up to `direct_upgrade_window` for `conn`'s selected path to be direct and counts the
     /// stream then (no wait when it is direct already; a zero window checks once, with no timer).
     async fn direct_slot(&self, conn: &Connection, state: &Arc<ConnState>) -> Upgrade {
-        let mut live = state.live.subscribe();
         if let Some(slot) = StreamSlot::direct(state) {
             return Upgrade::Direct(slot);
         }
         if self.upgrade_window.is_zero() {
             return Upgrade::NotDirect;
         }
-        let direct = async {
-            loop {
-                if let Some(slot) = StreamSlot::direct(state) {
-                    return slot;
-                }
-                // The sender lives in `state`, which this function holds: never an error.
-                let _ = live.changed().await;
-            }
-        };
         tokio::select! {
             biased;
-            slot = direct => Upgrade::Direct(slot),
+            slot = StreamSlot::wait_direct(state) => Upgrade::Direct(slot),
             e = conn.closed() => Upgrade::Closed(e),
             () = tokio::time::sleep(self.upgrade_window) => Upgrade::NotDirect,
         }
@@ -612,8 +629,9 @@ impl Pool {
             _ => true,
         };
         p.last = Some(kind);
+        let relayed = kind == PathKind::Relayed;
         p.relayed
-            .store(kind == PathKind::Relayed, Ordering::Release);
+            .send_if_modified(|r| std::mem::replace(r, relayed) != relayed);
         if report {
             debug!(?kind, "selected path changed");
             // Under the lock, so the events keep the order of `last`.
@@ -787,17 +805,17 @@ struct Registered {
 }
 
 impl Registered {
-    /// The registration and the peer's shared "last reported path is a relay path" flag.
-    fn new(pool: Arc<Pool>, peer: PeerId) -> (Registered, Arc<AtomicBool>) {
+    /// The registration and a watch of the peer's "last reported path is a relay path" flag.
+    fn new(pool: Arc<Pool>, peer: PeerId) -> (Registered, watch::Receiver<bool>) {
         let relayed = {
             let mut peers = lock(&pool.peers);
             let p = peers.entry(peer).or_insert_with(|| PeerPaths {
                 conns: 0,
-                relayed: Arc::new(AtomicBool::new(false)),
+                relayed: watch::Sender::new(false),
                 last: None,
             });
             p.conns += 1;
-            p.relayed.clone()
+            p.relayed.subscribe()
         };
         (Registered { pool, peer }, relayed)
     }
@@ -1114,16 +1132,66 @@ mod tests {
     #[test]
     fn direct_streams_refused_while_the_peer_is_relayed() {
         let state = ConnState::new(Some(PathPolicy::DirectOnly));
-        let relayed = Arc::new(AtomicBool::new(true));
-        assert!(state.peer_relayed.set(relayed.clone()).is_ok());
+        let (relayed, rx) = watch::channel(true);
+        assert!(state.peer_relayed.set(rx).is_ok());
         state.set_selected(Selected::Direct);
         assert!(
             StreamSlot::direct(&state).is_none(),
             "own path direct, the peer's report relayed"
         );
         assert_eq!(state.stream_count(), 0);
-        relayed.store(false, Ordering::Release);
+        relayed.send_replace(false);
         assert!(StreamSlot::direct(&state).is_some());
+    }
+
+    /// Review (fix round 1): the peer's report wakes the upgrade wait. Another connection's
+    /// watcher reported the peer relayed while this connection's own path is direct; its report
+    /// of direct (`Pool::report_path`) ends the wait at once, not after the window.
+    #[tokio::test]
+    async fn the_peer_report_wakes_the_upgrade_wait() {
+        let local = loopback_endpoint().await;
+        let pool = Pool::new(
+            local.clone(),
+            &IrohConfig::default(),
+            broadcast::channel(8).0,
+        );
+        let peer = PeerId(*iroh::SecretKey::generate().public().as_bytes());
+        let (registered, relayed) = Registered::new(pool.clone(), peer);
+        let state = ConnState::new(Some(PathPolicy::DirectOnly));
+        assert!(state.peer_relayed.set(relayed).is_ok());
+        pool.report_path(peer, PathKind::Relayed, false);
+        state.set_selected(Selected::Direct);
+        let waiter = tokio::spawn({
+            let state = state.clone();
+            async move { drop(StreamSlot::wait_direct(&state).await) }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the peer's report is relayed");
+        pool.report_path(peer, PathKind::Direct, false);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the report wakes the wait")
+            .unwrap();
+
+        // The peer's last registration goes, and the watch sender with it: a wait goes on with
+        // the connection's own changes and ends on a direct selection.
+        let (second, relayed) = Registered::new(pool.clone(), peer);
+        let other = ConnState::new(Some(PathPolicy::DirectOnly));
+        assert!(other.peer_relayed.set(relayed).is_ok());
+        drop((registered, second));
+        assert_eq!(pool.connection_count(peer), 0);
+        let waiter = tokio::spawn({
+            let other = other.clone();
+            async move { drop(StreamSlot::wait_direct(&other).await) }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "no path selected");
+        other.set_selected(Selected::Direct);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the connection's own change wakes the wait")
+            .unwrap();
+        local.close().await;
     }
 
     /// A dial holds one guard of its peer while it runs, also when its caller is gone, and
