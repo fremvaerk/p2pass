@@ -19,7 +19,9 @@
 //! 3. "Allow" → inside `with_unlocked`: seal `vault_key || topic_key` to the joiner's `enc_key`
 //!    first (`crypto::seal_to` refuses a small-order or all-zero key → reject, nothing
 //!    stored), then one transaction: the member record of the joiner and its device name
-//!    (`peers.name`). Admitted: the membership stands from the commit on (§6 step 6).
+//!    (`peers.name`). Admitted: the membership stands from the commit on (§6 step 6), and
+//!    `Core::members_changed` announces it: the open sync sessions of the vault send `Members`
+//!    to the other members, and the scheduler dials the joiner.
 //! 4. `JoinAccepted` (at most 30 s), then at most 30 s for `JoinAck` → completed. Else
 //!    `CoreEvent::JoinAdmittedNoAck`. A lock no longer stops the join here: the key is sealed
 //!    and the record committed, and sending them is what the membership needs.
@@ -118,6 +120,7 @@ pub(crate) struct Request {
     pub(crate) vault: VaultId,
     pub(crate) proof: [u8; 32],
     pub(crate) enc_key: [u8; 32],
+    /// The joiner's name, made safe to show and store (`manager::peer_device_name`).
     pub(crate) device_name: String,
 }
 
@@ -286,8 +289,8 @@ fn claim(
 }
 
 /// §6 step 4: seals the keys to the joiner, then commits its member record and device name in
-/// one transaction. `None` if nothing was committed (locked, a weak `enc_key`, a leave deleted
-/// the vault, a store error).
+/// one transaction, and announces the commit (`Core::members_changed`). `None` if nothing was
+/// committed (locked, a weak `enc_key`, a leave deleted the vault, a store error).
 ///
 /// `with_unlocked` returns `Locked` also for a lock that comes after the commit. The member
 /// record is stored then and the membership stands, so the offer that the closure left is
@@ -332,6 +335,10 @@ fn admit(core: &Core, peer: PeerId, req: &Request) -> Option<Offer> {
             Store::upsert_peer_seen(tx, vault, peer, Some(&req.device_name), None, now)?;
             Ok(((record, inserted), Vec::new()))
         })?;
+        // Committed: the open sync sessions of the vault send `Members` (so the other members
+        // take the joiner's records and its `Hello`), and the UI and the scheduler get
+        // `VaultsChanged`. Also on a re-join: its device name may be new.
+        core.members_changed(vault);
         // A re-join: the stored record of (peer, this device) stays, this one was ignored.
         if inserted {
             records.push(record);
@@ -1415,6 +1422,67 @@ mod tests {
                 CoreEvent::JoinConfirmClosed { .. }
             )));
         }
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn admit_announces_the_new_member() {
+        let p = Pair::new();
+        let joiner = PeerId([0x63; 32]);
+        let mut changes = p.a.core().member_changes();
+        let mut events = p.a.core().events();
+        let (_, invite) = p.invite();
+        let mut stream = send_raw(
+            &p.net,
+            joiner,
+            p.a_id(),
+            &request(&invite, joiner, fresh_enc_key()),
+        )
+        .await;
+        let c = next_join_confirm(&mut events).await;
+        assert!(changes.try_recv().is_err(), "nothing before the admit");
+        p.a.invite().confirm(c.request, true);
+        let accepted = bounded("JoinAccepted", wire::read_msg(&mut stream))
+            .await
+            .unwrap();
+        assert!(matches!(accepted, Msg::JoinAccepted { .. }));
+        // The commit is announced to the sync sessions and to the UI.
+        assert_eq!(changes.try_recv().unwrap(), p.vault);
+        assert!(seen(&mut events, |e| matches!(e, CoreEvent::VaultsChanged)));
+        drop(stream);
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn joiner_device_name_is_sanitized_for_the_dialog_and_the_store() {
+        let p = Pair::new();
+        let joiner = PeerId([0x64; 32]);
+        let mut events = p.a.core().events();
+        let (_, invite) = p.invite();
+        let mut req = request(&invite, joiner, fresh_enc_key());
+        if let Msg::JoinRequest { device_name, .. } = &mut req {
+            *device_name = "Phone\nCode: 123 456\u{202E}\u{2067}".into();
+        }
+        let clean = "PhoneCode: 123 456";
+        let mut stream = send_raw(&p.net, joiner, p.a_id(), &req).await;
+        let c = next_join_confirm(&mut events).await;
+        assert_eq!(c.device_name, clean);
+        p.a.invite().confirm(c.request, true);
+        let accepted = bounded("JoinAccepted", wire::read_msg(&mut stream))
+            .await
+            .unwrap();
+        assert!(matches!(accepted, Msg::JoinAccepted { .. }));
+        drop(stream);
+        let CoreEvent::JoinAdmittedNoAck { device_name, .. } =
+            bounded("JoinAdmittedNoAck", next_event(&mut events, is_no_ack)).await
+        else {
+            unreachable!("picked by is_no_ack")
+        };
+        assert_eq!(device_name, clean);
+        assert_eq!(
+            p.a.core().store().peer_names(p.vault).unwrap().get(&joiner),
+            Some(&clean.to_string())
+        );
         p.shutdown().await;
     }
 

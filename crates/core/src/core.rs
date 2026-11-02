@@ -57,8 +57,9 @@ pub enum LockState {
 pub enum CoreEvent {
     Locked,
     Unlocked,
-    /// The vault list changed: a vault was created, joined, renamed or left, or its relay
-    /// setting changed.
+    /// The vault list changed: a vault was created, joined, renamed or left, its relay
+    /// setting changed, or a device became a member of it (a join admitted here, or a member
+    /// record from another device).
     VaultsChanged,
     /// Entries of this vault changed: saved or deleted on this device, or arrived from another
     /// device while unlocked.
@@ -90,7 +91,8 @@ pub enum CoreEvent {
     /// secret (§6 step 3). Show the confirm dialog: "*device_name* wants to join *vault_name*.
     /// Code: *sas* — does the joining device show the same code?" and answer with
     /// `InviteApi::confirm(request, allow)` within 2 minutes. `device_name` comes from the
-    /// joining device.
+    /// joining device, without control or bidi formatting characters and never empty (core
+    /// cleans it on arrival), but its text is still the joiner's choice.
     JoinConfirm {
         request: JoinRequestId,
         device_name: String,
@@ -386,6 +388,8 @@ struct Inner {
     events: broadcast::Sender<CoreEvent>,
     /// Every record a local write creates, sent after the commit (`Core::local_writes`).
     local_writes: broadcast::Sender<LocalWrite>,
+    /// The vault of each commit that changed its set of valid members (`Core::member_changes`).
+    member_changes: broadcast::Sender<VaultId>,
     /// The records of the commit that runs now, in write order (`write_entry_record_with`
     /// fills it, `commit_writes` empties it). Used only with the store mutex held, so one commit
     /// at a time. A leaf lock (see `Unlocked`).
@@ -432,6 +436,7 @@ impl Core {
         let (lock_tx, _) = watch::channel(0);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (local_writes, _) = broadcast::channel(EVENT_CAPACITY);
+        let (member_changes, _) = broadcast::channel(EVENT_CAPACITY);
         Ok(Core {
             inner: Arc::new(Inner {
                 cfg,
@@ -445,6 +450,7 @@ impl Core {
                 lock_tx,
                 events,
                 local_writes,
+                member_changes,
                 local_buffer: Mutex::default(),
                 write_blocks: Mutex::default(),
                 #[cfg(test)]
@@ -639,6 +645,24 @@ impl Core {
         self.inner.local_writes.subscribe()
     }
 
+    /// A new subscription to member-set changes: the vault of each commit that made a peer a
+    /// valid member (`ingest_members` with new valid peers, the admit of a join). An open sync
+    /// session of the vault sends `Members` again on it, so its peer can verify the new
+    /// member's records and accept its `Hello`. Capacity `EVENT_CAPACITY`: a receiver that
+    /// falls further behind gets `RecvError::Lagged` and must treat every vault as changed.
+    /// Changes sent before this call are not seen.
+    pub(crate) fn member_changes(&self) -> broadcast::Receiver<VaultId> {
+        self.inner.member_changes.subscribe()
+    }
+
+    /// The set of valid members of `vault` changed and is committed: tells the sync sessions
+    /// (`member_changes`) and the UI (`CoreEvent::VaultsChanged`; the scheduler rescans on
+    /// it and dials the new member). Synchronous; no receiver is not an error.
+    pub(crate) fn members_changed(&self, vault: VaultId) {
+        let _ = self.inner.member_changes.send(vault);
+        self.broadcast(CoreEvent::VaultsChanged);
+    }
+
     /// Makes writes to `vault` return `Error::OwnHistoryBehind` until the returned guard (and
     /// every other guard of this vault) drops. Guards are counted, so two sessions can hold
     /// one vault. A write that a guard refuses writes nothing and does not stamp the clock. A
@@ -819,17 +843,25 @@ impl Core {
         let vaults = self.store().vault_ids()?;
         let mut out = Vec::with_capacity(vaults.len());
         for vault in vaults {
-            let Some(item) = self.keystore().get(&topic_key_account(vault))? else {
-                continue;
-            };
-            let mut bytes = Zeroizing::new([0u8; 32]);
-            if item.len() != bytes.len() {
-                continue;
+            if let Some(topic) = self.vault_topic(vault)? {
+                out.push((vault, topic));
             }
-            bytes.copy_from_slice(&item);
-            out.push((vault, crypto::topic(&TopicKey::from_bytes(*bytes))));
         }
         Ok(out)
+    }
+
+    /// The topic of `vault` from its topic key item alone (`None` for a missing item or one
+    /// that is not 32 bytes); a key store failure is an error.
+    pub(crate) fn vault_topic(&self, vault: VaultId) -> Result<Option<Topic>> {
+        let Some(item) = self.keystore().get(&topic_key_account(vault))? else {
+            return Ok(None);
+        };
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        if item.len() != bytes.len() {
+            return Ok(None);
+        }
+        bytes.copy_from_slice(&item);
+        Ok(Some(crypto::topic(&TopicKey::from_bytes(*bytes))))
     }
 
     pub(crate) fn now_ms(&self) -> u64 {

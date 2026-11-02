@@ -3,8 +3,13 @@
 //!
 //! Tasks, all in one `JoinSet` that `shutdown` aborts and awaits:
 //! - the accept loop: `Transport::accept`, then one handshake task per stream, so a silent
-//!   dialer never blocks the next one;
-//! - the scheduler (`run`): reacts to the triggers of §5 and to its retry timer, and dials;
+//!   dialer never blocks the next one. The first frame of a stream comes before anything is
+//!   known of the dialer: it may be at most `FIRST_FRAME_LIMIT` bytes, and at most
+//!   `HANDSHAKE_LIMIT` streams wait for it at one time (a stream above that is dropped at
+//!   once);
+//! - the scheduler (`run`): reacts to the triggers of §5 and to its retry timer, and dials.
+//!   A member change sends `VaultsChanged` (`Core::members_changed`), so a new member is
+//!   dialed at once, and the open sessions of the vault send `Members` to their peers;
 //! - one task per dial (connect, `Hello`, then the session) and per accepted stream (first
 //!   frame, then `Hello` and the session, or a join request: `join::handle_join_request`);
 //! - one task per `join_topic`;
@@ -61,6 +66,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -95,6 +101,14 @@ const BACKOFF_MIN_MS: u64 = 1_000;
 const BACKOFF_MAX_MS: u64 = 300_000;
 /// `write_msg` refuses a longer `device_name`.
 const DEVICE_NAME_LIMIT: usize = 512;
+/// The largest first frame of an accepted stream: a `Hello` or a `JoinRequest`, read before
+/// the peer is known to be a member (both are far smaller).
+pub(crate) const FIRST_FRAME_LIMIT: usize = 4_096;
+/// Accepted streams that may wait for their first frame at one time. A stream above it is
+/// dropped at once.
+pub(crate) const HANDSHAKE_LIMIT: usize = 64;
+/// What a peer's device name becomes when nothing of it is left to show.
+pub(crate) const UNNAMED_DEVICE: &str = "Unnamed device";
 
 /// The retry base after one more failure.
 fn next_backoff(base_ms: u64) -> u64 {
@@ -115,6 +129,43 @@ pub(crate) fn hello_name(name: &str) -> String {
         end -= 1;
     }
     name[..end].to_owned()
+}
+
+/// A device name as another device sent it (`Hello`, `JoinRequest`), made safe to store and
+/// show. Applied on arrival, before the name is stored (`peers.name`) or put in an event
+/// (`JoinConfirm`, `JoinAdmittedNoAck`): another device chooses these bytes.
+///
+/// Removes the control characters (general category Cc: line breaks, tabs, C1 controls), the
+/// line and paragraph separators (U+2028, U+2029) and the bidi formatting characters (U+061C,
+/// U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), so a name cannot add a line to a dialog
+/// (a false "Code: 123 456") or turn the text around it. Then trims white space and cuts to
+/// 512 bytes at a char boundary. A name with nothing left is `UNNAMED_DEVICE`.
+pub(crate) fn peer_device_name(received: &str) -> String {
+    let kept: String = received
+        .chars()
+        .filter(|c| !c.is_control() && !is_line_or_bidi_format(*c))
+        .collect();
+    let name = hello_name(kept.trim());
+    let name = name.trim_end();
+    if name.is_empty() {
+        UNNAMED_DEVICE.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// U+2028, U+2029 and the bidi formatting characters (marks, embeddings, overrides, isolates).
+fn is_line_or_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// The one answer to a `Hello` this device does not take: unknown topic, not a member, or a
@@ -193,6 +244,34 @@ impl Drop for LiveGuard {
             }
         }
         self.live.ended.notify_waiters();
+    }
+}
+
+/// Counts the accepted streams that wait for their first frame (`HANDSHAKE_LIMIT`).
+#[derive(Default)]
+struct Handshakes {
+    count: AtomicUsize,
+}
+
+/// One accepted stream in its first-frame phase; dropping it ends the phase.
+struct HandshakeGuard(Arc<Handshakes>);
+
+impl Handshakes {
+    /// A guard for one more stream; `None` when `HANDSHAKE_LIMIT` streams wait already.
+    fn enter(handshakes: &Arc<Handshakes>) -> Option<HandshakeGuard> {
+        handshakes
+            .count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < HANDSHAKE_LIMIT).then_some(n + 1)
+            })
+            .ok()?;
+        Some(HandshakeGuard(Arc::clone(handshakes)))
+    }
+}
+
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -352,6 +431,8 @@ impl Slot {
 struct TestLog {
     dials: Vec<(VaultId, PeerId, Instant)>,
     sessions_started: u64,
+    /// Every settled slot outcome, in order.
+    verdicts: Vec<(VaultId, PeerId, Verdict)>,
 }
 
 #[derive(Default)]
@@ -473,8 +554,10 @@ impl State {
         now: Instant,
         wall_ms: u64,
     ) -> Option<(u64, u64)> {
-        self.peer(key)
-            .apply(verdict(outcome, slot.completed), now, wall_ms)
+        let verdict = verdict(outcome, slot.completed);
+        #[cfg(test)]
+        self.log.verdicts.push((key.0, key.1, verdict));
+        self.peer(key).apply(verdict, now, wall_ms)
     }
 
     /// `TransportEvent::ConnectionLost`: ends every slot of `peer`. An open session ends as one
@@ -562,7 +645,7 @@ enum Outcome {
 
 /// What an outcome means for the peer's status and retry state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Verdict {
+pub(crate) enum Verdict {
     /// A relay-only mark; the retry state stays.
     RelayOnly,
     /// A failure that also makes the peer unreachable.
@@ -611,10 +694,13 @@ pub(crate) struct Manager<T: Transport> {
     /// change is broadcast, so `SyncStatus` events go out in the order they were computed.
     /// Nothing else is taken while it is held.
     emit: Mutex<()>,
-    /// Scheduler trigger: `sync_now` and every outcome that changes a due time.
+    /// Scheduler trigger: `sync_now` (after it made the idle members due) and every outcome
+    /// that changes a due time.
     wake: Notify,
     /// The slot tasks that live, per vault (Leave waits on it).
     live: Arc<Live>,
+    /// The accepted streams that wait for their first frame.
+    handshakes: Arc<Handshakes>,
     /// The invites this device issued and has not burned (plan 1B Task 6).
     invites: Invites,
     /// The open confirm dialogs of joins to this device (`InviteApi::confirm`).
@@ -654,6 +740,7 @@ impl<T: Transport> Manager<T> {
             emit: Mutex::new(()),
             wake: Notify::new(),
             live: Arc::default(),
+            handshakes: Arc::default(),
             invites: Invites::default(),
             confirms: Confirms::default(),
             #[cfg(test)]
@@ -692,7 +779,23 @@ impl<T: Transport> Manager<T> {
             .unwrap_or(SyncStatus::NoPeers)
     }
 
+    /// Makes every member without a slot due now and wakes the scheduler, which dials them. The
+    /// backoff base stays, so a failure of that dial grows from it; a relay-only mark stays
+    /// too (its gate opens on `VaultsChanged`, `PathChanged { Direct }` and `PeerSeen`).
     pub(crate) fn sync_now(&self) {
+        let now = Instant::now();
+        {
+            let mut st = self.state();
+            let idle: Vec<(VaultId, PeerId)> = st
+                .views
+                .iter()
+                .flat_map(|(vault, view)| view.members.iter().map(move |peer| (*vault, *peer)))
+                .filter(|key| !st.slots.contains_key(key))
+                .collect();
+            for key in idle {
+                st.peer(key).due = now;
+            }
+        }
         self.wake.notify_one();
     }
 
@@ -761,7 +864,9 @@ impl<T: Transport> Manager<T> {
             tokio::select! {
                 event = core_events.recv() => match event {
                     Ok(CoreEvent::Unlocked) => self.scan(),
-                    // `set_allow_relay` sends it too. A lag may have hidden one.
+                    // `set_allow_relay` and a member change (`Core::members_changed`: a join
+                    // admitted here, new members from a session) send it too, so the scan
+                    // dials a new member at once. A lag may have hidden one.
                     Ok(CoreEvent::VaultsChanged) | Err(RecvError::Lagged(_)) => {
                         self.refresh_topics();
                         self.lift_relay(None);
@@ -1028,7 +1133,7 @@ impl<T: Transport> Manager<T> {
             Ok(Ok(Msg::Hello {
                 vaults,
                 device_name,
-            })) if vaults == [topic] => device_name,
+            })) if vaults == [topic] => peer_device_name(&device_name),
             // SQ39: a member that refuses a relayed stream refuses the relay.
             Ok(Ok(Msg::Hello { vaults, .. }))
                 if vaults.is_empty()
@@ -1068,8 +1173,13 @@ impl<T: Transport> Manager<T> {
         loop {
             match self.transport.accept().await {
                 Ok((peer, stream)) => {
+                    // Too many streams wait for their first frame: drop this one now.
+                    let Some(guard) = Handshakes::enter(&self.handshakes) else {
+                        drop(stream);
+                        continue;
+                    };
                     let manager = Arc::clone(&self);
-                    self.spawn(async move { manager.incoming(peer, stream).await });
+                    self.spawn(async move { manager.incoming(peer, stream, guard).await });
                 }
                 Err(TransportError::Closed) => return,
                 // Not a busy loop on a broken endpoint.
@@ -1078,10 +1188,21 @@ impl<T: Transport> Manager<T> {
         }
     }
 
-    async fn incoming(self: Arc<Self>, peer: PeerId, mut stream: Box<dyn Stream>) {
-        // Not cancel-safe: on a timeout the stream is dropped.
-        let Ok(Ok(first)) = tokio::time::timeout(NETWORK_WAIT, wire::read_msg(&mut stream)).await
-        else {
+    async fn incoming(
+        self: Arc<Self>,
+        peer: PeerId,
+        mut stream: Box<dyn Stream>,
+        handshake: HandshakeGuard,
+    ) {
+        // Not cancel-safe: on a timeout the stream is dropped. A `Hello` or a `JoinRequest` is
+        // far below the limit; a longer length ends the stream before its body is read.
+        let first = tokio::time::timeout(
+            NETWORK_WAIT,
+            wire::read_msg_limited(&mut stream, FIRST_FRAME_LIMIT),
+        )
+        .await;
+        drop(handshake);
+        let Ok(Ok(first)) = first else {
             return;
         };
         match first {
@@ -1095,7 +1216,7 @@ impl<T: Transport> Manager<T> {
                     vault: vault_id,
                     proof: proof.into_array(),
                     enc_key: enc_key.into_array(),
-                    device_name,
+                    device_name: peer_device_name(&device_name),
                 };
                 join::handle_join_request(
                     &self.core,
@@ -1110,7 +1231,10 @@ impl<T: Transport> Manager<T> {
             Msg::Hello {
                 vaults,
                 device_name,
-            } => self.hello(peer, stream, &vaults, &device_name).await,
+            } => {
+                let device_name = peer_device_name(&device_name);
+                self.hello(peer, stream, &vaults, &device_name).await;
+            }
             // Any other first frame is a protocol error: close.
             _ => {}
         }
@@ -1500,6 +1624,18 @@ impl<T: Transport> Manager<T> {
     pub(crate) fn task_count(&self) -> usize {
         self.state().tasks.len()
     }
+
+    /// Every settled slot outcome so far: vault, peer and verdict.
+    #[cfg(test)]
+    pub(crate) fn verdicts(&self) -> Vec<(VaultId, PeerId, Verdict)> {
+        self.state().log.verdicts.clone()
+    }
+
+    /// Accepted streams that wait for their first frame now.
+    #[cfg(test)]
+    pub(crate) fn handshakes_in_flight(&self) -> usize {
+        self.handshakes.count.load(Ordering::SeqCst)
+    }
 }
 
 /// Spawns `task` into the manager's set, unless the manager stopped. Reaps finished tasks.
@@ -1755,6 +1891,39 @@ mod tests {
                 "{wait:?}"
             );
         }
+    }
+
+    #[test]
+    fn peer_device_names_lose_controls_and_bidi_formatting() {
+        // Line breaks and other controls (Cc): no false line in a dialog.
+        assert_eq!(
+            peer_device_name("Laptop\nCode: 123 456"),
+            "LaptopCode: 123 456"
+        );
+        assert_eq!(
+            peer_device_name("a\tb\r\u{0}c\u{7f}d\u{85}e\u{9b}"),
+            "abcde"
+        );
+        assert_eq!(peer_device_name("a\u{2028}b\u{2029}c"), "abc");
+        // Bidi overrides, embeddings, marks and isolates.
+        assert_eq!(peer_device_name("evil\u{202E}txt.exe"), "eviltxt.exe");
+        assert_eq!(
+            peer_device_name("\u{2066}x\u{2067}y\u{2068}z\u{2069}"),
+            "xyz"
+        );
+        assert_eq!(
+            peer_device_name("\u{61C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}m"),
+            "m"
+        );
+        // Trimmed; a name with nothing left is the placeholder.
+        assert_eq!(peer_device_name("  Phone  "), "Phone");
+        assert_eq!(peer_device_name("\u{202E} Phone\n"), "Phone");
+        assert_eq!(peer_device_name(""), UNNAMED_DEVICE);
+        assert_eq!(peer_device_name(" \n\u{202E}\t\u{2069} "), UNNAMED_DEVICE);
+        // Other text stays as it is, cut to 512 bytes at a char boundary.
+        assert_eq!(peer_device_name("Ålas MacBook 🍎"), "Ålas MacBook 🍎");
+        let long = format!("a{}", "é".repeat(300));
+        assert_eq!(peer_device_name(&long), format!("a{}", "é".repeat(255)));
     }
 
     #[test]

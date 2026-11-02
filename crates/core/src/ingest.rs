@@ -148,6 +148,10 @@ impl Core {
     /// stored and becomes valid when that member's record arrives. Returns how many peers
     /// became valid members. Works while locked (member records are plaintext).
     ///
+    /// When that count is above 0, after the commit: `Core::members_changed` (the open sync
+    /// sessions of the vault send `Members`, and `CoreEvent::VaultsChanged` goes out, on which
+    /// the scheduler dials the new members).
+    ///
     /// `Error::NotFound` for a vault this device has not created or joined;
     /// `Error::InvalidMember` for a record of another vault and `Error::InvalidSignature` for a
     /// bad signature (nothing of the batch is stored then): a stored forgery would take the
@@ -169,7 +173,12 @@ impl Core {
             Ok(())
         })?;
         let after = valid_peers(vault, &genesis, &store.members(vault)?.0);
-        Ok(after.difference(&before).count())
+        drop(store);
+        let added = after.difference(&before).count();
+        if added > 0 {
+            self.members_changed(vault);
+        }
+        Ok(added)
     }
 
     /// Stores records of `vault` from a peer (§4.4, §5). Each record, in order: wire size at
@@ -1281,6 +1290,46 @@ mod tests {
             Err(Error::InvalidMember)
         ));
         assert_eq!(f.c.vault().members(f.v).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn ingest_members_announces_new_valid_peers_only() {
+        let f = fixture();
+        let mut changes = f.c.member_changes();
+        let mut ev = f.c.events();
+        let (x, y) = (DeviceIdentity::generate(), DeviceIdentity::generate());
+        let sign = |member: &DeviceIdentity, by: &DeviceIdentity| {
+            MemberRecord::sign(
+                f.v,
+                member.peer_id(),
+                member.enc_public(),
+                Role::Full,
+                hlc(1),
+                by,
+            )
+        };
+        // Stored but not valid yet (y is no member): no change.
+        assert_eq!(f.c.ingest_members(f.v, vec![sign(&x, &y)]).unwrap(), 0);
+        assert!(changes.try_recv().is_err());
+        assert!(drain(&mut ev).is_empty());
+        // Two peers become valid: one change of the vault, one `VaultsChanged`.
+        assert_eq!(
+            f.c.ingest_members(f.v, vec![sign(&y, &f.other)]).unwrap(),
+            2
+        );
+        assert_eq!(changes.try_recv().unwrap(), f.v);
+        assert!(changes.try_recv().is_err());
+        assert!(matches!(drain(&mut ev)[..], [CoreEvent::VaultsChanged]));
+        // Records already held, and a refused batch: nothing.
+        assert_eq!(
+            f.c.ingest_members(f.v, vec![sign(&y, &f.other)]).unwrap(),
+            0
+        );
+        let mut bad = sign(&DeviceIdentity::generate(), &f.other);
+        bad.sig[0] ^= 1;
+        assert!(f.c.ingest_members(f.v, vec![bad]).is_err());
+        assert!(changes.try_recv().is_err());
+        assert!(drain(&mut ev).is_empty());
     }
 
     #[test]

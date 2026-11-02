@@ -4,8 +4,8 @@
 //! Time. The test runs on tokio's paused clock (`start_paused`, the default current-thread
 //! runtime). The runtime moves the clock only when every task waits, and then only to the next
 //! timer. So every frame exchange, which needs no timer, is over before a sleep or a backoff
-//! timer ends. After a heal the backoff timer of the scheduler drives the retry (`sync_now`
-//! dials only a member whose retry time has come, and a heal sends no event); the paused clock
+//! timer ends. After a heal the backoff timer of the scheduler drives the retry (a heal sends no
+//! event, and the test does not call `sync_now`, which would dial at once); the paused clock
 //! makes that wait, and each "nothing happens" sleep, cost no real time. Every wait is bounded
 //! by `WAIT` of tokio time, so a broken node fails the test instead of hanging it.
 

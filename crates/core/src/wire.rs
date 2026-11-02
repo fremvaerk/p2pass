@@ -6,8 +6,9 @@
 //!
 //! Errors:
 //! - `Error::Transport`: the stream failed or ended (an IO error, run through `classify`).
-//! - `Error::Protocol`: a length of 0 or above [`FRAME_LIMIT`], a body that is not one canonical
-//!   [`Msg`], or a `device_name` of more than 512 bytes.
+//! - `Error::Protocol`: a length of 0 or above [`FRAME_LIMIT`] (or above the lower limit of
+//!   [`read_msg_limited`]), a body that is not one canonical [`Msg`], or a `device_name` of
+//!   more than 512 bytes.
 //! - `Error::TooLarge`: a record in a received message of more than `RECORD_LIMIT` bytes, or a
 //!   message that [`write_msg`] would send in a frame above [`FRAME_LIMIT`].
 //!
@@ -141,15 +142,23 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()> 
 
 /// Reads one frame. The length is checked before the body is read or allocated.
 pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg> {
+    read_msg_limited(r, FRAME_LIMIT).await
+}
+
+/// Reads one frame whose body is at most `limit` bytes (and at most [`FRAME_LIMIT`]): a
+/// longer length is `Protocol`, and the body is then not read or allocated. For a frame from a
+/// peer that has not proved anything yet (the first frame of an accepted stream).
+pub async fn read_msg_limited<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> Result<Msg> {
+    let limit = limit.min(FRAME_LIMIT);
     let mut prefix = [0u8; 4];
     r.read_exact(&mut prefix).await.map_err(|e| from_io(&e))?;
     let len = u32::from_le_bytes(prefix) as usize;
     if len == 0 {
         return Err(Error::Protocol("empty frame".into()));
     }
-    if len > FRAME_LIMIT {
+    if len > limit {
         return Err(Error::Protocol(format!(
-            "frame of {len} bytes (limit {FRAME_LIMIT})"
+            "frame of {len} bytes (limit {limit})"
         )));
     }
     let mut body = vec![0u8; len];
@@ -459,6 +468,29 @@ mod tests {
             read_one(&(FRAME_LIMIT as u32).to_le_bytes()).await,
             Err(Error::Transport(TransportError::Closed))
         ));
+    }
+
+    #[tokio::test]
+    async fn limited_read_refuses_a_longer_prefix_without_reading_the_body() {
+        // 4 KiB + 1 under a 4 KiB limit: refused at the prefix, the body is never requested.
+        let mut r = PrefixOnly::new(4_097);
+        let err = read_msg_limited(&mut r, 4_096).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
+        assert_eq!(r.body_requests, 0, "the body was read");
+        // At the limit the reader goes on to the body.
+        let mut r = PrefixOnly::new(4_096);
+        assert!(matches!(
+            read_msg_limited(&mut r, 4_096).await,
+            Err(Error::Transport(TransportError::Other(_)))
+        ));
+        assert_eq!(r.body_requests, 1);
+        // A frame under the limit reads as with `read_msg`.
+        let hello = Msg::Hello {
+            vaults: vec![Topic([1; 32])],
+            device_name: "laptop".into(),
+        };
+        let buf = written(&hello).await;
+        assert_eq!(read_msg_limited(&mut &buf[..], 4_096).await.unwrap(), hello);
     }
 
     #[tokio::test]

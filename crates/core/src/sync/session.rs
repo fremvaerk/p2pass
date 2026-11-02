@@ -15,7 +15,16 @@
 //!    ingested; a received `VersionVector` (re-check) is answered with backfill. A re-check
 //!    that comes while frames still wait in the outbound queue is kept (the latest wins) and
 //!    answered when the queue is empty, so at most one re-check backfill waits in the queue.
+//!    A change of the vault's member set on this device (`Core::member_changes`: a join
+//!    admitted here, or new members from another session) sends `Members` again, so the peer
+//!    knows a new member before its records or its `Hello` come.
 //! 8. After `recheck_after` with no frame in or out, `VersionVector` again.
+//!
+//! Members first. Every re-check `VersionVector` (step 8, and the one sent when the
+//! local-write channel lagged) follows a `Members` frame, and so does the answer to a re-check
+//! when it sends anything (backfill or the own vector). The backfill can hold records of an
+//! author the peer has not seen as a member yet; the peer's ingest refuses those
+//! (`UnknownAuthor`), so the member records go first.
 //!
 //! Own-author rule: the write block lives from the peer's first vector until the peer's
 //! `Done` passes the claim check (at the latest until the session ends). While it lives, each
@@ -163,7 +172,9 @@ pub(crate) async fn run_session(
 ) -> Result<SessionOutcome> {
     // Subscribe before any store read. A local write publishes its records under the store
     // mutex, after its commit, so each record is in a later store read or in this channel.
+    // A member change is sent after its commit, so it is in `open`'s read or in its channel.
     let local = core.local_writes();
+    let member_changes = core.member_changes();
     let peer = stream.peer();
     let direct_only = policy == PathPolicy::DirectOnly;
     let (read_half, write_half) = tokio::io::split(stream);
@@ -182,6 +193,7 @@ pub(crate) async fn run_session(
         pending_recheck: None,
         last_in: Instant::now(),
         local,
+        member_changes,
         on_complete: Some(on_complete),
         recheck_at: Instant::now(),
         got_members: false,
@@ -362,6 +374,8 @@ struct Session<'a, F> {
     /// When the last frame of the peer came (the own-author wait counts from it).
     last_in: Instant,
     local: broadcast::Receiver<LocalWrite>,
+    /// The vaults whose member set changed on this device (`Core::member_changes`).
+    member_changes: broadcast::Receiver<VaultId>,
     on_complete: Option<F>,
     /// When step 8 sends the vector again.
     recheck_at: Instant,
@@ -390,7 +404,7 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         if let Err(e) = self.open() {
             return End::from_err(e);
         }
-        let mut local_open = true;
+        let (mut local_open, mut members_open) = (true, true);
         let drained = self.drained.clone();
         loop {
             if direct_only && let Err(e) = check_path(&path) {
@@ -410,9 +424,18 @@ impl<F: FnOnce() + Send> Session<'_, F> {
                     Ok(write) => self.push_local(Some(write)).map(|()| Flow::Go),
                     // Records were lost from the channel: the step 8 path. The peer answers
                     // with its own vector, and this side backfills what it lacks.
-                    Err(RecvError::Lagged(_)) => self.send_vector().map(|()| Flow::Go),
+                    Err(RecvError::Lagged(_)) => self.send_recheck().map(|()| Flow::Go),
                     Err(RecvError::Closed) => {
                         local_open = false;
+                        Ok(Flow::Go)
+                    }
+                },
+                change = self.member_changes.recv(), if members_open => match change {
+                    Ok(vault) => self.on_member_change(vault == self.vault).map(|()| Flow::Go),
+                    // Changes were lost: one of them may be of this vault.
+                    Err(RecvError::Lagged(_)) => self.on_member_change(true).map(|()| Flow::Go),
+                    Err(RecvError::Closed) => {
+                        members_open = false;
                         Ok(Flow::Go)
                     }
                 },
@@ -427,7 +450,7 @@ impl<F: FnOnce() + Send> Session<'_, F> {
                     Err(Error::Transport(TransportError::Timeout))
                 }
                 () = tokio::time::sleep_until(self.recheck_at) => {
-                    self.send_vector().map(|()| Flow::Go)
+                    self.send_recheck().map(|()| Flow::Go)
                 }
             };
             match step {
@@ -443,11 +466,26 @@ impl<F: FnOnce() + Send> Session<'_, F> {
 
     /// Steps 1 and 2: `Members`, then the own vector.
     fn open(&mut self) -> Result<()> {
-        let (members, skipped) = self.core.store().members(self.vault)?;
-        self.outcome.degraded |= skipped > 0;
-        let records = members.iter().map(|m| ByteBuf::from(m.to_wire())).collect();
-        self.send(Msg::Members { records });
+        self.send_members()?;
         self.send_vector()
+    }
+
+    /// Step 7: the member set of a vault changed on this device (`this_vault`: maybe this
+    /// one). The changes that wait in the channel are taken too, so a burst sends `Members`
+    /// once.
+    fn on_member_change(&mut self, this_vault: bool) -> Result<()> {
+        let mut due = this_vault;
+        loop {
+            match self.member_changes.try_recv() {
+                Ok(vault) => due |= vault == self.vault,
+                Err(TryRecvError::Lagged(_)) => due = true,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        if due {
+            self.send_members()?;
+        }
+        Ok(())
     }
 
     fn on_frame(&mut self, msg: Msg) -> Result<Flow> {
@@ -513,7 +551,9 @@ impl<F: FnOnce() + Send> Session<'_, F> {
             sent.extend(records.iter().map(|r| (r.header.author, r.header.seq)));
             self.send_records(&records, true);
         }
-        self.backfill(&peer, &sent)?;
+        for batch in self.backfill(&peer, &sent)? {
+            self.send_records(&batch, false);
+        }
         // Step 5. The vector first, then the channel: every local write the vector holds was
         // published before the read (under the store mutex), so it goes out before `Done`.
         let own = self.vector()?;
@@ -547,12 +587,17 @@ impl<F: FnOnce() + Send> Session<'_, F> {
     }
 
     /// Step 4 (and the answer to a re-check): for every author this side holds, the records
-    /// from the peer's mark + 1 in `seq` order, the peer's own author first. `skip` holds the
-    /// records the checkpoint just sent.
-    fn backfill(&mut self, peer: &Vector, skip: &HashSet<(PeerId, u64)>) -> Result<()> {
+    /// from the peer's mark + 1 in `seq` order, the peer's own author first, one batch per
+    /// author that has any. `skip` holds the records the checkpoint just sent.
+    fn backfill(
+        &mut self,
+        peer: &Vector,
+        skip: &HashSet<(PeerId, u64)>,
+    ) -> Result<Vec<Vec<Record>>> {
         let mut authors: Vec<PeerId> = self.vector()?.into_keys().collect();
         // Stable: the peer, then the others in peer id order.
         authors.sort_by_key(|a| *a != self.peer);
+        let mut batches = Vec::new();
         for author in authors {
             let from = peer.get(&author).map_or(1, |m| m.saturating_add(1));
             if from > MAX_SEQ {
@@ -565,16 +610,20 @@ impl<F: FnOnce() + Send> Session<'_, F> {
                 .into_iter()
                 .filter(|r| !skip.contains(&(r.header.author, r.header.seq)))
                 .collect();
-            self.send_records(&records, false);
+            if !records.is_empty() {
+                batches.push(records);
+            }
         }
-        Ok(())
+        Ok(batches)
     }
 
     /// Step 8 on receipt: backfill what the peer lacks, and send the own vector when the
     /// peer holds what this side lacks, so the peer backfills it. The backfill goes first, so
-    /// the peer has it when it reads the vector and does not answer again. A vector that
-    /// claims more of this device's records than it holds is a protocol error here: the write
-    /// block belongs to the first exchange, and the next session applies the own-author rule.
+    /// the peer has it when it reads the vector and does not answer again. An answer that
+    /// sends anything starts with `Members`: the backfill may hold records of an author the
+    /// peer does not know as a member yet. A vector that claims more of this device's records
+    /// than it holds is a protocol error here: the write block belongs to the first exchange,
+    /// and the next session applies the own-author rule.
     fn on_recheck(&mut self, peer: Vector) -> Result<()> {
         let forked = self.forked()?;
         let peer: Vector = peer
@@ -586,12 +635,19 @@ impl<F: FnOnce() + Send> Session<'_, F> {
                 "a re-check vector claims records of this device that it does not hold",
             ));
         }
-        self.backfill(&peer, &HashSet::new())?;
+        let batches = self.backfill(&peer, &HashSet::new())?;
         let own = self.vector()?;
-        if peer
+        let ask = peer
             .iter()
-            .any(|(a, m)| *m > own.get(a).copied().unwrap_or(0))
-        {
+            .any(|(a, m)| *m > own.get(a).copied().unwrap_or(0));
+        if batches.is_empty() && !ask {
+            return Ok(());
+        }
+        self.send_members()?;
+        for batch in batches {
+            self.send_records(&batch, false);
+        }
+        if ask {
             self.send(Msg::VersionVector {
                 vector: to_wire(&own),
             });
@@ -721,7 +777,7 @@ impl<F: FnOnce() + Send> Session<'_, F> {
             self.send_records(&batch, false);
         }
         if lagged {
-            self.send_vector()?;
+            self.send_recheck()?;
         }
         Ok(())
     }
@@ -735,10 +791,26 @@ impl<F: FnOnce() + Send> Session<'_, F> {
         }
     }
 
+    /// Every member record of the vault this device holds (step 1, and again on a member
+    /// change and before a re-check).
+    fn send_members(&mut self) -> Result<()> {
+        let (members, skipped) = self.core.store().members(self.vault)?;
+        self.outcome.degraded |= skipped > 0;
+        let records = members.iter().map(|m| ByteBuf::from(m.to_wire())).collect();
+        self.send(Msg::Members { records });
+        Ok(())
+    }
+
     fn send_vector(&mut self) -> Result<()> {
         let vector = to_wire(&self.vector()?);
         self.send(Msg::VersionVector { vector });
         Ok(())
+    }
+
+    /// A re-check (step 8, or a lagged local-write channel): `Members`, then the own vector.
+    fn send_recheck(&mut self) -> Result<()> {
+        self.send_members()?;
+        self.send_vector()
     }
 
     /// Queues a frame for the writer and counts it in `queued`. The writer lives until the
@@ -1296,6 +1368,33 @@ mod tests {
         all[done + 1..].to_vec()
     }
 
+    /// Every `VersionVector` in `kinds` has a `Members` frame between it and the frame of the
+    /// same kind before it (or the start): the peer holds the member records first.
+    fn assert_members_lead(kinds: &[&str]) {
+        let mut members = false;
+        for kind in kinds {
+            match *kind {
+                "Members" => members = true,
+                "VersionVector" => {
+                    assert!(
+                        members,
+                        "a VersionVector without Members before it: {kinds:?}"
+                    );
+                    members = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_member(core: &Core, vault: VaultId, peer: PeerId) -> bool {
+        core.vault()
+            .members(vault)
+            .unwrap()
+            .iter()
+            .any(|m| m.peer == peer)
+    }
+
     fn ids(items: &[ByteBuf]) -> Vec<(PeerId, u64)> {
         items
             .iter()
@@ -1673,6 +1772,9 @@ mod tests {
         // A re-sent its vector after Done; B answered with its own and A backfilled.
         assert!(kinds_after_done(&tap_a).contains(&"VersionVector"));
         assert!(kinds_after_done(&tap_b).contains(&"VersionVector"));
+        // Each of those vectors came after the member records of its side.
+        assert_members_lead(&kinds_after_done(&tap_a));
+        assert_members_lead(&kinds_after_done(&tap_b));
     }
 
     #[tokio::test]
@@ -1731,6 +1833,142 @@ mod tests {
         );
         let [oa, ob] = pair.close().await;
         assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    #[tokio::test]
+    async fn members_go_out_when_the_member_set_of_the_vault_changes() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let other = a.vault().create("other").unwrap();
+        let net = MemNetwork::new();
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        pair.completed().await;
+        let [tap_a, tap_b] = pair.taps();
+        // A new member of another vault: nothing for this session.
+        add_member(&a, other, &identity_n(7), &a);
+        // A new member of the vault: A sends its member records at once, and B lists the
+        // member. B learned a member too, so its sessions send theirs (A learns nothing new).
+        let x = identity_n(8);
+        add_member(&a, vault, &x, &a);
+        wait_until("B lists the new member and answers", || {
+            is_member(&b, vault, x.peer_id()) && kinds_after_done(&tap_b) == ["Members"]
+        })
+        .await;
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        assert_eq!(kinds_after_done(&tap_a), ["Members"]);
+        assert_eq!(kinds_after_done(&tap_b), ["Members"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_recheck_sends_members_before_the_vector() {
+        let [da, db] = dirs();
+        let (a, b, _vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // A re-checks after one minute, B after five: only A's re-check runs.
+        let setup = Setup {
+            a: SessionOpts {
+                recheck_after: Duration::from_secs(60),
+                ..SessionOpts::default()
+            },
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, setup).await;
+        pair.completed().await;
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        let [tap_a, tap_b] = pair.taps();
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        assert_eq!(kinds_after_done(&tap_a), ["Members", "VersionVector"]);
+        // B holds nothing that A lacks and lacks nothing: no answer.
+        assert!(kinds_after_done(&tap_b).is_empty(), "{:?}", kinds(&tap_b));
+    }
+
+    #[tokio::test]
+    async fn recheck_answer_sends_members_first() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let (me, pb) = (a.peer_id(), b.peer_id());
+        a.entry().save(vault, &login("two")).unwrap();
+        let mut s = start_raw(&net, pb, &a, vault).await;
+        let vector = s.raw.opening().await;
+        assert_eq!(vector, [(me, 2)]);
+        s.raw.send(members_of(&b, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vector.clone(),
+            })
+            .await;
+        s.raw.send(Msg::Done { vector }).await;
+        assert!(matches!(s.raw.recv_ok().await, Msg::Done { .. }));
+        bounded("A completes", s.complete.notified()).await;
+        // A re-check that lacks A's records: the member records, then the backfill.
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vec![(me, 0)],
+            })
+            .await;
+        assert!(matches!(s.raw.recv_ok().await, Msg::Members { .. }));
+        let Msg::Records { items, .. } = s.raw.recv_ok().await else {
+            panic!("the backfill follows the member records");
+        };
+        assert_eq!(ids(&items), [(me, 1), (me, 2)]);
+        // A re-check that holds more than A: the member records, then A's vector.
+        let mut more = vec![(me, 2), (pb, 5)];
+        more.sort();
+        s.raw.send(Msg::VersionVector { vector: more }).await;
+        assert!(matches!(s.raw.recv_ok().await, Msg::Members { .. }));
+        assert!(matches!(
+            s.raw.recv_ok().await,
+            Msg::VersionVector { vector } if vector == [(me, 2)]
+        ));
+        drop(s.raw);
+        let oa = bounded("A ends", s.task).await.unwrap().unwrap();
+        assert!(oa.complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recheck_backfill_of_a_new_author_follows_its_member_record() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // B re-checks after one minute, A after five: A answers B's re-check.
+        let setup = Setup {
+            b: SessionOpts {
+                recheck_after: Duration::from_secs(60),
+                ..SessionOpts::default()
+            },
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, setup).await;
+        pair.completed().await;
+        // A holds member C and an entry of C, stored behind the session's back (as if the
+        // member-change signal were lost), so only the re-check carries them to B.
+        let c = identity_n(9);
+        let record = MemberRecord::sign(
+            vault,
+            c.peer_id(),
+            c.enc_public(),
+            Role::Full,
+            a.peek_stamp().unwrap(),
+            a.identity(),
+        );
+        a.store()
+            .tx(|tx| Store::insert_member(tx, &record))
+            .unwrap();
+        let entry = login("from c");
+        let from_c = foreign_record(&c, vault, &entry, hlc(0), 1, None, &vault_key(&a, vault));
+        insert_foreign_record(&a, vault, &from_c);
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        // B verified C as a member before C's record arrived: no UnknownAuthor.
+        assert!(is_member(&b, vault, c.peer_id()));
+        assert_eq!(mark(&b, vault, c.peer_id()), 1);
+        assert!(b.entry().get(vault, entry.entry_id).is_ok());
+        let [tap_a, _] = pair.taps();
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        assert_eq!(kinds_after_done(&tap_a), ["Members", "Records"]);
     }
 
     /// A copy of the database in `dir`, taken while the core is open (`VACUUM INTO`).
