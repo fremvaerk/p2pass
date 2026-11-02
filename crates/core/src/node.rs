@@ -2001,4 +2001,44 @@ mod tests {
         drop(dialed);
         na.shutdown().await;
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_member_is_dialed_at_once() {
+        use crate::identity::DeviceIdentity;
+        use crate::members::{MemberRecord, Role};
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let pa = a.peer_id();
+        // A does not dial B for 5 minutes: no retry timer scans in between.
+        a.store()
+            .tx(|tx| Store::set_peer_backoff(tx, vault, b.peer_id(), 0, TEST_NOW_MS + 300_000))
+            .unwrap();
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        // C's endpoint, driven by hand; it exists before C becomes a member.
+        let c = DeviceIdentity::generate();
+        let tc = net.transport(c.peer_id());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(na.manager().dial_log().is_empty());
+        // C becomes a member through a member record, as from a session.
+        let record = MemberRecord::sign(
+            vault,
+            c.peer_id(),
+            c.enc_public(),
+            Role::Full,
+            a.peek_stamp().unwrap(),
+            a.identity(),
+        );
+        let t = Instant::now();
+        assert_eq!(a.ingest_members(vault, vec![record]).unwrap(), 1);
+        let (from, mut stream) = bounded("A dials C", tc.accept()).await.unwrap();
+        assert_eq!(from, pa);
+        assert_eq!(Instant::now(), t, "dialed at once");
+        let first = bounded("A's Hello", wire::read_msg(&mut stream))
+            .await
+            .unwrap();
+        assert!(matches!(first, Msg::Hello { vaults, .. } if vaults == [topic_of(&a, vault)]));
+        drop(stream);
+        na.shutdown().await;
+    }
 }
