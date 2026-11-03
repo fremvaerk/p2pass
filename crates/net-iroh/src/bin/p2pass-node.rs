@@ -99,6 +99,8 @@ serve, invite and join lock DIR/node.lock: one network process per DIR. A one-sh
 run next to them on the same DIR; a running node sees its writes at its next session (or after
 5 minutes), and a changed vault list or allow-relay after a restart of serve.
 RUST_LOG (for example RUST_LOG=iroh=debug) sends logs to stderr; default: warnings.
+On exit, serve, invite and join print iroh's relay byte counters to stderr:
+\"p2pass-node: relay bytes: sent N, received M\".
 ";
 
 const DEFAULT_PASSWORD: &str = "p2pass-node";
@@ -534,6 +536,16 @@ async fn start(
 }
 
 async fn stop(node: Node<IrohTransport>, transport: Arc<IrohTransport>) {
+    // iroh's socket counters since bind: the QUIC packets this process sent to and received
+    // from peers through a relay (sync data of a vault with "Allow relayed sync", and iroh's own
+    // traffic: the dial before an upgrade, path probes and keep-alives on the relay path; not
+    // the relay link's TLS and pings). A DirectOnly vault adds nothing during a transfer.
+    let socket = &transport.endpoint().metrics().socket;
+    eprintln!(
+        "p2pass-node: relay bytes: sent {}, received {}",
+        socket.send_relay.get(),
+        socket.recv_data_relay.get()
+    );
     let stopped = tokio::time::timeout(SHUTDOWN_WAIT, async {
         node.shutdown().await;
         transport.close().await;
@@ -567,11 +579,7 @@ async fn invite(
 ) -> anyhow::Result<()> {
     let events = core.events();
     let (node, transport) = start(g, core).await?;
-    if g.relay
-        && tokio::time::timeout(ONLINE_WAIT, transport.endpoint().online())
-            .await
-            .is_err()
-    {
+    if g.relay && !transport.online(ONLINE_WAIT).await {
         eprintln!(
             "p2pass-node: no home relay within {ONLINE_WAIT:?}; the code holds direct addresses only"
         );
