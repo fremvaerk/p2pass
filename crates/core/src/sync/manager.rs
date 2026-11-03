@@ -1088,7 +1088,6 @@ impl<T: Transport> Manager<T> {
         }
     }
 
-    /// Lifts the dial gate of the relay-only marks of `peer` (every peer for `None`).
     /// Opens the relay-only gate of `peer` (every peer for None) in every vault. Returns whether
     /// a gate was closed before.
     fn lift_relay(&self, peer: Option<PeerId>) -> bool {
