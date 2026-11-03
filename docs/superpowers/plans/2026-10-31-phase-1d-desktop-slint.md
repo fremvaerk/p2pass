@@ -66,6 +66,8 @@ docs/testing/desktop-manual.md              # §12 manual checklist + §13 accep
 
 Read `docs/superpowers/plans/2026-11-02-phase-1b-execution-notes.md` → Carry-forward to plan 1D first (it also points to the 1A carry-forward); fold each item into the owning 1D task.
 
+Read `docs/superpowers/plans/2026-11-03-phase-1c-execution-notes.md` → Carry-forward to plan 1D first; fold each item into the owning 1D task.
+
 **Files:**
 - Modify: this plan file, and the index if a signature moved.
 
