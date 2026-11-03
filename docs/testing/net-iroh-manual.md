@@ -363,15 +363,35 @@ claims the join request. A path change during the 2-minute confirm dialog is not
 
 ## Results
 
-| check | date | macOS (Mac 1 / Mac 2) | result | notes |
+| check | date | device 1 / device 2 | result | notes |
 |---|---|---|---|---|
-| L1 | — | — | not run | |
-| L2 | — | — | not run | |
-| L3 | — | — | not run | block-udp dry check not run either |
-| L4 | — | — | not run | |
-| L5 | — | — | not run | |
+| L1 | 2026-11-03 | macOS 27.2 (26B123) / Debian 12 x86_64 | pass | internet stayed up (`--relay disabled` turns pkarr off too, so only mDNS gave addresses); SAS equal on both; `InSync` in 2–3 s; `dns-sd -B _p2pass._udp` showed both nodes; `path::selected` `Ip(172.16.16.21->172.16.16.10)`; relay bytes 0 / 0 |
+| L2 | 2026-11-03 | same | variant pass | one LAN only (two networks not available): `--relay default`, 21 logins (~800 KB) synced in ~1 s on `Ip(...)` from the start (mDNS); relay bytes Mac 0 / 0, Linux 1,200 / 0. The relay→direct upgrade across NATs is NOT checked |
+| L3 | 2026-11-03 | same | pass | UDP blocked on the Linux side with nft (not `block-udp.sh`; its dry check is still not run): `Paused relay_only=<other>` after 16–17 s, `L3-relayed` not delivered; opt-in on both → `InSync` in ~7 s, `L3-relayed` delivered; relay bytes 20–35 KB per side in both runs |
+| L4 | 2026-11-03 | same | pass | 400 `bulk` logins, same checksum on both, both `InSync`; the sender's relay bytes stayed at 11 KB (data went direct); the receiver sent 92 KB through the relay (dials to killed processes start on the relay); see note 2 |
+| L5 | 2026-11-03 | same | pass | block (nft, Linux side) → `Paused` on both after 43–44 s (path log: `Ip` → none → `Relay`); unblock → `InSync` after 6 s (the waiting DirectOnly connection reported `PathChanged{Direct}`); relay bytes 35–39 KB per side |
 
-2026-11-03 (plan 1C Task 7): not run; only one Mac was available. Plan 1D Task 12 runs L1–L5
-again with the app. The automated two-process test
+2026-11-03 run: device 1 = this Mac, device 2 = a Debian 12 x86_64 host on the same LAN
+(`p2pass-node` cross-compiled with `cross build --target x86_64-unknown-linux-musl`). The Mac
+side ran in an Orca terminal (Orca has Local Network access; the Claude Code tool shell of the
+same session did not and got `No route to host`). On Linux, UDP was blocked with a temporary nft
+table (`udp sport/dport != {53, 67, 68, 123, 5353} drop` on input and output, removed by a
+15-minute systemd timer as a fallback) instead of `scripts/block-udp.sh`.
+
+Notes:
+
+1. L2 across two networks, the `block-udp.sh` dry check (pf, macOS) and L6 (the signed app) are
+   still open; plan 1D Task 12/13 runs them with the app.
+2. L4: when a peer process is killed about 0.5 s into a session, the other side shows
+   `Paused relay_only=<killed peer>` about 10 s later (the dial to the dead endpoint ends at the
+   10 s direct-path window as `RelayOnly`). The mark cleared at once when the killed side's next
+   run dialed in (`Syncing`, `InSync` in the same second); without such a dial it lasts up to
+   the 5-minute relay-only retry. For 1D: a peer that quits during the window can show `Paused`
+   for up to 5 minutes.
+3. The 100,000 relay-byte limit held in every run, but the L4 receiver came close (92 KB) because
+   of repeated dials to killed processes. The sender-side counter is the better check that sync
+   data stayed off the relay.
+
+The automated two-process test
 (`cargo test -p p2pass-net-iroh --features dev-node --test two_process`) passed on localhost the
 same day.
