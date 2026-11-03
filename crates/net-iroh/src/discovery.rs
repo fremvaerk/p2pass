@@ -7,11 +7,14 @@
 //!   at most [`MAX_TAGS`] tags fit (`2 + 27 × 8 + 26 = 244`); the vaults of the tags left out
 //!   rely on dialing their members by id (SQ3).
 //! - `PeerSeen` ([`on_mdns`]): a peer that mDNS shows for the first time (or again after it
-//!   expired), or whose matching topic changed. A refresh says nothing: core lifts its relay
-//!   gate on every `PeerSeen` without a backoff. iroh-mdns sends `Discovered` only when a peer's
-//!   record changed, and never for a peer that a lookup (a dial by id) waits for at that time.
-//!   mDNS is not authenticated, so at most [`MAX_SEEN`] peers are kept: a new id above that is
-//!   ignored until an expiry frees a place.
+//!   expired), or whose matching topic changed, at most once per peer per
+//!   [`PEER_SEEN_INTERVAL`] (a change within it is dropped; core reads only the peer). A refresh
+//!   says nothing: core lifts its relay gate on every `PeerSeen` without a backoff, and scans
+//!   for a member. iroh-mdns sends `Discovered` only when a peer's record changed, and never for
+//!   a peer that a lookup (a dial by id) waits for at that time. mDNS is not authenticated: a
+//!   LAN host can announce a member's id with its tag on and off (the interval bounds the scans
+//!   that costs), and at most [`MAX_SEEN`] peers are kept (a new id above that is ignored until
+//!   an expiry frees a place).
 //! - mDNS service name [`MDNS_SERVICE`] (`_p2pass._udp.local`), not iroh's default `irohv1`: other
 //!   iroh apps on the LAN are neither announced to nor seen.
 //! - Caps ([`Capped`], [`CappedBuilder`]): iroh's `AddrFilter` filters only what this device
@@ -21,6 +24,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures::StreamExt;
 use iroh::Endpoint;
@@ -31,6 +35,7 @@ use iroh::address_lookup::{
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup, MdnsAddressLookupBuilder};
 use p2pass_core::{PeerId, Topic, TransportEvent};
+use tokio::time::Instant;
 
 use crate::hints::{MAX_DIRECT_ADDRS, MAX_RELAY_URLS, cap_addrs};
 
@@ -38,6 +43,8 @@ use crate::hints::{MAX_DIRECT_ADDRS, MAX_RELAY_URLS, cap_addrs};
 pub(crate) const MAX_TAGS: usize = 27;
 /// The most peers that mDNS shows at once (`Seen`).
 pub(crate) const MAX_SEEN: usize = 512;
+/// The shortest time between two `PeerSeen` of one peer, except for a sight after `Expired`.
+pub(crate) const PEER_SEEN_INTERVAL: Duration = Duration::from_secs(30);
 /// The mDNS service name of p2pass.
 pub(crate) const MDNS_SERVICE: &str = "p2pass";
 
@@ -81,18 +88,27 @@ fn matching_topic(joined: &[Topic], data: Option<&UserData>) -> Option<Topic> {
         .copied()
 }
 
-/// The peers mDNS shows now (at most [`MAX_SEEN`]), each with its matching topic when it was
-/// last reported.
-#[derive(Default)]
-pub(crate) struct Seen(HashMap<PeerId, Option<Topic>>);
+/// One peer that mDNS shows.
+struct Shown {
+    /// Its matching topic when it was last seen.
+    topic: Option<Topic>,
+    /// When its last `PeerSeen` went out.
+    reported: Instant,
+}
 
-/// The `PeerSeen` for one mDNS event: only for a peer not in `seen` (first sight, or again after
-/// it expired) or whose matching topic changed; `Expired` forgets the peer. A new peer while
-/// `seen` holds [`MAX_SEEN`] peers is ignored (not kept, no event).
+/// The peers mDNS shows now (at most [`MAX_SEEN`]).
+#[derive(Default)]
+pub(crate) struct Seen(HashMap<PeerId, Shown>);
+
+/// The `PeerSeen` for one mDNS event at `now`: for a peer not in `seen` (first sight, or again
+/// after it expired), or whose matching topic changed at least [`PEER_SEEN_INTERVAL`] after its
+/// last `PeerSeen` (a change before that is stored, but not reported); `Expired` forgets the
+/// peer. A new peer while `seen` holds [`MAX_SEEN`] peers is ignored (not kept, no event).
 pub(crate) fn on_mdns(
     seen: &mut Seen,
     joined: &[Topic],
     ev: DiscoveryEvent,
+    now: Instant,
 ) -> Option<TransportEvent> {
     match ev {
         DiscoveryEvent::Discovered { endpoint_info, .. } => {
@@ -101,10 +117,26 @@ pub(crate) fn on_mdns(
             if seen.0.len() >= MAX_SEEN && !seen.0.contains_key(&peer) {
                 return None;
             }
-            match seen.0.insert(peer, topic) {
-                Some(last) if last == topic => None,
-                _ => Some(TransportEvent::PeerSeen { peer, topic }),
+            match seen.0.get_mut(&peer) {
+                None => {
+                    seen.0.insert(
+                        peer,
+                        Shown {
+                            topic,
+                            reported: now,
+                        },
+                    );
+                }
+                Some(shown) if shown.topic == topic => return None,
+                Some(shown) => {
+                    shown.topic = topic;
+                    if now.saturating_duration_since(shown.reported) < PEER_SEEN_INTERVAL {
+                        return None;
+                    }
+                    shown.reported = now;
+                }
             }
+            Some(TransportEvent::PeerSeen { peer, topic })
         }
         DiscoveryEvent::Expired { endpoint_id } => {
             seen.0.remove(&PeerId(*endpoint_id.as_bytes()));
@@ -206,6 +238,21 @@ mod tests {
     use p2pass_core::{PeerId, Topic, TransportEvent};
 
     use super::*;
+
+    /// The time of step `n`: steps are `PEER_SEEN_INTERVAL` apart, so no step is rate limited.
+    fn at(start: Instant, n: u32) -> Instant {
+        start + PEER_SEEN_INTERVAL * n
+    }
+
+    /// A clock whose every reading is one step later than the last one.
+    fn steps() -> impl FnMut() -> Instant {
+        let start = Instant::now();
+        let mut n = 0;
+        move || {
+            n += 1;
+            at(start, n)
+        }
+    }
 
     fn topic(first: [u8; 4]) -> Topic {
         let mut t = [0x5a; 32];
@@ -334,16 +381,17 @@ mod tests {
     fn seen_is_capped() {
         let joined = [topic([0xab, 0xcd, 0x01, 0x23])];
         let mut seen = Seen::default();
+        let mut tick = steps();
         let ids: Vec<iroh::EndpointId> = (0..MAX_SEEN)
             .map(|_| iroh::SecretKey::generate().public())
             .collect();
         for id in &ids {
-            assert!(on_mdns(&mut seen, &joined, discovered(*id, 1, None)).is_some());
+            assert!(on_mdns(&mut seen, &joined, discovered(*id, 1, None), tick()).is_some());
         }
         assert_eq!(seen.0.len(), MAX_SEEN);
         let late = iroh::SecretKey::generate().public();
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(late, 1, None)),
+            on_mdns(&mut seen, &joined, discovered(late, 1, None), tick()),
             None,
             "full: a new id is ignored"
         );
@@ -354,7 +402,8 @@ mod tests {
             on_mdns(
                 &mut seen,
                 &joined,
-                discovered(ids[0], 1, Some("t=abcd0123"))
+                discovered(ids[0], 1, Some("t=abcd0123")),
+                tick()
             ),
             Some(TransportEvent::PeerSeen {
                 peer: PeerId(*ids[0].as_bytes()),
@@ -368,9 +417,10 @@ mod tests {
             DiscoveryEvent::Expired {
                 endpoint_id: ids[1],
             },
+            tick(),
         );
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(late, 1, None)),
+            on_mdns(&mut seen, &joined, discovered(late, 1, None), tick()),
             Some(TransportEvent::PeerSeen {
                 peer: PeerId(*late.as_bytes()),
                 topic: None
@@ -432,6 +482,88 @@ mod tests {
         }
     }
 
+    /// Final review I2: at most one `PeerSeen` per peer per `PEER_SEEN_INTERVAL` (30 s). A LAN
+    /// host that announces a member's id with its tag on and off (mDNS is not authenticated)
+    /// would else cost core one scan per mDNS response. A first sight, and a sight after
+    /// `Expired`, report at once; a topic change within 30 s of the last `PeerSeen` is dropped
+    /// (core reads only the peer of a `PeerSeen`), and the first change after the 30 s reports
+    /// the topic of that moment.
+    #[test]
+    fn peer_seen_at_most_once_per_interval() {
+        let p = iroh::SecretKey::generate().public();
+        let pp = PeerId(*p.as_bytes());
+        let t = topic([0xab, 0xcd, 0x01, 0x23]);
+        let joined = [t];
+        let tagged = Some("t=abcd0123");
+        let seen_as = |topic| Some(TransportEvent::PeerSeen { peer: pp, topic });
+        let mut seen = Seen::default();
+        let start = Instant::now();
+        let s = |secs| start + Duration::from_secs(secs);
+
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(p, 1, tagged), s(0)),
+            seen_as(Some(t)),
+            "first sight: at once"
+        );
+        // The tag goes off and on, many times within 30 s: nothing.
+        for i in 0..100u64 {
+            let data = if i % 2 == 0 { None } else { tagged };
+            assert_eq!(
+                on_mdns(&mut seen, &joined, discovered(p, 1, data), s(i / 4)),
+                None,
+                "toggle {i}"
+            );
+        }
+        // Off at 29 s (dropped), then the first change after 30 s reports the topic of then.
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(p, 1, None), s(29)),
+            None
+        );
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(p, 1, tagged), s(30)),
+            seen_as(Some(t))
+        );
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(p, 1, None), s(59)),
+            None,
+            "29 s after the last PeerSeen"
+        );
+        // A refresh after the interval with the topic stored at 59 s: no change, no event.
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(p, 2, None), s(61)),
+            None
+        );
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(p, 2, tagged), s(62)),
+            seen_as(Some(t)),
+            "a change 32 s after the last PeerSeen"
+        );
+        // Expired, then seen again: at once, also within 30 s.
+        assert_eq!(
+            on_mdns(
+                &mut seen,
+                &joined,
+                DiscoveryEvent::Expired { endpoint_id: p },
+                s(63)
+            ),
+            None
+        );
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(p, 2, None), s(64)),
+            seen_as(None),
+            "seen again after it expired"
+        );
+        // Another peer is limited on its own.
+        let q = iroh::SecretKey::generate().public();
+        assert_eq!(
+            on_mdns(&mut seen, &joined, discovered(q, 1, None), s(65)),
+            Some(TransportEvent::PeerSeen {
+                peer: PeerId(*q.as_bytes()),
+                topic: None
+            })
+        );
+    }
+
     #[test]
     fn peer_seen_only_when_newly_seen() {
         let (p, q, r) = (
@@ -449,6 +581,7 @@ mod tests {
         let not_joined = topic([0xee, 0xee, 0xee, 0xee]);
         let joined = [t, t2];
         let mut seen = Seen::default();
+        let mut tick = steps();
         let seen_p = Some(TransportEvent::PeerSeen {
             peer: pp,
             topic: Some(t),
@@ -456,16 +589,16 @@ mod tests {
 
         let tagged = Some("t=11111111,abcd0123");
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(p, 1, tagged)),
+            on_mdns(&mut seen, &joined, discovered(p, 1, tagged), tick()),
             seen_p
         );
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(p, 1, tagged)),
+            on_mdns(&mut seen, &joined, discovered(p, 1, tagged), tick()),
             None,
             "a refresh"
         );
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(p, 2, tagged)),
+            on_mdns(&mut seen, &joined, discovered(p, 2, tagged), tick()),
             None,
             "other addresses, same topic"
         );
@@ -473,12 +606,13 @@ mod tests {
             on_mdns(
                 &mut seen,
                 &joined,
-                DiscoveryEvent::Expired { endpoint_id: p }
+                DiscoveryEvent::Expired { endpoint_id: p },
+                tick()
             ),
             None
         );
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(p, 2, tagged)),
+            on_mdns(&mut seen, &joined, discovered(p, 2, tagged), tick()),
             seen_p,
             "seen again after it expired"
         );
@@ -486,27 +620,32 @@ mod tests {
         // No tag, a tag of a topic this side has not joined, garbage: seen, without a topic.
         let seen_q = |topic| Some(TransportEvent::PeerSeen { peer: pq, topic });
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(q, 1, None)),
+            on_mdns(&mut seen, &joined, discovered(q, 1, None), tick()),
             seen_q(None)
         );
         let other = format!("t={}", &not_joined.to_hex()[..8]);
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(q, 1, Some(&other))),
+            on_mdns(&mut seen, &joined, discovered(q, 1, Some(&other)), tick()),
             None
         );
         // The matching topic changes: seen again, with the topic.
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(q, 1, Some("t=00000007"))),
+            on_mdns(
+                &mut seen,
+                &joined,
+                discovered(q, 1, Some("t=00000007")),
+                tick()
+            ),
             seen_q(Some(t2))
         );
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(q, 1, None)),
+            on_mdns(&mut seen, &joined, discovered(q, 1, None), tick()),
             seen_q(None),
             "the topic went away"
         );
         let garbage = Some("t=,zz,abcd012,ABCD0123,abcd01234");
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(r, 1, garbage)),
+            on_mdns(&mut seen, &joined, discovered(r, 1, garbage), tick()),
             Some(TransportEvent::PeerSeen {
                 peer: pr,
                 topic: None
@@ -516,10 +655,13 @@ mod tests {
         let both = Some("t=00000007,abcd0123");
         let s = |topic| Some(TransportEvent::PeerSeen { peer: pr, topic });
         assert_eq!(
-            on_mdns(&mut seen, &joined, discovered(r, 2, both)),
+            on_mdns(&mut seen, &joined, discovered(r, 2, both), tick()),
             s(Some(t2))
         );
-        assert_eq!(on_mdns(&mut seen, &[t2, t], discovered(r, 3, both)), None);
+        assert_eq!(
+            on_mdns(&mut seen, &[t2, t], discovered(r, 3, both), tick()),
+            None
+        );
         // An expiry of a peer never seen changes nothing.
         let unseen = iroh::SecretKey::generate().public();
         assert_eq!(
@@ -528,7 +670,8 @@ mod tests {
                 &joined,
                 DiscoveryEvent::Expired {
                     endpoint_id: unseen
-                }
+                },
+                tick()
             ),
             None
         );

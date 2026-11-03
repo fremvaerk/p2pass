@@ -27,7 +27,7 @@
 //! `peers`; the `ConnState` watch, `dialed`, `Inbound` and `PeerGuards` are leaves.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::debug;
 
 use crate::inbound::{InFlightGuard, Inbound, OpenGuard, Source};
-use crate::path::{self, PathAction, Selected, on_event};
+use crate::path::{self, PathAction, Selected, Stop, on_event};
 use crate::stream::{IrohStream, connect_error, connection_error_of};
 use crate::{ALPN, IrohConfig};
 
@@ -52,6 +52,11 @@ pub const MAX_STREAMS_PER_CONNECTION: u32 = 32;
 /// What the accepting side adds to `direct_upgrade_window` when it waits for a connection's first
 /// stream: a `DirectOnly` dialer writes only after its own upgrade wait.
 const FIRST_STREAM_EXTRA: Duration = Duration::from_secs(10);
+
+/// `ConnState::stop` values.
+const STOP_NONE: u8 = 0;
+const STOP_RELAY_ONLY: u8 = 1;
+const STOP_NO_PATH: u8 = 2;
 
 /// One accepted stream for `accept()`; the first stream of a connection carries the in-flight
 /// guard, which `accept()` drops when it hands the stream to core.
@@ -80,10 +85,12 @@ pub(crate) struct ConnState {
     /// every change, and one lock covers the watcher's violation decision and the count of a new
     /// `DirectOnly` stream (`set_selected`, `StreamSlot::direct`).
     live: watch::Sender<Live>,
-    /// The connection's path policy was violated (a `DirectOnly` connection that has carried a
-    /// stream, on a relay path). The watcher sets it (under the `live` lock) before it closes the
-    /// connection; from then on every stream of the connection fails with `RelayOnly`.
-    pub(crate) violated: AtomicBool,
+    /// Why the watcher stopped the connection (a `DirectOnly` connection that has carried a
+    /// stream, on a path that is not direct): `STOP_NONE`, `STOP_RELAY_ONLY` or `STOP_NO_PATH`. The
+    /// watcher sets it (under the `live` lock) before it closes the connection; from then on
+    /// every stream of the connection fails with `Stop::error` (`RelayOnly` on a relay path,
+    /// `Closed` with no path). The first stop stays.
+    stop: AtomicU8,
     /// The peer's last reported path is a relay path (one watch for every connection to the
     /// peer, set when the connection is registered; a change wakes the upgrade waits).
     peer_relayed: OnceLock<watch::Receiver<bool>>,
@@ -98,13 +105,39 @@ impl ConnState {
                 opened: 0,
                 selected: Selected::None,
             }),
-            violated: AtomicBool::new(false),
+            stop: AtomicU8::new(STOP_NONE),
             peer_relayed: OnceLock::new(),
         })
     }
 
+    /// The watcher's stop, if any.
+    pub(crate) fn stop(&self) -> Option<Stop> {
+        match self.stop.load(Ordering::Acquire) {
+            STOP_RELAY_ONLY => Some(Stop::RelayOnly),
+            STOP_NO_PATH => Some(Stop::NoPath),
+            _ => None,
+        }
+    }
+
+    /// The path policy was violated: a relay path was selected (`Stop::RelayOnly`).
     pub(crate) fn violated(&self) -> bool {
-        self.violated.load(Ordering::Acquire)
+        self.stop() == Some(Stop::RelayOnly)
+    }
+
+    /// The error of every stream of a stopped connection (`Stop::error`).
+    pub(crate) fn stopped(&self) -> Option<TransportError> {
+        self.stop().map(Stop::error)
+    }
+
+    /// Sets the stop `stop` unless one is set already.
+    pub(crate) fn set_stop(&self, stop: Stop) {
+        let code = match stop {
+            Stop::RelayOnly => STOP_RELAY_ONLY,
+            Stop::NoPath => STOP_NO_PATH,
+        };
+        let _ = self
+            .stop
+            .compare_exchange(STOP_NONE, code, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub(crate) fn selected(&self) -> Selected {
@@ -128,18 +161,19 @@ impl ConnState {
     }
 
     /// Records the selected path and decides, under the same lock as the stream count, whether
-    /// the policy is violated; a violation sets `violated` before the lock is released. The
-    /// decision counts every stream the connection ever carried (`opened`), not only the open
-    /// ones: a dropped stream's unacknowledged data stays queued in QUIC (its drop finishes it)
-    /// and would be resent over the relay path.
+    /// the connection must stop (`on_event`: a used `DirectOnly` connection whose selected path
+    /// is not direct); a stop is set before the lock is released. The decision counts every
+    /// stream the connection ever carried (`opened`), not only the open ones: a dropped
+    /// stream's unacknowledged data stays queued in QUIC (its drop finishes it) and would be
+    /// resent over a backup path, the relay one too.
     pub(crate) fn set_selected(&self, selected: Selected) -> PathAction {
         let mut action = PathAction::Continue;
         self.live.send_if_modified(|live| {
             let changed = live.selected != selected;
             live.selected = selected;
-            action = on_event(self.policy, live.opened > 0, selected == Selected::Relayed);
+            action = on_event(self.policy, live.opened > 0, selected == Selected::Direct);
             if action == PathAction::Violate {
-                self.violated.store(true, Ordering::Release);
+                self.set_stop(Stop::of(selected));
             }
             changed
         });
@@ -178,12 +212,12 @@ impl StreamSlot {
     /// A slot for a `DirectOnly` stream: only while the selected path is direct, the peer's last
     /// reported path is not a relay path (another connection's watcher can report the relay
     /// selection before this connection's own watcher has stored it) and the connection is not
-    /// violated, checked under the lock that the watcher's decision takes. A stream counted here
-    /// before a relay selection is stored is violated by that store (`set_selected`). The
-    /// upgrade wait ([`StreamSlot::wait_direct`]) wakes on both changes.
+    /// stopped, checked under the lock that the watcher's decision takes. A stream counted here
+    /// before a selection that is not direct is stored is stopped by that store
+    /// (`set_selected`). The upgrade wait ([`StreamSlot::wait_direct`]) wakes on both changes.
     fn direct(state: &Arc<ConnState>) -> Option<StreamSlot> {
         let added = state.live.send_if_modified(|l| {
-            if l.selected != Selected::Direct || state.peer_relayed() || state.violated() {
+            if l.selected != Selected::Direct || state.peer_relayed() || state.stop().is_some() {
                 return false;
             }
             l.streams += 1;
@@ -448,6 +482,7 @@ impl Pool {
                         Upgrade::Closed(_) if state.violated() => {
                             return Err(TransportError::RelayOnly);
                         }
+                        // Also a no-path stop (`Stop::NoPath`): a new connection may be direct.
                         Upgrade::Closed(e) => {
                             self.forget(key, conn.stable_id());
                             debug!(error = %e, attempt, "connection closed in the upgrade wait");
@@ -459,10 +494,13 @@ impl Pool {
                     }
                 }
             };
-            match conn.open_bi().await {
-                // A violation while `open_bi` waited: the stream would fail at its first poll.
-                Ok(_) if state.violated() => return Err(TransportError::RelayOnly),
-                Ok((send, recv)) => {
+            let opened = conn.open_bi().await;
+            // A relay violation while `open_bi` waited: the stream would fail at its first poll.
+            if state.violated() {
+                return Err(TransportError::RelayOnly);
+            }
+            match opened {
+                Ok((send, recv)) if state.stop().is_none() => {
                     return Ok(IrohStream::new(
                         conn,
                         send,
@@ -472,7 +510,15 @@ impl Pool {
                         self.write_stall,
                     ));
                 }
-                Err(_) if state.violated() => return Err(TransportError::RelayOnly),
+                // A no-path stop while `open_bi` waited: the connection is closed.
+                Ok(_) => {
+                    drop(slot);
+                    self.forget(key, conn.stable_id());
+                    debug!(attempt, "connection stopped while open_bi waited");
+                    if attempt == 2 {
+                        return Err(connect_error(conn.close_reason().as_ref()));
+                    }
+                }
                 Err(e) => {
                     drop(slot);
                     self.forget(key, conn.stable_id());
@@ -609,8 +655,8 @@ impl Pool {
         }
     }
 
-    /// Drops the `DirectOnly` entry of `peer` if it is the connection `stable_id` (closed for a
-    /// policy violation).
+    /// Drops the `DirectOnly` entry of `peer` if it is the connection `stable_id` (closed by the
+    /// path watcher's stop).
     pub(crate) fn forget_violated(&self, peer: PeerId, stable_id: usize) {
         self.forget(Key::new(peer, PathPolicy::DirectOnly), stable_id);
     }
@@ -791,6 +837,15 @@ impl Pool {
         }
     }
 
+    /// The peers with an open connection whose last reported path is a relay path.
+    pub(crate) fn relayed_peers(&self) -> Vec<PeerId> {
+        lock(&self.peers)
+            .iter()
+            .filter(|(_, p)| p.last == Some(PathKind::Relayed))
+            .map(|(peer, _)| *peer)
+            .collect()
+    }
+
     /// Open connections to `peer`, both directions, all policies (dials in progress not included).
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn connection_count(&self, peer: PeerId) -> usize {
@@ -906,12 +961,40 @@ mod tests {
         kept.set_selected(Selected::Direct);
         assert!(StreamSlot::direct(&kept).is_some());
 
-        // AllowRelay and incoming connections are never violated for their path.
+        // Final review I1: no path selected (the selected path was abandoned, or the endpoint
+        // selected a path this connection does not have yet). A used connection stops, with
+        // `Closed` (not `RelayOnly`: no relay-only mark for a direct → direct switch); its open
+        // stream stays counted, and no new stream is opened.
+        let lost = ConnState::new(Some(PathPolicy::DirectOnly));
+        lost.set_selected(Selected::Direct);
+        let slot = StreamSlot::direct(&lost).expect("direct");
+        assert_eq!(lost.set_selected(Selected::None), PathAction::Violate);
+        assert!(!lost.violated(), "not a relay violation");
+        assert_eq!(lost.stopped(), Some(TransportError::Closed));
+        assert!(StreamSlot::direct(&lost).is_none());
+        assert_eq!(lost.stream_count(), 1);
+        drop(slot);
+        // The first stop stays: a relay selection after it does not turn it into `RelayOnly`.
+        assert_eq!(lost.set_selected(Selected::Relayed), PathAction::Violate);
+        assert_eq!(lost.stopped(), Some(TransportError::Closed));
+        // A relay violation reads `RelayOnly`.
+        assert_eq!(state.stopped(), Some(TransportError::RelayOnly));
+        // Never used: no path selected keeps it, as a relay selection does.
+        let unused = ConnState::new(Some(PathPolicy::DirectOnly));
+        unused.set_selected(Selected::Direct);
+        assert_eq!(unused.set_selected(Selected::None), PathAction::Continue);
+        assert_eq!(unused.stopped(), None);
+        assert!(StreamSlot::direct(&unused).is_none());
+
+        // AllowRelay and incoming connections are never stopped for their path.
         for policy in [Some(PathPolicy::AllowRelay), None] {
             let state = ConnState::new(policy);
             let _slot = StreamSlot::new(&state);
-            assert_eq!(state.set_selected(Selected::Relayed), PathAction::Continue);
-            assert!(!state.violated());
+            for selected in [Selected::Relayed, Selected::None] {
+                assert_eq!(state.set_selected(selected), PathAction::Continue);
+                assert!(!state.violated());
+                assert_eq!(state.stopped(), None);
+            }
         }
     }
 

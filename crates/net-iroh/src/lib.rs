@@ -11,9 +11,9 @@
 //! key material except [`Stream::export_keying_material`]; `endpoint()` and `bind_with` exist only
 //! with the `test-support` feature, because `Endpoint::secret_key()` is public.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -21,7 +21,8 @@ use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{BindOpts, Builder, IdleTimeout, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
 use p2pass_core::{
-    AddrHint, PathPolicy, PeerId, Stream, TResult, Topic, Transport, TransportError, TransportEvent,
+    AddrHint, PathKind, PathPolicy, PeerId, Stream, TResult, Topic, Transport, TransportError,
+    TransportEvent,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::AbortHandle;
@@ -52,8 +53,14 @@ use crate::hints::{decode_hint, encode_hint};
 /// QUIC ALPN of p2pass sync.
 pub const ALPN: &[u8] = b"p2pass/sync/1";
 
-/// Capacity of the event channel. A slower subscriber skips the oldest events.
+/// Capacity of the event channel. A slower subscriber skips the oldest events, and then gets
+/// `PathChanged { Relayed }` again for each peer whose last path is a relay path (`events()`).
 const EVENT_CAPACITY: usize = 1024;
+/// QUIC receive window of a connection (final review I3): at most this much stream data that
+/// nothing has read yet is held per connection, whatever the peer sends. noq's default has no
+/// connection bound, so 32 streams × its 1.25 MB stream window (about 40 MB) would be the
+/// bound. A single stream still gets its 1.25 MB window, so one sync session runs at full speed.
+const RECEIVE_WINDOW: u32 = 8 << 20;
 /// Accepted streams waiting for `accept()` (core's `HANDSHAKE_LIMIT`). When it is full, the
 /// connections' accept loops wait, and QUIC holds back the peers' new streams.
 const ACCEPT_QUEUE: usize = 64;
@@ -179,17 +186,7 @@ impl IrohTransport {
         cfg: IrohConfig,
         extra: impl FnOnce(Builder) -> Builder,
     ) -> anyhow::Result<Arc<IrohTransport>> {
-        anyhow::ensure!(
-            cfg.keep_alive < cfg.idle_timeout,
-            "keep_alive must be shorter than idle_timeout"
-        );
-        let idle_timeout: IdleTimeout = cfg.idle_timeout.try_into()?;
-        let quic = QuicTransportConfig::builder()
-            .max_idle_timeout(Some(idle_timeout))
-            .keep_alive_interval(cfg.keep_alive)
-            .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONNECTION))
-            .max_concurrent_uni_streams(VarInt::from_u32(0))
-            .build();
+        let quic = quic_config(&cfg)?;
         let relay_mode = match &cfg.relay {
             RelayChoice::Default => RelayMode::Default,
             RelayChoice::Disabled => RelayMode::Disabled,
@@ -298,6 +295,22 @@ impl IrohTransport {
     }
 }
 
+/// The QUIC transport config of the endpoint (Global Constraints).
+fn quic_config(cfg: &IrohConfig) -> anyhow::Result<QuicTransportConfig> {
+    anyhow::ensure!(
+        cfg.keep_alive < cfg.idle_timeout,
+        "keep_alive must be shorter than idle_timeout"
+    );
+    let idle_timeout: IdleTimeout = cfg.idle_timeout.try_into()?;
+    Ok(QuicTransportConfig::builder()
+        .max_idle_timeout(Some(idle_timeout))
+        .keep_alive_interval(cfg.keep_alive)
+        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS_PER_CONNECTION))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+        .build())
+}
+
 /// mDNS on the LAN (advertise on, service `_p2pass._udp.local`): the service resolves ids for
 /// the endpoint (capped), and its events become `PeerSeen` (see `discovery::on_mdns`). A service
 /// that cannot start (no IPv4 and no IPv6 multicast socket) is logged and left out; the other
@@ -338,7 +351,7 @@ async fn start_mdns(
                 .iter()
                 .copied()
                 .collect();
-            if let Some(seen) = on_mdns(&mut seen, &joined, event) {
+            if let Some(seen) = on_mdns(&mut seen, &joined, event, tokio::time::Instant::now()) {
                 let _ = events.send(seen);
             }
         }
@@ -416,24 +429,170 @@ impl Transport for IrohTransport {
         }
     }
 
-    /// Each call returns a new subscription; events are not replayed.
+    /// Each call returns a new subscription; events are not replayed. A subscriber that falls
+    /// more than 1024 events behind loses the oldest ones (logged); it then gets
+    /// `PathChanged { peer, Relayed }` again for every peer with an open connection whose last
+    /// reported path is a relay path, before the events that stayed in the channel (final
+    /// review I2): on the accepting side core's `PathChanged { Relayed }` is the only stop of a
+    /// `DirectOnly` session, because an incoming connection is never closed for its path. A
+    /// lost `PathChanged { Direct }`, `ConnectionLost` or `PeerSeen` is not replayed.
     fn events(&self) -> impl futures::Stream<Item = TransportEvent> + Send + Unpin + 'static {
         let rx = self.events.subscribe();
-        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-            loop {
-                match rx.recv().await {
-                    Ok(event) => return Some((event, rx)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+        // Weak: the pool holds a sender of the channel, so a strong reference here would keep
+        // the channel open, and this stream would never end.
+        let pool = Arc::downgrade(&self.pool);
+        let state = (rx, pool, VecDeque::new());
+        Box::pin(futures::stream::unfold(
+            state,
+            |(mut rx, pool, mut again): (_, Weak<Pool>, VecDeque<TransportEvent>)| async move {
+                loop {
+                    if let Some(event) = again.pop_front() {
+                        return Some((event, (rx, pool, again)));
+                    }
+                    match rx.recv().await {
+                        Ok(event) => return Some((event, (rx, pool, again))),
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            let relayed = pool.upgrade().map(|p| p.relayed_peers());
+                            let relayed = relayed.unwrap_or_default();
+                            warn!(
+                                missed,
+                                relayed = relayed.len(),
+                                "transport events lost; relayed peers reported again"
+                            );
+                            again.extend(relayed.into_iter().map(|peer| {
+                                TransportEvent::PathChanged {
+                                    peer,
+                                    path: PathKind::Relayed,
+                                }
+                            }));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
                 }
-            }
-        }))
+            },
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::timeout;
+
     use super::*;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A transport bound to 127.0.0.1 only, relay, mDNS and pkarr off.
+    async fn loopback() -> Arc<IrohTransport> {
+        let cfg = IrohConfig {
+            relay: RelayChoice::Disabled,
+            mdns: false,
+            pkarr_dns: false,
+            allow_loopback: true,
+            ..IrohConfig::default()
+        };
+        let secret = Zeroizing::new(SecretKey::generate().to_bytes());
+        IrohTransport::bind_with(secret, cfg, |b| {
+            b.clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The events `events` gives within 200 ms of each other.
+    async fn drain(
+        events: &mut (impl futures::Stream<Item = TransportEvent> + Unpin),
+    ) -> Vec<TransportEvent> {
+        let mut got = Vec::new();
+        while let Ok(Some(event)) = timeout(Duration::from_millis(200), events.next()).await {
+            got.push(event);
+        }
+        got
+    }
+
+    /// Final review I2: a subscriber that falls more than `EVENT_CAPACITY` events behind loses
+    /// the oldest ones (`PathChanged` too). After the gap it gets `PathChanged { Relayed }` again
+    /// for every peer whose last reported path is a relay path (first, then the events that
+    /// stayed in the channel), so core still stops the peer's `DirectOnly` sessions on the
+    /// accepting side (incoming connections are never closed for their path). A peer whose last
+    /// path is direct is not reported again.
+    #[tokio::test]
+    async fn a_lagged_subscriber_gets_the_relayed_peers_again() {
+        let (a, b) = (loopback().await, loopback().await);
+        let pb = b.local_peer_id();
+        let hint = b.addr_hints().into_iter().next();
+        let mut s = timeout(WAIT, a.connect(pb, hint, PathPolicy::AllowRelay))
+            .await
+            .unwrap()
+            .unwrap();
+        s.write_all(&[1]).await.unwrap();
+        let _accepted = timeout(WAIT, b.accept()).await.unwrap().unwrap();
+        let mut events = a.events();
+        let flood = || {
+            for _ in 0..EVENT_CAPACITY + 10 {
+                let _ = a.events.send(TransportEvent::LanBlocked { blocked: false });
+            }
+        };
+
+        // What the path watcher does on a relay selection, then events nobody reads.
+        a.pool.report_path(pb, PathKind::Relayed, false);
+        flood();
+        let got = drain(&mut events).await;
+        let relayed = TransportEvent::PathChanged {
+            peer: pb,
+            path: PathKind::Relayed,
+        };
+        assert_eq!(got.first(), Some(&relayed), "the relayed peer first");
+        assert_eq!(
+            got.len(),
+            1 + EVENT_CAPACITY,
+            "then what stayed in the channel"
+        );
+        assert!(
+            got[1..]
+                .iter()
+                .all(|e| *e == TransportEvent::LanBlocked { blocked: false })
+        );
+
+        // Direct again: nothing to report again after the next gap.
+        a.pool.report_path(pb, PathKind::Direct, false);
+        flood();
+        let got = drain(&mut events).await;
+        assert_eq!(got.len(), EVENT_CAPACITY);
+        assert!(
+            !got.iter()
+                .any(|e| matches!(e, TransportEvent::PathChanged { .. })),
+            "a direct peer is not reported again"
+        );
+        drop(s);
+        a.close().await;
+        b.close().await;
+    }
+
+    /// Final review I3: a peer can make this side hold at most `RECEIVE_WINDOW` (8 MiB) of
+    /// stream data that nothing has read yet, per connection. noq's default has no connection
+    /// bound (`VarInt::MAX`), so only the 32 streams × 1.25 MB stream window bound it (about
+    /// 40 MB).
+    #[test]
+    fn quic_config_bounds_the_receive_window() {
+        let shown = format!("{:?}", quic_config(&IrohConfig::default()).unwrap());
+        assert!(shown.contains(", receive_window: 8388608,"), "{shown}");
+        assert!(
+            shown.contains(" stream_receive_window: 1250000,"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(" max_concurrent_bidi_streams: 32,"),
+            "{shown}"
+        );
+        assert!(shown.contains(" max_concurrent_uni_streams: 0,"), "{shown}");
+        let short_keep_alive = IrohConfig {
+            keep_alive: Duration::from_secs(30),
+            ..IrohConfig::default()
+        };
+        assert!(quic_config(&short_keep_alive).is_err());
+    }
 
     #[test]
     fn config_debug_shows_relay_urls_only() {

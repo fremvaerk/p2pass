@@ -4,19 +4,21 @@
 //!   `classify` would turn into `Other`. So every noq error is mapped here, through
 //!   [`transport_error`] (connection errors) and [`connect_error`] (dials), into
 //!   `io_error(TransportError)`. A clean end of the peer's send half stays an end of file.
-//! - Policy first: a connection whose path policy was violated (Task 4 sets
-//!   `ConnState::violated`, then closes the connection locally) fails every poll with
-//!   `RelayOnly`. The flag is read before each poll and again on any error, because the local
-//!   close itself reads as `LocallyClosed` → `Closed`.
+//! - Policy first: a connection that the path watcher stopped (it sets `ConnState`'s stop, then
+//!   closes the connection locally) fails every poll with the stop's error: `RelayOnly` after a
+//!   relay selection, `Closed` with no selected path. The stop is read before each poll and
+//!   again on any error, because the local close itself reads as `LocallyClosed` → `Closed`, and
+//!   a stall reads as `Timeout`.
 //! - Write stall (1B carry-forward I4): a peer that stops reading but keeps the stream open still
 //!   acknowledges packets, so the QUIC idle timeout never fires. A write that makes no progress
 //!   for `IrohConfig::write_stall` fails with `Timeout`.
 //! - Drop (connection model I1): the connection stays. The send half is finished and waits in a
 //!   task for the peer's acknowledgement (at most [`FINISH_WAIT`]) before the connection's stream
 //!   count goes down, so a last frame is not cut by the idle close. The receive half stops at
-//!   once. A stream dropped without a clean `shutdown()` while its path is a relay path is reset
-//!   instead: an aborted session's buffered frames (a `DirectOnly` session stopped on a relay
-//!   selection) do not cross the relay.
+//!   once. A stream dropped without a clean `shutdown()` while its path is a relay path, or after
+//!   a failed write (a stall `Timeout`, a stopped stream), is reset instead: an aborted
+//!   session's buffered frames (a `DirectOnly` session stopped on a relay selection) do not
+//!   cross the relay, and a failed session's queued data is discarded.
 
 use std::io;
 use std::pin::Pin;
@@ -92,14 +94,10 @@ fn write_error(e: &WriteError) -> TransportError {
     }
 }
 
-/// The io error of a failed stream poll: `RelayOnly` on a violated connection, whatever the
-/// cause; else `e`.
-fn stream_error(violated: bool, e: TransportError) -> io::Error {
-    io_error(if violated {
-        TransportError::RelayOnly
-    } else {
-        e
-    })
+/// The io error of a failed stream poll: the stop's error on a stopped connection (`stopped`,
+/// see `ConnState::stopped`), whatever the cause; else `e`.
+fn stream_error(stopped: Option<TransportError>, e: TransportError) -> io::Error {
+    io_error(stopped.unwrap_or(e))
 }
 
 /// The write-stall timer: armed at the first `Pending` after progress, dropped on progress.
@@ -138,6 +136,8 @@ pub struct IrohStream {
     slot: Option<StreamSlot>,
     /// `shutdown()` finished the send half.
     finished: bool,
+    /// A write failed (`drop` then resets the send half).
+    write_failed: bool,
     stall: Stall,
     /// The runtime the stream was made on; the finish task of `drop` runs there.
     runtime: Option<Handle>,
@@ -160,6 +160,7 @@ impl IrohStream {
             state: slot.state().clone(),
             slot: Some(slot),
             finished: false,
+            write_failed: false,
             stall: Stall {
                 limit: write_stall,
                 timer: None,
@@ -169,11 +170,12 @@ impl IrohStream {
     }
 
     fn fail(&self, e: TransportError) -> io::Error {
-        stream_error(self.state.violated(), e)
+        stream_error(self.state.stopped(), e)
     }
 
-    fn relay_only() -> io::Error {
-        io_error(TransportError::RelayOnly)
+    /// The stop's error, if the path watcher stopped the connection.
+    fn stopped(&self) -> Option<io::Error> {
+        self.state.stopped().map(io_error)
     }
 }
 
@@ -184,8 +186,8 @@ impl AsyncRead for IrohStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.state.violated() {
-            return Poll::Ready(Err(IrohStream::relay_only()));
+        if let Some(e) = this.stopped() {
+            return Poll::Ready(Err(e));
         }
         // noq's own method, for its typed error (its tokio impl gives a `NotConnected` io error).
         match RecvStream::poll_read(&mut this.recv, cx, buf.initialize_unfilled()) {
@@ -207,8 +209,8 @@ impl AsyncWrite for IrohStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.state.violated() {
-            return Poll::Ready(Err(IrohStream::relay_only()));
+        if let Some(e) = this.stopped() {
+            return Poll::Ready(Err(e));
         }
         let Some(send) = this.send.as_mut() else {
             return Poll::Ready(Err(this.fail(TransportError::Closed)));
@@ -221,11 +223,13 @@ impl AsyncWrite for IrohStream {
             }
             Poll::Ready(Err(e)) => {
                 this.stall.progress();
+                this.write_failed = true;
                 Poll::Ready(Err(this.fail(write_error(&e))))
             }
             // Flow control: the peer does not read (or not fast enough).
             Poll::Pending => {
                 ready!(this.stall.poll_expired(cx));
+                this.write_failed = true;
                 Poll::Ready(Err(this.fail(TransportError::Timeout)))
             }
         }
@@ -233,8 +237,8 @@ impl AsyncWrite for IrohStream {
 
     /// noq sends written data without a flush.
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.state.violated() {
-            return Poll::Ready(Err(IrohStream::relay_only()));
+        if let Some(e) = self.stopped() {
+            return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(()))
     }
@@ -244,8 +248,8 @@ impl AsyncWrite for IrohStream {
     /// awaited by `drop`. A second call is `Ok`.
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.state.violated() {
-            return Poll::Ready(Err(IrohStream::relay_only()));
+        if let Some(e) = this.stopped() {
+            return Poll::Ready(Err(e));
         }
         if this.finished {
             return Poll::Ready(Ok(()));
@@ -270,7 +274,8 @@ impl AsyncWrite for IrohStream {
 
 impl Drop for IrohStream {
     /// Never closes the connection. If `shutdown()` did not finish the send half, finishes it on
-    /// a direct path and resets it (code 0: unsent data is discarded) on a relay path. Then moves
+    /// a direct path and resets it (code 0: unsent data is discarded) on a relay path or after a
+    /// failed write. Then moves
     /// it into a task that waits for `SendStream::stopped()` (the peer acknowledged all stream
     /// data or the reset, or stopped the stream, or the connection is gone) for at most
     /// [`FINISH_WAIT`], and only then lowers the stream count (which can start the connection's
@@ -282,7 +287,7 @@ impl Drop for IrohStream {
         };
         if !self.finished {
             // Err: already finished or reset; nothing to do.
-            if self.state.path() == PathKind::Relayed {
+            if self.write_failed || self.state.path() == PathKind::Relayed {
                 let _ = send.reset(VarInt::from_u32(0));
             } else {
                 let _ = send.finish();
@@ -329,7 +334,6 @@ impl Stream for IrohStream {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use iroh::endpoint::{
@@ -397,8 +401,8 @@ mod tests {
             // The same result through a read or a write error, and through `io::Error` + `classify`.
             let read = read_error(&ReadError::ConnectionLost(c.clone()));
             let write = write_error(&WriteError::ConnectionLost(c.clone()));
-            assert_eq!(classify(&stream_error(false, read)), want, "read: {c}");
-            assert_eq!(classify(&stream_error(false, write)), want, "write: {c}");
+            assert_eq!(classify(&stream_error(None, read)), want, "read: {c}");
+            assert_eq!(classify(&stream_error(None, write)), want, "write: {c}");
         }
 
         // Stream-level errors.
@@ -415,14 +419,19 @@ mod tests {
             Other(_)
         ));
         for e in [Closed, Timeout, Other("x".into())] {
-            assert_eq!(classify(&stream_error(false, e.clone())), e);
+            assert_eq!(classify(&stream_error(None, e.clone())), e);
         }
 
         // Policy first: a violation closes the connection locally, which reads as LocallyClosed.
         let local = read_error(&ReadError::ConnectionLost(ConnectionError::LocallyClosed));
-        assert_eq!(classify(&stream_error(true, local.clone())), RelayOnly);
-        assert_eq!(classify(&stream_error(false, local)), Closed);
-        assert_eq!(classify(&stream_error(true, Timeout)), RelayOnly);
+        assert_eq!(
+            classify(&stream_error(Some(RelayOnly), local.clone())),
+            RelayOnly
+        );
+        assert_eq!(classify(&stream_error(None, local)), Closed);
+        assert_eq!(classify(&stream_error(Some(RelayOnly), Timeout)), RelayOnly);
+        // A no-path stop (final review I1): `Closed`, also for a stall.
+        assert_eq!(classify(&stream_error(Some(Closed), Timeout)), Closed);
 
         // Connect errors.
         assert_eq!(connect_error(Some(&ConnectionError::TimedOut)), Timeout);
@@ -782,11 +791,20 @@ mod tests {
         s
     }
 
+    /// A stopped connection's streams fail with the stop's error: `RelayOnly` for a relay
+    /// violation, `Closed` with no selected path (final review I1); a plain local close is
+    /// `Closed`.
     #[tokio::test]
-    async fn violated_connection_fails_with_relay_only() {
+    async fn stopped_connection_fails_with_the_stop_error() {
+        use crate::path::Stop;
+
         let a = local(local_cfg()).await;
         let b = local(local_cfg()).await;
-        for violated in [false, true] {
+        for (stop, want) in [
+            (None, TransportError::Closed),
+            (Some(Stop::RelayOnly), TransportError::RelayOnly),
+            (Some(Stop::NoPath), TransportError::Closed),
+        ] {
             let mut s = open(&a, b.local_peer_id(), &hint(&b)).await;
             let (_, _sb) = timeout(WAIT, b.accept()).await.unwrap().unwrap();
             let (state, conn) = (s.state.clone(), s.conn.clone());
@@ -796,17 +814,19 @@ mod tests {
                 (res, s)
             });
             tokio::time::sleep(Duration::from_millis(100)).await;
-            // What Task 4's watcher does: mark, then close the connection locally.
-            state.violated.store(violated, Ordering::Release);
+            // What the watcher does: stop, then close the connection locally.
+            if let Some(stop) = stop {
+                state.set_stop(stop);
+            }
             conn.close(VarInt::from_u32(0), b"");
             let (res, mut s) = timeout(WAIT, read).await.unwrap().unwrap();
-            let want = if violated {
-                TransportError::RelayOnly
-            } else {
-                TransportError::Closed
-            };
-            assert_eq!(classify(&res.unwrap_err()), want);
-            assert_eq!(classify(&s.write(b"x").await.unwrap_err()), want);
+            assert_eq!(classify(&res.unwrap_err()), want, "{stop:?}");
+            assert_eq!(
+                classify(&s.write(b"x").await.unwrap_err()),
+                want,
+                "{stop:?}"
+            );
+            assert_eq!(classify(&s.shutdown().await.unwrap_err()), want, "{stop:?}");
         }
         close_all(&[&a, &b]).await;
     }
@@ -920,6 +940,97 @@ mod tests {
         close_all(&[&a, &b, &c]).await;
     }
 
+    /// Final review I1: no path selected on a used `DirectOnly` connection (the selected path
+    /// was abandoned and no other path is selected yet, so QUIC may send on a backup path, the
+    /// relay one too). The connection is closed and its streams fail with `Closed`, not
+    /// `RelayOnly` (core must not mark the peer relay-only for a direct → direct switch); no
+    /// `PathChanged` goes out; the next `connect` dials a new connection. An `AllowRelay`
+    /// connection to the same peer goes on.
+    #[tokio::test]
+    async fn no_selected_path_closes_a_used_direct_only_connection() {
+        use futures::StreamExt;
+
+        use crate::path::{self, Selected};
+
+        let a = local(local_cfg()).await;
+        let b = local(local_cfg()).await;
+        let pb = b.local_peer_id();
+        let addrs = decode_hint(&hint(&b), true).unwrap();
+        let mut events = a.events();
+        let mut direct = timeout(
+            WAIT,
+            a.pool
+                .open_stream(pb, addrs.clone(), PathPolicy::DirectOnly),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut relay = timeout(
+            WAIT,
+            a.pool
+                .open_stream(pb, addrs.clone(), PathPolicy::AllowRelay),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        direct.write_all(&[1]).await.unwrap();
+        relay.write_all(&[2]).await.unwrap();
+        let mut on_b = Vec::new();
+        for _ in 0..2 {
+            let (_, mut s) = timeout(WAIT, b.accept()).await.unwrap().unwrap();
+            let mut one = [0u8; 1];
+            timeout(WAIT, s.read_exact(&mut one))
+                .await
+                .unwrap()
+                .unwrap();
+            on_b.push((one[0], s));
+        }
+        assert_eq!(direct.path(), PathKind::Direct);
+
+        path::on_selected(&a.pool, &relay.conn, &relay.state, pb, Selected::None);
+        assert!(relay.conn.close_reason().is_none(), "AllowRelay goes on");
+        path::on_selected(&a.pool, &direct.conn, &direct.state, pb, Selected::None);
+        assert!(direct.conn.close_reason().is_some(), "closed");
+        assert!(!direct.state.violated(), "no relay violation");
+        assert_eq!(
+            classify(&direct.write(b"x").await.unwrap_err()),
+            TransportError::Closed
+        );
+        let mut one = [0u8; 1];
+        assert_eq!(
+            classify(&direct.read(&mut one).await.unwrap_err()),
+            TransportError::Closed
+        );
+        relay.write_all(&[3]).await.unwrap();
+        let (_, on_relay) = on_b.iter_mut().find(|(i, _)| *i == 2).unwrap();
+        timeout(WAIT, on_relay.read_exact(&mut one))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one, [3], "the AllowRelay stream goes on");
+        assert!(
+            timeout(Duration::from_millis(500), events.next())
+                .await
+                .is_err(),
+            "no PathChanged for no selected path"
+        );
+        // The next DirectOnly connect dials a new connection, on the direct path.
+        let mut again = timeout(WAIT, a.pool.open_stream(pb, addrs, PathPolicy::DirectOnly))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(again.conn.stable_id() != direct.conn.stable_id());
+        assert_eq!(again.path(), PathKind::Direct);
+        again.write_all(&[4]).await.unwrap();
+        let (_, mut s) = timeout(WAIT, b.accept()).await.unwrap().unwrap();
+        timeout(WAIT, s.read_exact(&mut one))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(one, [4]);
+        close_all(&[&a, &b]).await;
+    }
+
     /// S8: a relay selection on an incoming connection is reported once, the accepted stream
     /// reads `Relayed`, and the connection stays (incoming connections have no policy).
     #[tokio::test]
@@ -1027,6 +1138,40 @@ mod tests {
         s.shutdown().await.unwrap();
         drop(s);
         assert_eq!(read_all(&b).await.unwrap(), b"\x07clean");
+        close_all(&[&a, &b]).await;
+    }
+
+    /// Final review M2: a stream whose write failed (here the stall `Timeout`: the peer stopped
+    /// reading) is reset when it is dropped, not finished, also on a direct path: the session
+    /// failed, so its queued data is discarded and the peer never reads an end of stream.
+    #[tokio::test]
+    async fn drop_after_a_write_error_resets() {
+        let a = local(IrohConfig {
+            write_stall: Duration::from_secs(1),
+            ..local_cfg()
+        })
+        .await;
+        let b = local(local_cfg()).await;
+        let (mut sa, mut sb) = pair(&a, &b).await;
+        assert_eq!(sa.path(), PathKind::Direct);
+        let data = vec![0x5a_u8; 8 << 20];
+        let err = timeout(WAIT, async {
+            loop {
+                if let Err(e) = sa.write(&data).await {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("the stalled write ends");
+        assert_eq!(classify(&err), TransportError::Timeout, "{err}");
+        drop(sa);
+        let mut all = Vec::new();
+        let read = timeout(WAIT, sb.read_to_end(&mut all))
+            .await
+            .expect("B's read ends");
+        let err = read.expect_err("reset, not finished");
+        assert_eq!(classify(&err), TransportError::Closed, "{err}");
         close_all(&[&a, &b]).await;
     }
 
