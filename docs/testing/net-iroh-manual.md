@@ -55,6 +55,14 @@ stdout has only these lines (stderr has notes, prompts, errors and `RUST_LOG` lo
 `<status>` is `NoPeers`, `Syncing`, `InSync` or `Paused relay_only=<ids>`, where `<ids>` are the
 first 8 hex digits of the device ids (from `init`) that are reachable only through a relay.
 
+When `serve`, `invite` or `join` stops (Ctrl-C, `--seconds`, the end of a join), stderr shows
+iroh's relay byte counters of that run: `p2pass-node: relay bytes: sent N, received M` (iroh's
+socket metrics `send_relay` and `recv_data_relay`). They count the QUIC packets that this process
+sent to and received from peers through a relay, not the relay link's own TLS and pings: sync
+data of a vault that allows relayed sync, and iroh's own traffic (the dial before the upgrade to
+a direct path, path probes and keep-alives on the relay path; a few KB to a few tens of KB per
+run). A killed process (`kill -9`) prints nothing.
+
 ### One `--dir`, two processes
 
 - `serve`, `invite` and `join` lock `DIR/node.lock`: one network process per device. A second
@@ -127,6 +135,11 @@ In each window: `F=(--relay disabled)` (mDNS on; pkarr is off with `--relay disa
    Expected on both, within 60 s: `status <vault id> NoPeers`, then `Syncing` and
    `status <vault id> InSync`. No `LanBlocked` line on stderr.
 
+   On either Mac, in a second window: `dns-sd -B _p2pass._udp` (stop it with Ctrl-C). Expected:
+   one `Add` line with the service type `_p2pass._udp.` and the domain `local.` for each Mac's
+   running `serve` (the instance name is an encoding of the device id). No line means that
+   mDNS does not announce the node: fail.
+
 6. Both Macs, in a second window (set `P`, `D`, `F`, `V` first):
 
    ```sh
@@ -155,6 +168,13 @@ of a hotspot hole punching can fail, and `join` then ends with
 uses a relay): pair on one LAN, as in L1, and then move a Mac.
 
 1. Mac 1: `"$P" --dir "$D" "${F[@]}" put-login "$V" L2-from-mac1 alice pw1` → `saved <32 hex>`.
+   Then 20 large logins (a 40,000-character password each, about 800 KB of records in all), so
+   that a sync through the relay would show in the relay byte counters:
+
+   ```sh
+   BIG=$(head -c 40000 /dev/zero | tr '\0' x)
+   for i in $(seq 1 20); do "$P" --dir "$D" "${F[@]}" put-login "$V" "L2-big-$i" alice "$BIG" > /dev/null || break; done
+   ```
 
 2. Both Macs:
 
@@ -164,7 +184,8 @@ uses a relay): pair on one LAN, as in L1, and then move a Mac.
 
    Expected on both, within 60 s: `status <vault id> InSync`.
 
-3. Mac 2, in a second window: `"$P" --dir "$D" "${F[@]}" list "$V"` shows `L2-from-mac1	alice`.
+3. Mac 2, in a second window: `"$P" --dir "$D" "${F[@]}" list "$V"` shows `L2-from-mac1	alice`
+   and the 20 `L2-big-<n>	alice` lines.
 
 4. Both Macs, in a second window:
 
@@ -177,15 +198,23 @@ uses a relay): pair on one LAN, as in L1, and then move a Mac.
    `network_path=Relay(https://...)` (iroh starts on the relay and moves to the direct path after
    hole punching). A `network_path=Relay(` as the last line means no direct path: fail.
 
-Pass: both `InSync`, the login arrives, the last selected path is `Ip(...)`. Leave both `serve`
-running for L3.
+5. Both Macs: stop `serve` (Ctrl-C), then `grep 'relay bytes' "$D/iroh.log"`. The vault does not
+   allow relayed sync (the default), so on both Macs `sent` and `received` stay at the level of
+   iroh's own traffic (expected: below 100,000 each), far below the 800 KB of step 1. A value
+   near or above 800,000 means that the sync data crossed the relay: fail.
+
+Pass: both `InSync`, the logins arrive, the last selected path is `Ip(...)`, the relay byte
+counters stay below 100,000. L3 starts with `serve` stopped.
 
 ## L3 — UDP blocked on one Mac: `Paused`, then "Allow relayed sync" → `InSync`
 
 Network: as in L2. `scripts/block-udp.sh` drops all UDP except DNS on one Mac (pf anchor
 `com.apple/p2pass-test`): QUIC direct paths stop, the relay link (HTTPS over TCP) still works.
 
-Dry check, once on each Mac that runs the script, from the repository root:
+Dry check, once on each Mac that runs the script, from the repository root. The check really
+blocks UDP for a few seconds (between `on` and `off`): do not run it during a call or a video
+stream. If `on` fails or stops half-way, run `sudo scripts/block-udp.sh off` before anything
+else.
 
 ```sh
 sudo scripts/block-udp.sh status
@@ -197,11 +226,12 @@ sudo scripts/block-udp.sh status
 
 Expected: each `pfctl` command is printed with `+ ` first (pfctl may also print
 `No ALTQ support in kernel` lines, which are normal). The `status` after `on` shows
-`Status: Enabled ...`, the two rules under `rules in anchor com.apple/p2pass-test:`
+`Status: Enabled ...`, the two rules under `rules in anchor com.apple/p2pass-test:`. pfctl shows
+ports by their service names, so port 53 is shown as `domain`:
 
 ```
-block drop out quick proto udp from any to any port != 53
-block drop in quick proto udp from any port != 53 to any
+block drop out quick proto udp from any to any port != domain
+block drop in quick proto udp from any port != domain to any
 ```
 
 and `pf reference held: token <number>`. The `status` after `off` shows no rule in the anchor and
@@ -209,7 +239,7 @@ and `pf reference held: token <number>`. The `status` after `off` shows no rule 
 or `status` does not show the rules, stop: the script needs a fix first (plan 1C Task 6 could not
 run it as root).
 
-1. Both Macs: stop `serve` (Ctrl-C). Make sure the vault does not allow relays (the default):
+1. Both Macs: `serve` is stopped (L2 step 5). Make sure the vault does not allow relays (the default):
    `"$P" --dir "$D" "${F[@]}" allow-relay "$V" off`.
 
 2. Mac 2: `sudo scripts/block-udp.sh on` (run `sudo scripts/block-udp.sh off` after this check
@@ -281,8 +311,12 @@ Network: as in L2 (or one LAN). `F=(--relay default)`, the vault does not allow 
    Expected: `400` on both, and the same checksum on both. Both `serve` show
    `status <vault id> InSync`.
 
-Pass: same entries on both Macs after the kills. Write down which status each killed run showed
-last (`Syncing` means the kill came during a session).
+7. Both Macs: stop `serve` (Ctrl-C) and read the last `p2pass-node: relay bytes: sent N,
+   received M` line on stderr. The vault is direct-only, so both stay at the level of iroh's own
+   traffic (expected: below 100,000 each), also after the 400 logins.
+
+Pass: same entries on both Macs after the kills, relay byte counters below 100,000. Write down
+which status each killed run showed last (`Syncing` means the kill came during a session).
 
 ## L5 — the direct path goes away during a session: `Paused`, then `InSync` by itself
 
@@ -293,7 +327,16 @@ under `DirectOnly` closes the stream", spec §12).
 1. Both Macs: `"$P" --dir "$D" "${F[@]}" serve | ts`. Expected: `status <vault id> InSync` (direct
    path, as in L2).
 
-2. Mac 2, in a second window: `sudo scripts/block-udp.sh on`. Write down the time.
+2. Mac 2, in a second window: `sudo scripts/block-udp.sh on`. Write down the time. If you stop
+   the check before step 3 (or `on` fails), run `sudo scripts/block-udp.sh off` before anything
+   else.
+
+   pf lets the packets of a connection through when it has a state entry for it: rules apply
+   to new flows. Before you trust the block, run `sudo pfctl -s state | grep -w udp`. If a line
+   shows the other Mac's address (the address after `->` in the last `path::selected` line of
+   L2), the QUIC flow can go on through that state: remove its states with
+   `sudo pfctl -k <that address>` and `sudo pfctl -k 0.0.0.0/0 -k <that address>`, then check
+   again.
 
    Expected on both, within 60 s (a few seconds are expected; write down the time):
    `status <vault id> Paused relay_only=<8 hex of the other device>` (a `Syncing` line may come
