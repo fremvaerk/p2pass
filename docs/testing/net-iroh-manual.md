@@ -1,0 +1,334 @@
+# net-iroh manual checks (L1–L6)
+
+Checks of the iroh transport (`crates/net-iroh`) that need two Macs, a LAN without internet, two
+different networks, or root (pf). The automated tests run on localhost only; these checks cover
+what they cannot. Plan 1C Task 7 wrote this list; plan 1D Task 12 runs it again with the app.
+
+All checks use `p2pass-node`, the dev tool of `crates/net-iroh` (feature `dev-node`). It is
+**not** a product binary: it keeps the device key in plain files, uses the fast test cost for
+Argon2id and takes the master password on the command line (default `p2pass-node`). Never put
+real secrets into it, and delete `~/p2pass-dev` when you are done.
+
+## Before you start
+
+**Use Apple Terminal (Terminal.app) for every command.** macOS allows command-line tools started
+from Terminal to use the local network without a prompt (Apple TN3179). A terminal inside an IDE,
+Orca or another app may not have the Local Network permission; then mDNS and LAN paths fail, the
+tool prints `p2pass-node: LanBlocked: macOS denies this process Local Network access; mDNS and LAN
+paths fail (run from Apple Terminal)` on stderr, and iroh logs `No route to host` (EHOSTUNREACH).
+Plan 1C Task 5 saw exactly this from such a shell. If that line shows, the run is not valid:
+start again from Terminal.
+
+On each Mac, in the repository root, build and install the tool once:
+
+```sh
+cargo install --locked --path crates/net-iroh --features dev-node --bin p2pass-node --root "$HOME/p2pass-dev"
+```
+
+In every new Terminal window, set these first (on Mac 2 use `mac2` instead of `mac1`):
+
+```sh
+P="$HOME/p2pass-dev/bin/p2pass-node"
+D="$HOME/p2pass-dev/mac1"
+ts() { while IFS= read -r l; do printf '%s %s\n' "$(date +%T)" "$l"; done; }
+```
+
+After L1 has paired the devices, a new window also needs `V=$(cat "$D/vault-id")`.
+
+`ts` puts the time in front of each status line, so you can read how long a change took.
+`"$P" --help` shows every command and flag.
+
+### What the tool prints
+
+stdout has only these lines (stderr has notes, prompts, errors and `RUST_LOG` logs):
+
+| command | stdout |
+|---|---|
+| `init` | `device <device id, 64 hex digits>` |
+| `create-vault NAME` | `<vault id, 64 hex digits>` |
+| `invite VAULT_ID` | the code `P2PASS1:...`, then `SAS 123 456` when a device asks to join, then `status` lines as `serve` |
+| `join CODE` | `SAS 123 456`, then `joined <vault id>` |
+| `put-login VAULT_ID TITLE USERNAME PW` | `saved <entry id>` |
+| `list VAULT_ID` | `title<TAB>username` per entry |
+| `serve` | `status <vault id> <status>` at start and on each change |
+
+`<status>` is `NoPeers`, `Syncing`, `InSync` or `Paused relay_only=<ids>`, where `<ids>` are the
+first 8 hex digits of the device ids (from `init`) that are reachable only through a relay.
+
+### One `--dir`, two processes
+
+- `serve`, `invite` and `join` lock `DIR/node.lock`: one network process per device. A second
+  one stops with `another serve, invite or join runs on ...`.
+- `put-login`, `list`, `create-vault` and `allow-relay` may run in a second window while `serve`
+  runs on the same `--dir`. They open the same SQLite file (WAL mode) and the same key files. If a
+  write meets the other process's write lock (`database is locked`), the tool runs the command
+  again, at most 5 more times, 200 ms apart. A sync session of the running `serve` whose write
+  meets that lock ends and is tried again after 0.5–1 s.
+- A running `serve` sees such a change only at its next store read: a new sync session, or its
+  5-minute re-check. So a `put-login` made while `serve` runs reaches the other Mac only then. A
+  vault created or an `allow-relay` changed in a second process changes what a running `serve`
+  dials only after you stop it (Ctrl-C) and start it again. The steps below stop `serve` where
+  that matters.
+
+## L1 — one LAN, no internet, `--relay disabled`: sync through mDNS
+
+Network: both Macs on one Wi-Fi or LAN. Unplug the internet uplink (WAN cable) of the router;
+the LAN stays up. Check on both Macs that `curl -m 5 -sI https://example.com` fails.
+
+In each window: `F=(--relay disabled)` (mDNS on; pkarr is off with `--relay disabled`).
+
+1. Mac 1, set up the device and a vault, then invite:
+
+   ```sh
+   rm -rf "$D"
+   "$P" --dir "$D" "${F[@]}" init
+   V=$("$P" --dir "$D" "${F[@]}" create-vault Shared); echo "$V" > "$D/vault-id"; echo "$V"
+   "$P" --dir "$D" "${F[@]}" invite "$V"
+   ```
+
+   Expected: `device <64 hex>`, the vault id (64 hex), then `P2PASS1:...` and
+   `status <vault id> NoPeers`. Copy the `P2PASS1:...` line to Mac 2 (Universal Clipboard,
+   AirDrop, a USB stick). Leave the invite running.
+
+2. Mac 2, set up the device and join (put the code in single quotes):
+
+   ```sh
+   rm -rf "$D"
+   "$P" --dir "$D" "${F[@]}" init
+   "$P" --dir "$D" "${F[@]}" join 'P2PASS1:...'
+   ```
+
+   Expected on Mac 2: `SAS 123 456` (your digits differ). Mac 1 prints the same `SAS` line and,
+   on stderr, `p2pass-node: "p2pass-node mac2" asks to join "Shared"` and
+   `p2pass-node: allow? Type y and Enter only if the joining device shows SAS ...`. If the digits
+   are the same, type `y` and Enter on Mac 1. Then Mac 2 prints `joined <vault id>` (the same id as
+   on Mac 1) and ends within about 10 s (at most 20 s); Mac 1 prints `status <vault id> Syncing` and
+   `status <vault id> InSync`.
+
+   On Mac 2, keep the vault id: `V=<the id after "joined">; echo "$V" > "$D/vault-id"`.
+
+3. Mac 1: press Ctrl-C in the invite window (stderr: `p2pass-node: stopping`).
+
+4. Save one login on each Mac (`serve` is not running, so the next sessions carry them):
+
+   ```sh
+   "$P" --dir "$D" "${F[@]}" put-login "$V" L1-from-mac1 alice pw1    # Mac 1
+   "$P" --dir "$D" "${F[@]}" put-login "$V" L1-from-mac2 bob pw2      # Mac 2
+   ```
+
+   Expected: `saved <32 hex>`.
+
+5. Both Macs:
+
+   ```sh
+   "$P" --dir "$D" "${F[@]}" serve | ts
+   ```
+
+   Expected on both, within 60 s: `status <vault id> NoPeers`, then `Syncing` and
+   `status <vault id> InSync`. No `LanBlocked` line on stderr.
+
+6. Both Macs, in a second window (set `P`, `D`, `F`, `V` first):
+
+   ```sh
+   "$P" --dir "$D" "${F[@]}" list "$V"
+   ```
+
+   Expected on both: `L1-from-mac1	alice` and `L1-from-mac2	bob`.
+
+Why this proves mDNS: every `serve` binds a new random UDP port, so the address that Mac 2 keeps
+from the invite is stale, and there is no relay and no pkarr. Only mDNS can give each Mac the
+other's address. For the address itself, run step 5 as
+`RUST_LOG=iroh=debug "$P" --dir "$D" "${F[@]}" serve 2> "$D/iroh.log" | ts` and look at
+`grep 'path::selected' "$D/iroh.log"`: `network_path=Ip(...)` with the other Mac's LAN address.
+
+Pass: both `InSync`, both lists show both logins, no `LanBlocked`. Stop both `serve` (Ctrl-C) and
+plug the uplink in again.
+
+## L2 — two networks, `--relay default`: a direct path
+
+Network: Mac 1 on the home network (with internet), Mac 2 on a phone hotspot. The devices and the
+vault from L1 stay (they are paired). In each window: `F=(--relay default)` (mDNS and pkarr on).
+
+Pairing across networks is optional here. A join uses direct paths only; behind the carrier NAT
+of a hotspot hole punching can fail, and `join` then ends with
+`p2pass-node: join: transport: peer reachable only via relay`. That is the design (a join never
+uses a relay): pair on one LAN, as in L1, and then move a Mac.
+
+1. Mac 1: `"$P" --dir "$D" "${F[@]}" put-login "$V" L2-from-mac1 alice pw1` → `saved <32 hex>`.
+
+2. Both Macs:
+
+   ```sh
+   RUST_LOG=iroh=debug "$P" --dir "$D" "${F[@]}" serve 2> "$D/iroh.log" | ts
+   ```
+
+   Expected on both, within 60 s: `status <vault id> InSync`.
+
+3. Mac 2, in a second window: `"$P" --dir "$D" "${F[@]}" list "$V"` shows `L2-from-mac1	alice`.
+
+4. Both Macs, in a second window:
+
+   ```sh
+   grep 'path::selected' "$D/iroh.log" | tail -n 3
+   ```
+
+   Expected: the last line for the other device has `network_path=Ip(<local address>-><public
+   address of the other network>:<port>)`, often after a line with
+   `network_path=Relay(https://...)` (iroh starts on the relay and moves to the direct path after
+   hole punching). A `network_path=Relay(` as the last line means no direct path: fail.
+
+Pass: both `InSync`, the login arrives, the last selected path is `Ip(...)`. Leave both `serve`
+running for L3.
+
+## L3 — UDP blocked on one Mac: `Paused`, then "Allow relayed sync" → `InSync`
+
+Network: as in L2. `scripts/block-udp.sh` drops all UDP except DNS on one Mac (pf anchor
+`com.apple/p2pass-test`): QUIC direct paths stop, the relay link (HTTPS over TCP) still works.
+
+Dry check, once on each Mac that runs the script, from the repository root:
+
+```sh
+sudo scripts/block-udp.sh status
+sudo scripts/block-udp.sh on
+sudo scripts/block-udp.sh status
+sudo scripts/block-udp.sh off
+sudo scripts/block-udp.sh status
+```
+
+Expected: each `pfctl` command is printed with `+ ` first (pfctl may also print
+`No ALTQ support in kernel` lines, which are normal). The `status` after `on` shows
+`Status: Enabled ...`, the two rules under `rules in anchor com.apple/p2pass-test:`
+
+```
+block drop out quick proto udp from any to any port != 53
+block drop in quick proto udp from any port != 53 to any
+```
+
+and `pf reference held: token <number>`. The `status` after `off` shows no rule in the anchor and
+`no pf reference of this script held`. If `on` stops with `no token in the output of pfctl -E`,
+or `status` does not show the rules, stop: the script needs a fix first (plan 1C Task 6 could not
+run it as root).
+
+1. Both Macs: stop `serve` (Ctrl-C). Make sure the vault does not allow relays (the default):
+   `"$P" --dir "$D" "${F[@]}" allow-relay "$V" off`.
+
+2. Mac 2: `sudo scripts/block-udp.sh on` (run `sudo scripts/block-udp.sh off` after this check
+   in any case: DHCP and NTP are UDP too).
+
+3. Mac 1: `"$P" --dir "$D" "${F[@]}" put-login "$V" L3-relayed carol pw3`.
+
+4. Both Macs: `"$P" --dir "$D" "${F[@]}" serve | ts`.
+
+   Expected on both, after the 10 s window for a direct path (about 10–20 s after the start, not
+   at once): `status <vault id> Paused relay_only=<8 hex of the other device>`, and no
+   `InSync`. Mac 2 `list "$V"` (second window) does not show `L3-relayed`.
+
+5. Both Macs: stop `serve` (Ctrl-C), turn on "Allow relayed sync", start `serve` again:
+
+   ```sh
+   "$P" --dir "$D" "${F[@]}" allow-relay "$V" on
+   "$P" --dir "$D" "${F[@]}" serve | ts
+   ```
+
+   Expected on both, within 30 s: `status <vault id> InSync`. Mac 2 `list "$V"` shows
+   `L3-relayed	carol`.
+
+   The restart is needed because a running `serve` reads the setting at its start (see "One
+   `--dir`, two processes"). The switch on a running node is covered automatically by
+   `nodes_pause_then_sync_after_opt_in_on_both` (`crates/net-iroh/tests/relay.rs`).
+
+6. Mac 2: `sudo scripts/block-udp.sh off`. Both Macs: stop `serve`, then
+   `"$P" --dir "$D" "${F[@]}" allow-relay "$V" off` (L4 and L5 need direct-only sync).
+
+Pass: `Paused` under the block without the opt-in, `InSync` with the opt-in on both, the login
+arrives through the relay.
+
+## L4 — kill and restart one side during a sync: it converges
+
+Network: as in L2 (or one LAN). `F=(--relay default)`, the vault does not allow relays.
+
+1. Mac 1 (`serve` stopped on both Macs): save 300 logins.
+
+   ```sh
+   for i in $(seq 1 300); do "$P" --dir "$D" "${F[@]}" put-login "$V" "bulk-$i" user "pw-$i" > /dev/null || break; done
+   ```
+
+2. Mac 1: `"$P" --dir "$D" "${F[@]}" serve | ts` (leave it running).
+
+3. Mac 2: three runs, each killed with SIGKILL soon after its start (each run prints its
+   `status` lines until the kill):
+
+   ```sh
+   for d in 0.5 1 2; do "$P" --dir "$D" "${F[@]}" serve & sleep "$d"; kill -9 $!; wait $! 2>/dev/null; sleep 10; done
+   ```
+
+   Do not kill more often: a killed process leaves its connections open on the other Mac until
+   the 30 s idle timeout, and one source may hold at most 8 open connections.
+
+4. Mac 2: `"$P" --dir "$D" "${F[@]}" serve | ts`. Expected within 60 s: `status <vault id> InSync`.
+
+5. Kill the sending side the same way. Mac 1: stop `serve` (Ctrl-C), save 100 more logins
+   (`bulk2-$i`, as in step 1 with `seq 1 100`), then run the loop of step 3 on Mac 1, then
+   `"$P" --dir "$D" "${F[@]}" serve | ts`. Mac 2's `serve` keeps running.
+
+6. Both Macs, in a second window:
+
+   ```sh
+   "$P" --dir "$D" "${F[@]}" list "$V" | grep -c '^bulk'
+   "$P" --dir "$D" "${F[@]}" list "$V" | sort | shasum
+   ```
+
+   Expected: `400` on both, and the same checksum on both. Both `serve` show
+   `status <vault id> InSync`.
+
+Pass: same entries on both Macs after the kills. Write down which status each killed run showed
+last (`Syncing` means the kill came during a session).
+
+## L5 — the direct path goes away during a session: `Paused`, then `InSync` by itself
+
+Network: as in L2, `F=(--relay default)`, the vault does not allow relays (L3 step 6).
+`policy_table` (plan 1C Task 4) tests the rule automatically ("a path change during a session
+under `DirectOnly` closes the stream", spec §12).
+
+1. Both Macs: `"$P" --dir "$D" "${F[@]}" serve | ts`. Expected: `status <vault id> InSync` (direct
+   path, as in L2).
+
+2. Mac 2, in a second window: `sudo scripts/block-udp.sh on`. Write down the time.
+
+   Expected on both, within 60 s (a few seconds are expected; write down the time):
+   `status <vault id> Paused relay_only=<8 hex of the other device>` (a `Syncing` line may come
+   first). The session on the direct path ends; no data goes through the relay.
+
+3. Mac 2: `sudo scripts/block-udp.sh off`. Write down the time. Do nothing else; leave both
+   `serve` running.
+
+   Expected on both, within 6 minutes: `status <vault id> InSync`. The relay-only mark lets one
+   dial through after 5 minutes (plan 1C Task 1a), and that dial finds the direct path again.
+
+Pass: `Paused` within 60 s of the block, `InSync` within 6 minutes of the unblock, both times
+written down.
+
+## L6 — what these checks do not prove
+
+These runs are from Terminal, which macOS allows on the local network without a prompt (Apple
+TN3179). They say nothing about the Local Network permission of the signed app: plan 1D Task 13
+(D9) checks the app, its prompt and its `LanBlocked` report.
+
+Join path check (1B carry-forward): the inviter checks the path of the join stream once, when it
+claims the join request. A path change during the 2-minute confirm dialog is not checked again
+(1B ruling: the join carries metadata only until the confirm).
+
+## Results
+
+| check | date | macOS (Mac 1 / Mac 2) | result | notes |
+|---|---|---|---|---|
+| L1 | — | — | not run | |
+| L2 | — | — | not run | |
+| L3 | — | — | not run | block-udp dry check not run either |
+| L4 | — | — | not run | |
+| L5 | — | — | not run | |
+
+2026-11-03 (plan 1C Task 7): not run; only one Mac was available. Plan 1D Task 12 runs L1–L5
+again with the app. The automated two-process test
+(`cargo test -p p2pass-net-iroh --features dev-node --test two_process`) passed on localhost the
+same day.

@@ -9,7 +9,15 @@ rust-version.workspace = true
 # IrohTransport::{bind_with, endpoint, connection_count}. `endpoint()` gives the device key
 # (`Endpoint::secret_key`), so only this crate's tests and the dev harness turn it on.
 test-support = []
-dev-node = ["test-support", "p2pass-core/test-keystore"] # Task 7
+# The dev tool `p2pass-node` (src/bin/p2pass-node.rs) and its two-process test: the insecure
+# file key store, `bind_with` for the loopback bind, a multi-thread runtime, Ctrl-C and RUST_LOG.
+dev-node = [
+    "test-support",
+    "p2pass-core/test-keystore",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+    "dep:tracing-subscriber",
+]
 
 [dependencies]
 anyhow = "1"
@@ -22,11 +30,23 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time", "io-util"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 zeroize = "1.9.1"
 
 [dev-dependencies]
 iroh = { version = "1.4", features = ["test-utils"] }
-p2pass-core = { path = "../core", features = ["testutil"] } # Task 7 adds features
+p2pass-core = { path = "../core", features = ["testutil", "test-keystore", "mem-transport"] }
 p2pass-net-iroh = { path = ".", features = ["test-support"] } # the integration tests see test-support
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["macros", "rt", "rt-multi-thread", "time", "io-util", "net", "test-util"] }
+
+# A dev tool, not a product binary: it keeps the device key in plain files (`KeyStore::InsecureFile`).
+[[bin]]
+name = "p2pass-node"
+path = "src/bin/p2pass-node.rs"
+required-features = ["dev-node"]
+
+# Two `p2pass-node` processes on localhost. `cargo test --workspace` (no features) skips it.
+[[test]]
+name = "two_process"
+required-features = ["dev-node"]
