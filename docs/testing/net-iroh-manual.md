@@ -225,17 +225,21 @@ sudo scripts/block-udp.sh status
 ```
 
 Expected: each `pfctl` command is printed with `+ ` first (pfctl may also print
-`No ALTQ support in kernel` lines, which are normal). The `status` after `on` shows
-`Status: Enabled ...`, the two rules under `rules in anchor com.apple/p2pass-test:`. pfctl shows
-ports by their service names, so port 53 is shown as `domain`:
+`No ALTQ support in kernel` lines, `pfctl: Use of -f option, could result in flushing of rules
+present in the main ruleset ...` and, before the first `on`, `pfctl: DIOCGETRULES: Invalid
+argument` for the anchor that does not exist yet; all of these are normal). The `status` after
+`on` shows `Status: Enabled ...` and the two rules under `rules in anchor com.apple/p2pass-test:`.
+The port shows as `53` (seen on macOS 27.2) or by its service name `domain`; both are correct:
 
 ```
-block drop out quick proto udp from any to any port != domain
-block drop in quick proto udp from any port != domain to any
+block drop out quick proto udp from any to any port != 53
+block drop in quick proto udp from any port != 53 to any
 ```
 
 and `pf reference held: token <number>`. The `status` after `off` shows no rule in the anchor and
-`no pf reference of this script held`. If `on` stops with `no token in the output of pfctl -E`,
+`no pf reference of this script held`. If another program already enabled pf, `off` prints
+`1 more pf enable reference(s) remaining, pf still enabled`: correct, the script releases only
+its own reference. If `on` stops with `no token in the output of pfctl -E`,
 or `status` does not show the rules, stop: the script needs a fix first (plan 1C Task 6 could not
 run it as root).
 
@@ -367,9 +371,10 @@ claims the join request. A path change during the 2-minute confirm dialog is not
 |---|---|---|---|---|
 | L1 | 2026-11-03 | macOS 27.2 (26B123) / Debian 12 x86_64 | pass | internet stayed up (`--relay disabled` turns pkarr off too, so only mDNS gave addresses); SAS equal on both; `InSync` in 2–3 s; `dns-sd -B _p2pass._udp` showed both nodes; `path::selected` `Ip(172.16.16.21->172.16.16.10)`; relay bytes 0 / 0 |
 | L2 | 2026-11-03 | same | variant pass | one LAN only (two networks not available): `--relay default`, 21 logins (~800 KB) synced in ~1 s on `Ip(...)` from the start (mDNS); relay bytes Mac 0 / 0, Linux 1,200 / 0. The relay→direct upgrade across NATs is NOT checked |
-| L3 | 2026-11-03 | same | pass | UDP blocked on the Linux side with nft (not `block-udp.sh`; its dry check is still not run): `Paused relay_only=<other>` after 16–17 s, `L3-relayed` not delivered; opt-in on both → `InSync` in ~7 s, `L3-relayed` delivered; relay bytes 20–35 KB per side in both runs |
+| block-udp dry check | 2026-11-03 | macOS 27.2 | pass | rules load into `com.apple/p2pass-test`, token held, `off` releases only its own reference (pf was already enabled by another program); pfctl prints `port != 53` here, not `domain` (text above corrected) |
+| L3 | 2026-11-03 | same | pass | run 1: UDP blocked on the Linux side with nft: `Paused relay_only=<other>` after 16–17 s, `L3-relayed` not delivered; opt-in on both → `InSync` in ~7 s, delivered; relay bytes 20–35 KB per side. Run 2 (as written, `block-udp.sh` on the Mac): `Paused` after 14–16 s, `L3-mac-relayed` not delivered; opt-in → `InSync` in ~7 s, delivered; relay bytes 18–30 KB per side |
 | L4 | 2026-11-03 | same | pass | 400 `bulk` logins, same checksum on both, both `InSync`; the sender's relay bytes stayed at 11 KB (data went direct); the receiver sent 92 KB through the relay (dials to killed processes start on the relay); see note 2 |
-| L5 | 2026-11-03 | same | pass | block (nft, Linux side) → `Paused` on both after 43–44 s (path log: `Ip` → none → `Relay`); unblock → `InSync` after 6 s (the waiting DirectOnly connection reported `PathChanged{Direct}`); relay bytes 35–39 KB per side |
+| L5 | 2026-11-03 | same | pass | run 1 (nft, Linux side): `Paused` on both after 43–44 s (path log: `Ip` → none → `Relay`); unblock → `InSync` after 6 s (the waiting DirectOnly connection reported `PathChanged{Direct}`); relay bytes 35–39 KB per side. Run 2 (`block-udp.sh` on the Mac, 0 pf UDP states to the host before the block): `Paused` after 18 s, `InSync` 1 s after the unblock; relay bytes 34–40 KB per side |
 
 2026-11-03 run: device 1 = this Mac, device 2 = a Debian 12 x86_64 host on the same LAN
 (`p2pass-node` cross-compiled with `cross build --target x86_64-unknown-linux-musl`). The Mac
@@ -380,8 +385,9 @@ table (`udp sport/dport != {53, 67, 68, 123, 5353} drop` on input and output, re
 
 Notes:
 
-1. L2 across two networks, the `block-udp.sh` dry check (pf, macOS) and L6 (the signed app) are
-   still open; plan 1D Task 12/13 runs them with the app.
+1. L2 across two networks and L6 (the signed app) are still open; plan 1D Task 12/13 runs them
+   with the app. Run 2 of L3/L5 used one `sudo` wrapper that runs only `block-udp.sh` (and pf
+   state listing) as root and the rest as the user.
 2. L4: when a peer process is killed about 0.5 s into a session, the other side shows
    `Paused relay_only=<killed peer>` about 10 s later (the dial to the dead endpoint ends at the
    10 s direct-path window as `RelayOnly`). The mark cleared at once when the killed side's next
