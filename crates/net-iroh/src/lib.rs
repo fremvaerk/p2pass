@@ -261,6 +261,21 @@ impl IrohTransport {
         }))
     }
 
+    /// Waits at most `timeout` until the endpoint is connected to its home relay, so that its
+    /// relay URL is in `addr_hints()` (an invite code made then holds it; right after `bind` it
+    /// can be missing). True when connected; false after `timeout`, and at once with
+    /// `RelayChoice::Disabled` (no relay, so the hint holds direct addresses only). A relay that
+    /// is reachable only over the internet is never connected without it: keep `timeout` short
+    /// on a LAN without internet.
+    pub async fn online(&self, timeout: Duration) -> bool {
+        if matches!(self.cfg.relay, RelayChoice::Disabled) {
+            return false;
+        }
+        tokio::time::timeout(timeout, self.endpoint.online())
+            .await
+            .is_ok()
+    }
+
     /// `online()`, `id()`, `addr()` for tests and the harness. Gated: the endpoint gives `secret_key()`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn endpoint(&self) -> &Endpoint {
