@@ -636,6 +636,224 @@ async fn relay_sees_only_ciphertext() {
     close_all(&[&p.ta, &p.tb]).await;
 }
 
+// ---- DirectOnly after the upgrade (final review I4) ----
+
+/// Bytes of a `DirectOnly` transfer.
+const TRANSFER: usize = 4 << 20;
+/// What the relay link may carry while `TRANSFER` bytes cross the direct path: keep-alives and
+/// relay pings only. Measured (2026-11-03): 0 bytes on the relay link and 0 relay bytes in
+/// iroh's counters during the transfer, in every run; the bound keeps a margin for a relay ping,
+/// a path keep-alive or an address probe that falls into the window.
+const KEEP_ALIVE_BOUND: usize = 16 << 10;
+/// The relay link is quiet when it carried no byte for this long.
+const QUIET: Duration = Duration::from_millis(500);
+/// Upper bound of a `DirectOnly` connect: the 10 s upgrade window plus the dial.
+const UPGRADE_WAIT: Duration = Duration::from_secs(12);
+
+/// A hint with `t`'s relay URL only (the proxy): a dial with it starts on the relay path.
+fn relay_hint(net: &Net, t: &IrohTransport) -> AddrHint {
+    let addr = EndpointAddr::from_parts(
+        t.endpoint().id(),
+        [TransportAddr::Relay(net.relay_url.clone())],
+    );
+    encode_hint(&addr, true)
+}
+
+/// Relay bytes in iroh's counters of `t`: sent and received.
+fn relay_counters(t: &IrohTransport) -> u64 {
+    let socket = &t.endpoint().metrics().socket;
+    socket.send_relay.get() + socket.recv_data_relay.get()
+}
+
+/// Waits (at most 5 s) until the relay link carried no byte for `QUIET`; returns the bytes it
+/// carried from the call until then.
+async fn relay_link_quiet(net: &Net) -> usize {
+    let (first, start) = (net.proxy.total(), Instant::now());
+    let (mut last, mut since) = (first, Instant::now());
+    while since.elapsed() < QUIET {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the relay link is not quiet within 5 s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = net.proxy.total();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
+    last - first
+}
+
+/// Final review I4: after the upgrade, the bytes of a `DirectOnly` stream stay off the relay.
+/// Both endpoints have UDP on 127.0.0.1 and the proxied relay; A dials B with a relay-only
+/// hint, so the connection starts on the relay path (the dial crosses the proxy), and the
+/// `DirectOnly` connect returns after the upgrade to the direct path. iroh still sends some
+/// path traffic over the relay for a moment after the upgrade (measured: 9–16 KB within
+/// 300 ms, with no stream byte written; then nothing); the test waits until the relay link is
+/// quiet. Then 4 MiB cross the stream: the relay link (every byte through the proxy, both
+/// directions) and iroh's relay counters grow by keep-alive traffic only (less than
+/// `KEEP_ALIVE_BOUND`). The second run has an `AllowRelay` connection to the same peer open
+/// (started on the relay first) during the transfer.
+#[tokio::test]
+async fn direct_only_bytes_stay_off_the_relay() {
+    let net = Net::start().await;
+    for with_allow_relay in [false, true] {
+        let a = net.endpoint(new_secret(), net.cfg(), true).await;
+        let b = net.endpoint(new_secret(), net.cfg(), true).await;
+        let pb = b.local_peer_id();
+        let mut held = Vec::new();
+        if with_allow_relay {
+            let mut s = timeout(
+                WAIT,
+                a.connect(pb, Some(relay_hint(&net, &b)), PathPolicy::AllowRelay),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            s.write_all(b"r").await.unwrap();
+            let (_, mut sb) = accept(&b).await;
+            let mut one = [0u8; 1];
+            timeout(WAIT, sb.read_exact(&mut one))
+                .await
+                .unwrap()
+                .unwrap();
+            sb.write_all(b"r").await.unwrap();
+            timeout(WAIT, s.read_exact(&mut one))
+                .await
+                .unwrap()
+                .unwrap();
+            held.push((s, sb));
+        }
+        let before_dial = net.proxy.total();
+        let mut sa = timeout(
+            UPGRADE_WAIT,
+            a.connect(pb, Some(relay_hint(&net, &b)), PathPolicy::DirectOnly),
+        )
+        .await
+        .expect("DirectOnly connect within the window")
+        .expect("DirectOnly connects after the upgrade");
+        assert_eq!(sa.path(), PathKind::Direct);
+        if !with_allow_relay {
+            assert!(
+                net.proxy.total() > before_dial,
+                "the dial started on the relay path"
+            );
+        }
+        let expected = a.connection_count(pb);
+        assert_eq!(expected, if with_allow_relay { 2 } else { 1 });
+        // No stream byte is written yet: what crosses the relay now is iroh's own traffic.
+        let settled = Instant::now();
+        let settle_bytes = relay_link_quiet(&net).await;
+        let settle_took = settled.elapsed().saturating_sub(QUIET);
+
+        let (bytes, counters) = (net.proxy.total(), relay_counters(&a) + relay_counters(&b));
+        let start = Instant::now();
+        let data: Vec<u8> = (0..TRANSFER).map(|i| (i % 253) as u8).collect();
+        let want = data.clone();
+        let reader = async {
+            let (from, mut sb) = accept(&b).await;
+            assert_eq!(from, a.local_peer_id());
+            let mut got = Vec::new();
+            timeout(WAIT, sb.read_to_end(&mut got))
+                .await
+                .expect("B reads the transfer")
+                .expect("the stream ends cleanly");
+            got
+        };
+        let writer = async {
+            sa.write_all(&data).await.unwrap();
+            sa.shutdown().await.unwrap();
+        };
+        let (got, ()) = timeout(WAIT, async { tokio::join!(reader, writer) })
+            .await
+            .expect("4 MiB within 10 s");
+        assert!(got == want, "B got the 4 MiB");
+        let took = start.elapsed();
+        // The last acknowledgements.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let on_relay = net.proxy.total() - bytes;
+        let in_counters = relay_counters(&a) + relay_counters(&b) - counters;
+        assert_eq!(sa.path(), PathKind::Direct, "still direct");
+        assert_eq!(a.connection_count(pb), expected, "no connection closed");
+        eprintln!(
+            "direct_only_bytes_stay_off_the_relay (AllowRelay open: {with_allow_relay}): after \
+             the connect, {settle_bytes} bytes on the relay link with no stream byte written \
+             (quiet after {settle_took:?}); {TRANSFER} bytes in {took:?}: relay link \
+             +{on_relay} bytes, iroh relay counters +{in_counters} bytes"
+        );
+        assert!(
+            on_relay < KEEP_ALIVE_BOUND,
+            "{on_relay} bytes crossed the relay link during the transfer"
+        );
+        assert!(
+            in_counters < KEEP_ALIVE_BOUND as u64,
+            "{in_counters} relay bytes in iroh's counters during the transfer"
+        );
+        drop((sa, held));
+        close_all(&[&a, &b]).await;
+    }
+}
+
+// ---- online ----
+
+/// `IrohTransport::online` (for plan 1D: an invite code holds the relay URL only once the home
+/// relay is connected): true once the home relay is connected, and the hint then holds its
+/// URL; false at once without a relay, and false after the timeout when the relay does not
+/// answer.
+#[tokio::test]
+async fn online_waits_for_the_home_relay() {
+    let net = Net::start().await;
+    let bind = |cfg: IrohConfig| {
+        IrohTransport::bind_with(new_secret(), cfg, |b| {
+            b.ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+        })
+    };
+    let t = bind(net.cfg()).await.unwrap();
+    let start = Instant::now();
+    assert!(t.online(WAIT).await, "the proxied relay answers");
+    eprintln!(
+        "online_waits_for_the_home_relay: online after {:?}",
+        start.elapsed()
+    );
+    assert!(
+        decode_hint(&hint(&t), true)
+            .unwrap()
+            .contains(&TransportAddr::Relay(net.relay_url.clone())),
+        "the hint holds the relay URL"
+    );
+
+    let none = bind(IrohConfig {
+        relay: RelayChoice::Disabled,
+        ..net.cfg()
+    })
+    .await
+    .unwrap();
+    let start = Instant::now();
+    assert!(!none.online(WAIT).await, "no relay");
+    assert!(start.elapsed() < Duration::from_secs(1), "at once");
+
+    // A relay URL where nothing listens.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead: RelayUrl = format!("https://{}", closed.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    drop(closed);
+    let silent = bind(IrohConfig {
+        relay: RelayChoice::Custom(RelayMap::from_iter([dead])),
+        ..net.cfg()
+    })
+    .await
+    .unwrap();
+    let limit = Duration::from_millis(500);
+    let start = Instant::now();
+    assert!(!silent.online(limit).await, "the relay does not answer");
+    assert!(start.elapsed() >= limit);
+    close_all(&[&t, &none, &silent]).await;
+}
+
 // ---- one-way dial ----
 
 /// What became of one `connect` call.
