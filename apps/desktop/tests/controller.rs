@@ -919,51 +919,155 @@ fn lock_during_unlock_resets_lock_screen() {
     );
 }
 
-/// R27: ⌘L on the onboarding page while the setup derives changes nothing. Core stores a setup
-/// even when a lock comes during it, so a lock there would only put the UI out of step with core
-/// (and give back the form for a second setup).
-#[test]
-fn lock_during_setup_is_ignored() {
-    const SLOW: Duration = Duration::from_secs(30);
-    let mut rig = TestRig::new();
-    let d = rig.add_device_with_kdf("Mac A", slow_kdf(Duration::from_millis(1500)));
+/// The bound of a settle that waits for a slow (calibrated) Argon2id run.
+const SLOW: Duration = Duration::from_secs(30);
 
+/// Starts a setup of `PASSWORD` through the controller on device `d` (a slow KDF) and waits until
+/// the blocking thread runs `core.setup`. Returns the epoch at the start.
+fn start_slow_setup(rig: &TestRig, d: usize) -> Epoch {
     AppController::setup(
         rig.ctl(d),
         &rig.handle(),
         secret(PASSWORD),
         secret(PASSWORD),
     );
-    let before = {
+    let epoch = {
         let c = rig.guard(d);
-        assert!(c.ui.busy, "busy during the derive");
+        assert!(c.ui.busy && c.ui.setup_in_flight, "busy during the derive");
         c.epoch()
     };
-    // The blocking thread runs `core.setup` now.
     thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        rig.core(d).lock_state(),
+        LockState::NeedsSetup,
+        "the setup still derives"
+    );
+    epoch
+}
+
+/// R28: ⌘L while the setup derives is kept until the setup ends, then locks: the user's lock
+/// wins, and UI and core end in the same state.
+#[test]
+fn lock_during_setup_locks_when_setup_ends() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device_with_kdf("Mac A", slow_kdf(Duration::from_millis(1500)));
+    let before = start_slow_setup(&rig, d);
+
     rig.guard(d).lock();
     {
         let c = rig.guard(d);
         assert_eq!(c.ui.page, Page::Onboarding);
-        assert!(c.ui.busy, "the setup is still in progress");
-        assert_eq!(c.epoch(), before, "no new session");
+        assert!(c.ui.busy && c.ui.setup_in_flight, "the form stays busy");
+        assert_eq!(c.epoch(), before, "no new session yet");
     }
-    assert_eq!(
-        rig.core(d).lock_state(),
-        LockState::NeedsSetup,
-        "the lock came during the derive"
-    );
+    assert_eq!(rig.core(d).lock_state(), LockState::NeedsSetup);
 
-    // The setup completes in this session: core unlocks, the main window shows.
-    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
-    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+    // The setup ends; the kept lock runs (one session), then its `Locked` event (one more).
+    rig.settle_on(
+        d,
+        |c| c.epoch() == Epoch(before.0 + 2) && !c.ui.setup_in_flight,
+        SLOW,
+    );
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.page, Page::Lock);
+        assert!(!c.ui.busy);
+    }
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
     // The stored password is the first (and only) one.
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
+    assert_eq!(rig.guard(d).ui.lock_error, None);
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+}
+
+/// R28 (b): the setup is done in core (Unlocked) but neither its completion nor its `Unlocked`
+/// event has reached the UI thread: the page is still Onboarding. A lock then locks at once.
+#[test]
+fn lock_after_setup_before_unlocked_event_locks() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device("Mac A");
+    AppController::setup(
+        rig.ctl(d),
+        &rig.handle(),
+        secret(PASSWORD),
+        secret(PASSWORD),
+    );
+    let before = rig.guard(d).epoch();
+    let deadline = Instant::now() + WAIT;
+    while rig.core(d).lock_state() != LockState::Unlocked {
+        assert!(
+            Instant::now() < deadline,
+            "the setup did not end within {WAIT:?}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        rig.guard(d).ui.page,
+        Page::Onboarding,
+        "nothing delivered yet"
+    );
+
+    rig.guard(d).lock();
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.page, Page::Lock);
+        assert_eq!(c.epoch(), Epoch(before.0 + 1));
+    }
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // The setup's completion (dropped), its `Unlocked` event and the lock's `Locked` event.
+    rig.settle_on(
+        d,
+        |c| c.epoch() == Epoch(before.0 + 2) && !c.ui.setup_in_flight,
+        WAIT,
+    );
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+}
+
+/// R28 (Codex re-check): an event lag during a setup starts a new session, but the onboarding
+/// form stays busy until the setup ends, so no second setup can start.
+#[test]
+fn lag_during_setup_keeps_form_busy() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device_with_kdf("Mac A", slow_kdf(Duration::from_millis(1500)));
+    let before = start_slow_setup(&rig, d);
+
+    let _ = rig.guard(d).on_events_lagged();
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.epoch(), Epoch(before.0 + 1));
+        assert_eq!(c.ui.page, Page::Onboarding);
+        assert!(c.ui.setup_in_flight, "the form stays busy after the lag");
+    }
+    // A second setup is refused: nothing is dispatched (it would set `busy`).
+    AppController::setup(rig.ctl(d), &rig.handle(), secret("other"), secret("other"));
+    {
+        let c = rig.guard(d);
+        assert!(!c.ui.busy, "no second setup started");
+        assert_eq!(c.ui.setup_error, None);
+    }
+
+    // The first setup ends: its completion is dropped (old session), its `Unlocked` event shows
+    // the main window, and the form is free again.
+    rig.settle_on(
+        d,
+        |c| c.ui.page == Page::Main && !c.ui.setup_in_flight,
+        SLOW,
+    );
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
     rig.guard(d).lock();
     let locked = rig.guard(d).epoch();
     rig.settle_on(d, |c| c.epoch() != locked, WAIT);
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
     rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
-    assert_eq!(rig.guard(d).ui.lock_error, None);
-    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+    assert_eq!(
+        rig.guard(d).ui.lock_error,
+        None,
+        "the first password is stored"
+    );
 }

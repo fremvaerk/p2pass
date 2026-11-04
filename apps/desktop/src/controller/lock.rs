@@ -5,8 +5,9 @@
 //! through `dispatch_blocking` (R23) with `busy` on while the key derives: the fields and the
 //! button of the screen are disabled. Their results apply only in the session they started in.
 //! A `lock()` on the lock screen starts a new session first, so an unlock completion after it is
-//! dropped, and `lock()` has already put the screen back to idle (review N1). On the onboarding
-//! page `lock()` does nothing (R27): the setup runs to its end.
+//! dropped, and `lock()` has already put the screen back to idle (review N1). A `lock()` during a
+//! setup is kept and runs when the setup ends (R28): core stores a setup even when a lock comes
+//! during it, so the lock follows the setup instead of cutting it.
 //!
 //! The passwords come as `Zeroizing<String>` (the bridge copies the Slint string into one): the
 //! blocking call owns its copy and wipes it when the call ends.
@@ -15,8 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
-use super::{AppController, Page};
-use crate::core_api::{Error, Transport};
+use super::{AppController, Followup, Page};
+use crate::core_api::{Error, LockState, Transport};
 use crate::runtime::RtHandle;
 
 /// Onboarding: the message under the fields for an empty password.
@@ -39,7 +40,8 @@ impl<T: Transport> AppController<T> {
     ) {
         let core = {
             let mut c = Self::guard(this);
-            if c.ui.busy {
+            // R28: one setup at a time, also after an event lag reset `busy`.
+            if c.ui.busy || c.ui.setup_in_flight {
                 return;
             }
             if password.is_empty() {
@@ -53,20 +55,21 @@ impl<T: Transport> AppController<T> {
             c.ui.setup_error = None;
             c.ui.toast = None;
             c.ui.busy = true;
+            c.ui.setup_in_flight = true;
             c.node.core().clone()
         };
         drop(confirm);
-        Self::dispatch_blocking(
+        Self::dispatch_blocking_finally(
             this,
             rt,
             move || core.setup(&password),
+            Self::end_setup,
             |c, result| {
                 c.ui.busy = false;
                 match result {
                     Ok(()) => c.ui.page = Page::Main,
-                    // Set up already: a setup whose completion a new session dropped (an event
-                    // lag, R14) still stored its salt and check (core.rs `setup`), and onboarding
-                    // stayed on screen. The lock screen takes over.
+                    // Set up already (for example by an earlier run of the app): the lock screen
+                    // takes over.
                     Err(Error::AlreadySetUp) => c.ui.page = Page::Lock,
                     // A lock in this session: no text (the `Locked` event shows the lock screen).
                     Err(Error::Locked) => {}
@@ -114,25 +117,51 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The explicit lock: ⌘L and the menu's Lock (Task 11); idle and sleep call it only while
-    /// unlocked (Task 11). First a new session (R13, review N1): epoch + 1, so an unlock that
-    /// still derives is dropped when it completes, and the entry state, `busy`, the screen
-    /// messages and (through the rendered epoch, R25) every mounted password field reset. Then
-    /// `core.lock()` on the UI thread (it only swaps the core state), always, also while an
-    /// unlock is in progress (R16): core then refuses that unlock with `Err(Locked)`. While
-    /// locked, core sends no `Locked` event, so this method alone resets the lock screen.
+    /// unlocked (Task 11). It decides on the core state, not on the page (R28):
     ///
-    /// On the onboarding page it does nothing (R27): nothing is unlocked there, and core stores
-    /// a setup even when a lock comes during it (core.rs `setup`), so a lock would only put the
-    /// UI out of step with core and give back the form for a second setup.
+    /// - Unlocked: lock now (`lock_now`). This also covers a setup that core has finished while
+    ///   the page still shows onboarding (its completion and `Unlocked` event not yet here).
+    /// - A setup in flight, core not yet unlocked: the lock is kept and runs when the setup ends
+    ///   (`end_setup` or the `Unlocked` event, whichever comes first). The form stays busy; no
+    ///   new session and no `core.lock()` now, so the setup completes and UI and core never
+    ///   disagree.
+    /// - Locked (the lock screen, also while an unlock derives): lock now. `core.lock()` then
+    ///   makes core refuse that unlock (`Err(Locked)`, R16), and the new session resets the lock
+    ///   screen; while locked, core sends no `Locked` event, so this call alone does it.
+    /// - Needs setup, no setup in flight: nothing to lock.
     ///
     /// Call it on the guard (`AppController::guard(&ctl).lock()`), not as `Mutex::lock` on the
     /// `Arc<Mutex<_>>`.
     pub fn lock(&mut self) {
-        if self.ui.page == Page::Onboarding {
-            return;
+        let state = self.node.core().lock_state();
+        if state != LockState::Unlocked && self.ui.setup_in_flight {
+            self.lock_after_setup = true;
+        } else if state != LockState::NeedsSetup {
+            self.lock_now();
         }
+    }
+
+    /// The lock path: first a new session (R13, review N1): epoch + 1, so an unlock that still
+    /// derives is dropped when it completes, and the entry state, `busy`, the screen messages
+    /// and (through the rendered epoch, R25) every mounted password field reset. Then
+    /// `core.lock()` on the UI thread (it only swaps the core state), always (R16). Then the lock
+    /// screen.
+    pub(super) fn lock_now(&mut self) {
         self.new_session();
         self.node.core().lock();
         self.ui.page = Page::Lock;
+    }
+
+    /// The `finish` of a setup (R28): runs in every completion of the setup, in any session. The
+    /// setup has ended; a lock kept for its end runs now, unless the setup stored nothing (core
+    /// still needs setup: the onboarding form shows the setup's error).
+    fn end_setup(&mut self) -> Vec<Followup> {
+        self.ui.setup_in_flight = false;
+        if std::mem::take(&mut self.lock_after_setup)
+            && self.node.core().lock_state() != LockState::NeedsSetup
+        {
+            self.lock_now();
+        }
+        Vec::new()
     }
 }

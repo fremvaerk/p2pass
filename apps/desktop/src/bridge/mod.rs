@@ -123,7 +123,8 @@ fn render(app: &AppWindow, c: &Ctl) {
         Page::Lock => UiPage::Lock,
         Page::Main => UiPage::Main,
     });
-    app.set_busy(ui.busy);
+    // R28: a setup in flight keeps its form busy, also after a new session.
+    app.set_busy(ui.busy || ui.setup_in_flight);
     app.set_lock_error(ui.lock_error.as_deref().unwrap_or_default().into());
     app.set_setup_error(ui.setup_error.as_deref().unwrap_or_default().into());
     app.set_toast(ui.toast.as_deref().unwrap_or_default().into());

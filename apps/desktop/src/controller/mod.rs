@@ -14,8 +14,9 @@
 //! - Async `Node` and invite calls (`leave`, `invite().accept`, `JoinSession::finish`, the
 //!   `OnlineCheck`) use `dispatch`, which runs the future on an async worker.
 //! - The plan keeps three short core calls on the UI thread: `lock_state()` (here, in `new` and
-//!   `on_events_lagged`) and `lock()` (in [`AppController::lock`], `lock.rs`). They read or swap
-//!   the core state only; no store mutex, no KDF, no keychain.
+//!   `on_events_lagged`; in `lock.rs`, where [`AppController::lock`] decides on it, R28) and
+//!   `lock()` (`AppController::lock_now`, `lock.rs`). They read or swap the core state only; no
+//!   store mutex, no KDF, no keychain.
 //!
 //! Method shape (review N2), for this module and every later one: a method that starts core
 //! work is an associated function `fn name(this: &Arc<Mutex<Self>>, rt: &RtHandle, ..)`. It
@@ -54,6 +55,9 @@ pub type ChangeHook = Arc<dyn Fn() + Send + Sync>;
 /// The toast of a core call that panicked (R22).
 const PANIC_TOAST: &str = "Something went wrong. Try again.";
 
+/// The type of an absent `finish` (`dispatch_blocking_finally`).
+type Finish<C> = fn(&mut C) -> Vec<Followup>;
+
 pub struct AppController<T: Transport> {
     node: Node<T>,
     #[expect(
@@ -64,6 +68,9 @@ pub struct AppController<T: Transport> {
     epoch: Epoch,
     /// Set by the bridge (`set_on_change`); tests have none.
     on_change: Option<ChangeHook>,
+    /// A `lock()` came while a setup ran (R28): the lock runs when the setup ends. It survives
+    /// `new_session()`.
+    lock_after_setup: bool,
     pub ui: UiState,
 }
 
@@ -115,6 +122,11 @@ pub struct UiState {
     pub setup_error: Option<String>,
     /// The message under the lock-screen field: "Wrong password", or a failed unlock.
     pub lock_error: Option<String>,
+    /// A setup runs (R28). Unlike `busy`, it survives `new_session()` (an event lag, R14): the
+    /// onboarding form stays busy until the setup ends, so no second setup can start. The setup's
+    /// completion (in any session) or its `Unlocked` event, whichever comes first, clears it.
+    /// The bridge shows `busy || setup_in_flight`.
+    pub setup_in_flight: bool,
 }
 
 impl UiState {
@@ -134,6 +146,7 @@ impl UiState {
             relay_online: None,
             setup_error: None,
             lock_error: None,
+            setup_in_flight: false,
         }
     }
 }
@@ -244,6 +257,7 @@ impl<T: Transport> AppController<T> {
             online,
             epoch: Epoch(0),
             on_change: None,
+            lock_after_setup: false,
             ui: UiState::new(page),
         }
     }
@@ -268,6 +282,13 @@ impl<T: Transport> AppController<T> {
                 Vec::new()
             }
             CoreEvent::Unlocked => {
+                // R28: a setup that runs has ended with this event; a lock that came during it
+                // runs now, instead of the main window.
+                self.ui.setup_in_flight = false;
+                if std::mem::take(&mut self.lock_after_setup) {
+                    self.lock_now();
+                    return Vec::new();
+                }
                 // The `VaultsChanged` / `QuarantineChanged` of unlock processing came before
                 // this event; the full reload covers them.
                 self.ui.page = Page::Main;
@@ -368,8 +389,9 @@ impl<T: Transport> AppController<T> {
     /// `ui.busy = false`, and the lock screen back to idle (field enabled, no error text, no
     /// unlock or Touch ID attempt shown; Task 12 adds its fields to this reset). The bridge
     /// renders the new epoch, and every mounted `PasswordField` empties and conceals itself
-    /// (R25), also when the page stays the same. R17: it also clears the clipboard if it still
-    /// holds the value p2pass put there.
+    /// (R25), also when the page stays the same. A setup in flight and a lock kept for its end
+    /// stay (R28): they end with the setup. R17: it also clears the clipboard if it still holds
+    /// the value p2pass put there.
     fn new_session(&mut self) {
         self.epoch = Epoch(self.epoch.0 + 1);
         self.clear_entry_state();
@@ -416,12 +438,37 @@ impl<T: Transport> AppController<T> {
         f: impl FnOnce() -> R + Send + 'static,
         apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
     ) {
+        Self::spawn_blocking_call(this, rt, f, None::<Finish<Self>>, apply);
+    }
+
+    /// `dispatch_blocking`, plus `finish`: it runs in every completion of the call, also a stale
+    /// one and after a panic (not when the runtime shuts down), under the guard and before the
+    /// epoch check; it does not see the result. It is for state that ends with the call whatever
+    /// the session: the setup in flight (R28). Its followups run with those of `apply`. When
+    /// `finish` starts a new session, `apply` is skipped as for any stale result.
+    pub(crate) fn dispatch_blocking_finally<R: Send + 'static>(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        f: impl FnOnce() -> R + Send + 'static,
+        finish: impl FnOnce(&mut Self) -> Vec<Followup> + Send + 'static,
+        apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
+    ) {
+        Self::spawn_blocking_call(this, rt, f, Some(finish), apply);
+    }
+
+    fn spawn_blocking_call<R: Send + 'static>(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        f: impl FnOnce() -> R + Send + 'static,
+        finish: Option<impl FnOnce(&mut Self) -> Vec<Followup> + Send + 'static>,
+        apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
+    ) {
         let epoch = Self::guard(this).epoch;
         let ctl = Arc::clone(this);
         let then = rt.clone();
         rt.spawn_ui(
             async move { Outcome::of(tokio::task::spawn_blocking(f).await) },
-            move |outcome| Self::complete(&ctl, &then, epoch, outcome, apply),
+            move |outcome| Self::complete(&ctl, &then, epoch, outcome, finish, apply),
         );
     }
 
@@ -438,34 +485,48 @@ impl<T: Transport> AppController<T> {
         let then = rt.clone();
         rt.spawn_ui(
             async move { Outcome::of(tokio::spawn(fut).await) },
-            move |outcome| Self::complete(&ctl, &then, epoch, outcome, apply),
+            move |outcome| Self::complete(&ctl, &then, epoch, outcome, None::<Finish<Self>>, apply),
         );
     }
 
-    /// The UI-thread half of `dispatch` and `dispatch_blocking`.
+    /// The UI-thread half of `dispatch`, `dispatch_blocking` and `dispatch_blocking_finally`.
     fn complete<R>(
         ctl: &Arc<Mutex<Self>>,
         rt: &RtHandle,
         epoch: Epoch,
         outcome: Outcome<R>,
+        finish: Option<impl FnOnce(&mut Self) -> Vec<Followup>>,
         apply: impl FnOnce(&mut Self, R) -> Vec<Followup>,
     ) {
+        let result = match outcome {
+            Outcome::Done(result) => Some(result),
+            Outcome::Panicked => None,
+            // The runtime shuts down (the app quits): nothing runs.
+            Outcome::Cancelled => return,
+        };
         let mut c = Self::guard(ctl);
+        let finished = finish.is_some();
+        let mut followups = finish.map_or_else(Vec::new, |finish| finish(&mut c));
         if c.epoch != epoch {
-            // A stale result: dropped here, before any update.
+            // A stale result: dropped here, before any update. Only `finish` may have changed
+            // the state; then the UI renders it.
+            let hook = c.on_change.clone().filter(|_| finished);
             drop(c);
-            drop(outcome);
+            drop(result);
+            Self::run_followups(ctl, rt, followups);
+            if let Some(hook) = hook {
+                hook();
+            }
             return;
         }
-        let followups = match outcome {
-            Outcome::Done(result) => apply(&mut c, result),
-            Outcome::Panicked => {
+        followups.extend(match result {
+            Some(result) => apply(&mut c, result),
+            None => {
                 c.ui.busy = false;
                 c.ui.toast = Some(PANIC_TOAST.into());
                 Vec::new()
             }
-            Outcome::Cancelled => return,
-        };
+        });
         let hook = c.on_change.clone();
         drop(c);
         Self::run_followups(ctl, rt, followups);
