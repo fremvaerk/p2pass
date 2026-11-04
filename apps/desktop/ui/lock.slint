@@ -1,0 +1,89 @@
+// The lock screen (§7): one password field; Return or "Unlock" unlocks. Task 12 adds Touch ID.
+
+import { Theme } from "theme.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
+import { PasswordField } from "widgets/password_field.slint";
+import { Wordmark } from "widgets/wordmark.slint";
+
+export component LockPage inherits Rectangle {
+    // An unlock is in progress (Argon2id): the field and the button are disabled.
+    in property <bool> busy;
+    // The message under the field ("Wrong password"); empty for none.
+    in property <string> error;
+    callback unlock-password(string);
+
+    background: Theme.bg;
+
+    // The typed text leaves the field at once: the field is empty while Argon2id runs, after a
+    // wrong password, and after a lock.
+    function submit() {
+        root.unlock-password(field.text);
+        field.clear();
+    }
+
+    init => {
+        field.focus();
+    }
+
+    // The field gets the keyboard back when the attempt ends.
+    changed busy => {
+        if !self.busy {
+            field.focus();
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+
+        Wordmark { }
+
+        Text {
+            text: "p2pass is locked";
+            color: Theme.secondary;
+            font-size: 13px;
+            horizontal-alignment: center;
+        }
+
+        Rectangle {
+            height: 4px;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            field := PasswordField {
+                width: 280px;
+                label: "Master password";
+                enabled: !root.busy;
+                has-error: root.error != "";
+                accepted => {
+                    root.submit();
+                }
+            }
+        }
+
+        // The message row keeps its height, so the button does not move.
+        Rectangle {
+            height: 16px;
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.danger;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            PrimaryButton {
+                width: 280px;
+                text: root.busy ? "Unlocking…" : "Unlock";
+                enabled: !root.busy;
+                clicked => {
+                    root.submit();
+                }
+            }
+        }
+    }
+}

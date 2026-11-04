@@ -1,0 +1,60 @@
+import { Theme } from "../theme.slint";
+
+// The button of a form: filled with the accent colour, or outlined (`secondary`). Space and
+// Return click it when it has the keyboard focus.
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> secondary: false;
+    callback clicked();
+
+    min-width: 120px;
+    height: 32px;
+    border-radius: 8px;
+    background: root.secondary
+        ? (touch.has-hover ? Theme.border : transparent)
+        : (touch.pressed ? Theme.accent.darker(15%) : Theme.accent);
+    border-width: root.secondary ? 1px : 0px;
+    border-color: Theme.border-strong;
+    opacity: root.enabled ? 1 : 0.5;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    Text {
+        text: root.text;
+        color: root.secondary ? Theme.text : Theme.on-accent;
+        font-size: 13px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        // The button is labelled already.
+        accessible-role: none;
+    }
+}

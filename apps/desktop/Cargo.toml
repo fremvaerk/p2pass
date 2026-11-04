@@ -30,6 +30,10 @@ slint = { version = "1.18", default-features = false, features = ["std", "render
 # Test features of the core: a test build of this crate sets `TEST_FEATURES_ENABLED`, and
 # `main` refuses to start (R6). `scripts/check.sh` checks that the normal build has none.
 p2pass-core = { path = "../../crates/core", features = ["mem-transport"] }
+# The element search of the `PasswordField` checks in tests/snapshots.rs (R8). Pinned to the
+# Slint version: it uses Slint internals. It needs the debug info that build.rs turns on in
+# debug builds.
+i-slint-backend-testing = "=1.18.1"
 png = "0.18"
 tempfile = "3.27.0"
 

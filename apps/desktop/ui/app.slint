@@ -3,6 +3,17 @@
 
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { LockPage } from "lock.slint";
+import { OnboardingPage } from "onboarding.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
+import { Wordmark } from "widgets/wordmark.slint";
+
+// The page the controller shows (`controller::Page`).
+export enum Page {
+    onboarding,
+    lock,
+    main,
+}
 
 export component AppWindow inherits Window {
     title: "p2pass";
@@ -13,30 +24,63 @@ export component AppWindow inherits Window {
     background: Theme.bg;
     default-font-size: 13px;
 
+    // Set by the bridge (`bridge::render`). The lock screen until the first render: no other
+    // page shows before the controller decides.
+    in property <Page> page: Page.lock;
+    // A setup or unlock is in progress.
+    in property <bool> busy;
+    // The message under the lock-screen field; empty for none.
+    in property <string> lock-error;
+    // The message under the onboarding fields; empty for none.
+    in property <string> setup-error;
+
+    callback setup(string, string);
+    callback unlock-password(string);
+    // The explicit lock (Task 11 adds ⌘L and the menu item).
+    callback lock();
+
     // For the snapshot harness only (tests/snapshots.rs). The app never calls it: light and
     // dark follow the OS.
     public function set-dark(dark: bool) {
         Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
     }
 
-    // The default page until the onboarding and lock pages exist (Task 4).
-    VerticalLayout {
-        alignment: center;
-        spacing: 10px;
-        Text {
-            text: "p2pass";
-            color: Theme.text;
-            font-size: 28px;
-            font-weight: 600;
-            horizontal-alignment: center;
+    // One page at a time: a page that goes is destroyed, its password fields with it.
+    if root.page == Page.onboarding: OnboardingPage {
+        width: 100%;
+        height: 100%;
+        busy: root.busy;
+        error: root.setup-error;
+        setup(password, confirm) => {
+            root.setup(password, confirm);
         }
-        Rectangle {
-            height: 3px;
-            HorizontalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 48px;
-                    background: Theme.accent;
+    }
+
+    if root.page == Page.lock: LockPage {
+        width: 100%;
+        height: 100%;
+        busy: root.busy;
+        error: root.lock-error;
+        unlock-password(password) => {
+            root.unlock-password(password);
+        }
+    }
+
+    // The main window's placeholder until Task 5.
+    if root.page == Page.main: VerticalLayout {
+        width: 100%;
+        height: 100%;
+        alignment: center;
+        spacing: 24px;
+        Wordmark { }
+        HorizontalLayout {
+            alignment: center;
+            PrimaryButton {
+                width: 120px;
+                text: "Lock";
+                secondary: true;
+                clicked => {
+                    root.lock();
                 }
             }
         }

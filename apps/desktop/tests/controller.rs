@@ -9,8 +9,8 @@
 //! the same pump the bridge uses.
 //!
 //! `p2pass_core` is named here only for the test doubles that the desktop allowlist keeps out
-//! (`MemoryKeyStore`, `MemNetwork`, `MemTransport`); every other name comes from
-//! `p2pass_desktop::core_api`.
+//! (`MemoryKeyStore`, `MemNetwork`, `MemTransport`) and for `crypto::derive_local_key`, which
+//! times the Argon2id probe of `slow_kdf`; every other name comes from `p2pass_desktop::core_api`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -27,7 +27,7 @@ use p2pass_desktop::controller::{
 };
 use p2pass_desktop::core_api::{
     Clock, Core, CoreConfig, CoreEvent, EntryId, FolderFilter, JoinRequestId, KdfParams, KeyStore,
-    Kind, Node, PeerId, Sas, VaultId,
+    Kind, LockState, Node, PeerId, Sas, VaultId,
 };
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
 use tempfile::TempDir;
@@ -40,6 +40,52 @@ const PASSWORD: &str = "correct horse battery staple";
 /// The bound of every `settle`.
 const WAIT: Duration = Duration::from_secs(5);
 const PANIC_TOAST: &str = "Something went wrong. Try again.";
+/// The messages of the onboarding and lock screens (Task 4).
+const SETUP_EMPTY: &str = "Enter a master password.";
+const SETUP_MISMATCH: &str = "The passwords do not match.";
+const WRONG_PASSWORD: &str = "Wrong password";
+
+/// A password as the bridge hands it to the controller.
+fn secret(text: &str) -> Zeroizing<String> {
+    Zeroizing::new(text.to_owned())
+}
+
+/// Argon2id parameters whose derive takes about `target` on this machine and build (a debug
+/// build derives many times slower than a release build): one timed probe pass, then as many
+/// passes as `target` needs.
+fn slow_kdf(target: Duration) -> KdfParams {
+    let probe = KdfParams {
+        m_kib: 4 * 1024,
+        t: 1,
+        p: 1,
+    };
+    let started = Instant::now();
+    p2pass_core::crypto::derive_local_key("probe", &[0; 16], &probe).expect("the probe derives");
+    let pass = started.elapsed().as_secs_f64().max(1e-4);
+    let t = (target.as_secs_f64() / pass).ceil() as u32;
+    KdfParams {
+        t: t.max(1),
+        ..probe
+    }
+}
+
+/// A device set up with `PASSWORD` and an Argon2id cost whose setup derive took at least
+/// `at_least`, and that derive time. The probe of `slow_kdf` is only a first guess (other tests
+/// load the CPU at the same time): while a setup is faster, a new device gets more passes.
+fn add_slow_device(rig: &mut TestRig, name: &str, at_least: Duration) -> (usize, Duration) {
+    let mut kdf = slow_kdf(at_least.mul_f64(1.5));
+    loop {
+        let d = rig.add_device_with_kdf(name, kdf);
+        let started = Instant::now();
+        rig.core(d).setup(PASSWORD).expect("setup");
+        let derive = started.elapsed();
+        if derive >= at_least {
+            return (d, derive);
+        }
+        let more = at_least.as_secs_f64() * 1.5 / derive.as_secs_f64().max(1e-4);
+        kdf.t = (f64::from(kdf.t) * more).ceil() as u32;
+    }
+}
 
 /// The test `UiPost`: the test thread receives each closure and runs it.
 struct ChannelPost(mpsc::Sender<Job>);
@@ -93,11 +139,16 @@ impl TestRig {
     /// A new device that needs setup (page `Onboarding`). Its controller gets every core event
     /// from now on. Returns the device index.
     fn add_device(&mut self, name: &str) -> usize {
+        self.add_device_with_kdf(name, KdfParams::TEST)
+    }
+
+    /// `add_device` with the Argon2id cost `kdf` for its setup.
+    fn add_device_with_kdf(&mut self, name: &str, kdf: KdfParams) -> usize {
         let dir = tempfile::tempdir().expect("temp dir");
         let core = Core::open(CoreConfig {
             db_path: dir.path().join("p2pass.sqlite3"),
             keystore: KeyStore::Memory(MemoryKeyStore::default()),
-            kdf: KdfParams::TEST,
+            kdf,
             clock: Clock::System,
             device_name: name.into(),
         })
@@ -676,4 +727,191 @@ fn handle_event_rules() {
     assert_eq!(c.ui.page, Page::Lock);
     assert_ne!(c.epoch(), epoch);
     assert!(c.ui.modals.is_empty());
+}
+
+// ------------------------------------------------------------------ Task 4: onboarding, lock
+
+#[test]
+fn setup_mismatch_is_refused_without_core_call() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device("Mac A");
+
+    for (password, confirm, message) in [
+        ("hunter2", "hunter3", SETUP_MISMATCH),
+        ("", "", SETUP_EMPTY),
+        ("", "hunter2", SETUP_EMPTY),
+    ] {
+        AppController::setup(rig.ctl(d), &rig.handle(), secret(password), secret(confirm));
+        let c = rig.guard(d);
+        assert_eq!(
+            c.ui.setup_error.as_deref(),
+            Some(message),
+            "{password:?} / {confirm:?}"
+        );
+        assert!(!c.ui.busy, "no core call started");
+        assert_eq!(c.ui.page, Page::Onboarding);
+    }
+    // Nothing was dispatched: no completion comes, and the core still needs setup.
+    assert!(
+        rig.jobs.recv_timeout(Duration::from_millis(300)).is_err(),
+        "a refused setup posts nothing"
+    );
+    assert_eq!(rig.core(d).lock_state(), LockState::NeedsSetup);
+
+    // A matching pair: busy and no message while Argon2id runs, then the main window.
+    AppController::setup(
+        rig.ctl(d),
+        &rig.handle(),
+        secret(PASSWORD),
+        secret(PASSWORD),
+    );
+    {
+        let c = rig.guard(d);
+        assert!(c.ui.busy, "busy during the derive");
+        assert_eq!(c.ui.setup_error, None);
+    }
+    rig.settle(|c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    assert_eq!(rig.guard(d).ui.setup_error, None);
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+}
+
+#[test]
+fn wrong_password_shows_message_and_stays_locked() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    rig.core(d).lock();
+    rig.settle(|c| c.ui.page == Page::Lock, WAIT);
+
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret("wrong"));
+    {
+        let c = rig.guard(d);
+        assert!(c.ui.busy, "busy during the derive");
+        assert_eq!(c.ui.lock_error, None);
+    }
+    rig.settle(|c| !c.ui.busy, WAIT);
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
+        assert_eq!(c.ui.page, Page::Lock);
+    }
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // A lock (⌘L on the lock screen) resets the lock screen: the message goes.
+    rig.guard(d).lock();
+    assert_eq!(rig.guard(d).ui.lock_error, None);
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
+
+    // A second wrong password, then the right one: the message goes when the attempt starts.
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret("wrong again"));
+    rig.settle(|c| !c.ui.busy, WAIT);
+    assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    {
+        let c = rig.guard(d);
+        assert!(c.ui.busy);
+        assert_eq!(c.ui.lock_error, None);
+    }
+    rig.settle(|c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    assert_eq!(rig.guard(d).ui.lock_error, None);
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+}
+
+/// Review Focus 1: a lock with a password revealed and an edit form half filled.
+#[test]
+fn lock_clears_all_entry_state() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let vault = rig.core(d).vault().create("Work").expect("create vault");
+    let before = {
+        let mut c = rig.guard(d);
+        fill_entry_state(&mut c, vault);
+        // R3: a new entry's form with changes (Tasks 6 and 7 build the real forms).
+        c.ui.edit = Some(EditForm {
+            vault,
+            entry: None,
+            folder: None,
+            kind: KindForm::Login(Default::default()),
+        });
+        assert!(c.ui.revealed.is_some());
+        c.epoch()
+    };
+
+    // The explicit lock (⌘L, Task 11): at once, before any event.
+    rig.guard(d).lock();
+    {
+        let c = rig.guard(d);
+        assert_eq!(
+            c.epoch(),
+            Epoch(before.0 + 1),
+            "a lock starts a new session"
+        );
+        assert_entry_state_cleared(&c);
+        assert_eq!(c.ui.page, Page::Lock);
+        // Task 5: the list models are empty here too.
+    }
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // The `Locked` event of that lock starts one more session and changes nothing that shows.
+    rig.settle(|c| c.epoch() == Epoch(before.0 + 2), WAIT);
+    {
+        let c = rig.guard(d);
+        assert_entry_state_cleared(&c);
+        assert_eq!(c.ui.page, Page::Lock);
+    }
+
+    // Unlock: the main window with no old form and no revealed value.
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle(|c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    let c = rig.guard(d);
+    assert!(c.ui.edit.is_none(), "unlock does not bring back the form");
+    assert!(c.ui.revealed.is_none());
+    assert_eq!(c.ui.selected_entry, None);
+}
+
+/// Review N1: ⌘L while the Argon2id run of an unlock is in progress.
+#[test]
+fn lock_during_unlock_resets_lock_screen() {
+    let mut rig = TestRig::new();
+    let (d, derive) = add_slow_device(&mut rig, "Mac A", Duration::from_secs(1));
+    rig.core(d).lock();
+    rig.settle_on(d, |c| c.ui.page == Page::Lock, WAIT);
+
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    let asked = Instant::now();
+    let before = {
+        let c = rig.guard(d);
+        assert!(c.ui.busy, "busy during the derive");
+        c.epoch()
+    };
+    // Well into the derive: the blocking thread runs `core.unlock` now.
+    thread::sleep(derive / 5);
+    rig.guard(d).lock();
+    assert!(asked.elapsed() < derive, "the lock came during the derive");
+    // At once, with no `Locked` event (the core was locked already).
+    {
+        let c = rig.guard(d);
+        assert!(!c.ui.busy, "busy off: the field is enabled");
+        assert_eq!(c.ui.page, Page::Lock);
+        assert_eq!(c.ui.lock_error, None, "no error text");
+        assert_eq!(c.epoch(), Epoch(before.0 + 1));
+    }
+
+    // After the derive: the completion is dropped and changes nothing.
+    thread::sleep(derive * 2 + Duration::from_millis(500));
+    rig.drain();
+    let c = rig.guard(d);
+    assert_eq!(
+        c.epoch(),
+        Epoch(before.0 + 1),
+        "no `Locked` event and no other session"
+    );
+    assert!(!c.ui.busy);
+    assert_eq!(c.ui.page, Page::Lock);
+    assert_eq!(c.ui.lock_error, None);
+    drop(c);
+    assert_eq!(
+        rig.core(d).lock_state(),
+        LockState::Locked,
+        "core refused the unlock (`Err(Locked)`)"
+    );
 }

@@ -1,0 +1,26 @@
+import { Theme } from "../theme.slint";
+
+// The name of the app over a short accent bar: the head of the lock, onboarding and empty
+// main screens.
+export component Wordmark inherits Rectangle {
+    VerticalLayout {
+        spacing: 10px;
+        Text {
+            text: "p2pass";
+            color: Theme.text;
+            font-size: 28px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Rectangle {
+            height: 3px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 48px;
+                    background: Theme.accent;
+                }
+            }
+        }
+    }
+}

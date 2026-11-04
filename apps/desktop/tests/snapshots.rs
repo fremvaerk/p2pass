@@ -17,22 +17,32 @@
 //! goldens in `tests/snapshots/`. A failed case writes what it drew and a diff (differing pixels
 //! red) to `$CARGO_TARGET_TMPDIR/snapshots/`. The libtest options apply: case-name filters,
 //! `--exact`, `--skip <name>`, `--list`; the options that take a value (`--test-threads`,
-//! `--logfile`, `--format`, `--color`, `--shuffle-seed`, `-Z`) are read and ignored. Filters that
-//! select no case fail the run.
+//! `--logfile`, `--format`, `--color`, `--shuffle-seed`, `-Z`) are read and ignored, and so are
+//! the other libtest flags (`--nocapture`, `--quiet`, …). As in libtest (R21), filters that select
+//! no case print "0 passed; N filtered out" and pass (`cargo test -p p2pass-desktop <name of a
+//! controller test>` runs this binary too); an unknown option, or a run with no case at all,
+//! fails.
+//!
+//! Besides the snapshots, the checks of `PasswordField` run here (R8, spec §12 D8): the element
+//! search of `i-slint-backend-testing` (it needs the debug info that `build.rs` turns on in debug
+//! builds) and key events typed into the headless window.
 
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use p2pass_desktop::AppWindow;
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
+use p2pass_desktop::{AppWindow, Page};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, PlatformError, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, Rgba8Pixel, SharedPixelBuffer};
+use slint::platform::{
+    Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
+};
+use slint::{ComponentHandle, LogicalPosition, Rgba8Pixel, SharedPixelBuffer, SharedString};
 
 /// Logical window size and scale: the snapshot is 2200×1400 pixels.
 const WIDTH: f32 = 1100.0;
@@ -48,6 +58,9 @@ const MAX_DIFFERING_PIXELS: usize = 100;
 static CLOCK_MS: AtomicU64 = AtomicU64::new(0);
 const SETTLE: Duration = Duration::from_secs(60);
 
+/// The clipboard of the headless platform: what a copy or a cut put there.
+static CLIPBOARD: Mutex<Option<String>> = Mutex::new(None);
+
 struct Headless;
 
 impl Platform for Headless {
@@ -58,6 +71,29 @@ impl Platform for Headless {
     fn duration_since_start(&self) -> Duration {
         Duration::from_millis(CLOCK_MS.load(Ordering::Relaxed))
     }
+
+    /// No blink: a focused field draws its text cursor in every snapshot, whatever the clock.
+    fn cursor_flash_cycle(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
+        if clipboard == Clipboard::DefaultClipboard {
+            *clipboard_slot() = Some(text.to_owned());
+        }
+    }
+
+    fn clipboard_text(&self, clipboard: Clipboard) -> Option<String> {
+        (clipboard == Clipboard::DefaultClipboard)
+            .then(|| clipboard_slot().clone())
+            .flatten()
+    }
+}
+
+fn clipboard_slot() -> std::sync::MutexGuard<'static, Option<String>> {
+    CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn main() {
@@ -65,12 +101,31 @@ fn main() {
         eprintln!("snapshots: {e}");
         std::process::exit(2);
     });
+    if options.help {
+        println!("snapshots [FILTER…] [--exact] [--skip FILTER] [--list] (libtest options)");
+        return;
+    }
     OPTIONS.set(options).expect("options are set once");
     slint::platform::set_platform(Box::new(Headless)).expect("the Slint platform is set once");
 
-    snapshot("empty_window", |_| {});
+    // The main window's placeholder until Task 5 (the self-test below reads its golden).
+    snapshot("empty_window", |app| app.set_page(Page::Main));
+    snapshot("onboarding", |app| app.set_page(Page::Onboarding));
+    snapshot("lock", |app| app.set_page(Page::Lock));
+    snapshot("lock-wrong-password", |app| {
+        app.set_page(Page::Lock);
+        app.set_lock_error("Wrong password".into());
+    });
 
     check("comparison_self_test", comparison_self_test);
+    check(
+        "password_field_hides_text_from_accessibility",
+        password_field_hides_text_from_accessibility,
+    );
+    check(
+        "password_field_refuses_copy_while_concealed",
+        password_field_refuses_copy_while_concealed,
+    );
     finish();
 }
 
@@ -122,6 +177,278 @@ fn comparison_self_test() -> Result<String, String> {
     ))
 }
 
+// ------------------------------------------------------------------------ PasswordField
+
+/// The typed text of the `PasswordField` checks.
+const SECRET: &str = "hunter2";
+
+/// R8, spec §12 D8 "a password field must not be read aloud". `hunter2` is typed into each
+/// `PasswordField` of the lock and onboarding screens, concealed and revealed; then no element
+/// of the window exposes it: not the field's `accessible-value` (`search_api.rs:638`), and no
+/// value, label, description or placeholder of any element, the inner `TextInput` among them.
+/// Return then hands the typed text to the window's callback: the typing reached the field, so
+/// the checks above see a field that holds the text. The macOS tree (the adapter's text runs) is
+/// the manual check D8a.
+fn password_field_hides_text_from_accessibility() -> Result<String, String> {
+    let mut notes = Vec::new();
+
+    let app = shown_window(Page::Lock);
+    let unlocks = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.on_unlock_password({
+        let unlocks = Rc::clone(&unlocks);
+        move |password| unlocks.borrow_mut().push(password.into())
+    });
+    let field = one_field(&app, "Master password")?;
+    click(&app, &field);
+    type_text(&app, SECRET);
+    notes.push(format!("lock: {}", assert_hidden(&app, &[&field])?));
+    reveal(&app, &field)?;
+    notes.push(format!(
+        "lock revealed: {}",
+        assert_hidden(&app, &[&field])?
+    ));
+    press(&app, Key::Return);
+    if *unlocks.borrow() != [SECRET] {
+        return Err(format!(
+            "Return sent {:?}, not the typed text: the typing did not reach the field",
+            unlocks.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+
+    let app = shown_window(Page::Onboarding);
+    let setups = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    app.on_setup({
+        let setups = Rc::clone(&setups);
+        move |password, confirm| setups.borrow_mut().push((password.into(), confirm.into()))
+    });
+    let first = one_field(&app, "Master password")?;
+    let second = one_field(&app, "Confirm master password")?;
+    click(&app, &first);
+    type_text(&app, SECRET);
+    // Return in the first field moves to the confirmation.
+    press(&app, Key::Return);
+    type_text(&app, SECRET);
+    notes.push(format!(
+        "onboarding: {}",
+        assert_hidden(&app, &[&first, &second])?
+    ));
+    press(&app, Key::Return);
+    if *setups.borrow() != [(SECRET.to_owned(), SECRET.to_owned())] {
+        return Err(format!(
+            "Return sent {:?}, not the typed pair: the typing did not reach both fields",
+            setups.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(format!(" ({})", notes.join("; ")))
+}
+
+/// A concealed `PasswordField` refuses ⌘C and ⌘X (the Slint `TextInput` would copy the plain
+/// text of a password input, `items/text.rs` `copy_clipboard`). The control case: revealed,
+/// ⌘C copies, so the shortcut reaches the field and the refusal is the field's.
+fn password_field_refuses_copy_while_concealed() -> Result<String, String> {
+    let app = shown_window(Page::Lock);
+    let unlocks = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.on_unlock_password({
+        let unlocks = Rc::clone(&unlocks);
+        move |password| unlocks.borrow_mut().push(password.into())
+    });
+    let field = one_field(&app, "Master password")?;
+    click(&app, &field);
+    type_text(&app, SECRET);
+    for key in ["c", "x"] {
+        *clipboard_slot() = None;
+        command(&app, "a");
+        command(&app, key);
+        if let Some(copied) = clipboard_slot().take() {
+            return Err(format!("concealed, ⌘{key} put {copied:?} on the clipboard"));
+        }
+    }
+    reveal(&app, &field)?;
+    command(&app, "a");
+    command(&app, "c");
+    let copied = clipboard_slot().take();
+    if copied.as_deref() != Some(SECRET) {
+        return Err(format!(
+            "revealed, ⌘C copied {copied:?}: the shortcut does not reach the field, so the \
+             refusal proves nothing"
+        ));
+    }
+    // ⌘X did not cut: the field still holds the whole text.
+    press(&app, Key::Return);
+    if *unlocks.borrow() != [SECRET] {
+        return Err(format!(
+            "Return sent {:?}: the concealed ⌘X changed the text",
+            unlocks.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (concealed: ⌘C and ⌘X copy nothing; revealed: ⌘C copies)".into())
+}
+
+/// A shown window of the snapshot size on `page`, in light mode, settled.
+fn shown_window(page: Page) -> AppWindow {
+    let app = AppWindow::new().expect("AppWindow::new");
+    app.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: SCALE,
+        });
+    app.window()
+        .set_size(slint::LogicalSize::new(WIDTH, HEIGHT));
+    app.set_page(page);
+    app.invoke_set_dark(false);
+    app.show().expect("show the headless window");
+    settle();
+    app
+}
+
+/// The one element labelled `label`; it must be a text input.
+fn one_field(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, label).collect();
+    let [field] = found.as_slice() else {
+        return Err(format!(
+            "{} elements are labelled {label:?}, expected one (no element at all: was the UI \
+             built with the debug info of build.rs?)",
+            found.len()
+        ));
+    };
+    if field.accessible_role() != Some(AccessibleRole::TextInput) {
+        return Err(format!(
+            "{label:?} has the role {:?}, not a text input",
+            field.accessible_role()
+        ));
+    }
+    Ok(field.clone())
+}
+
+/// No element of `app` exposes `SECRET`; each of `fields` has a value without it. Returns a
+/// note: the value of each field, and what the inner `TextInput`s expose.
+fn assert_hidden(app: &AppWindow, fields: &[&ElementHandle]) -> Result<String, String> {
+    let mut values = Vec::new();
+    for field in fields {
+        let value = field.accessible_value();
+        if value.as_deref() == Some(SECRET) || value.as_ref().is_some_and(|v| v.contains(SECRET)) {
+            return Err(format!(
+                "the accessible value of {:?} is {value:?}",
+                field.accessible_label()
+            ));
+        }
+        values.push(format!("{:?}", value.as_deref()));
+    }
+    let elements = app.root_element().query_descendants().find_all();
+    for element in &elements {
+        let exposed = [
+            ("value", element.accessible_value()),
+            ("label", element.accessible_label()),
+            ("description", element.accessible_description()),
+            ("placeholder", element.accessible_placeholder_text()),
+        ];
+        for (what, text) in exposed {
+            if text.as_ref().is_some_and(|t| t.contains(SECRET)) {
+                return Err(format!(
+                    "the accessible {what} of element {:?} ({:?}) holds the typed text",
+                    element.id(),
+                    element.type_name()
+                ));
+            }
+        }
+    }
+    let inputs: Vec<_> = ElementHandle::find_by_element_type_name(app, "TextInput").collect();
+    if inputs.len() != fields.len() {
+        return Err(format!(
+            "{} TextInput elements for {} fields",
+            inputs.len(),
+            fields.len()
+        ));
+    }
+    for input in &inputs {
+        if input.accessible_role() != Some(AccessibleRole::None)
+            || input.accessible_value().is_some()
+        {
+            return Err(format!(
+                "an inner TextInput is accessible itself: role {:?}, value {:?}",
+                input.accessible_role(),
+                input.accessible_value()
+            ));
+        }
+    }
+    Ok(format!(
+        "field values {}, {} elements without the text, {} inner TextInput with role none and \
+         no value",
+        values.join(" "),
+        elements.len(),
+        inputs.len()
+    ))
+}
+
+/// Clicks the reveal button of `field` ("Show password", its accessible default action), then
+/// checks that it now reads "Hide password".
+fn reveal(app: &AppWindow, field: &ElementHandle) -> Result<(), String> {
+    let show: Vec<_> = field
+        .query_descendants()
+        .match_predicate(|e| e.accessible_label().as_deref() == Some("Show password"))
+        .find_all();
+    let [show] = show.as_slice() else {
+        return Err(format!(
+            "{} \"Show password\" buttons in the field",
+            show.len()
+        ));
+    };
+    show.invoke_accessible_default_action();
+    settle();
+    let hide = ElementHandle::find_by_accessible_label(app, "Hide password").count();
+    if hide != 1 {
+        return Err(format!("{hide} \"Hide password\" buttons after the click"));
+    }
+    Ok(())
+}
+
+/// A left click 12 px inside the left edge of `element`, at half its height.
+fn click(app: &AppWindow, element: &ElementHandle) {
+    let at = element.absolute_position();
+    let position = LogicalPosition::new(at.x + 12.0, at.y + element.size().height / 2.0);
+    let button = PointerEventButton::Left;
+    let window = app.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    settle();
+}
+
+fn key(app: &AppWindow, text: impl Into<SharedString>) {
+    let text = text.into();
+    app.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    app.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+fn type_text(app: &AppWindow, text: &str) {
+    for c in text.chars() {
+        key(app, SharedString::from(c.to_string()));
+    }
+    settle();
+}
+
+fn press(app: &AppWindow, k: Key) {
+    key(app, k);
+    settle();
+}
+
+/// ⌘ + `letter`: Slint's `control` modifier is ⌘ on macOS (the winit backend swaps them).
+fn command(app: &AppWindow, letter: &str) {
+    let window = app.window();
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Control.into(),
+    });
+    key(app, letter);
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Control.into(),
+    });
+    settle();
+}
+
 // ---------------------------------------------------------------------------------- harness
 
 static OPTIONS: OnceLock<Options> = OnceLock::new();
@@ -133,6 +460,8 @@ thread_local! {
 #[derive(Default)]
 struct Results {
     selected: usize,
+    /// Cases that the filters left out.
+    filtered: usize,
     passed: usize,
     failed: Vec<String>,
 }
@@ -144,6 +473,7 @@ struct Options {
     skips: Vec<String>,
     exact: bool,
     list: bool,
+    help: bool,
 }
 
 impl Options {
@@ -171,9 +501,24 @@ impl Options {
                 }
                 "--exact" => options.exact = true,
                 "--list" => options.list = true,
-                // Other libtest flags (`--nocapture`, `--quiet`, `--ignored`, …) change
-                // nothing here.
-                f if f.starts_with('-') => {}
+                "-h" | "--help" => options.help = true,
+                // The other libtest flags change nothing here.
+                "--include-ignored"
+                | "--ignored"
+                | "--force-run-in-process"
+                | "--exclude-should-panic"
+                | "--test"
+                | "--bench"
+                | "--nocapture"
+                | "--no-capture"
+                | "--show-output"
+                | "-q"
+                | "--quiet"
+                | "--report-time"
+                | "--ensure-time"
+                | "--shuffle"
+                | "--fail-fast" => {}
+                f if f.starts_with('-') => return Err(format!("unknown option {f}")),
                 _ => options.filters.push(arg),
             }
         }
@@ -204,9 +549,11 @@ fn check(name: &str, run: impl FnOnce() -> Result<String, String>) {
     }
 }
 
-/// True when the options select `name` and the run is not `--list`; counts the selection.
+/// True when the options select `name` and the run is not `--list`; counts the selection, or
+/// the case as filtered out.
 fn select(name: &str) -> bool {
     if !options().selects(name) {
+        RESULTS.with_borrow_mut(|r| r.filtered += 1);
         return false;
     }
     RESULTS.with_borrow_mut(|r| r.selected += 1);
@@ -264,17 +611,23 @@ fn snapshot(name: &str, setup: impl FnOnce(&AppWindow)) {
 
 fn finish() {
     RESULTS.with_borrow(|r| {
-        if r.selected == 0 {
-            println!("snapshots: no case matches the filters {:?}", options());
+        if r.selected + r.filtered == 0 {
+            println!("snapshots: no case to run");
             std::process::exit(1);
         }
         if options().list {
             return;
         }
+        if r.selected == 0 {
+            // R21: as libtest, filters that select no case pass.
+            println!("\nsnapshots: 0 passed; {} filtered out", r.filtered);
+            return;
+        }
         println!(
-            "\nsnapshots: {} passed, {} failed",
+            "\nsnapshots: {} passed, {} failed; {} filtered out",
             r.passed,
-            r.failed.len()
+            r.failed.len(),
+            r.filtered
         );
         if !r.failed.is_empty() {
             println!("failed: {}", r.failed.join(", "));

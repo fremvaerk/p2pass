@@ -1,0 +1,115 @@
+// First run (§7): the master password and its confirmation, then "Continue". The Rust
+// controller refuses an empty or mismatched pair. Task 12 adds the Touch ID offer.
+
+import { Theme } from "theme.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
+import { PasswordField } from "widgets/password_field.slint";
+import { Wordmark } from "widgets/wordmark.slint";
+
+export component OnboardingPage inherits Rectangle {
+    // The setup is in progress (Argon2id): the fields and the button are disabled.
+    in property <bool> busy;
+    // The message under the fields; empty for none.
+    in property <string> error;
+    callback setup(string, string);
+
+    background: Theme.bg;
+
+    // Both texts leave the fields at once, also when the controller refuses the pair.
+    function submit() {
+        root.setup(password.text, confirm.text);
+        password.clear();
+        confirm.clear();
+        password.focus();
+    }
+
+    init => {
+        password.focus();
+    }
+
+    changed busy => {
+        if !self.busy {
+            password.focus();
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+
+        Wordmark { }
+
+        Text {
+            text: "Set a master password";
+            color: Theme.text;
+            font-size: 17px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            Text {
+                width: 320px;
+                text: "It unlocks p2pass on this Mac. Nobody can recover it: if you forget it, only your other devices still hold your vaults.";
+                color: Theme.secondary;
+                font-size: 13px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+        }
+
+        Rectangle {
+            height: 4px;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            password := PasswordField {
+                width: 280px;
+                label: "Master password";
+                enabled: !root.busy;
+                has-error: root.error != "";
+                accepted => {
+                    confirm.focus();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            confirm := PasswordField {
+                width: 280px;
+                label: "Confirm master password";
+                enabled: !root.busy;
+                has-error: root.error != "";
+                accepted => {
+                    root.submit();
+                }
+            }
+        }
+
+        Rectangle {
+            height: 16px;
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.danger;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            PrimaryButton {
+                width: 280px;
+                text: root.busy ? "Setting up…" : "Continue";
+                enabled: !root.busy;
+                clicked => {
+                    root.submit();
+                }
+            }
+        }
+    }
+}

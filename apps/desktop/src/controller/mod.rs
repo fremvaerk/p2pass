@@ -14,8 +14,8 @@
 //! - Async `Node` and invite calls (`leave`, `invite().accept`, `JoinSession::finish`, the
 //!   `OnlineCheck`) use `dispatch`, which runs the future on an async worker.
 //! - The plan keeps three short core calls on the UI thread: `lock_state()` (here, in `new` and
-//!   `on_events_lagged`) and `lock()` (Task 4). They read or swap the core state only; no store
-//!   mutex, no KDF, no keychain.
+//!   `on_events_lagged`) and `lock()` (in [`AppController::lock`], `lock.rs`). They read or swap
+//!   the core state only; no store mutex, no KDF, no keychain.
 //!
 //! Method shape (review N2), for this module and every later one: a method that starts core
 //! work is an associated function `fn name(this: &Arc<Mutex<Self>>, rt: &RtHandle, ..)`. It
@@ -39,6 +39,8 @@ use crate::core_api::{
     CoreEvent, EntryId, FolderFilter, JoinRequestId, Kind, LockState, Node, Sas, Transport, VaultId,
 };
 use crate::runtime::RtHandle;
+
+mod lock;
 
 /// How the controller asks "is the home relay connected?" (`IrohTransport::online`; tests:
 /// always true).
@@ -108,6 +110,11 @@ pub struct UiState {
     pub busy: bool,
     /// The last `OnlineCheck` result; `None` before the first (Task 5).
     pub relay_online: Option<bool>,
+    /// The message under the onboarding fields: an empty or mismatched password, or a failed
+    /// setup.
+    pub setup_error: Option<String>,
+    /// The message under the lock-screen field: "Wrong password", or a failed unlock.
+    pub lock_error: Option<String>,
 }
 
 impl UiState {
@@ -125,6 +132,8 @@ impl UiState {
             toast: None,
             busy: false,
             relay_online: None,
+            setup_error: None,
+            lock_error: None,
         }
     }
 }
@@ -357,13 +366,16 @@ impl<T: Transport> AppController<T> {
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,
     /// `ui.busy = false`, and the lock screen back to idle (field enabled, no error text, no
-    /// unlock or Touch ID attempt shown; Tasks 4 and 12 add their fields to this reset). R17: it
-    /// also clears the clipboard if it still holds the value p2pass put there.
+    /// unlock or Touch ID attempt shown; Task 12 adds its fields to this reset). R17: it also
+    /// clears the clipboard if it still holds the value p2pass put there.
     fn new_session(&mut self) {
         self.epoch = Epoch(self.epoch.0 + 1);
         self.clear_entry_state();
+        // The field of the lock screen (and of onboarding) is enabled again: it is `!busy`.
         self.ui.busy = false;
-        // Tasks 4 and 12: the lock-screen fields go back to idle here.
+        self.ui.lock_error = None;
+        self.ui.setup_error = None;
+        // Task 12: the Touch ID attempt goes back to idle here.
         // R17, Task 6: clear the clipboard here if it still holds p2pass's value. Not through
         // `dispatch_blocking` or `dispatch`: an epoch change must never cancel that clear.
     }
