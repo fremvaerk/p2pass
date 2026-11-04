@@ -1,0 +1,21 @@
+import { Palette } from "std-widgets.slint";
+
+// Canvas colours ("quiet native", ADR 0025): neutral greys, teal accent. Light and dark follow
+// `Palette.color-scheme`, which follows the OS.
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> bg: dark ? #1C1C1E : #FFFFFF;
+    out property <color> grouped-bg: dark ? #000000 : #F2F2F7;
+    out property <color> card: dark ? #2C2C2E : #FFFFFF;
+    out property <color> sidebar: dark ? #252527 : #F3F3F5;
+    out property <color> text: dark ? #F5F5F7 : #1D1D1F;
+    out property <color> secondary: dark ? #A1A1A6 : #636366;
+    out property <color> border: dark ? #3A3A3C : #E3E3E8;
+    out property <color> border-strong: dark ? #48484A : #D4D4DA;
+    out property <color> accent: dark ? #3CCBA8 : #0E7C66;
+    out property <color> accent-text: dark ? #3CCBA8 : #0B5E4E;
+    out property <color> accent-soft: dark ? #17352E : #E3F3EE;
+    out property <color> on-accent: dark ? #062A22 : #FFFFFF;
+    out property <color> warning-bg: dark ? #3A2E14 : #FDF0D5;
+    out property <color> warning-text: dark ? #F5C26B : #92400E;
+}

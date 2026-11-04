@@ -1,0 +1,44 @@
+// The main window. Layout, styling and bindings only (§8, ADR 0025): the Rust controller
+// decides what each page shows.
+
+import { Palette } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export component AppWindow inherits Window {
+    title: "p2pass";
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    min-width: 860px;
+    min-height: 520px;
+    background: Theme.bg;
+    default-font-size: 13px;
+
+    // For the snapshot harness only (tests/snapshots.rs). The app never calls it: light and
+    // dark follow the OS.
+    public function set-dark(dark: bool) {
+        Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    // The default page until the onboarding and lock pages exist (Task 4).
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        Text {
+            text: "p2pass";
+            color: Theme.text;
+            font-size: 28px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Rectangle {
+            height: 3px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 48px;
+                    background: Theme.accent;
+                }
+            }
+        }
+    }
+}

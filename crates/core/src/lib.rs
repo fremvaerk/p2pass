@@ -50,6 +50,15 @@ pub use transport::{
 };
 pub use vault::{MemberInfo, VaultApi, VaultSummary};
 
+/// True when a test feature (`test-keystore`, `mem-transport` or `testutil`) is on, also
+/// through feature unification (for example `cargo build --workspace --all-targets`). A product
+/// binary refuses to start when it is true (R6).
+pub const TEST_FEATURES_ENABLED: bool = cfg!(any(
+    feature = "test-keystore",
+    feature = "mem-transport",
+    feature = "testutil"
+));
+
 /// Result type used across the crate.
 pub type Result<T> = std::result::Result<T, Error>;
 

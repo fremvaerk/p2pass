@@ -1,0 +1,37 @@
+[package]
+name = "p2pass-desktop"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+p2pass-core = { path = "../../crates/core" }
+# Skia renderer (Metal), winit backend, no web engine (ADR 0025). No default features: they
+# turn on FemtoVG (OpenGL) and the software renderer.
+slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "accessibility"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSHost", "NSString"] }
+
+[dev-dependencies]
+# The headless snapshot harness (tests/snapshots.rs). `default-features = false`, or this entry
+# turns the default features back on (FemtoVG among them). Dev-dependency features reach test
+# builds only: `make-app.sh` builds without the software renderer.
+slint = { version = "1.18", default-features = false, features = ["std", "renderer-software"] }
+# Test features of the core: a test build of this crate sets `TEST_FEATURES_ENABLED`, and
+# `main` refuses to start (R6). `scripts/check.sh` checks that the normal build has none.
+p2pass-core = { path = "../../crates/core", features = ["mem-transport"] }
+png = "0.18"
+tempfile = "3.27.0"
+
+[build-dependencies]
+slint-build = "1.18"
+
+# One process sets the Slint platform once, then runs every case (R5).
+[[test]]
+name = "snapshots"
+harness = false

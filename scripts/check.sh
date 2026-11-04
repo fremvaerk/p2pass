@@ -7,3 +7,31 @@ cargo clippy -p p2pass-core --all-targets --features mem-transport -- -D warning
 cargo test -p p2pass-core --features mem-transport
 cargo clippy -p p2pass-net-iroh --all-targets --features dev-node -- -D warnings
 cargo test -p p2pass-net-iroh --features dev-node --test two_process
+
+# p2pass-desktop never enables the core test features in a non-test build (R6). The tree is
+# read first, so a `cargo tree` failure stops the script instead of passing the guard.
+desktop_tree=$(cargo tree -p p2pass-desktop -e features --edges normal)
+grep -E 'test-keystore|mem-transport|testutil' <<<"$desktop_tree" \
+    && { echo "check: p2pass-desktop enables a core test feature in a normal build" >&2; exit 1; } || true
+
+# The core allowlist of the desktop (§3; plan 1D "Core and net-iroh API as built").
+# (a) Only core_api.rs names the core crate.
+desktop_core_files=$(grep -rln 'p2pass_core' apps/desktop/src || true)
+grep -vx 'apps/desktop/src/core_api.rs' <<<"$desktop_core_files" | grep . \
+    && { echo "check: only apps/desktop/src/core_api.rs may name p2pass_core" >&2; exit 1; } || true
+# (b) Each line of core_api.rs that names the core crate is `pub use p2pass_core::<path>;` with
+# one allowed path.
+core_api_allowed='Core|CoreConfig|CoreEvent|LockState|SyncStatus|Sas|JoinRequestId|KdfParams|Clock'
+core_api_allowed+='|EntryApi|EntrySummary|FolderFilter|FolderSummary|VaultApi|VaultSummary|MemberInfo'
+core_api_allowed+='|SettingsApi|Node|InviteApi|InviteTicket|JoinSession|Invite|VaultId|EntryId|PeerId'
+core_api_allowed+='|Error|Result|Transport|TransportError'
+core_api_allowed+='|TEST_FEATURES_ENABLED|Diagnostics|BiometricApi|BiometricStatus'
+core_api_allowed+='|keystore::KeyStore'
+core_api_allowed+='|model::(Entry|EntryBody|Kind|Login|SshKey|Card|Identity|Passkey|Secret|SecretField|SecretValue|Folder)'
+core_api_allowed+='|generator::(generate|Mode)|totp::code|schema::(NAME_LIMIT|FIELD_NAME_LIMIT)|record::RECORD_LIMIT'
+core_api_lines=$(grep 'p2pass_core' apps/desktop/src/core_api.rs || true)
+grep -vxE "pub use p2pass_core::($core_api_allowed);" <<<"$core_api_lines" | grep . \
+    && { echo "check: apps/desktop/src/core_api.rs re-exports a name outside the allowlist" >&2; exit 1; } || true
+# (c) The desktop never reads or writes key store items itself.
+grep -rnE 'KeyStore::(get|put|delete)|\.(get|put|delete)\("(device-identity|topic-key|biometric-local-key)' apps/desktop/src \
+    && { echo "check: apps/desktop/src calls the key store directly" >&2; exit 1; } || true

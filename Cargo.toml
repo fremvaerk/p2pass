@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/net-iroh"]
+members = ["crates/core", "crates/net-iroh", "apps/desktop"]
 resolver = "3"
 
 [workspace.package]
