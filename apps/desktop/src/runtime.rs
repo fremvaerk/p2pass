@@ -272,13 +272,35 @@ mod tests {
     #[test]
     fn quit_returns_within_its_bound_when_both_workers_are_blocked() {
         let rt = test_rt();
+        // Which worker runs a task is up to tokio: it may move a batch of new tasks into the
+        // local queue of one worker, and that worker then blocks on the first of them. So a
+        // task blocks only after it sees the thread of another task too. Until then it yields,
+        // and a task that stays on a worker lets the other worker steal the rest.
         let (started_tx, started) = mpsc::channel();
+        let threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let mut holds = Vec::new();
         for _ in 0..2 {
             let (hold, release) = mpsc::channel::<()>();
             holds.push(hold);
             let started_tx = started_tx.clone();
+            let threads = Arc::clone(&threads);
             rt.handle().spawn(async move {
+                let give_up = Instant::now() + Duration::from_secs(4);
+                loop {
+                    // A task may move to the other worker between two polls: note each one.
+                    let seen = {
+                        let mut threads = threads.lock().unwrap();
+                        threads.insert(thread::current().id());
+                        threads.len()
+                    };
+                    if seen == 2 {
+                        break;
+                    }
+                    if Instant::now() > give_up {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
                 started_tx.send(()).unwrap();
                 // Blocks this worker until the test drops `hold`.
                 let _ = release.recv();
