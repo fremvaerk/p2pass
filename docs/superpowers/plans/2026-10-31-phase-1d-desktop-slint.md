@@ -4,9 +4,9 @@
 
 **Goal:** Build `apps/desktop`, the Slint macOS app with the phase-1 screens of §8, Touch ID unlock through the ADR 0010 Keychain item, and QR + SAS pairing — and run the §13 phase-1 acceptance on two Macs.
 
-**Architecture:** Three layers. `.slint` files hold layout, styling and bindings only. A pure-Rust `controller` (no Slint types) turns `Core` / `Node` calls into view models and is tested against a temp SQLite and the in-memory transport. A thin `bridge` maps view models to Slint structs and wires callbacks. Core calls run on a tokio runtime on its own thread; results return with `slint::Weak::upgrade_in_event_loop` (ADR 0025, prototype pattern).
+**Architecture:** Three layers. `.slint` files hold layout, styling and bindings only. A pure-Rust `controller` (no Slint types) turns `Core` / `Node` calls into view models and is tested against a temp SQLite and the in-memory transport. A thin `bridge` maps view models to Slint structs and wires callbacks. Core calls run on a tokio runtime with its own threads; results return to the UI thread through `slint::invoke_from_event_loop` behind the `UiPost` seam of Task 2 (ADR 0025, prototype pattern; R2).
 
-**Tech Stack:** Slint 1.18.x (`backend-winit`, `renderer-skia`, `accessibility`), slint-build, tokio, `p2pass-core`, `p2pass-net-iroh`, arboard (clipboard), qrcode + rqrr (QR encode / decode), nokhwa (camera, AVFoundation), rfd (open / save panels), objc2 + objc2-foundation + objc2-app-kit + objc2-local-authentication + objc2-core-graphics, security-framework / Security.framework via objc2 (Keychain).
+**Tech Stack:** Slint 1.18.x (`backend-winit`, `renderer-skia`, `accessibility`; tests add `renderer-software` for headless snapshots, Task 2), slint-build, tokio, `p2pass-core`, `p2pass-net-iroh`, arboard (clipboard), qrcode + rqrr (QR encode / decode), nokhwa (camera, AVFoundation), rfd (open / save panels), objc2 + objc2-foundation + objc2-app-kit + objc2-local-authentication + objc2-core-graphics, security-framework / Security.framework via objc2 (Keychain).
 
 **Spec:** `docs/superpowers/specs/2026-08-23-p2pass-design.md` §4.1 (Biometric cache), §6, §7, §8, §12 (desktop); ADR 0010, 0022, 0023, 0025. Cross-plan API: `docs/superpowers/plans/2026-10-31-phase-1-index.md`. Visual reference: the design canvas named in ADR 0025 ("quiet native": system font, neutral greys, teal accent `#0E7C66` / dark `#3CCBA8`, light and dark follow the OS). Patterns (not code) from branch `feat/slint-prototype`: `prototypes/slint/FINDINGS.md`, `proto/src/main.rs`, `proto/ui/app.slint`.
 
@@ -17,10 +17,24 @@
 - No business logic in `.slint` files: they hold layout, styling and bindings (§8, ADR 0025).
 - UIs "never see keys or ciphertext" (§3): the desktop uses only the index API. Secrets from `entry().get()` are one-shot; the UI keeps them only while displayed (§7).
 - Lock: the desktop drops all entry state and shows the lock screen (§7). Auto-lock after N minutes idle (default 15), on system sleep, on explicit lock.
-- `p2pass-desktop` never enables `p2pass-core` features `test-keystore`, `mem-transport` or `testutil` in a non-test build (check in Task 2).
+- `p2pass-desktop` never enables `p2pass-core` features `test-keystore`, `mem-transport` or `testutil` in a non-test build (two guards in Task 2: the `cargo tree` line in `scripts/check.sh`, and `main` refuses to start when `p2pass_core::TEST_FEATURES_ENABLED` is true).
 - Data directory: `$HOME/Library/Application Support/p2pass/` (mode 0700), database `p2pass.sqlite3`; one app instance (file lock `app.lock`).
 - Bundle id `dk.fremvaerk.p2pass.desktop` (SQ16); Keychain service for generic passwords `dk.fremvaerk.p2pass.desktop`.
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass after every task.
+
+## Core and net-iroh API as built (Task 1, checked against `3163237`)
+
+Every later task works from these facts. The index sections "Core API" and "`Node` and invites" match the code in names and shapes; the lines below add the import paths and the behaviour that the index does not show.
+
+- **Import paths.** Crate root: `Core, CoreConfig, CoreEvent, LockState, SyncStatus, Sas, JoinRequestId, KdfParams, Clock, EntryApi, EntrySummary, FolderFilter, FolderSummary, VaultApi, VaultSummary, MemberInfo, SettingsApi, Node, InviteApi, InviteTicket, JoinSession, Invite, VaultId, EntryId, PeerId, Error, Result, Transport, TransportError`. Not at the root: `p2pass_core::keystore::{KeyStore, MemoryKeyStore}`; `p2pass_core::model::{Entry, EntryBody, Kind, Login, SshKey, Card, Identity, Passkey, Secret, SecretField, SecretValue, Folder}`; `p2pass_core::generator::{generate, Mode}`; `p2pass_core::totp::code`; `p2pass_core::schema::{NAME_LIMIT /* 512 */, FIELD_NAME_LIMIT /* 128 */}`; `p2pass_core::record::RECORD_LIMIT` (65,536). Tests only: `p2pass_core::transport::mem::{MemNetwork, MemTransport}` (feature `mem-transport`; `MemNetwork::new().transport(core.peer_id())` gives an `Arc<MemTransport>`), `p2pass_core::testutil` (feature `testutil`).
+- **What the desktop does not import (§3, 1A carry-forward).** `apps/desktop/src` uses no other core path: not `store`, `crypto`, `codec`, `members`, `identity`, `wire`, `lww`, `failpoint`, `testutil`, and from `record` only `RECORD_LIMIT`. `scripts/check.sh` greps for them (Task 2). Core itself stays as wide as it is (deferred, see Task 1 "Carry-forward with no 1D task").
+- **net-iroh.** `IrohTransport::bind(secret: Zeroizing<[u8; 32]>, cfg: IrohConfig) -> anyhow::Result<Arc<IrohTransport>>` (async). `IrohConfig::default()` holds the desktop values: `relay: RelayChoice::Default`, `mdns: true`, `pkarr_dns: true`, `bind_port: None` (ephemeral), `allow_loopback: false`, `direct_upgrade_window` 10 s, `idle_timeout` 30 s, `keep_alive` 5 s, `write_stall` 30 s, `conn_idle_close` 60 s. `IrohTransport::online(&self, timeout: Duration) -> bool` (true when the home relay is connected now; false after `timeout`, and at once with `RelayChoice::Disabled`). `IrohTransport::close(&self)` (async, about 3 s at most). `RelayChoice::{Default, Disabled, Custom(iroh::RelayMap)}`.
+- **`Node`.** `Node::start(core: Core, transport: Arc<T>) -> Node<T>` spawns on the current tokio runtime and panics outside one. `Node` is `Clone` and does not give out its transport: keep your own `Arc<IrohTransport>` for `online` and `close`. `Node::shutdown()` stops the node but does not close the transport.
+- **Events.** `Core::events()` is a `tokio::sync::broadcast` receiver with capacity 64: on `RecvError::Lagged` reload everything (vault list, `node.sync_status(v)`, `node.lan_blocked()`). Order (1A carry-forward): the `QuarantineChanged` and `VaultsChanged` events of unlock processing come before `Unlocked`; `EntriesChanged` can arrive after `Locked`. `VaultsChanged` is also sent on a member change and on `set_allow_relay`; a vault that was left gets no final `SyncStatus` (1B carry-forward).
+- **Speed (1A carry-forward).** `entry().list(vault, FolderFilter::All)` takes about 85 ms at 10,000 entries (one lost-version query per row); `core.search(query)` takes about 1 ms. Never call `list` per keystroke.
+- **Folders (ADR 0022).** Core has no folder calls: a folder is an `EntryBody::Folder(Folder { name })` entry, written with `entry().save` and removed with `entry().delete`. `EntrySummary.folder` and `Entry.folder` are the raw ids: an id that is not in `entry().folders(vault)` means "No folder" (`entry.rs` `live_folders` / `resolved_folder`). Deleting a folder rewrites no item.
+- **Settings.** `settings().set_auto_lock_minutes(m)` accepts 0 to 1,440; 0 = never.
+- **Errors the UI shows** (in every task that writes): `OwnHistoryBehind` → "Catching up with your other devices — try again in a moment." (SQ34); `TooLarge { size, limit }` → "This item is too large (*size* of *limit* bytes)."; `Locked` → no message (the `Locked` event shows the lock screen); `Schema(_)` → the form's own inline message (the forms check limits first).
 
 ## Review Focus
 
@@ -42,20 +56,22 @@ apps/desktop/build.rs                       # slint-build
 apps/desktop/bundle/Info.plist              # bundle id, NSCameraUsageDescription
 apps/desktop/bundle/p2pass.entitlements     # keychain-access-groups (Task 12, fork a)
 apps/desktop/bundle/make-app.sh             # cargo build → p2pass.app (+ codesign if an identity is set)
-apps/desktop/src/main.rs                    # startup, single instance, window
-apps/desktop/src/runtime.rs                 # tokio thread, spawn_ui helper
+apps/desktop/src/lib.rs                     # crate root for the tests: modules + slint::include_modules!()
+apps/desktop/src/main.rs                    # startup, single instance, window, quit sequence
+apps/desktop/src/runtime.rs                 # tokio runtime, UiPost seam, spawn_ui helper
 apps/desktop/src/controller/mod.rs          # AppController<T: Transport>, view models
 apps/desktop/src/controller/{lock,vaults,entries,secret,folders,invite,settings}.rs
 apps/desktop/src/bridge/mod.rs              # Slint <-> controller wiring
-apps/desktop/src/platform/{clipboard,idle,sleep,attention,device_name,camera}.rs
+apps/desktop/src/platform/{mod,clipboard,idle,sleep,terminate,attention,device_name,camera}.rs
 apps/desktop/src/qr.rs                      # encode to slint::Image, decode frames
 apps/desktop/ui/app.slint                   # AppWindow: page switch, modals
 apps/desktop/ui/theme.slint                 # Theme global (canvas colours)
 apps/desktop/ui/widgets/*.slint             # buttons, rows, field rows, size meter
 apps/desktop/ui/{onboarding,lock,main,detail,edit,secret_edit,generator,invite,join,join_confirm,settings,dialogs}.slint
 apps/desktop/tests/controller.rs            # controller tests (temp SQLite + MemTransport)
-apps/desktop/tests/snapshots.rs             # harness = false, Window::take_snapshot
+apps/desktop/tests/snapshots.rs             # harness = false, headless software renderer, Window::take_snapshot
 apps/desktop/tests/snapshots/*.png          # goldens
+crates/core/src/lib.rs                      # + TEST_FEATURES_ENABLED (Task 2)
 crates/core/src/biometric.rs                # BiometricApi (Task 12)
 docs/testing/desktop-manual.md              # §12 manual checklist + §13 acceptance record
 ```
@@ -77,65 +93,128 @@ Read `docs/superpowers/plans/2026-11-03-phase-1c-execution-notes.md` → Carry-f
 - [ ] **Step 4:** Confirm in docs.rs / Slint 1.18 docs: `Window::take_snapshot`, `slint::Image::from_rgba8`, `SharedPixelBuffer`, `MenuBar`, `DragArea` / `DropArea` (if absent in 1.18, Task 8 uses the pointer-tracking fallback written there), `Palette.color-scheme`, `TextEdit`, `LineEdit { input-type: password }`.
 - [ ] **Step 5: Commit** `git commit -m "docs(plan): align phase 1d interfaces with core"` (only if something changed).
 
+Result (2026-11-04): the facts are in "Core and net-iroh API as built" above; each carry-forward item of the 1A, 1B and 1C notes is in the task that owns it, except the items below.
+
+**Carry-forward with no 1D task** (each: what, why it is not in 1D):
+
+- Damage diagnostics (1A: `unreadable_vaults`, damaged vaults and entries; 1B: skipped member rows, `index_skipped`) and the missing topic-key item (1B: such a vault never syncs and shows `NoPeers`): **open**. There is no public core API: `Unlocked::unreadable_vaults`, `Diagnostics` and `Core::vault_topic` are `pub(crate)`, and the index allows 1D no core API except `BiometricApi` and `TEST_FEATURES_ENABLED`. The Task 1 review decides whether a core task adds one. Until then the desktop shows no damage warning.
+- Narrowing core's public surface (1A: `pub mod store`, `KeyStore::get/put/delete`, `DeviceIdentity::to_bytes`, `crypto`, `codec`, `record`, `members`): deferred. net-iroh uses `codec` and `wire` in production code and the tests use `testutil`, `keystore` and `model`; `crates/ffi` (phase 3) will define the outside surface. 1D enforces §3 on its own side with the import guard of Task 2.
+- `RelayChoice::Custom` setting (1C manual L2): deferred. Spec §1 lists "self-hosted relay tooling" as a v1 non-goal and §10 puts the "self-hosted relay guide" and the "strict no-relay mode UI toggle" in later phases. It would also need `iroh::RelayMap` in the desktop and a persisted desktop setting (`SettingsApi` holds only auto-lock). Task 5 shows the reason ("No relay server is reachable …") instead.
+- Persisted `bind_port` (1C): not needed in 1D. The desktop uses `RelayChoice::Default` with pkarr/DNS and mDNS, which find a new port again; a fixed port matters only with `RelayChoice::Disabled`, which 1D does not offer.
+- S8 per-stream policy on the accepting side (core `Stream` API change) and final M1 (a stranger holds an open slot; needs a core signal): phase 2 design items.
+- Final M4 (a rare false relay-only mark) and the topic-key items left behind by a failed delete on leave (1B): accepted, no UI.
+- The `LanBlocked` re-emit after a transport-event lag (1C hardening): later. The desktop reads `node.lan_blocked()` again after a core-event lag (Task 3).
+- `sync_now` (1B): no "Sync now" control in 1D.
+- `fast-apple-datapath` (iroh default feature, private XNU API): fine for Developer ID; re-check before any App Store build (notarization work after 1D). Task 13 writes this note into `docs/testing/desktop-manual.md`.
+- The `yield_now()` re-read against `Syncing` flaps (1C residual): only if L1, L2 or L4 show flaps; L1 and L4 passed on 2026-11-03.
+- `VaultApi::create` holds the store mutex across the keychain write (1A): accepted; Task 5 runs `create` off the UI thread.
+
 ### Task 2: App skeleton, bundle, snapshot harness
 
 **Files:**
-- Create: `apps/desktop/Cargo.toml`, `build.rs`, `src/main.rs`, `src/runtime.rs`, `ui/app.slint`, `ui/theme.slint`, `bundle/Info.plist`, `bundle/make-app.sh`, `tests/snapshots.rs`
-- Modify: root `Cargo.toml` (`members += "apps/desktop"`), `scripts/check.sh`
+- Create: `apps/desktop/Cargo.toml`, `build.rs`, `src/lib.rs`, `src/main.rs`, `src/runtime.rs`, `src/platform/mod.rs`, `src/platform/device_name.rs`, `ui/app.slint`, `ui/theme.slint`, `bundle/Info.plist`, `bundle/make-app.sh`, `tests/snapshots.rs`
+- Modify: root `Cargo.toml` (`members += "apps/desktop"`), `scripts/check.sh`, `crates/core/src/lib.rs` (`TEST_FEATURES_ENABLED`)
 
 **Interfaces:**
 - Produces:
-  - `slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "accessibility"] }`; `build.rs` compiles `ui/app.slint` with style `"cupertino"`.
-  - `runtime.rs`: `pub struct Rt { handle: tokio::runtime::Handle }` started on a thread named `p2pass-rt` (multi-thread runtime, 2 workers) after `AppWindow::new()` (prototype finding: `invoke_from_event_loop` needs the backend); `pub fn spawn_ui<R: Send + 'static>(&self, w: slint::Weak<AppWindow>, fut: impl Future<Output = R> + Send + 'static, done: impl FnOnce(AppWindow, R) + Send + 'static)`.
-  - `ui/theme.slint`: `export global Theme` with the canvas palette (prototype `Theme` values: `accent` `#0E7C66` / dark `#3CCBA8`, greys, `warning-bg`/`warning-text`), `dark` follows `Palette.color-scheme`.
-  - `main.rs`: create the data directory (0700), take `app.lock` with `fs2`/`flock` (second instance: focus the first by `NSRunningApplication` activate and exit 0), open `Core` (`KeyStore::Keychain { service: "dk.fremvaerk.p2pass.desktop" }`, `KdfParams::DESKTOP`, `Clock::System`, `device_name` from `platform::device_name()` = `NSHost.currentHost.localizedName`), show the window.
+  - `slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "accessibility"] }`; `build.rs` compiles `ui/app.slint` with style `"cupertino"`. `[dev-dependencies]`: `slint` again with `features = ["std", "renderer-software"]` (the snapshot harness; dev-dependency features reach test builds only, so `make-app.sh` builds without the software renderer), `p2pass-core = { path = "../../crates/core", features = ["mem-transport"] }` (add `testutil` only if a test needs it), `tempfile`, `png`.
+  - `src/lib.rs`: the crate root. It declares `controller`, `bridge`, `runtime`, `platform`, `qr` (as later tasks create them) and `slint::include_modules!()`, so `tests/*.rs` can use `AppWindow` and `AppController`. `main.rs` is the thin binary over it.
+  - `runtime.rs` (R2: a dispatch seam, so the controller and its tests have no Slint types):
+
+    ```rust
+    pub trait UiPost: Send + Sync + 'static { fn post(&self, f: Box<dyn FnOnce() + Send>); }
+    pub struct SlintPost;   // post = slint::invoke_from_event_loop(f); an Err (event loop gone: quitting) drops f
+    pub struct Rt { /* tokio::runtime::Runtime, Arc<dyn UiPost> */ }
+    impl Rt {
+        /// Multi-thread runtime, 2 workers, `thread_name("p2pass-rt")`, `enable_all()`.
+        pub fn start(ui: std::sync::Arc<dyn UiPost>) -> Rt;
+        pub fn handle(&self) -> &tokio::runtime::Handle;
+        /// Start-up (bind) and the quit sequence (Task 3) only; never from another UI callback.
+        pub fn block_on<F: Future>(&self, f: F) -> F::Output;
+        /// `fut` runs on a `p2pass-rt` worker; `done(result)` runs where `UiPost` puts it (the UI thread).
+        pub fn spawn_ui<R: Send + 'static>(&self, fut: impl Future<Output = R> + Send + 'static,
+                                           done: impl FnOnce(R) + Send + 'static);
+    }
+    ```
+
+    The bridge passes a `done` closure that holds a `slint::Weak<AppWindow>` and upgrades it there (it runs on the UI thread). `Rt::start(Arc::new(SlintPost))` runs after `AppWindow::new()` (prototype finding: `invoke_from_event_loop` needs the backend).
+  - `ui/theme.slint`: `export global Theme` with the canvas palette (prototype `Theme` values: `accent` `#0E7C66` / dark `#3CCBA8`, greys, `warning-bg`/`warning-text`), `dark` follows `Palette.color-scheme`. `ui/app.slint`: `AppWindow` has `public function set-dark(dark: bool) { Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }` for the snapshot harness (`Palette.color-scheme` is `in-out` in the cupertino style). The app never calls it: light and dark follow the OS.
+  - `crates/core/src/lib.rs` (R6): `pub const TEST_FEATURES_ENABLED: bool = cfg!(any(feature = "test-keystore", feature = "mem-transport", feature = "testutil"));` with a doc line: "true when a test feature is on, also through feature unification (for example `cargo build --workspace --all-targets`)". It cannot be a `compile_error!` in core: the manual checks install `p2pass-node` with `cargo install --path crates/net-iroh --features dev-node`, a release build with `test-keystore` (`docs/testing/net-iroh-manual.md`). It cannot be a compile-time assert in the desktop either: net-iroh's dev-dependency turns on all three features of the one shared `p2pass-core` build (`cargo tree --workspace -e features -i p2pass-core` lists them; with `-e normal,features` it lists none), so `cargo test --workspace` would fail.
+  - `main.rs`: first, if `p2pass_core::TEST_FEATURES_ENABLED`, print "p2pass-desktop was built with p2pass-core test features (test-keystore, mem-transport or testutil). Build it with `cargo build -p p2pass-desktop`." to stderr and exit 2 (R6; tests never run `main`). Then create the data directory (0700); take `app.lock` with `std::fs::File::try_lock` (stable since Rust 1.89, checked on 1.99.1; no `fs2`) — second instance: focus the first by `NSRunningApplication` activate and exit 0; open `Core` with `CoreConfig { db_path: <data>/p2pass.sqlite3, keystore: KeyStore::Keychain { service: "dk.fremvaerk.p2pass.desktop".into() }, kdf: KdfParams::DESKTOP, clock: Clock::System, device_name: platform::device_name() }` (`device_name()` = `NSHost.currentHost.localizedName`; on an unsigned build `Core::open` can show a keychain prompt before the window); show the window. Task 3 adds the transport, the `Node` and the quit sequence.
   - `bundle/make-app.sh [--sign "<identity>"]`: `cargo build --release -p p2pass-desktop`, assemble `target/p2pass.app` with `Info.plist` (`CFBundleIdentifier dk.fremvaerk.p2pass.desktop`, `NSCameraUsageDescription "p2pass uses the camera to scan a vault invite QR code."`, `NSLocalNetworkUsageDescription "p2pass finds and syncs with your other devices on this network."`, `LSMinimumSystemVersion 13.0`; no `NSBonjourServices` — net-iroh does not use the Bonjour APIs — and no multicast entitlement, which macOS does not require (Apple TN3179)); with `--sign "<identity>" --profile <path>`, copy the profile to `Contents/embedded.provisionprofile`, then `codesign --force --options runtime --entitlements bundle/p2pass.entitlements --sign "<identity>"`. `keychain-access-groups` is a restricted entitlement on macOS: without an embedded profile that authorizes it, the app does not launch or gets `errSecMissingEntitlement` (-34018) (Apple TN3125).
-  - `tests/snapshots.rs` (`[[test]] harness = false`, runs on the main thread because winit needs it): `fn snapshot(name: &str, setup: impl FnOnce(&AppWindow))` renders at 1100×700, scale 2, light and dark, compares with `tests/snapshots/<name>-{light,dark}.png` (pass if ≥ 99.5 % of pixels differ by ≤ 8 per channel); `P2PASS_UPDATE_SNAPSHOTS=1` rewrites the goldens.
-  - `scripts/check.sh` adds: `cargo tree -p p2pass-desktop -e features --edges normal | grep -E 'test-keystore|mem-transport|testutil' && exit 1 || true`.
+  - `tests/snapshots.rs` (`[[test]] harness = false`: one process sets the Slint platform once, then runs every case in turn; R5): a headless platform, no winit. Reason (Task 1 Step 4): under winit the scale factor is 1 until the window exists (the window is created when shown), and the winit backend needs AppKit on the main thread, so scale-2 goldens would need a shown window. Recipe, public API only: `slint::platform::set_platform(Box::new(Headless))` where `Headless: slint::platform::Platform` returns `slint::platform::software_renderer::MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer)` from `create_window_adapter`; per case `AppWindow::new()`, `app.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2.0 })`, `app.window().set_size(slint::LogicalSize::new(1100.0, 700.0))` (2200×1400 pixels), `setup(&app)`, `app.invoke_set_dark(..)`, `app.show()`, `slint::platform::update_timers_and_animations()`, `app.window().take_snapshot()`. `fn snapshot(name: &str, setup: impl FnOnce(&AppWindow))` does this light and dark and compares with `tests/snapshots/<name>-{light,dark}.png` (pass if ≥ 99.5 % of pixels differ by ≤ 8 per channel); `P2PASS_UPDATE_SNAPSHOTS=1` rewrites the goldens. The goldens show layout, not the Skia pixels of the app: the software renderer draws no `drop-shadow` and clips rounded rectangles as plain rectangles. No `invoke_from_event_loop` here: cases set properties directly. The first run must pass from the Bash tool (no WindowServer needed).
+  - `scripts/check.sh` adds: `cargo tree -p p2pass-desktop -e features --edges normal | grep -E 'test-keystore|mem-transport|testutil' && exit 1 || true`, and the §3 import guard: `grep -rnE 'p2pass_core::(store|crypto|codec|record|members|identity|wire|lww|failpoint|testutil)' apps/desktop/src | grep -v 'record::RECORD_LIMIT' && exit 1 || true`.
 
 - [ ] **Step 1: Write the failing test**: snapshot `empty_window` (AppWindow with the default page).
 - [ ] **Step 2: Run** `cargo test -p p2pass-desktop --test snapshots` — Expected: FAIL (crate missing).
 - [ ] **Step 3: Implement** the files above; create the goldens with `P2PASS_UPDATE_SNAPSHOTS=1` and inspect the PNGs by eye.
-- [ ] **Step 4: Run** `scripts/check.sh`, then `apps/desktop/bundle/make-app.sh && open target/p2pass.app` — Expected: PASS; the window opens; `otool -L target/p2pass.app/Contents/MacOS/p2pass-desktop | grep -ci webkit` prints `0`.
+- [ ] **Step 4: Run** `scripts/check.sh`, then `apps/desktop/bundle/make-app.sh && open target/p2pass.app` — Expected: PASS; the window opens; `otool -L target/p2pass.app/Contents/MacOS/p2pass-desktop | grep -ci webkit` prints `0`. Then `cargo build --workspace --all-targets && target/debug/p2pass-desktop` — Expected: the test-features message and exit status 2 (the R6 guard).
 - [ ] **Step 5: Commit** `git commit -m "feat(desktop): Slint app skeleton with Skia renderer and snapshot tests"`
 
 ### Task 3: Controller, bridge, threading
 
 **Files:**
-- Create: `apps/desktop/src/controller/mod.rs`, `apps/desktop/src/bridge/mod.rs`, `apps/desktop/tests/controller.rs`
+- Create: `apps/desktop/src/controller/mod.rs`, `apps/desktop/src/bridge/mod.rs`, `apps/desktop/src/platform/terminate.rs`, `apps/desktop/tests/controller.rs`
+- Modify: `apps/desktop/src/main.rs`, `crates/core/src/core.rs` (doc comment only: the event-order contract of "Core and net-iroh API as built" on `CoreEvent`)
 
 **Interfaces:**
-- Consumes: `Core`, `Node<T>`, `CoreEvent` (index).
-- Produces:
+- Consumes: `Core`, `Node<T>`, `CoreEvent` (index); `IrohTransport::{bind, online, close}`, `IrohConfig::default()` (net-iroh).
+- Produces (R3: `EditForm` and `Modal` are defined here with the variants later tasks fill, so no task refers forward):
 
 ```rust
-pub struct AppController<T: Transport> { node: Node<T>, ui: UiState }
+/// How the controller asks "is the home relay connected?" (IrohTransport::online; tests: always true).
+pub type OnlineCheck = std::sync::Arc<dyn Fn(std::time::Duration)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+pub struct AppController<T: Transport> { node: Node<T>, online: OnlineCheck, ui: UiState }
 pub enum Page { Onboarding, Lock, Main }
-pub struct UiState {                        // everything the UI shows; cleared on lock
+pub struct UiState {                        // everything the UI shows; entry state is cleared on lock
     pub page: Page,
     pub selected_vault: Option<VaultId>, pub selected_folder: FolderFilter, pub selected_kind: Option<Kind>,
     pub selected_entry: Option<EntryId>, pub query: String,
     pub revealed: Option<(EntryId, String /* field */, zeroize::Zeroizing<String>)>,
     pub edit: Option<EditForm>, pub modals: std::collections::VecDeque<Modal>,
     pub toast: Option<String>, pub busy: bool,
+    pub relay_online: Option<bool>,         // last OnlineCheck result; None before the first (Task 5)
+}
+pub struct EditForm { pub vault: VaultId, pub entry: Option<EntryId> /* None = new */,
+                      pub folder: Option<EntryId>, pub kind: KindForm }
+pub enum KindForm { Login(LoginForm), SshKey(SshKeyForm), Card(CardForm), Identity(IdentityForm),
+                    Passkey(PasskeyForm), Secret(SecretForm) }
+// Each payload is `#[derive(Default)] pub struct LoginForm {}` here; Task 6 adds the fields of the
+// first five, Task 7 those of `SecretForm`. (`VaultId` has no `Default`, so the target sits in `EditForm`.)
+pub enum Modal {
+    JoinConfirm { request: JoinRequestId, device_name: String, vault_name: String, sas: Sas }, // Task 9
+    Info(String),                                                                              // Task 9
+    Confirm { text: String, action: ConfirmAction },
+}
+pub enum ConfirmAction {
+    DeleteEntry { vault: VaultId, entry: EntryId },                // Task 6
+    DeleteFolder { vault: VaultId, folder: EntryId },              // Task 8
+    MoveToVault { from: VaultId, entry: EntryId, to: VaultId },    // Task 8
+    LeaveVault(VaultId),                                           // Task 9
 }
 impl<T: Transport> AppController<T> {
-    pub fn new(node: Node<T>) -> Self;
-    pub fn handle_event(&mut self, ev: CoreEvent);          // Locked → clear_entry_state(); JoinConfirm → push modal; …
+    pub fn new(node: Node<T>, online: OnlineCheck) -> Self;
+    pub fn handle_event(&mut self, ev: CoreEvent);          // rules below
     pub fn clear_entry_state(&mut self);
 }
 ```
 
-- `bridge::install(app: &AppWindow, ctl: Arc<Mutex<AppController<IrohTransport>>>, rt: &Rt)`: forwards `core.events()` to `handle_event` on the UI thread, re-renders the touched models, and wires each Slint callback to one controller method. Every controller method that calls core runs through `rt.spawn_ui` (core work on `p2pass-rt`, model update on the UI thread).
-- `main.rs` starts `IrohTransport::bind(core.transport_secret_key(), IrohConfig { relay: Default, mdns: true, pkarr_dns: true, .. })` and `Node::start` on the runtime; sync runs while locked (ADR 0009).
+- `handle_event` rules (event order of "Core and net-iroh API as built"): `Locked` → `clear_entry_state()`: selection, query, revealed value, edit form, list models and every modal go (core closes its join dialogs on lock with `JoinConfirmClosed` and burns every invite), page `Lock`. `Unlocked` → page `Main` and a full reload; do not rely on the `VaultsChanged` / `QuarantineChanged` that unlock processing sent before it. `EntriesChanged` and `QuarantineChanged` while the page is not `Main` → ignored. `VaultsChanged` → reload the vault list (and Settings → Devices, Task 9); drop the status of a vault that is no longer listed. `JoinConfirm` → insert after the last queued `JoinConfirm`, before every other modal; `JoinConfirmClosed { request }` → remove that modal wherever it is.
+- `bridge::install(app: &AppWindow, ctl: Arc<Mutex<AppController<IrohTransport>>>, rt: &Rt)`: forwards `core.events()` to `handle_event` on the UI thread (a task on the runtime receives and posts each event), re-renders the touched models, and wires each Slint callback to one controller method. On `RecvError::Lagged` it reloads everything, also `node.lan_blocked()` and `node.sync_status(v)` for every vault. Every controller method that calls core runs through `rt.spawn_ui` (core work on `p2pass-rt`, model update on the UI thread). The node runs on the runtime threads too (1B carry-forward): during a first sync the store mutex can make a UI call wait, and on an unsigned build a keychain prompt blocks a runtime worker, so UI calls show `busy` and never block the UI thread.
+- `main.rs`, in this order (1C carry-forward): `let rt = Rt::start(Arc::new(SlintPost))` after `AppWindow::new()`; `let transport = rt.block_on(IrohTransport::bind(core.transport_secret_key(), IrohConfig::default()))` (an `Arc<IrohTransport>`; on `Err`, print it and exit 1 — phase 1 has no offline mode); `let node = { let _g = rt.handle().enter(); Node::start(core.clone(), Arc::clone(&transport)) }` (`Node::start` panics outside a runtime); `online` = a closure over the `Arc<IrohTransport>` that calls `transport.online(timeout)`. Sync runs while locked (ADR 0009).
+- Quit sequence, at most 5 s: `rt.block_on(tokio::time::timeout(5 s, async { node.shutdown().await; transport.close().await }))`, in this order; a drop without `close()` keeps connections about 60 s and iroh logs an error (1C). It runs once (a `std::sync::Once`) on either quit path:
+  - the window's close button: `run()` returns and `main` runs it;
+  - ⌘Q or Quit in the app menu: Slint builds the macOS app menu with a predefined Quit item (`NSApp terminate:`), and AppKit calls `exit()` after `applicationWillTerminate`, so code after `run()` never runs. `platform::terminate::on_will_terminate(f: impl FnOnce() + 'static)` registers an `NSApplicationWillTerminateNotification` observer on `NSNotificationCenter` (main thread; Task 11's `platform::sleep` uses the same pattern with `NSWorkspace`) that runs the sequence.
 
-- [ ] **Step 1: Write the failing tests** (`tests/controller.rs`; `KeyStore::Memory`, `KdfParams::TEST`, `MemNetwork`):
+- [ ] **Step 1: Write the failing tests** (`tests/controller.rs`; `KeyStore::Memory`, `KdfParams::TEST`, `MemNetwork`, `OnlineCheck` = `Arc::new(|_| Box::pin(async { true }))`):
 
 ```rust
 #[tokio::test] async fn locked_event_clears_entry_state() {}
 #[test] fn core_calls_run_off_ui_thread() {
-    // a spawn_ui call records std::thread::current().name() inside the future → "p2pass-rt",
-    // and inside `done` → the calling thread
+    // Rt::start with a test UiPost that sends each closure into a std::sync::mpsc channel; the test
+    // thread receives and runs it (R2). Inside the future std::thread::current().name() is
+    // Some("p2pass-rt"); inside `done` it is the test thread's name.
 }
 ```
 
@@ -149,7 +228,10 @@ impl<T: Transport> AppController<T> {
 
 **Interfaces:**
 - Produces: `AppController::{setup(pw, confirm), unlock_password(pw), lock()}`; Slint callbacks `setup(string, string)`, `unlock-password(string)`, `lock()`; properties `lock-error`, `busy`.
-- Onboarding (§7 First run): master password + confirmation (refuse empty or mismatched, message under the field), then `core.setup`. The Touch ID enrolment offer is added by Task 12. Lock screen: password field (`input-type: password`, reveal button), Return = unlock, "Wrong password" on `WrongPassword`, busy state during Argon2id. Lock = `core.lock()`; the `Locked` event clears state (Task 3).
+- Onboarding (§7 First run): master password + confirmation (refuse empty or mismatched, message under the field), then `core.setup`. The Touch ID enrolment offer is added by Task 12. Lock screen: the cupertino `LineEdit { input-type: password }` (it has its own reveal button, an eye icon: no extra button), Return = unlock, "Wrong password" on `WrongPassword`, busy state during Argon2id.
+- `setup` / `unlock_password` → `Err(Locked)` (a `lock()` came during the Argon2id run; 1A carry-forward): stay on the lock screen, busy off, field enabled, no "Wrong password" text.
+- Lock = `core.lock()`; the `Locked` event clears state (Task 3). `AppController::lock()` is the explicit lock (menu ⌘L, Task 11): it always calls `core.lock()`, also while an unlock or a Touch ID prompt (Task 12) is in progress, because the user asked for it. Idle and sleep never call it while locked (Task 11).
+- Caution (Task 1 Step 4): the cupertino `LineEdit` binds `accessible-value <=> text`, and Slint's accesskit adapter gives the value of a `PasswordInput` node to macOS as its `accessibilityValue`, so the master password may reach the macOS accessibility tree as plain text. A shell cannot check this: name the risk in the task report; Task 13 D8 checks it with Accessibility Inspector, and if the text shows, a fix task follows before phase 1 is done.
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -158,7 +240,9 @@ impl<T: Transport> AppController<T> {
 #[tokio::test] async fn wrong_password_shows_message_and_stays_locked() {}
 #[tokio::test] async fn lock_clears_all_entry_state() {
     // unlocked, entry selected, password revealed, edit form open with changes → lock →
-    // revealed None, edit None, models empty, page Lock; unlock → page Main, edit None
+    // revealed None, edit None, models empty, page Lock; unlock → page Main, edit None.
+    // R3: set `ui.revealed` and `ui.edit` (EditForm { kind: KindForm::Login(Default::default()), .. })
+    // directly through the pub fields of Task 3; Tasks 6 and 7 build the real reveal and forms.
 }
 ```
 
@@ -171,12 +255,21 @@ Snapshots: `onboarding`, `lock`, `lock-wrong-password`.
 
 **Files:**
 - Create: `apps/desktop/src/controller/vaults.rs`, `apps/desktop/ui/main.slint`, `apps/desktop/ui/widgets/*.slint`
+- Modify: `apps/desktop/src/main.rs` (the relay poll below)
 
 **Interfaces:**
-- Produces view models: `SidebarRow { key: RowKey, label: String, count: usize, depth: u8 }` with `RowKey::{Vault(VaultId), Folder(VaultId, EntryId), NoFolder(VaultId), Kind(Kind)}`; `EntryRow { vault, id, kind, title, subtitle }` (subtitle = username, `rp_id`, or `Secret` field names); `VaultStatusVm { text: String, warning: bool, show_relay_toggle: bool, allow_relay: bool }`.
-- Layout (§8): three panes — sidebar (each vault with its folders and "No folder"; a "Kinds" section filtering the list by kind), entry list, detail. ⌘K focuses search; search spans all vaults and folders (`core.search`). Create vault (name dialog). Per-vault status line: "In sync", "Syncing…", "No other device online", or "*device* reachable only via relay — sync paused" with the toggle "Allow relayed sync (still end-to-end encrypted)" (§2, §8). A warning banner when `quarantine_count > 0`: "Some items in *vault* could not be read on this device." (§8).
+- Produces view models: `SidebarRow { key: RowKey, label: String, count: usize, depth: u8 }` with `RowKey::{Vault(VaultId), Folder(VaultId, EntryId), NoFolder(VaultId), Kind(Kind)}`; `EntryRow { vault, id, kind, title, subtitle, lost_version: bool }` (subtitle = username, `rp_id`, or `Secret` field names; `lost_version` from `EntrySummary.lost_version`, for the warning mark of Task 6); `VaultStatusVm { text: String, detail: Option<String>, warning: bool, show_relay_toggle: bool, allow_relay: bool }`; `AppController::set_relay_online(online: bool)`.
+- Layout (§8): three panes — sidebar (each vault with its folders and "No folder"; a "Kinds" section filtering the list by kind), entry list, detail. ⌘K focuses search; search spans all vaults and folders (`core.search`). Create vault (name dialog; 1 to 512 bytes, `Schema` otherwise; `vault().create` runs off the UI thread). Per-vault status line: "In sync", "Syncing…", "No other device online", or "*device* reachable only via relay — sync paused" with the toggle "Allow relayed sync (still end-to-end encrypted)" (§2, §8). A warning banner when `quarantine_count > 0`: "Some items in *vault* could not be read on this device." (§8).
+- Lists and search (1A carry-forward): while the query is not empty, each edit calls `core.search(query)` (about 1 ms). `entry().list(vault, filter)` runs only when the selection changes or on `EntriesChanged { vault }` for the selected vault, never per keystroke (about 85 ms at 10,000 entries). The kind filter applies in the controller to the list result (core has no kind filter). Folder rows and counts come from `entry().folders(vault)`; "No folder" counts `list(vault, FolderFilter::NoFolder)`.
 - Text elides at the right; titles use `overflow: elide`.
 - Warnings added 2026-11-01 (§3.1, §5, §8): a per-vault fork banner when `VaultSummary.forked` is non-empty: "This device identity is in use on two computers. Remove p2pass data on one of them and pair it again." (names the device); a window-level banner while `node.lan_blocked()` / `CoreEvent::LanBlocked { blocked: true }`: "LAN sync is blocked by macOS settings. Allow p2pass in System Settings → Privacy & Security → Local Network." with a button that opens `x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork` (SQ32).
+- Status detail lines (1C carry-forward; `VaultStatusVm.detail`, small text under the status line):
+  - `NoPeers` and `relay_online == Some(false)`: "No relay server is reachable from this network, so devices on other networks cannot be found. Devices on this network still sync." (1C manual L2: a carrier DNS hid the n0 relay, and the only sign was `NoPeers`). `relay_online` comes from the `OnlineCheck` of Task 3: `main` calls it with 5 s once after bind, then with 2 s every 60 s on the runtime, and passes the result to `set_relay_online`.
+  - `NoPeers` otherwise, for a vault with another member: "If your other device is on, the path to it may be relay-only. A slow first connection can show this instead of 'sync paused'." (1C final M3: a `DirectOnly` connect can outlast core's 30 s wait and end as `Unreachable`.)
+  - `Syncing` for more than 2 minutes without a change: "Sync is taking long. On a very slow connection (below about 20 KB/s) sync restarts often." (1C residual: the 30 s write stall.)
+- "About sync" sheet (static text, opened from a "?" button next to the status line): relayed sync is off by default and both devices must turn it on (§2, ADR 0002); what the LAN-blocked banner means; the slow-link note; and the accepted limits (1C Known residuals): "Sync can be slow or fail for some devices when more than 4 of your devices share one public IP address, when you share more than 32 vaults with one device, or when more than about 16 devices share one IPv6 network." Also SQ39: "After a device leaves a vault over a relayed path, it can still show as 'reachable only via relay' until a direct path appears."
+- Known behaviour for tests and Task 13 (1C manual notes 4 and 5): only the side that dialed shows `Paused`; the other side shows `NoPeers` until its own next dial.
+- Not in this task: damage and missing topic-key diagnostics (open, see Task 1 "Carry-forward with no 1D task"); the custom relay setting (deferred, same list).
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -188,6 +281,7 @@ Snapshots: `onboarding`, `lock`, `lock-wrong-password`.
 #[tokio::test] async fn search_spans_vaults_and_clears_selection() {}
 #[tokio::test] async fn paused_status_names_device_and_shows_toggle() {}
 #[tokio::test] async fn quarantine_banner_appears() {}
+#[tokio::test] async fn no_relay_reason_shown_for_no_peers() {} // set_relay_online(false) → the relay detail line
 ```
 
 Snapshots: `main-empty`, `main-two-vaults`, `main-paused`, `main-forked`, `main-lan-blocked`, `long_names_elide` (512-byte title, emoji, Arabic text).
@@ -201,12 +295,14 @@ Snapshots: `main-empty`, `main-two-vaults`, `main-paused`, `main-forked`, `main-
 - Create: `apps/desktop/src/controller/entries.rs`, `apps/desktop/src/platform/clipboard.rs`, `apps/desktop/ui/{detail,edit,generator}.slint`
 
 **Interfaces:**
-- Produces: `DetailVm { title, kind, rows: Vec<FieldRow>, folder_name: Option<String> }`, `FieldRow { label, value: String /* masked "••••••" when concealed */, concealed: bool, copyable: bool, multiline: bool }`; `EditForm` per kind (one struct per kind, fields as `String`); `AppController::{select_entry, reveal(field), hide, copy(field), new_entry(kind), edit_entry, save_edit, cancel_edit, delete_entry, generate(mode)}`.
-- Concealed fields (password, cvv, card number, private key, TOTP secret) show only after a click (§8); `reveal` calls `entry().get()` and keeps the value only in `UiState.revealed`; selection change, hide and lock drop it. Copy writes with arboard, starts a 90 s timer, and clears the clipboard then — and on lock — only if it still holds the copied value (SQ15). Login detail shows the current TOTP code and seconds left (`p2pass_core::totp::code`, 1 s `slint::Timer`).
+- Produces: `DetailVm { title, kind, rows: Vec<FieldRow>, folder_name: Option<String> }`, `FieldRow { label, value: String /* masked "••••••" when concealed */, concealed: bool, copyable: bool, multiline: bool }`; the fields of `LoginForm`, `SshKeyForm`, `CardForm`, `IdentityForm`, `PasskeyForm` (Task 3 defined them empty; fields as `String`, names as in `p2pass_core::model`); `AppController::{select_entry, reveal(field), hide, copy(field), new_entry(kind), edit_entry, save_edit, cancel_edit, delete_entry, generate(mode)}`.
+- Concealed fields (password, cvv, card number, private key, TOTP secret) show only after a click (§8); `reveal` calls `entry().get()` and keeps the value only in `UiState.revealed`; selection change, hide and lock drop it. Copy writes with arboard, starts a 90 s timer, and clears the clipboard then — and on lock — only if it still holds the copied value (SQ15). Login detail shows the current TOTP code and seconds left (`p2pass_core::totp::code(secret, unix_s) -> Result<(String, u32)>`, 1 s `slint::Timer`).
+- `get` of a damaged entry returns `Schema` or `Storage`, not `NotFound` (1A carry-forward): the detail shows "This item could not be read on this device." `folder_name` resolves `Entry.folder` against `entry().folders(vault)`; an id that is not there shows no folder name.
 - Passkey (SQ12): detail shows `rp_id`, `rp_name`, `user_name`, created date; edit allows `rp_name` and `user_name`; delete; no "New Passkey" in the new-item menu.
-- Lost-version notice (§4.4, §8, SQ27): when `EntrySummary.lost_version`, the detail shows "Another version of this item was saved on another device at the same time. It is stored but not shown." with a "Dismiss" button (`entry().dismiss_lost_versions`); the list row shows a small warning mark.
-- Generator panel in the Login edit form: length 4–128 (default 20), lower / upper / digits / symbols, passphrase mode (words 3–20, separator), "Use" fills the password field.
-- Edit forms refuse a title over 512 bytes with an inline message (§4.3).
+- Lost-version notice (§4.4, §8, SQ27): when `EntrySummary.lost_version`, the detail shows "Another version of this item was saved on another device at the same time. It is stored but not shown." with a "Dismiss" button (`entry().dismiss_lost_versions`); the list row shows a small warning mark (`EntryRow.lost_version`, Task 5). A save also dismisses (core does it).
+- Generator panel in the Login edit form: length 4–128 (default 20), lower / upper / digits / symbols, passphrase mode (words 3–20, separator, capitalize), "Use" fills the password field. `generate` maps to `generator::Mode::Chars { length, lower, upper, digits, symbols }` or `Mode::Passphrase { words, separator, capitalize }`; core returns `Schema` for a bad length, word count or an empty set selection.
+- Edit forms refuse a title over 512 bytes (`schema::NAME_LIMIT`) with an inline message (§4.3). Save errors as in "Core and net-iroh API as built" (`TooLarge`, `OwnHistoryBehind`, `Locked`). Delete asks first (`Modal::Confirm` with `ConfirmAction::DeleteEntry`).
+- Own device identity forked (1B carry-forward, SQ40): local writes still succeed but never sync. When the entry's `VaultSummary.forked` holds a member with `is_self`, the edit form shows above Save: "Changes saved on this Mac do not sync while its device identity is in use on two computers."
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -234,7 +330,7 @@ Add to the test list: `#[tokio::test] async fn lost_version_notice_dismiss_and_s
 - Create: `apps/desktop/src/controller/secret.rs`, `apps/desktop/ui/secret_edit.slint`
 
 **Interfaces:**
-- Produces: `SecretForm { title: String, fields: Vec<SecretFieldForm>, notes: String, confirm_on_use: bool, size: usize, limit: usize, errors: Vec<String> }`, `SecretFieldForm { name: String, value: FieldValueForm, concealed: bool }`, `enum FieldValueForm { Text(Zeroizing<String>), Bytes { len: usize, data: Zeroizing<Vec<u8>> } }`; `AppController::{secret_add_field, secret_rename_field, secret_move_field(from, to), secret_remove_field, secret_set_text, secret_load_file(path), secret_save_file(field, path), secret_toggle_concealed, secret_toggle_confirm}`.
+- Produces: the fields of `SecretForm`, the `KindForm::Secret` payload that Task 3 defined empty (R3): `SecretForm { title: String, fields: Vec<SecretFieldForm>, notes: String, confirm_on_use: bool, size: usize, limit: usize, errors: Vec<String> }` (`limit` = `record::RECORD_LIMIT`; field names at most `schema::FIELD_NAME_LIMIT` bytes; core types `model::{Secret, SecretField, SecretValue::{Text, Bytes}}`), `SecretFieldForm { name: String, value: FieldValueForm, concealed: bool }`, `enum FieldValueForm { Text(Zeroizing<String>), Bytes { len: usize, data: Zeroizing<Vec<u8>> } }`; `AppController::{secret_add_field, secret_rename_field, secret_move_field(from, to), secret_remove_field, secret_set_text, secret_load_file(path), secret_save_file(field, path), secret_toggle_concealed, secret_toggle_confirm}`.
 - Behaviour (§8, ADR 0023): add, rename, reorder (up / down buttons) and remove fields; each field is multiline text (`TextEdit`) or bytes ("Load from file", `rfd` open panel); concealed or not. The form shows "*size* of 65,536 bytes" from `entry().measure()` after each change (debounced 300 ms) and disables Save above the limit, on an empty or duplicate field name, or a name over 128 bytes, each with a message. Detail: concealed values after a click; a bytes value shows its size and "Save to file" (`rfd` save panel), never the content; text fields have a copy button; the `confirm_on_use` flag is shown.
 
 - [ ] **Step 1: Write the failing tests**:
@@ -260,8 +356,9 @@ Snapshots: `secret-edit`, `secret-edit-over-limit`, `secret-detail`.
 
 **Interfaces:**
 - Produces: `AppController::{create_folder(vault, name), rename_folder, delete_folder, set_entry_folder(entry, Option<EntryId>), move_to_vault_prompt(entry), move_to_vault_confirm(target)}`.
-- Sidebar: create / rename / delete a folder (delete confirmation: "Delete folder *name*? Its items move to No folder."). Edit forms have a Folder picker (folders of the entry's vault + "No folder"). Drag an item from the list onto a sidebar folder of the same vault to move it there: use `DragArea`/`DropArea` if Slint 1.18 has them (Task 1 Step 4); otherwise a pointer-tracking `TouchArea` on the row that, on release over a folder row, calls `set_entry_folder`.
-- "Move to vault…" is a separate action with its own dialog (§8): "Move *title* to *target vault*? This re-encrypts the item under the other vault's key and changes which devices hold it. After sync, devices that hold only *source vault* normally no longer show the item. Earlier versions stay in *source vault*'s history." Confirm → `entry().move_to_vault`.
+- Core has no folder calls (see "Core and net-iroh API as built"): `create_folder` = `entry().save(vault, &Entry::new(EntryBody::Folder(Folder { name })))`; `rename_folder` = `get` → change `name` → `save`; `delete_folder` = `entry().delete(vault, folder)` (items are not rewritten; they show under "No folder" at list time, ADR 0022); `set_entry_folder` = `get` → set `entry.folder` → `save` (a new record). Folder names: 1 to 512 bytes.
+- Sidebar: create / rename / delete a folder (delete confirmation, `ConfirmAction::DeleteFolder`: "Delete folder *name*? Its items move to No folder."). Edit forms have a Folder picker (`entry().folders(vault)` of the entry's vault + "No folder"; an `Entry.folder` that is not in that list shows as "No folder"). Drag an item from the list onto a sidebar folder of the same vault to move it there with `DragArea` / `DropArea` (in Slint 1.18.1; winit has no native drag, so Slint runs the in-window drag). Pattern from `slint-1.18.1/tests/native_drag.rs`: the row has `DragArea { allow-move: true; data: root.entry-drag-data(index); }` with `pure callback entry-drag-data(int) -> data-transfer` (Rust: `slint::DataTransfer::from(SharedString::from("<vault hex>:<entry hex>"))`); the folder row has `DropArea { can-drop(e) => { root.can-drop-entry(e.data, index) ? DragAction.move : DragAction.none } dropped(e) => { root.drop-entry(e.data, index); return e.proposed-action; } }`; Rust reads `data.plain_text()`, refuses a folder of another vault in `can-drop-entry`, and calls `set_entry_folder` in `drop-entry`.
+- "Move to vault…" is a separate action with its own dialog (§8), `ConfirmAction::MoveToVault`: "Move *title* to *target vault*? This re-encrypts the item under the other vault's key and changes which devices hold it. After sync, devices that hold only *source vault* normally no longer show the item. Earlier versions stay in *source vault*'s history." Confirm → `entry().move_to_vault(from, entry, to)`, which returns the new id (select it). Core refuses a folder (`Schema`), so a folder has no "Move to vault…".
 
 - [ ] **Step 1: Write the failing tests**:
 
@@ -281,16 +378,26 @@ Snapshots: `sidebar-folders`, `move-to-vault-dialog`.
 
 **Files:**
 - Create: `apps/desktop/src/controller/invite.rs`, `apps/desktop/src/qr.rs`, `apps/desktop/src/platform/attention.rs`, `apps/desktop/ui/{invite,join,join_confirm,settings}.slint`
+- Modify: `apps/desktop/src/main.rs` (the quit sequence first drops every `JoinConfirm` modal)
 
 **Interfaces:**
-- Consumes: `InviteApi::{create, cancel, confirm, accept}`, `JoinSession::{sas, finish}`, `Node::leave`, `VaultApi::{members, set_allow_relay}`, events `JoinConfirm`, `JoinConfirmClosed`, `JoinAdmittedNoAck`.
-- Produces: `qr::encode(code: &str) -> slint::Image` (qrcode, alphanumeric mode, error correction M, 8 px modules, quiet zone 4); `enum Modal { JoinConfirm { request, device_name, vault_name, sas }, Info(String), Confirm(..) }`; `AppController::{open_invite(vault), close_invite, join_with_code(code), allow_join(request), decline_join(request), leave_vault(vault)}`.
-- Invite sheet (§6, §8): QR + the copyable string + a countdown to the 10-minute expiry; closing the sheet cancels the invite.
-- Join sheet: paste field, "Join" → shows "Code: 123 456 — check that the other Mac shows the same code", then waits; outcomes: "Joined *vault*", "Join was rejected", "The other Mac is reachable only via relay — joining needs a direct connection" (`Transport(RelayOnly)`).
-- Join-confirm modal, verbatim §6: "*device_name* wants to join *vault name*. Code: **123 456** — does the joining device show the same code? Allow?" with Allow / Decline. It goes in front of any open form (the form stays underneath), a second request queues; `JoinConfirmClosed` removes its modal. When the app is not active: `NSApplication.activateIgnoringOtherApps` + `requestUserAttention(.critical)` (`platform::attention`) — §8 "system notification brings it forward" (SQ24: dock attention, not a `UNUserNotification`, because a notification needs a signed bundle).
+- Consumes: `InviteApi::{create, cancel, confirm, accept}`, `JoinSession::{sas, vault_id, finish}`, `Node::leave`, `VaultApi::{members, set_allow_relay}`, events `JoinConfirm`, `JoinConfirmClosed`, `JoinAdmittedNoAck`, `VaultsChanged`; `OnlineCheck` (Task 3).
+- Produces: `qr::encode(code: &str) -> slint::Image` (qrcode, alphanumeric mode, error correction M, 8 px modules, quiet zone 4; pixels into a `slint::SharedPixelBuffer<Rgba8Pixel>`, then `slint::Image::from_rgba8`; build the image on the UI thread); the handling of `Modal::{JoinConfirm, Info}` and `ConfirmAction::LeaveVault` (Task 3 defined them); `AppController::{open_invite(vault), close_invite, join_with_code(code), allow_join(request), decline_join(request), leave_vault(vault)}`.
+- Invite sheet (§6, §8): QR + the copyable string + a countdown to the 10-minute expiry; closing the sheet cancels the invite (`invite().cancel(&ticket)`). `open_invite` first awaits `(online)(5 s)` and then calls `invite().create(vault)` (1C carry-forward: right after bind `addr_hints()` has no relay URL, so an invite made in the first seconds holds direct addresses only; the result of `online` does not block the invite). Countdown from `InviteTicket.expires_at` (the inviter's wall clock in ms, advisory; the node's own 10-minute timer decides). `create` errors: `Locked` → nothing; `NotFound` → "This vault cannot be shared from this Mac."; `Transport(Closed)` (after shutdown) → nothing. On `Locked` the sheet closes (core burns every pending invite on lock).
+- Join sheet: paste field, "Join" → `invite().accept(code)` → shows "Code: 123 456 — check that the other Mac shows the same code" (`JoinSession::sas()`, `Display` gives "123 456"), then awaits `finish()`. Outcomes, each core result to one text:
+  - `accept` → `Err(Schema(_))` (not an invite): "This is not a p2pass invite code."
+  - `accept` → `Err(JoinRejected)` (an invite of this Mac); `finish` → `Err(JoinRejected)` (decline, the 2 min 30 s wait, an offer that does not check, a failed install): "Join was rejected"
+  - `accept` or `finish` → `Err(Transport(RelayOnly))`: "The other Mac is reachable only via relay — joining needs a direct connection"
+  - `accept` → `Err(Transport(Unreachable | Timeout | Closed | Other(_)))`: "Could not reach the other Mac. Keep its invite open and try again."
+  - `finish` → `Err(Transport(_))` other than `RelayOnly`: "The connection to the other Mac was lost. Create a new invite and try again."
+  - `finish` → `Ok(vault)`: "Joined *vault*" (name from `vault().list()`).
+  - `Err(Locked)`, or any result that arrives after `Locked`: no text (the lock clears the sheet). A vault that was installed just before the lock shows after unlock (1B final M7).
+  - Any other error: "Join failed. Try again with a new invite."
+- Join-confirm modal, verbatim §6: "*device_name* wants to join *vault name*. Code: **123 456** — does the joining device show the same code? Allow?" with Allow / Decline (`invite().confirm(request, allow)`). It goes in front of any open form (the form stays underneath), a second request queues behind the first (Task 3 order rule); `JoinConfirmClosed` removes its modal. `device_name` is the joining device's own text (core strips control and bidi characters and cuts it at 512 bytes, 1B carry-forward): show it in a plain `Text` with `overflow: elide`, never as styled text. When the app is not active: `NSApplication.activateIgnoringOtherApps` + `requestUserAttention(.critical)` (`platform::attention`) — §8 "system notification brings it forward" (SQ24: dock attention, not a `UNUserNotification`, because a notification needs a signed bundle).
+- Core sends no `JoinConfirmClosed` when the node shuts down, and a dialog can open after a leave of its vault (it stays until the answer or the timeout; 1B carry-forward): the quit sequence (Task 3) drops every `JoinConfirm` modal first. After "Allow" core sends no event if the admit fails (1B carry-forward): the modal closes, and Settings → Devices shows the new device when `VaultsChanged` comes.
 - `JoinAdmittedNoAck` → info modal, verbatim: "*device_name* was added to *vault name* but may not have received the key. If it doesn't appear in sync, create a new invite."
-- Leave vault: confirm "Leave *vault*? This Mac deletes its copy. Other devices keep the vault." → `node.leave`.
-- Settings → Devices: per vault, the member list (`name` or the first 8 hex characters of the `PeerId`, "this Mac" for self).
+- Leave vault: confirm (`ConfirmAction::LeaveVault`) "Leave *vault*? This Mac deletes its copy. Other devices keep the vault." → `node.leave(vault)`. Errors: `Transport(Timeout)` → "Could not leave *vault* now. Try again in a moment." (the call may already have cut its sessions or burned its invite, 1B carry-forward); `NotFound` → reload the list; `Locked` → nothing.
+- Settings → Devices: per vault, the member list (`name` or the first 8 hex characters of `PeerId::to_hex()`, "this Mac" for `is_self`); it reloads on `VaultsChanged` (also sent on a member change and on `set_allow_relay`).
 
 - [ ] **Step 1: Write the failing tests** (two controllers on one `MemNetwork`):
 
@@ -316,7 +423,7 @@ Snapshots: `invite-sheet`, `join-confirm`, `join-waiting`, `settings-devices`.
 - Modify: `apps/desktop/src/qr.rs`, `apps/desktop/ui/join.slint`
 
 **Interfaces:**
-- Produces: `qr::decode(frame: &image::GrayImage) -> Option<String>` (rqrr; returns only strings that start with `P2PASS1:`); `platform::camera::Scanner::start(on_frame: impl Fn(slint::SharedPixelBuffer<Rgb8Pixel>) + Send, on_code: impl FnOnce(String) + Send) -> Result<Scanner>` (nokhwa, AVFoundation backend, 1280×720 or the nearest, ~10 decoded frames per second), `Scanner::stop()`.
+- Produces: `qr::decode(frame: &image::GrayImage) -> Option<String>` (rqrr; returns only strings that start with `P2PASS1:`); `platform::camera::Scanner::start(on_frame: impl Fn(slint::SharedPixelBuffer<slint::Rgb8Pixel>) + Send, on_code: impl FnOnce(String) + Send) -> Result<Scanner>` (nokhwa, AVFoundation backend, 1280×720 or the nearest, ~10 decoded frames per second), `Scanner::stop()`. The pixel buffer crosses threads (`SharedPixelBuffer` of `Rgb8Pixel` is `Send`); `slint::Image::from_rgb8(buffer)` runs in the UI-thread closure.
 - Join sheet "Scan QR": camera preview in an `Image`; the first decoded code fills the field and starts the join; camera stops on success, on cancel and when the sheet closes. If camera access is denied: "Camera access is off. Allow it in System Settings → Privacy & Security → Camera, or paste the code."
 
 - [ ] **Step 1: Write the failing test** `decode_finds_code_in_photo_like_frame` — render a code with `qr::encode`, paste it rotated 7° and scaled into a 1280×720 noisy gray frame, `qr::decode` returns it; a QR with another payload returns `None`.
@@ -332,14 +439,21 @@ Snapshots: `invite-sheet`, `join-confirm`, `join-waiting`, `settings-devices`.
 
 **Interfaces:**
 - Produces: `pub fn should_lock(idle_secs: u64, minutes: u32) -> bool` (`idle_secs >= minutes × 60`, `minutes == 0` = never); `platform::idle::system_idle_secs() -> u64` (`CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType)`, SQ17); `platform::sleep::on_will_sleep(f: impl Fn() + Send + 'static)` (`NSWorkspaceWillSleepNotification` observer).
-- A 15 s `slint::Timer` checks idle while unlocked; system sleep locks; menu bar (`MenuBar`): p2pass → Lock (⌘L), Settings… (⌘,), Quit (⌘Q); Edit menu with the standard text commands. Settings → General: auto-lock after 1, 5, 15 (default), 30, 60 minutes, or Never (`settings().set_auto_lock_minutes`). "Change master password" (§7): current / new / confirm fields, inline errors (`WrongPassword`, mismatch, empty), busy state during the two Argon2id runs, then `core.change_password`; afterwards, if `biometric().status() != Unavailable` (Task 12), offer re-enrolment (§7 step 4). `AppController::change_password(old, new, confirm)`.
+- A 15 s `slint::Timer` checks idle (`AppController::on_idle_tick(idle_secs)`); system sleep locks (`AppController::on_system_sleep()`). Both call `core.lock()` only when `core.lock_state() == LockState::Unlocked` (1A carry-forward: a `lock()` while locked cancels an unlock in progress, so the password the user just typed would be lost). The explicit Lock of the menu always locks (Task 4).
+- Menu bar (`MenuBar`; Task 1 Step 4): on macOS Slint 1.18.1 builds the app menu itself (About, Services, Hide, Hide Others, Show All, Quit ⌘Q) and adds the `MenuBar` menus after it. It has no menu roles, so Settings cannot go into the app menu, and a Slint "Edit" menu cannot use the native text commands (its ⌘C would take the key from the text fields). So: one menu `Menu { title: "Vault"; MenuItem { title: "Lock"; shortcut: @keys(Control + L); } MenuSeparator {} MenuItem { title: "Settings…"; shortcut: @keys(Control + ","); } }`; Slint's `Control` is ⌘ on macOS. No Edit menu: the text fields handle ⌘C, ⌘V, ⌘X, ⌘A and ⌘Z themselves (Task 13 D7 checks them). Quit is the app menu's own item; Task 3's will-terminate observer runs the quit sequence.
+- Settings → General: auto-lock after 1, 5, 15 (default), 30, 60 minutes, or Never (`settings().set_auto_lock_minutes`, 0 = Never). "Change master password" (§7): current / new / confirm fields, inline errors (`WrongPassword` → "Wrong password", mismatch, empty), busy state during the two Argon2id runs, then `core.change_password(old, new)`; `Err(Locked)` → no text. `AppController::change_password(old, new, confirm)`. After a success the controller calls one hook, `after_password_change()`, which does nothing in this task; Task 12 fills it with the re-enrolment offer (§7 step 4) when `biometric().status() != Unavailable` (R4: `BiometricApi` does not exist before Task 12).
 
 - [ ] **Step 1: Write the failing tests**:
 
 ```rust
 #[test] fn should_lock_table() { assert!(!should_lock(899, 15)); assert!(should_lock(900, 15)); assert!(!should_lock(u64::MAX, 0)); }
 #[tokio::test] async fn auto_lock_setting_persists() {}
-#[tokio::test] async fn change_password_then_old_fails_and_reenrol_offered() {}
+#[tokio::test] async fn change_password_then_old_fails() {} // R4: the re-enrol assertion is in Task 12
+#[tokio::test] async fn idle_and_sleep_never_lock_while_locked() {
+    // setup with KdfParams { m_kib: 16_384, t: 2, p: 1 }, lock; start unlock_password on the runtime;
+    // while it runs call on_system_sleep() and on_idle_tick(u64::MAX) → the unlock still ends Ok and
+    // the page is Main
+}
 ```
 
 - [ ] **Step 2–4: Run (FAIL) → implement → run (PASS)** `cargo test -p p2pass-desktop`.
@@ -354,22 +468,25 @@ Snapshots: `invite-sheet`, `join-confirm`, `join-waiting`, `settings-devices`.
 
 **Files:**
 - Create: `crates/core/src/biometric.rs`, `apps/desktop/bundle/p2pass.entitlements`
-- Modify: `crates/core/src/{core,keystore,password}.rs`, `crates/core/Cargo.toml` (macOS: objc2, objc2-foundation, objc2-local-authentication, block2, Security via objc2-security or security-framework), `apps/desktop/ui/{onboarding,lock}.slint`, `apps/desktop/src/controller/lock.rs`
+- Modify: `crates/core/src/{lib,core,keystore,password}.rs`, `crates/core/Cargo.toml` (macOS: objc2, objc2-foundation, objc2-local-authentication, block2, Security via objc2-security or security-framework), `apps/desktop/ui/{onboarding,lock}.slint`, `apps/desktop/src/controller/{lock,settings}.rs`
 
 **Interfaces:**
-- Produces: `BiometricApi::{status, enroll, disable, unlock}`, `BiometricStatus` (index). Internals:
+- Produces: `BiometricApi::{status, enroll, disable, unlock}`, `BiometricStatus` (index), `Core::biometric()`, re-exported from the crate root. Internals:
 
 ```rust
-pub(crate) struct CachePayload { generation: u64, boot_session: u64, local_key: [u8; 32] } // canonical CBOR (1A Task 12)
+// The payload exists since 1A: `pub(crate) struct BiometricCachePayload { generation: u64, boot_session: u64,
+// local_key: Vec<u8> }` in core.rs (canonical CBOR with serde names, deny_unknown_fields). Reuse it; no second struct.
+// `Core::open` already deletes an item of another generation (`drop_stale_biometric_cache`), and
+// `change_password` deletes it after the commit (SQ38). Unlock still compares the generation (1A carry-forward).
 pub(crate) enum Verdict { Use, DeleteAndRequirePassword }
-pub(crate) fn check_cache(p: &CachePayload, key_generation: u64, boot_session: u64) -> Verdict;
+pub(crate) fn check_cache(p: &BiometricCachePayload, key_generation: u64, boot_session: u64) -> Verdict;
 pub(crate) fn boot_session() -> u64;   // sysctl kern.boottime (tv_sec * 1_000_000 + tv_usec)
 pub(crate) enum Prompt { LocalAuthentication(Retained<LAContext>), #[cfg(test)] Manual(tokio::sync::oneshot::Receiver<bool>) }
 ```
 
 - Keychain item (§4.1): generic password, service `dk.fremvaerk.p2pass.desktop`, account `biometric-local-key`, `kSecUseDataProtectionKeychain = true`, `kSecAttrAccessGroup = "<TeamID>.dk.fremvaerk.p2pass.desktop"`, access control `SecAccessControlCreateWithFlags(kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, kSecAccessControlBiometryCurrentSet)`. `KeyStore`'s `"biometric-local-key"` account maps to this item on macOS; `MemoryKeyStore` keeps the 1A behaviour for tests.
-- `unlock()`: one objc2 `LAContext` per attempt (SQ8; no robius-authentication, because `invalidate()` must reach the context that shows the prompt). `evaluatePolicy(DeviceOwnerAuthenticationWithBiometrics, "unlock p2pass")`; the reply runs on a LocalAuthentication queue and completes a oneshot. On success: `SecItemCopyMatching` with `kSecUseAuthenticationContext = ctx` (no second prompt) → payload → `check_cache` with `devices.key_generation` and `boot_session()` → `Use`: unlock with the local key; `DeleteAndRequirePassword`: delete the item, return `BiometricInvalidated`. The future also `select!`s on the core's lock channel: `lock()` calls `ctx.invalidate()` (reply `LAError.appCancel`, -9) and the call returns `BiometricCancelled` (§7, ADR 0025). OS lockout or `errSecItemNotFound` (biometry set changed) → `BiometricInvalidated` → password.
-- `enroll()` (needs `Unlocked`): delete any old item, add a new one with the current generation and boot session. `status()`: `Unavailable` if `canEvaluatePolicy` fails or the item cannot be added (`errSecMissingEntitlement` -34018: unsigned build), `Enrolled` if the item exists, else `NotEnrolled`. `change_password` already deletes the item (1A Task 17); the controller then offers re-enrolment.
+- `unlock()`: one objc2 `LAContext` per attempt (SQ8; no robius-authentication, because `invalidate()` must reach the context that shows the prompt). `evaluatePolicy(DeviceOwnerAuthenticationWithBiometrics, "unlock p2pass")`; the reply runs on a LocalAuthentication queue and completes a oneshot. On success: `SecItemCopyMatching` with `kSecUseAuthenticationContext = ctx` (no second prompt) → payload → `check_cache` with `devices.key_generation` and `boot_session()` → `Use`: unlock with the local key; `DeleteAndRequirePassword`: delete the item, return `BiometricInvalidated`. The future also `select!`s on the core's lock channel: `lock()` calls `ctx.invalidate()` (reply `LAError.appCancel`, -9) and the call returns `BiometricCancelled` (§7, ADR 0025). A `lock()` while already locked sends no `Locked` event (`Core::lock`: "Without unlocked state there is nothing to zeroize and no event"), so for ⌘L during the prompt the `Err(BiometricCancelled)` of this future is the only signal; the controller then stays on the lock screen with no error text. OS lockout or `errSecItemNotFound` (biometry set changed) → `BiometricInvalidated` → password.
+- `enroll()` (needs `Unlocked`): delete any old item, add a new one with the current generation and boot session. `status()`: `Unavailable` if `canEvaluatePolicy` fails or the item cannot be added (`errSecMissingEntitlement` -34018: unsigned build), `Enrolled` if the item exists, else `NotEnrolled`. `change_password` already deletes the item (1A Task 17); the controller then offers re-enrolment: Task 12 fills the `after_password_change()` hook of Task 11 (R4).
 - UI: onboarding offers "Use Touch ID to unlock" after setup when `status() == NotEnrolled`; the lock screen shows "Unlock with Touch ID" when `Enrolled` and starts it once on app activation; Settings has a Touch ID switch.
 - `p2pass.entitlements`: `com.apple.application-identifier = "<TeamID>.dk.fremvaerk.p2pass.desktop"`, `com.apple.developer.team-identifier = "<TeamID>"`, `keychain-access-groups = ["<TeamID>.dk.fremvaerk.p2pass.desktop"]`; `make-app.sh --sign` substitutes the Team ID. The values must match the provisioning profile (the Xcode-generated macOS development profile for `dk.fremvaerk.p2pass.desktop` with the Keychain Sharing capability; a free Personal Team profile can expire after a few days — regenerate it in Xcode).
 
@@ -386,10 +503,12 @@ pub(crate) enum Prompt { LocalAuthentication(Retained<LAContext>), #[cfg(test)] 
 #[tokio::test] async fn reboot_deletes_item_and_requires_password() {}
 ```
 
+Controller test (`apps/desktop/tests/controller.rs`, R4): `#[tokio::test] async fn change_password_offers_reenrol_when_available() {}` — after `change_password`, the re-enrol offer shows when `biometric().status() != Unavailable` and does not show when it is `Unavailable`.
+
 - [ ] **Step 2: Run** `cargo test -p p2pass-core biometric` — Expected: FAIL; implement; Expected: PASS.
 - [ ] **Step 3: Probe the entitlement first.** A 20-line `#[ignore]` test (or `examples/keychain_probe.rs`) run from a bundle signed with `make-app.sh --sign` (Task 2) adds and reads one `biometryCurrentSet` item. Expected: add succeeds (not -34018), read shows the Touch ID prompt. Only then implement the macOS backend (`LocalAuthentication` prompt + Keychain item) and the UI pieces above.
 - [ ] **Step 4: Build signed** `apps/desktop/bundle/make-app.sh --sign "Apple Development: <name> (<id>)" --profile <path>.provisionprofile` — Expected: `codesign -d --entitlements - target/p2pass.app` lists the access group, `security cms -D -i target/p2pass.app/Contents/embedded.provisionprofile` shows the same Team ID and bundle id, and the app launches.
-- [ ] **Step 5: Manual checks** (record in `docs/testing/desktop-manual.md`, items T1–T6): **T1** enrol → lock → Touch ID unlocks; **T2** Cancel in the prompt → stays locked, password works; **T3** ⌘L (or auto-lock) while the prompt is open → the prompt closes, app locked; **T4** reboot → Touch ID refused, password required, re-enrol offered; **T5** change password → item deleted, re-enrol offered; **T6** add a fingerprint in System Settings → `biometryCurrentSet` invalidates the item → password required.
+- [ ] **Step 5: Manual checks** (record in `docs/testing/desktop-manual.md`, items T1–T6): **T1** enrol → lock → Touch ID unlocks; **T2** Cancel in the prompt → stays locked, password works; **T3** ⌘L while the prompt is open → the prompt closes, app locked (idle and sleep do not call `lock()` while locked, Task 11, so they leave the prompt open); **T4** reboot → Touch ID refused, password required, re-enrol offered; **T5** change password → item deleted, re-enrol offered; **T6** add a fingerprint in System Settings → `biometryCurrentSet` invalidates the item → password required.
 - [ ] **Step 6: Commit** `git commit -m "feat(desktop): Touch ID unlock via biometry-bound Keychain item (ADR 0010)"`
 
 ### Task 13: Phase-1 acceptance on two Macs
@@ -397,8 +516,8 @@ pub(crate) enum Prompt { LocalAuthentication(Retained<LAContext>), #[cfg(test)] 
 **Files:**
 - Create / Modify: `docs/testing/desktop-manual.md`
 
-- [ ] **Step 1: Measure and record** (ADR 0025 asks for Skia numbers): release binary size (`stat -f %z`), first-frame time, RSS after 30 s on the main window (`ps -o rss=`).
-- [ ] **Step 2: Run the §12 desktop manual checklist** and record pass / fail with date, macOS version and build: D1 Touch ID incl. cancel (Task 12, or "blocked" under fork b); D2 reboot invalidation; D3 QR scan; D4 join-confirm incl. disconnect-after-admit (quit the joiner right after Allow → the no-ack message); D5 auto-lock and sleep; D6 IME — Ukrainian `пароль` and Japanese `ぱすわーど` → Space: composition inline, candidate window near the field; D7 typing, paste, selection, reveal button in the password field; D8 VoiceOver smoke test (lock screen, sidebar, list, detail, Copy / Show buttons, join-confirm dialog; a password field must not be read aloud); D9 Local Network permission on the **signed** app (Terminal runs do not count, TN3179): first launch → the macOS alert names p2pass with the `NSLocalNetworkUsageDescription` text; "Allow" → LAN sync works with the router uplink unplugged; "Don't Allow" → the LAN-blocked banner appears and internet sync still works. Caution: on macOS 27.2 and later, reset the decision with the remove (−) button in System Settings → Privacy & Security → Local Network (TN3179, updated 2026-10-06); on earlier macOS the decision cannot be reset, so test "denied" on a second macOS user account or in a VM; D10 device-key migration (Open decision 2): migrate or restore the device to a second macOS user account or a VM (Migration Assistant or a Time Machine restore); confirm the device key is readable and the `PeerId` is unchanged; if not, the user reconsiders decision 2; D11 forked identity: run the restored copy and the original against one vault → the fork banner appears on the third device and nothing loops in "syncing".
-- [ ] **Step 3: Run the index "Phase-1 end-to-end acceptance checklist"** on Macs A and B, every row, incl. internet-direct (B on a phone hotspot), LAN, and relay-only (`scripts/block-udp.sh on` on B). Record each row with its evidence (screenshot path or log line).
+- [ ] **Step 1: Measure and record** (ADR 0025 asks for Skia numbers): release binary size (`stat -f %z`), first-frame time, RSS after 30 s on the main window (`ps -o rss=`). Also write two notes into `docs/testing/desktop-manual.md` (1C carry-forward): "Known limits" — the accepted limits of the Task 5 "About sync" text (more than 4 member devices behind one public IP, more than 32 vaults shared with one device, more than about 16 devices on one IPv6 /64); and "Before an App Store build" — iroh's default feature `fast-apple-datapath` uses a private XNU API (fine for Developer ID).
+- [ ] **Step 2: Run the §12 desktop manual checklist** and record pass / fail with date, macOS version and build: D1 Touch ID incl. cancel (Task 12, or "blocked" under fork b); D2 reboot invalidation; D3 QR scan; D4 join-confirm incl. disconnect-after-admit (quit the joiner right after Allow → the no-ack message); D5 auto-lock and sleep; D6 IME — Ukrainian `пароль` and Japanese `ぱすわーど` → Space: composition inline, candidate window near the field; D7 typing, paste, selection, reveal button in the password field, and ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z in a text field (there is no Edit menu, Task 11); D8 VoiceOver smoke test (lock screen, sidebar, list, detail, Copy / Show buttons, join-confirm dialog; a password field must not be read aloud, and Accessibility Inspector must not show its text as the value, Task 4); D9 Local Network permission on the **signed** app (Terminal runs do not count, TN3179): first launch → the macOS alert names p2pass with the `NSLocalNetworkUsageDescription` text; "Allow" → LAN sync works with the router uplink unplugged; "Don't Allow" → the LAN-blocked banner appears and internet sync still works. Caution: on macOS 27.2 and later, reset the decision with the remove (−) button in System Settings → Privacy & Security → Local Network (TN3179, updated 2026-10-06); on earlier macOS the decision cannot be reset, so test "denied" on a second macOS user account or in a VM; D10 device-key migration (Open decision 2): migrate or restore the device to a second macOS user account or a VM (Migration Assistant or a Time Machine restore); confirm the device key is readable and the `PeerId` is unchanged; if not, the user reconsiders decision 2; D11 forked identity: run the restored copy and the original against one vault → the fork banner appears on the third device and nothing loops in "syncing".
+- [ ] **Step 3: Run the index "Phase-1 end-to-end acceptance checklist"** on Macs A and B, every row, incl. internet-direct, LAN, and relay-only (`scripts/block-udp.sh on` on B). Record each row with its evidence (screenshot path or log line). Internet-direct: put B on a second network without a symmetric NAT. The phone hotspot of 2026-11-03 had one and gave no direct path (`docs/testing/net-iroh-manual.md` L2), so that row is not proven yet. On the same two networks also run the open net-iroh item L2 with `p2pass-node` (`docs/testing/net-iroh-manual.md`: relay→direct upgrade, relay byte counters at keep-alive level during a large `DirectOnly` transfer). If B's network hides the n0 relay (L2 found a carrier DNS that did), the status shows the "No relay server is reachable" line of Task 5: record it and use another network. Relay-only: the side that dials shows "*device* reachable only via relay — sync paused"; the other side can show "No other device online" until its own next dial (1C manual notes 4 and 5).
 - [ ] **Step 4: Run** `scripts/check.sh` — Expected: PASS.
 - [ ] **Step 5: Commit** `git commit -m "test(desktop): phase 1 acceptance record"`. If any row fails, open a follow-up task in this plan instead of marking phase 1 done.

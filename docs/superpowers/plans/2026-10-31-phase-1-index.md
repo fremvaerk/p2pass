@@ -318,7 +318,7 @@ impl BiometricApi<'_> {
 
 ### Desktop
 
-1D consumes only the items above. It adds no core API of its own except `BiometricApi`, which it implements inside `crates/core`.
+1D consumes the items above and, from `p2pass-net-iroh` (1C), `IrohTransport::{bind, online, close}`, `IrohConfig::default()` and `RelayChoice`. It adds two core items of its own: `BiometricApi` (1D Task 12), which it implements inside `crates/core`, and `pub const TEST_FEATURES_ENABLED: bool` in `crates/core/src/lib.rs` (1D Task 2: true when `test-keystore`, `mem-transport` or `testutil` is on; the desktop refuses to start then).
 
 Room left for later phases (not planned here): the connected-app socket server goes in a `apps/desktop/src/connected_apps/` module on the Rust side (phase 2); the `clients` table and the ACL clean-up in Leave come with a phase-2 migration; `crates/ffi` wraps the same `Core`/`Node` API (phase 3).
 
