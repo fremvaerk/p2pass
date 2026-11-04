@@ -187,6 +187,7 @@ impl Core {
     pub fn search(&self, query: &str) -> Result<Vec<EntrySummary>>; // all vaults, all folders
     pub fn settings(&self) -> SettingsApi<'_>;
     pub fn biometric(&self) -> BiometricApi<'_>;                    // 1D
+    pub fn diagnostics(&self) -> Result<Diagnostics>;               // 1D Task 4a (R7); Err(Locked) while locked
 }
 
 impl VaultApi<'_> {
@@ -235,6 +236,10 @@ pub struct EntrySummary { pub vault: VaultId, pub id: EntryId, pub kind: Kind, p
                           pub folder: Option<EntryId>, pub field_names: Vec<String>,
                           pub lost_version: bool /* parallel edit lost and not dismissed, §4.4 */ }
 pub struct MemberInfo { pub peer: PeerId, pub name: Option<String>, pub is_self: bool }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics { pub unreadable_vaults: Vec<VaultId>, pub damaged_vaults: Vec<VaultId>, // 1D Task 4a
+                         pub damaged_entries: usize, pub skipped_rows: usize,
+                         pub missing_topic_keys: Vec<VaultId> /* topic-key item missing: the vault never syncs */ }
 
 pub struct SettingsApi<'a>;
 impl SettingsApi<'_> {
@@ -318,7 +323,7 @@ impl BiometricApi<'_> {
 
 ### Desktop
 
-1D consumes the items above and, from `p2pass-net-iroh` (1C), `IrohTransport::{bind, online, close}`, `IrohConfig::default()` and `RelayChoice`. It adds two core items of its own: `BiometricApi` (1D Task 12), which it implements inside `crates/core`, and `pub const TEST_FEATURES_ENABLED: bool` in `crates/core/src/lib.rs` (1D Task 2: true when `test-keystore`, `mem-transport` or `testutil` is on; the desktop refuses to start then).
+1D consumes the items above and, from `p2pass-net-iroh` (1C), `IrohTransport::{bind, online, close}`, `IrohConfig::default()` and `RelayChoice`. It adds three core items of its own, each implemented inside `crates/core`: `BiometricApi` (1D Task 12, with a lock-request watch in `core.rs` so a `lock()` while locked cancels a pending Touch ID prompt), `Core::diagnostics()` / `Diagnostics` (1D Task 4a, R7), and `pub const TEST_FEATURES_ENABLED: bool` in `crates/core/src/lib.rs` (1D Task 2: true when `test-keystore`, `mem-transport` or `testutil` is on; the desktop refuses to start then).
 
 Room left for later phases (not planned here): the connected-app socket server goes in a `apps/desktop/src/connected_apps/` module on the Rust side (phase 2); the `clients` table and the ACL clean-up in Leave come with a phase-2 migration; `crates/ffi` wraps the same `Core`/`Node` API (phase 3).
 
@@ -332,7 +337,7 @@ Run in 1D Task 13 on two Apple Silicon Macs ("A" and "B"). Each line maps to a p
 | "with SAS" | B shows a 6-digit code; A's confirm dialog shows the same code; Allow → join completes. Decline on a second invite → B shows "Join was rejected". | 1B Task 7 |
 | "CRUD all entry kinds" | On A: create, edit, delete one Login, SshKey, Card, Identity, Secret, Folder; Passkey: view, edit display fields, delete (SQ12). Each change appears on B. | 1A Task 14, 1D Tasks 6–8 |
 | "incl. `Secret` with text and bytes fields" | Secret with a multiline text field and a 20 KiB `.p12` bytes field; B "Save to file" gives byte-identical output (`shasum`). | 1A Task 14, 1D Task 7 |
-| "sync over internet (direct)" | A and B on different networks (B on a phone hotspot); edit on A shows on B; status shows "In sync"; net-iroh log shows a direct selected path. | 1C Task 7 (manual) |
+| "sync over internet (direct)" | A and B on different networks: B on a second network without a symmetric NAT (not the iPhone hotspot, which gave no direct path on 2026-11-03, `docs/testing/net-iroh-manual.md` L2); edit on A shows on B; evidence: the app's status "In sync" and the `p2pass-node` L2 log line with a direct `Ip(...)` path. | 1C Task 7 (manual), 1D Task 13 |
 | "and LAN" | Both on one LAN with internet unplugged on the router; edit syncs via mDNS. | 1C Task 5, Task 7 |
 | "correct pause + opt-in on relay-only paths" | Block UDP on B (`pf` rule from 1C Task 6 notes); A shows "B reachable only via relay — sync paused"; turn on "Allow relayed sync" on both; sync resumes. | 1B Task 5, 1C Task 6 |
 | (2026-11-01) LAN with the signed app | First launch of the signed app shows the macOS Local Network alert; "Allow" → LAN sync works; "Don't Allow" → the LAN-blocked banner, internet sync still works. | 1C Task 5, 1D Task 13 D9 |
