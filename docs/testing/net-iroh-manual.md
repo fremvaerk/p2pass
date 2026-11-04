@@ -167,6 +167,21 @@ of a hotspot hole punching can fail, and `join` then ends with
 `p2pass-node: join: transport: peer reachable only via relay`. That is the design (a join never
 uses a relay): pair on one LAN, as in L1, and then move a Mac.
 
+Check the network of Mac 2 before step 2:
+
+- The relay name must resolve as on a public resolver: `dig +short euc1-1.relay.n0.iroh.link`
+  and `dig +short @1.1.1.1 euc1-1.relay.n0.iroh.link` give the same address (use the relay of
+  the `preferred_relay` field in the iroh log if it is another one). Some carrier DNS servers
+  answer the n0 relay names with their own server (2026-11-03: `80.63.70.17`, a self-signed and
+  expired certificate); iroh then logs `certificate expired` for its relay probes, has no relay,
+  and both sides stay `NoPeers`. For the run, set the Wi-Fi DNS with
+  `sudo networksetup -setdnsservers Wi-Fi 1.1.1.1`, and after it reset it with
+  `sudo networksetup -setdnsservers Wi-Fi empty`.
+- If the iroh log has `IPv4 address detected by QAD varies by destination`, the network has a
+  symmetric NAT and hole punching usually fails (`Paused relay_only=<other>`, no `Ip(...)` path).
+  This check then needs another network for Mac 2 (for example another home network) or IPv6 on
+  both networks.
+
 1. Mac 1: `"$P" --dir "$D" "${F[@]}" put-login "$V" L2-from-mac1 alice pw1` → `saved <32 hex>`.
    Then 20 large logins (a 40,000-character password each, about 800 KB of records in all), so
    that a sync through the relay would show in the relay byte counters:
@@ -371,6 +386,7 @@ claims the join request. A path change during the 2-minute confirm dialog is not
 |---|---|---|---|---|
 | L1 | 2026-11-03 | macOS 27.2 (26B123) / Debian 12 x86_64 | pass | internet stayed up (`--relay disabled` turns pkarr off too, so only mDNS gave addresses); SAS equal on both; `InSync` in 2–3 s; `dns-sd -B _p2pass._udp` showed both nodes; `path::selected` `Ip(172.16.16.21->172.16.16.10)`; relay bytes 0 / 0 |
 | L2 | 2026-11-03 | same | variant pass | one LAN only (two networks not available): `--relay default`, 21 logins (~800 KB) synced in ~1 s on `Ip(...)` from the start (mDNS); relay bytes Mac 0 / 0, Linux 1,200 / 0. The relay→direct upgrade across NATs is NOT checked |
+| L2 (two networks) | 2026-11-03 | macOS 27.2 on an iPhone hotspot / Debian 12 on the office LAN | no direct path (network) | run 1: the hotspot DNS answered the relay name with `80.63.70.17` (note 4): the Mac had no relay, `NoPeers` for 150 s, Mac relay bytes 0 / 0; the host's dials sent 157,200 relay bytes into nothing. Run 2 with Wi-Fi DNS `1.1.1.1`: the Mac reached the host over the relay 6 s after start, `Paused relay_only=<host>` after 16 s and for the rest of the 150 s; iroh tried hole punching, but logged `IPv4 address detected by QAD varies by destination` (symmetric carrier NAT) and the office network has no global IPv6, so no `Ip(...)` path came. The 20 large logins stayed on the Mac (fail-closed, correct); Mac relay bytes 9,949 / 8,703; host `NoPeers` (note 5), host relay bytes not recorded (stopped with SIGTERM). The relay→direct upgrade is still NOT checked |
 | block-udp dry check | 2026-11-03 | macOS 27.2 | pass | rules load into `com.apple/p2pass-test`, token held, `off` releases only its own reference (pf was already enabled by another program); pfctl prints `port != 53` here, not `domain` (text above corrected) |
 | L3 | 2026-11-03 | same | pass | run 1: UDP blocked on the Linux side with nft: `Paused relay_only=<other>` after 16–17 s, `L3-relayed` not delivered; opt-in on both → `InSync` in ~7 s, delivered; relay bytes 20–35 KB per side. Run 2 (as written, `block-udp.sh` on the Mac): `Paused` after 14–16 s, `L3-mac-relayed` not delivered; opt-in → `InSync` in ~7 s, delivered; relay bytes 18–30 KB per side |
 | L4 | 2026-11-03 | same | pass | 400 `bulk` logins, same checksum on both, both `InSync`; the sender's relay bytes stayed at 11 KB (data went direct); the receiver sent 92 KB through the relay (dials to killed processes start on the relay); see note 2 |
@@ -385,9 +401,10 @@ table (`udp sport/dport != {53, 67, 68, 123, 5353} drop` on input and output, re
 
 Notes:
 
-1. L2 across two networks and L6 (the signed app) are still open; plan 1D Task 12/13 runs them
-   with the app. Run 2 of L3/L5 used one `sudo` wrapper that runs only `block-udp.sh` (and pf
-   state listing) as root and the rest as the user.
+1. Still open: the relay→direct upgrade of L2 (the phone hotspot has a symmetric NAT, so it
+   needs another second network) and L6 (the signed app); plan 1D Task 12/13 runs them with the
+   app. Run 2 of L3/L5 used one `sudo` wrapper that runs only `block-udp.sh` (and pf state
+   listing) as root and the rest as the user.
 2. L4: when a peer process is killed about 0.5 s into a session, the other side shows
    `Paused relay_only=<killed peer>` about 10 s later (the dial to the dead endpoint ends at the
    10 s direct-path window as `RelayOnly`). The mark cleared at once when the killed side's next
@@ -397,6 +414,18 @@ Notes:
 3. The 100,000 relay-byte limit held in every run, but the L4 receiver came close (92 KB) because
    of repeated dials to killed processes. The sender-side counter is the better check that sync
    data stayed off the relay.
+4. L2 run 1: the hotspot's DNS (resolver `172.20.10.1`) answered `euc1-1.relay.n0.iroh.link` with
+   `80.63.70.17`, a server with a self-signed `localhost.localdomain` certificate that expired on
+   2026-10-22; `1.1.1.1` and `8.8.8.8` gave `91.99.237.97` with a valid Let's Encrypt
+   certificate. All relay probes failed, and the device showed only `NoPeers`, with no reason.
+   For 1D: a network that blocks or hijacks the relays must show a reason (no home relay, empty
+   relay latencies in the net report), and the custom relay setting (`RelayChoice::Custom`) is
+   the way out for such users.
+5. L2 run 2: only the dialing side gets the `RelayOnly` result that sets
+   `Paused relay_only=<other>`. The host made no dial while the Mac ran (its dials came at the
+   redial interval, before and after the 150 s run); it closed the Mac's relayed incoming
+   connection after 21 s and stayed `NoPeers`. For 1D: for up to one redial interval the two
+   devices can show different states (`Paused` on one, `NoPeers` on the other).
 
 The automated two-process test
 (`cargo test -p p2pass-net-iroh --features dev-node --test two_process`) passed on localhost the

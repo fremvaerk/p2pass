@@ -111,8 +111,10 @@ Read this list in 1D Task 1; fold each item into the owning 1D task.
 - `bind_port` is ephemeral, so stored hints are stale after a restart; with `RelayChoice::Disabled` across the internet two devices may not find each other again: consider a persisted port.
 - Final M4: only the first stream of an incoming connection gets the accepting-side upgrade wait (a rare false relay-only mark).
 - The `Lagged` re-emit covers only `PathChanged{Relayed}`; `LanBlocked` could be re-sent too (hardening).
+- Manual L2 (2026-11-03, phone hotspot): the carrier DNS hijacked the n0 relay name, so the device had no relay and showed only `NoPeers`; show a reason when no home relay is reachable (net report without relay latencies) and offer the custom relay (`RelayChoice::Custom`). Only the dialing side sets `Paused relay_only`; the accepting side stays `NoPeers` until its own next dial (manual notes 4 and 5).
 - L1–L6 must confirm (beyond the manual text), run by the user on two Macs:
   - L1: the mDNS service is `_p2pass._udp` (`dns-sd -B _p2pass._udp`) and the selected path is the LAN address; run from Apple Terminal (`mdns_discovers_without_hints` is ignored in other shells).
+  - L2: the relay→direct upgrade across two networks is still unchecked (2026-11-03: the phone hotspot has a symmetric NAT); use a second network without one.
   - L2 and L4: the relay byte counters that `p2pass-node` prints on exit (`send_relay`, `recv_data_relay`) stay at keep-alive level during a large `DirectOnly` transfer; watch `RUST_LOG=iroh::_events=debug` for `path::abandoned` / `set_status` with two connections to the peer.
   - L3: `Paused`, then `InSync` after the opt-in (the `pfctl` wording is fixed in the manual).
   - L4: three kills within 30 s must not lock out the restarted side (open cap 8 per source).
