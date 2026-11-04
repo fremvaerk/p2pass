@@ -312,8 +312,8 @@ impl Core {
     /// one entry's records in memory at a time. `QuarantineChanged` for each vault whose
     /// quarantine grew.
     ///
-    /// Damage does not stop it (`ProcessingDiagnostics`): a vault whose record headers do not load is
-    /// skipped (`damaged_vaults`), an entry whose processing fails is skipped
+    /// Damage does not stop it (`ProcessingDiagnostics`): a vault whose record headers do not
+    /// load is skipped (`damaged_vaults`), an entry whose processing fails is skipped
     /// (`damaged_entries`, see `process_entries`), and any other error of one vault is
     /// recorded in `unlock_errors` before the next vault. So its only error is `Error::Locked`
     /// when the session ended (and the `process_on_unlock` failpoint of tests).
@@ -482,8 +482,8 @@ impl Core {
     ///
     /// Each entry runs in its own savepoint. An entry whose processing fails (a record whose
     /// wire bytes do not decode, for example) is rolled back alone: it keeps its unprocessed
-    /// flags and its index row, is listed in `ProcessingDiagnostics::damaged_entries`, and the other
-    /// entries are processed. `Err` is a failure of the transaction itself.
+    /// flags and its index row, is listed in
+    /// `ProcessingDiagnostics::damaged_entries`, and the other entries are processed. `Err` is a failure of the transaction itself.
     fn process_entries(
         &self,
         store: &mut Store,

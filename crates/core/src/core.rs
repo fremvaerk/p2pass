@@ -1,7 +1,7 @@
 //! `Core`: the one handle every UI uses (§3). This module holds its lifecycle (§7): open,
 //! first-run setup, password unlock and lock.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -241,7 +241,9 @@ pub struct Diagnostics {
     pub damaged_vaults: Vec<VaultId>,
     /// Entries whose processing failed.
     pub damaged_entries: usize,
-    /// Index rows skipped at unlock, plus member rows the store skipped, all vaults.
+    /// Index rows skipped at unlock, plus member rows the store skipped, all vaults. The index
+    /// part is a snapshot of the unlock: it is stale after `leave_vault` or `rebuild_index`
+    /// until the next unlock.
     pub skipped_rows: usize,
     /// Vaults whose topic-key item is missing or not 32 bytes: such a vault never syncs. A
     /// key store read error is also listed here, per vault. Note that in `vault_topics` one
@@ -870,34 +872,64 @@ impl Core {
     /// locked. Read-only: one key store read per vault, never a write (R7). Call it off the UI
     /// thread, on `Unlocked` and on `VaultsChanged`.
     pub fn diagnostics(&self) -> Result<Diagnostics> {
-        let (mut out, index_skipped) = self.with_unlocked(|u| {
-            let processing = u.diagnostics();
-            let out = Diagnostics {
-                unreadable_vaults: u.unreadable_vaults().to_vec(),
-                damaged_vaults: processing.damaged_vaults.iter().copied().collect(),
-                damaged_entries: processing.damaged_entries.len(),
-                ..Diagnostics::default()
+        // The epoch of the session this call starts in. No unlocked-state guard is held across
+        // the store and key store reads (a key store prompt must not block `lock()`); the
+        // epoch is checked again at the end instead.
+        let epoch = self.inner.epoch.load(Ordering::SeqCst);
+        let (processing, unreadable, index_skipped) = self.with_unlocked(|u| {
+            let processing = {
+                let d = u.diagnostics();
+                (d.damaged_vaults.clone(), d.damaged_entries.clone())
             };
-            Ok((out, u.index_skipped))
+            Ok((processing, u.unreadable_vaults().to_vec(), u.index_skipped))
         })?;
-        let mut member_skipped = 0;
+        let (damaged_vaults, damaged_entries) = processing;
+        let mut member_skipped = BTreeMap::new();
         let vaults = {
             let store = self.store();
             let vaults = store.vault_ids()?;
             for vault in &vaults {
-                member_skipped += store.members(*vault)?.1;
+                member_skipped.insert(*vault, store.members(*vault)?.1);
             }
             vaults
         };
-        // `unreadable_vaults` is a snapshot of the unlock: a vault left since is not listed.
-        out.unreadable_vaults.retain(|v| vaults.contains(v));
-        out.skipped_rows = index_skipped + member_skipped;
+        self.test_hook("diagnostics_after_ids");
+        let mut missing_topic_keys = Vec::new();
         for vault in vaults {
             if !matches!(self.vault_topic(vault), Ok(Some(_))) {
-                out.missing_topic_keys.push(vault);
+                missing_topic_keys.push(vault);
             }
         }
-        Ok(out)
+        // A `leave_vault` since the first read deleted the vault and its topic key item: the
+        // live ids decide which vaults every list may name.
+        let live: BTreeSet<VaultId> = self.store().vault_ids()?.into_iter().collect();
+        if self.inner.epoch.load(Ordering::SeqCst) != epoch {
+            return Err(Error::Locked);
+        }
+        Ok(Diagnostics {
+            unreadable_vaults: unreadable
+                .into_iter()
+                .filter(|v| live.contains(v))
+                .collect(),
+            damaged_vaults: damaged_vaults
+                .into_iter()
+                .filter(|v| live.contains(v))
+                .collect(),
+            damaged_entries: damaged_entries
+                .iter()
+                .filter(|(v, _)| live.contains(v))
+                .count(),
+            skipped_rows: index_skipped
+                + member_skipped
+                    .iter()
+                    .filter(|(v, _)| live.contains(v))
+                    .map(|(_, n)| n)
+                    .sum::<usize>(),
+            missing_topic_keys: missing_topic_keys
+                .into_iter()
+                .filter(|v| live.contains(v))
+                .collect(),
+        })
     }
 
     /// The rendezvous topic of every vault on this device (§4.5), in vault id order:
@@ -1553,22 +1585,71 @@ mod tests {
     #[test]
     fn diagnostics_count_skipped_index_and_member_rows() {
         let (dir, c, _) = setup_core();
-        let vault = c.vault().create("one").unwrap();
+        let (a, b) = (
+            c.vault().create("one").unwrap(),
+            c.vault().create("two").unwrap(),
+        );
+        let unreadable = VaultId([2; 32]);
         let me = c.peer_id();
         c.lock();
         store_at(dir.path())
             .tx(|tx| {
-                // An index row that does not decrypt, and a member row that does not decode.
-                Store::put_index_row(tx, vault, EntryId([2; 16]), (0, 0), (1, 0, me), b"junk")?;
-                tx.execute(
-                    "INSERT INTO members (vault_id, member, added_by, wire) VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![vault.0, [7u8; 32], [8u8; 32], b"junk".to_vec()],
-                )?;
+                Store::insert_vault(tx, unreadable, me)?;
+                Store::put_wrapped_key(tx, unreadable, 0, &[0; 72])?;
+                // 2 index rows that do not decrypt, one of them of the unreadable vault.
+                Store::put_index_row(tx, a, EntryId([2; 16]), (0, 0), (1, 0, me), b"junk")?;
+                Store::put_index_row(tx, unreadable, EntryId([3; 16]), (0, 0), (1, 0, me), b"junk")?;
+                // 3 member rows that do not decode, over two vaults.
+                for (vault, member) in [(a, 7u8), (b, 8), (b, 9)] {
+                    tx.execute(
+                        "INSERT INTO members (vault_id, member, added_by, wire) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![vault.0, [member; 32], [1u8; 32], b"junk".to_vec()],
+                    )?;
+                }
                 Ok(())
             })
             .unwrap();
         c.unlock(PW).unwrap();
-        assert_eq!(c.diagnostics().unwrap().skipped_rows, 2);
+        let d = c.diagnostics().unwrap();
+        assert_eq!(d.unreadable_vaults, [unreadable]);
+        assert_eq!(d.skipped_rows, 5);
+    }
+
+    #[test]
+    fn diagnostics_after_a_lock_during_the_call_are_locked() {
+        let (_dir, c, _) = setup_core();
+        c.vault().create("one").unwrap();
+        c.set_test_hook("diagnostics_after_ids", Core::lock);
+        assert!(matches!(c.diagnostics(), Err(Error::Locked)));
+    }
+
+    #[test]
+    fn diagnostics_drop_a_vault_left_during_the_call() {
+        let (_dir, c, _) = setup_core();
+        let (keep, left) = (
+            c.vault().create("one").unwrap(),
+            c.vault().create("two").unwrap(),
+        );
+        c.keystore().delete(&topic_key_account(keep)).unwrap();
+        // Processing damage of both vaults, as unlock processing records it.
+        c.with_unlocked(|u| {
+            let mut d = u.diagnostics();
+            for v in [keep, left] {
+                d.damaged_vaults.insert(v);
+                d.damaged_entries.insert((v, EntryId([1; 16])));
+            }
+            Ok(())
+        })
+        .unwrap();
+        // The leave runs after the vault ids were read, and deletes the topic key item.
+        c.set_test_hook("diagnostics_after_ids", move |c: &Core| {
+            c.leave_vault(left).unwrap();
+        });
+        let d = c.diagnostics().unwrap();
+        assert_eq!(d.damaged_vaults, [keep]);
+        assert_eq!(d.damaged_entries, 1);
+        assert_eq!(d.missing_topic_keys, [keep]);
+        assert!(d.unreadable_vaults.is_empty());
     }
 
     #[test]
