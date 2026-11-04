@@ -893,6 +893,7 @@ impl Core {
             }
             vaults
         };
+        #[cfg(test)]
         self.test_hook("diagnostics_after_ids");
         let mut missing_topic_keys = Vec::new();
         for vault in vaults {

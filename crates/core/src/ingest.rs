@@ -483,7 +483,8 @@ impl Core {
     /// Each entry runs in its own savepoint. An entry whose processing fails (a record whose
     /// wire bytes do not decode, for example) is rolled back alone: it keeps its unprocessed
     /// flags and its index row, is listed in
-    /// `ProcessingDiagnostics::damaged_entries`, and the other entries are processed. `Err` is a failure of the transaction itself.
+    /// `ProcessingDiagnostics::damaged_entries`, and the other entries are processed. `Err` is a
+    /// failure of the transaction itself.
     fn process_entries(
         &self,
         store: &mut Store,
