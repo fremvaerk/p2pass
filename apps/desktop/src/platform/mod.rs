@@ -2,6 +2,7 @@
 //! about the controller or Slint.
 
 mod device_name;
+pub mod terminate;
 
 pub use device_name::device_name;
 

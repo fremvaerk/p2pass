@@ -1,27 +1,41 @@
 //! p2pass desktop: start-up. A thin binary over the `p2pass_desktop` library.
 //!
 //! Order: refuse a build with core test features (R6), the data directory, the single-instance
-//! lock (R20), the core, the window. Task 3 adds the runtime, the transport, the `Node` and the
-//! quit sequence.
+//! lock (R20), the core, the window, the runtime, the transport, the `Node`, the controller and
+//! the bridge; then the event loop and the quit sequence (1C carry-forward).
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("p2pass-desktop is a macOS app (phase 1)");
 
+use std::cell::Cell;
 use std::fs::{DirBuilder, Permissions};
+use std::future::Future;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use p2pass_desktop::bridge;
+use p2pass_desktop::controller::{AppController, OnlineCheck};
 use p2pass_desktop::core_api::{
-    Clock, Core, CoreConfig, KdfParams, KeyStore, TEST_FEATURES_ENABLED,
+    Clock, Core, CoreConfig, KdfParams, KeyStore, Node, TEST_FEATURES_ENABLED,
 };
 use p2pass_desktop::instance::{InstanceLock, LOCK_RETRY};
 use p2pass_desktop::platform::{self, Activation};
+use p2pass_desktop::runtime::{Rt, SlintPost};
 use p2pass_desktop::{AppWindow, BUNDLE_ID};
+use p2pass_net_iroh::{IrohConfig, IrohTransport};
 use slint::ComponentHandle;
 
 /// The Keychain service of the generic passwords (the same string as the bundle id).
 const KEYCHAIN_SERVICE: &str = "dk.fremvaerk.p2pass.desktop";
+/// The bound of `node.shutdown()` and `transport.close()` together at quit.
+const NETWORK_STOP_WAIT: Duration = Duration::from_secs(5);
+/// The bound of the runtime shutdown after them (R22).
+const RUNTIME_STOP_WAIT: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     if TEST_FEATURES_ENABLED {
@@ -47,7 +61,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     };
     // On an unsigned build this can show a keychain prompt before the window.
-    let _core = Core::open(CoreConfig {
+    let core = Core::open(CoreConfig {
         db_path: data.join("p2pass.sqlite3"),
         keystore: KeyStore::Keychain {
             service: KEYCHAIN_SERVICE.into(),
@@ -58,7 +72,95 @@ fn run() -> Result<(), String> {
     })
     .map_err(|e| format!("cannot open the vault store: {e}"))?;
     let app = AppWindow::new().map_err(|e| format!("cannot create the window: {e}"))?;
-    app.run().map_err(|e| format!("event loop: {e}"))
+    // After `AppWindow::new()`: `SlintPost` needs the Slint backend.
+    let rt = Rt::start(Arc::new(SlintPost));
+    // Phase 1 has no offline mode: without a transport the app does not start.
+    let transport = rt
+        .block_on(IrohTransport::bind(
+            core.transport_secret_key(),
+            IrohConfig::default(),
+        ))
+        .map_err(|e| format!("cannot start the network: {e:#}"))?;
+    // `Node::start` spawns on the current runtime and panics outside one. Sync runs while
+    // locked (ADR 0009).
+    let node = {
+        let _rt = rt.tokio().enter();
+        Node::start(core.clone(), Arc::clone(&transport))
+    };
+    let ctl = Arc::new(Mutex::new(AppController::new(
+        node.clone(),
+        online_check(&transport),
+    )));
+    bridge::install(&app, Arc::clone(&ctl), &rt);
+
+    let quit = Rc::new(Quit(Cell::new(Some(QuitParts {
+        rt,
+        node,
+        transport,
+    }))));
+    // ⌘Q and Quit in the app menu: AppKit exits after this notification, so `run()` never
+    // returns on that path.
+    platform::terminate::on_will_terminate({
+        let quit = Rc::clone(&quit);
+        move || quit.run()
+    });
+    // The window's close button: `run()` returns.
+    let ran = app.run().map_err(|e| format!("event loop: {e}"));
+    quit.run();
+    // Held until here: the bridge holds only weak references.
+    drop(ctl);
+    ran
+}
+
+/// `IrohTransport::online` for the controller.
+fn online_check(transport: &Arc<IrohTransport>) -> OnlineCheck {
+    let transport = Arc::clone(transport);
+    Arc::new(
+        move |timeout: Duration| -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            let transport = Arc::clone(&transport);
+            Box::pin(async move { transport.online(timeout).await })
+        },
+    )
+}
+
+/// The quit sequence (1C carry-forward, R22). It runs once, on the quit path that comes first:
+/// the parts are taken out on the first run.
+struct Quit(Cell<Option<QuitParts>>);
+
+/// What the quit sequence stops.
+struct QuitParts {
+    rt: Rt,
+    node: Node<IrohTransport>,
+    transport: Arc<IrohTransport>,
+}
+
+impl Quit {
+    /// At most 5 s for `node.shutdown()`, then `transport.close()` (a drop without `close()`
+    /// keeps the connections about 60 s and iroh logs an error, 1C), then at most 1 s for the
+    /// runtime, so a stuck blocking task cannot hang the quit.
+    fn run(&self) {
+        let Some(QuitParts {
+            rt,
+            node,
+            transport,
+        }) = self.0.take()
+        else {
+            return;
+        };
+        // The timer is built inside the runtime.
+        let stopped = rt.block_on(async {
+            tokio::time::timeout(NETWORK_STOP_WAIT, async {
+                node.shutdown().await;
+                transport.close().await;
+            })
+            .await
+        });
+        if stopped.is_err() {
+            eprintln!("p2pass-desktop: the network did not stop within {NETWORK_STOP_WAIT:?}");
+        }
+        drop((node, transport));
+        rt.shutdown_timeout(RUNTIME_STOP_WAIT);
+    }
 }
 
 /// `$HOME/Library/Application Support/p2pass/`, mode 0700.

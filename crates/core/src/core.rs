@@ -53,6 +53,18 @@ pub enum LockState {
 }
 
 /// Broadcast to every UI (§7 (c)). Later tasks add variants.
+///
+/// The order a UI can rely on (plan 1D "Core and net-iroh API as built"):
+///
+/// - The `QuarantineChanged` and `VaultsChanged` events of unlock processing come before
+///   `Unlocked`. On `Unlocked`, reload everything; do not rely on them.
+/// - `EntriesChanged` can come after `Locked`.
+/// - `ForkDetected` comes without a `VaultsChanged` (`ingest.rs`, `sync/session.rs`): reload
+///   the summary of its vault.
+/// - `VaultsChanged` also comes on a member change and on `set_allow_relay`. A vault that was
+///   left gets no final `SyncStatus`.
+/// - `events()` holds 64 events per receiver. A receiver that falls further behind gets
+///   `RecvError::Lagged` and may have lost a `Locked`: it reads `lock_state()` again.
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
     Locked,

@@ -10,6 +10,7 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Puts a closure on the UI thread.
 pub trait UiPost: Send + Sync + 'static {
@@ -84,6 +85,14 @@ impl Rt {
     ) {
         self.handle.spawn_ui(fut, done);
     }
+
+    /// The last step of the quit sequence (R22): stops the runtime and waits at most `wait` for
+    /// its threads. A task that does not yield (a blocking call on a worker, a `spawn_blocking`
+    /// that hangs) is left behind instead of hanging the quit. Main thread only.
+    pub fn shutdown_timeout(self, wait: Duration) {
+        let Rt { runtime, .. } = self;
+        runtime.shutdown_timeout(wait);
+    }
 }
 
 /// A clonable handle to the runtime of an [`Rt`]. It does not own the runtime, so a closure
@@ -107,6 +116,18 @@ impl RtHandle {
             let result = fut.await;
             ui.post(Box::new(move || done(result)));
         });
+    }
+
+    /// Runs `fut` on a `p2pass-rt` worker, with no completion (for example a loop that posts
+    /// with [`RtHandle::post`]).
+    pub fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        self.tokio.spawn(fut);
+    }
+
+    /// Puts `f` on the UI thread now. Closures posted from one task run in the order of the
+    /// posts.
+    pub fn post(&self, f: impl FnOnce() + Send + 'static) {
+        self.ui.post(Box::new(f));
     }
 }
 

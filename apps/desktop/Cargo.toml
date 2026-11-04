@@ -8,14 +8,19 @@ publish = false
 
 [dependencies]
 p2pass-core = { path = "../../crates/core" }
+# The iroh transport (plan 1C). Its normal dependency on p2pass-core has no features.
+p2pass-net-iroh = { path = "../../crates/net-iroh" }
 # Skia renderer (Metal), winit backend, no web engine (ADR 0025). No default features: they
 # turn on FemtoVG (OpenGL) and the software renderer.
 slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "accessibility"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+zeroize = "1.9.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSHost", "NSString"] }
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSHost", "NSNotification", "NSOperation", "NSString"] }
 
 [dev-dependencies]
 # The headless snapshot harness (tests/snapshots.rs). `default-features = false`, or this entry
