@@ -1,15 +1,19 @@
-//! The tokio runtime of the app and the seam back to the UI thread (R2, R18).
+//! The tokio runtime of the app and the seam back to the UI thread (R2, R18, R23).
 //!
-//! Core work runs on the `p2pass-rt` worker threads; its result comes back to the UI thread
-//! through [`UiPost`]. The controller and its tests see only this module, no Slint types: the
-//! app posts with [`SlintPost`], a test with a channel that the test thread drains.
+//! Core work runs on the `p2pass-rt` threads: synchronous calls on the blocking pool, async
+//! ones on the two workers. The result comes back to the UI thread through [`UiPost`]. The
+//! controller and its tests see only this module, no Slint types: the app posts with
+//! [`SlintPost`], a test with a channel that the test thread drains.
 //!
-//! [`Rt`] owns the runtime and is never captured by a closure. Closures that start more work
-//! (for example a completion on the UI thread that starts a timer) take an [`RtHandle`].
+//! [`Rt`] owns the runtime. It is `!Send`, so it never moves into a runtime future, a `done`
+//! closure or another thread. Only owners on the main thread hold it: `main` (the window-close
+//! path) and the will-terminate observer, which share it through an `Rc` and run the quit
+//! sequence once ([`Rt::quit`]). Closures that start more work (for example a completion on
+//! the UI thread that starts a timer) take an [`RtHandle`].
 
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 /// Puts a closure on the UI thread.
@@ -29,8 +33,9 @@ impl UiPost for SlintPost {
 }
 
 /// Owns the tokio runtime. Drop it only on the main thread or a test thread, never inside an
-/// async context (dropping a `Runtime` there panics): so no closure captures it. `Rt` is not
-/// `Send`, so it cannot move into a future, a `done` closure or another thread:
+/// async context (dropping a `Runtime` there panics). `Rt` is not `Send`, so it cannot move
+/// into a future, a `done` closure or another thread; a main-thread closure that is not `Send`
+/// (the will-terminate observer) may own it:
 ///
 /// ```compile_fail
 /// fn needs_send<T: Send>() {}
@@ -93,6 +98,27 @@ impl Rt {
         let Rt { runtime, .. } = self;
         runtime.shutdown_timeout(wait);
     }
+
+    /// The quit sequence (R22, R23): runs `stop` on the runtime and waits on this thread at most
+    /// `stop_wait` for it to end, then [`Rt::shutdown_timeout`] with `runtime_wait`. The wait is
+    /// a std channel, not a tokio timer, so it ends on time also when both async workers are
+    /// blocked (no worker then drives the timers). Returns whether `stop` ended in time; when it
+    /// did not, the shutdown drops it. Main thread only.
+    pub fn quit(
+        self,
+        stop: impl Future<Output = ()> + Send + 'static,
+        stop_wait: Duration,
+        runtime_wait: Duration,
+    ) -> bool {
+        let (stopped_tx, stopped) = mpsc::channel();
+        self.handle.tokio.spawn(async move {
+            stop.await;
+            let _ = stopped_tx.send(());
+        });
+        let in_time = stopped.recv_timeout(stop_wait).is_ok();
+        self.shutdown_timeout(runtime_wait);
+        in_time
+    }
 }
 
 /// A clonable handle to the runtime of an [`Rt`]. It does not own the runtime, so a closure
@@ -136,7 +162,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread::{self, ThreadId};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     type Job = Box<dyn FnOnce() + Send>;
 
@@ -204,5 +230,76 @@ mod tests {
         for done in [&log[1], &log[3]] {
             assert_eq!(done.thread, ui_thread, "{done:?}");
         }
+    }
+
+    /// The bounds of the quit tests: short, and the bound of each check is 10 times longer.
+    const SHORT: Duration = Duration::from_millis(200);
+    const LATE: Duration = Duration::from_secs(2);
+
+    fn test_rt() -> Rt {
+        let (jobs_tx, _jobs) = mpsc::channel::<Job>();
+        Rt::start(Arc::new(ChannelPost(jobs_tx)))
+    }
+
+    #[test]
+    fn quit_reports_a_stop_that_ends() {
+        let rt = test_rt();
+        let (ran_tx, ran) = mpsc::channel();
+        let in_time = rt.quit(
+            async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ran_tx.send(()).unwrap();
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert!(in_time);
+        ran.try_recv().expect("stop ran to its end");
+    }
+
+    #[test]
+    fn quit_returns_within_its_bound_when_stop_never_ends() {
+        let rt = test_rt();
+        let started = Instant::now();
+        let in_time = rt.quit(std::future::pending(), SHORT, SHORT);
+        let took = started.elapsed();
+        assert!(!in_time);
+        assert!(took < LATE, "the quit took {took:?}");
+    }
+
+    /// R23 (Task 3 review, Codex Q1): synchronous work blocks both async workers, so no worker
+    /// drives the timers and `stop` cannot run. The quit still returns within its bound.
+    #[test]
+    fn quit_returns_within_its_bound_when_both_workers_are_blocked() {
+        let rt = test_rt();
+        let (started_tx, started) = mpsc::channel();
+        let mut holds = Vec::new();
+        for _ in 0..2 {
+            let (hold, release) = mpsc::channel::<()>();
+            holds.push(hold);
+            let started_tx = started_tx.clone();
+            rt.handle().spawn(async move {
+                started_tx.send(()).unwrap();
+                // Blocks this worker until the test drops `hold`.
+                let _ = release.recv();
+            });
+        }
+        for _ in 0..2 {
+            started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("both workers block");
+        }
+
+        let begun = Instant::now();
+        let in_time = rt.quit(
+            async { tokio::time::sleep(Duration::from_millis(1)).await },
+            SHORT,
+            SHORT,
+        );
+        let took = begun.elapsed();
+        // The workers end once their blocking calls return.
+        drop(holds);
+        assert!(!in_time, "no worker was free to run `stop`");
+        assert!(took < LATE, "the quit took {took:?}");
     }
 }

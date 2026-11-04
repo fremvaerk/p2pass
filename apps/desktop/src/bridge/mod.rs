@@ -2,11 +2,12 @@
 //! maps [`UiState`] to the window's properties and models, and wires each Slint callback to one
 //! controller method.
 //!
-//! Every core call goes through `AppController::dispatch`: core work on `p2pass-rt`, the model
-//! update on the UI thread, stale results dropped (R13). The node runs on the runtime threads
-//! too (1B carry-forward): during a first sync the store mutex can make a UI call wait, and on
-//! an unsigned build a keychain prompt blocks a runtime worker, so UI calls show `busy` and never
-//! block the UI thread.
+//! Every core call goes through `AppController::dispatch_blocking` (synchronous core calls, on
+//! the blocking pool, R23) or `AppController::dispatch` (async `Node` and invite calls): core
+//! work on `p2pass-rt`, the model update on the UI thread, stale results dropped (R13). The node
+//! runs on the runtime threads too (1B carry-forward): during a first sync the store mutex can
+//! make a UI call wait, and on an unsigned build a keychain prompt blocks a blocking-pool
+//! thread, so UI calls show `busy` and never block the UI thread.
 
 use std::sync::{Arc, Mutex};
 

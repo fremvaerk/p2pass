@@ -1,17 +1,30 @@
 //! The app controller: pure Rust, no Slint types. It turns core events and core calls into the
 //! [`UiState`] that the bridge shows (plan 1D Architecture).
 //!
-//! Threads (R2, R13). The controller lives in an `Arc<Mutex<_>>` and is used on the UI thread.
-//! Every core call goes through [`AppController::dispatch`]: the call runs on a `p2pass-rt`
-//! worker, and its result comes back to the UI thread, where it is applied only if the session
-//! [`Epoch`] is still the one the call started in.
+//! Threads (R2, R13, R23). The controller lives in an `Arc<Mutex<_>>` and is used on the UI
+//! thread. Every core call goes through [`AppController::dispatch_blocking`] or
+//! [`AppController::dispatch`]: the call runs on the runtime, and its result comes back to the
+//! UI thread, where it is applied only if the session [`Epoch`] is still the one the call
+//! started in.
+//!
+//! - Synchronous core calls (anything on `Core` or its vault, entry or settings APIs: they can
+//!   derive a key, touch the keychain or wait on the store mutex) use `dispatch_blocking`, which
+//!   runs them on tokio's blocking pool. They must never occupy the two async workers: the node,
+//!   the event pump and the timers need those.
+//! - Async `Node` and invite calls (`leave`, `invite().accept`, `JoinSession::finish`, the
+//!   `OnlineCheck`) use `dispatch`, which runs the future on an async worker.
+//! - The plan keeps three short core calls on the UI thread: `lock_state()` (here, in `new` and
+//!   `on_events_lagged`) and `lock()` (Task 4). They read or swap the core state only; no store
+//!   mutex, no KDF, no keychain.
 //!
 //! Method shape (review N2), for this module and every later one: a method that starts core
 //! work is an associated function `fn name(this: &Arc<Mutex<Self>>, rt: &RtHandle, ..)`. It
-//! takes the guard, reads what it needs and sets `busy`, drops the guard, then calls `dispatch`.
-//! A `&mut self` method never calls `dispatch`; it returns `Vec<Followup>` when it needs core
-//! work, and the caller runs them with [`AppController::run_followups`] after it drops the guard
-//! (the std `Mutex` is not reentrant).
+//! takes the guard, reads what it needs and sets `busy`, drops the guard, then calls
+//! `dispatch_blocking` or `dispatch`. A `&mut self` method never calls them; it returns
+//! `Vec<Followup>` when it needs core work, and the caller runs them with
+//! [`AppController::run_followups`] after it drops the guard (the std `Mutex` is not
+//! reentrant). An `apply` closure is `&mut self` too: it returns its followups, and the
+//! completion runs them after it drops the guard.
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -57,9 +70,9 @@ pub struct AppController<T: Transport> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Epoch(pub u64);
 
-/// Core work that a `&mut self` method asks for (it cannot call `dispatch` itself: the bridge
-/// holds the std `Mutex` guard, which is not reentrant). The bridge runs them with
-/// `run_followups` after it drops the guard. Later tasks add variants.
+/// Core work that a `&mut self` method asks for (it cannot call `dispatch_blocking` or
+/// `dispatch` itself: the bridge holds the std `Mutex` guard, which is not reentrant). The
+/// bridge runs them with `run_followups` after it drops the guard. Later tasks add variants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Followup {
     ReloadAll,
@@ -194,6 +207,23 @@ enum Outcome<R> {
     Panicked,
     /// The runtime shuts down (the app quits).
     Cancelled,
+}
+
+impl<R> Outcome<R> {
+    /// R22: a panic is printed here, on the runtime, whatever the epoch.
+    fn of(joined: Result<R, tokio::task::JoinError>) -> Outcome<R> {
+        match joined {
+            Ok(result) => Outcome::Done(result),
+            Err(e) if e.is_panic() => {
+                eprintln!(
+                    "p2pass-desktop: a core call panicked: {}",
+                    panic_text(e.into_panic())
+                );
+                Outcome::Panicked
+            }
+            Err(_) => Outcome::Cancelled,
+        }
+    }
 }
 
 impl<T: Transport> AppController<T> {
@@ -335,7 +365,7 @@ impl<T: Transport> AppController<T> {
         self.ui.busy = false;
         // Tasks 4 and 12: the lock-screen fields go back to idle here.
         // R17, Task 6: clear the clipboard here if it still holds p2pass's value. Not through
-        // `dispatch`: an epoch change must never cancel that clear.
+        // `dispatch_blocking` or `dispatch`: an epoch change must never cancel that clear.
     }
 
     pub fn epoch(&self) -> Epoch {
@@ -357,65 +387,81 @@ impl<T: Transport> AppController<T> {
         this.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The one way the UI calls core (R13): captures `epoch()`, runs `fut` on `rt`
-    /// (`spawn_ui`), and on the UI thread calls `apply` only if the epoch is still the same.
-    /// Otherwise the result is dropped (a secret in it zeroizes on drop) before any model
-    /// update or effect. Call it without holding the guard.
+    /// The way the UI makes a synchronous core call (R13, R23): captures `epoch()`, runs `f` on
+    /// tokio's blocking pool (`spawn_blocking`, threads named `p2pass-rt`), and on the UI thread
+    /// calls `apply` only if the epoch is still the same. Otherwise the result is dropped (a
+    /// secret in it zeroizes on drop) before any model update or effect. The followups that
+    /// `apply` returns run after the guard is dropped. Call it without holding the guard.
     ///
-    /// R22: a panic in `fut` does not leave `busy` on. In the same session the completion sets
+    /// R22: a panic in `f` does not leave `busy` on. In the same session the completion sets
     /// `busy = false` and the toast "Something went wrong. Try again."; the panic goes to
     /// stderr.
-    ///
-    /// `fut` runs on a `p2pass-rt` worker. The node's tasks share those workers, so a call that
-    /// blocks for long can wrap its blocking part in `tokio::task::spawn_blocking`.
+    pub fn dispatch_blocking<R: Send + 'static>(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        f: impl FnOnce() -> R + Send + 'static,
+        apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
+    ) {
+        let epoch = Self::guard(this).epoch;
+        let ctl = Arc::clone(this);
+        let then = rt.clone();
+        rt.spawn_ui(
+            async move { Outcome::of(tokio::task::spawn_blocking(f).await) },
+            move |outcome| Self::complete(&ctl, &then, epoch, outcome, apply),
+        );
+    }
+
+    /// The way the UI makes an async `Node` or invite call: as `dispatch_blocking`, but `fut`
+    /// runs on an async `p2pass-rt` worker. A synchronous core call never goes here (R23).
     pub fn dispatch<R: Send + 'static>(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
         fut: impl Future<Output = R> + Send + 'static,
-        apply: impl FnOnce(&mut Self, R) + Send + 'static,
+        apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
     ) {
         let epoch = Self::guard(this).epoch;
         let ctl = Arc::clone(this);
+        let then = rt.clone();
         rt.spawn_ui(
-            async move {
-                match tokio::spawn(fut).await {
-                    Ok(result) => Outcome::Done(result),
-                    Err(e) if e.is_panic() => {
-                        eprintln!(
-                            "p2pass-desktop: a core call panicked: {}",
-                            panic_text(e.into_panic())
-                        );
-                        Outcome::Panicked
-                    }
-                    Err(_) => Outcome::Cancelled,
-                }
-            },
-            move |outcome| {
-                let mut c = Self::guard(&ctl);
-                if c.epoch != epoch {
-                    // A stale result: dropped here, before any update.
-                    drop(c);
-                    drop(outcome);
-                    return;
-                }
-                match outcome {
-                    Outcome::Done(result) => apply(&mut c, result),
-                    Outcome::Panicked => {
-                        c.ui.busy = false;
-                        c.ui.toast = Some(PANIC_TOAST.into());
-                    }
-                    Outcome::Cancelled => return,
-                }
-                let hook = c.on_change.clone();
-                drop(c);
-                if let Some(hook) = hook {
-                    hook();
-                }
-            },
+            async move { Outcome::of(tokio::spawn(fut).await) },
+            move |outcome| Self::complete(&ctl, &then, epoch, outcome, apply),
         );
     }
 
-    /// Runs each followup through `dispatch`. The caller does not hold the guard.
+    /// The UI-thread half of `dispatch` and `dispatch_blocking`.
+    fn complete<R>(
+        ctl: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        epoch: Epoch,
+        outcome: Outcome<R>,
+        apply: impl FnOnce(&mut Self, R) -> Vec<Followup>,
+    ) {
+        let mut c = Self::guard(ctl);
+        if c.epoch != epoch {
+            // A stale result: dropped here, before any update.
+            drop(c);
+            drop(outcome);
+            return;
+        }
+        let followups = match outcome {
+            Outcome::Done(result) => apply(&mut c, result),
+            Outcome::Panicked => {
+                c.ui.busy = false;
+                c.ui.toast = Some(PANIC_TOAST.into());
+                Vec::new()
+            }
+            Outcome::Cancelled => return,
+        };
+        let hook = c.on_change.clone();
+        drop(c);
+        Self::run_followups(ctl, rt, followups);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Runs each followup through `dispatch_blocking` (every reload is a synchronous core
+    /// read). The caller does not hold the guard.
     ///
     /// Task 3 has no view models, so each completion only drops what it read; Task 5 maps the
     /// results into the vault list, the rows, the status lines and the banners. Background
@@ -433,37 +479,37 @@ impl<T: Transport> AppController<T> {
             match followup {
                 // Task 5: the vault list and the rows of the selected vault (and the
                 // diagnostics, Task 4a).
-                Followup::ReloadAll | Followup::ReloadVaults => Self::dispatch(
+                Followup::ReloadAll | Followup::ReloadVaults => Self::dispatch_blocking(
                     this,
                     rt,
-                    async move { node.core().vault().list() },
-                    |_, _vaults| {},
+                    move || node.core().vault().list(),
+                    |_, _vaults| Vec::new(),
                 ),
                 // Task 5: the rows of the selected vault only. `list` takes about 85 ms at
                 // 10,000 entries (1A carry-forward).
-                Followup::ReloadRows(vault) if selected == Some(vault) => Self::dispatch(
+                Followup::ReloadRows(vault) if selected == Some(vault) => Self::dispatch_blocking(
                     this,
                     rt,
-                    async move { node.core().entry().list(vault, FolderFilter::All) },
-                    |_, _rows| {},
+                    move || node.core().entry().list(vault, FolderFilter::All),
+                    |_, _rows| Vec::new(),
                 ),
                 Followup::ReloadRows(_) => {}
                 // Task 5: the fork banner of `vault`; Task 6: the own-identity warning.
-                Followup::ReloadSummary(vault) => Self::dispatch(
+                Followup::ReloadSummary(vault) => Self::dispatch_blocking(
                     this,
                     rt,
-                    async move {
+                    move || {
                         let vaults = node.core().vault().list();
                         vaults.map(|all| all.into_iter().find(|v| v.id == vault))
                     },
-                    |_, _summary| {},
+                    |_, _summary| Vec::new(),
                 ),
                 // Task 5: the LAN banner and the status line of each vault. While locked the
                 // vault list is `Err(Locked)`, so only the LAN state loads.
-                Followup::ReloadStatus => Self::dispatch(
+                Followup::ReloadStatus => Self::dispatch_blocking(
                     this,
                     rt,
-                    async move {
+                    move || {
                         let vaults = node.core().vault().list().unwrap_or_default();
                         let status: Vec<_> = vaults
                             .iter()
@@ -471,7 +517,7 @@ impl<T: Transport> AppController<T> {
                             .collect();
                         (node.lan_blocked(), status)
                     },
-                    |_, _status| {},
+                    |_, _status| Vec::new(),
                 ),
             }
         }

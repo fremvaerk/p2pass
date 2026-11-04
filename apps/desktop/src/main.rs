@@ -34,7 +34,7 @@ use slint::ComponentHandle;
 const KEYCHAIN_SERVICE: &str = "dk.fremvaerk.p2pass.desktop";
 /// The bound of `node.shutdown()` and `transport.close()` together at quit.
 const NETWORK_STOP_WAIT: Duration = Duration::from_secs(5);
-/// The bound of the runtime shutdown after them (R22).
+/// The bound of the runtime shutdown after them (R22, R23).
 const RUNTIME_STOP_WAIT: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
@@ -135,9 +135,10 @@ struct QuitParts {
 }
 
 impl Quit {
-    /// At most 5 s for `node.shutdown()`, then `transport.close()` (a drop without `close()`
-    /// keeps the connections about 60 s and iroh logs an error, 1C), then at most 1 s for the
-    /// runtime, so a stuck blocking task cannot hang the quit.
+    /// `node.shutdown()`, then `transport.close()` (a drop without `close()` keeps the
+    /// connections about 60 s and iroh logs an error, 1C), at most 5 s together; then at most
+    /// 1 s for the runtime (`Rt::quit`, R23). The main thread waits on a std channel, so the
+    /// bound holds also when synchronous work blocks both async workers.
     fn run(&self) {
         let Some(QuitParts {
             rt,
@@ -147,19 +148,15 @@ impl Quit {
         else {
             return;
         };
-        // The timer is built inside the runtime.
-        let stopped = rt.block_on(async {
-            tokio::time::timeout(NETWORK_STOP_WAIT, async {
-                node.shutdown().await;
-                transport.close().await;
-            })
-            .await
-        });
-        if stopped.is_err() {
+        // `node` and `transport` move into the stop future: they drop on the runtime, when it
+        // ends or when the shutdown drops it.
+        let stop = async move {
+            node.shutdown().await;
+            transport.close().await;
+        };
+        if !rt.quit(stop, NETWORK_STOP_WAIT, RUNTIME_STOP_WAIT) {
             eprintln!("p2pass-desktop: the network did not stop within {NETWORK_STOP_WAIT:?}");
         }
-        drop((node, transport));
-        rt.shutdown_timeout(RUNTIME_STOP_WAIT);
     }
 }
 

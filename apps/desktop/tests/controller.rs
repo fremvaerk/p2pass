@@ -14,7 +14,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
@@ -270,49 +270,134 @@ fn core_calls_run_off_ui_thread() {
     let d = rig.add_unlocked("Mac A");
     let ui = here();
     let core = rig.core(d).clone();
-    let seen = Arc::new(Mutex::new(None));
-    let seen_in_apply = Arc::clone(&seen);
+    let seen = Arc::new(Mutex::new(Vec::new()));
 
-    // A real core call: on an unlocked core, `unlock` runs the Argon2id check of the password.
+    // A real synchronous core call (R23: `dispatch_blocking`): on an unlocked core, `unlock`
+    // runs the Argon2id check of the password.
+    let seen_in_apply = Arc::clone(&seen);
+    AppController::dispatch_blocking(
+        rig.ctl(d),
+        &rig.handle(),
+        move || (core.unlock(PASSWORD), here()),
+        move |c: &mut Ctl, (result, work)| {
+            result.expect("the password is right");
+            seen_in_apply.lock().unwrap().push((work, here()));
+            c.ui.toast = Some("blocking done".into());
+            // Runs after the completion drops the guard: it takes the guard again.
+            vec![Followup::ReloadStatus]
+        },
+    );
+    rig.settle(|c| c.ui.toast.as_deref() == Some("blocking done"), WAIT);
+
+    // An async call.
+    let seen_in_apply = Arc::clone(&seen);
     AppController::dispatch(
         rig.ctl(d),
         &rig.handle(),
-        async move { (core.unlock(PASSWORD), here()) },
-        move |c: &mut Ctl, (result, work)| {
-            result.expect("the password is right");
-            *seen_in_apply.lock().unwrap() = Some((work, here()));
-            c.ui.toast = Some("done".into());
+        async { here() },
+        move |c: &mut Ctl, work| {
+            seen_in_apply.lock().unwrap().push((work, here()));
+            c.ui.toast = Some("async done".into());
+            Vec::new()
         },
     );
-    rig.settle(|c| c.ui.toast.as_deref() == Some("done"), WAIT);
+    rig.settle(|c| c.ui.toast.as_deref() == Some("async done"), WAIT);
 
-    let (work, done) = seen.lock().unwrap().take().expect("apply ran");
-    assert_eq!(work.name.as_deref(), Some("p2pass-rt"), "{work:?}");
-    assert_ne!(work.thread, ui.thread, "{work:?}");
-    assert_eq!(done.thread, ui.thread, "{done:?}");
-    assert_eq!(done.name, ui.name, "{done:?}");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for (work, done) in seen.iter() {
+        assert_eq!(work.name.as_deref(), Some("p2pass-rt"), "{work:?}");
+        assert_ne!(work.thread, ui.thread, "{work:?}");
+        assert_eq!(done.thread, ui.thread, "{done:?}");
+        assert_eq!(done.name, ui.name, "{done:?}");
+    }
+}
+
+/// R23: synchronous core calls run on the blocking pool, so they never take the two async
+/// workers that the node, the event pump and the timers need.
+#[test]
+fn blocking_calls_leave_the_async_workers_free() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let finished = Arc::new(AtomicUsize::new(0));
+    // More waiting synchronous calls than async workers. Dropping `holds` (also on a failed
+    // assert) lets them end before the rig drops the runtime.
+    let mut holds = Vec::new();
+    for _ in 0..3 {
+        let (hold, release) = mpsc::channel::<()>();
+        holds.push(hold);
+        let finished = Arc::clone(&finished);
+        AppController::dispatch_blocking(
+            rig.ctl(d),
+            &rig.handle(),
+            move || {
+                let _ = release.recv();
+            },
+            move |_: &mut Ctl, ()| {
+                finished.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            },
+        );
+    }
+
+    // An async call that needs a timer completes while they wait.
+    AppController::dispatch(
+        rig.ctl(d),
+        &rig.handle(),
+        async { tokio::time::sleep(Duration::from_millis(10)).await },
+        |c: &mut Ctl, ()| {
+            c.ui.toast = Some("timer".into());
+            Vec::new()
+        },
+    );
+    rig.settle(|c| c.ui.toast.as_deref() == Some("timer"), WAIT);
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        0,
+        "the blocking calls wait"
+    );
+
+    drop(holds);
+    rig.settle(|_| finished.load(Ordering::SeqCst) == 3, WAIT);
 }
 
 #[test]
 fn stale_completion_after_lock_is_dropped() {
     let mut rig = TestRig::new();
     let d = rig.add_unlocked("Mac A");
-    let dropped = Arc::new(AtomicBool::new(false));
-    let result = DropFlag(Arc::clone(&dropped));
+    let dropped_async = Arc::new(AtomicBool::new(false));
+    let dropped_blocking = Arc::new(AtomicBool::new(false));
+    let result_async = DropFlag(Arc::clone(&dropped_async));
+    let result_blocking = DropFlag(Arc::clone(&dropped_blocking));
 
     AppController::dispatch(
         rig.ctl(d),
         &rig.handle(),
-        async move { result },
-        |c: &mut Ctl, _secret: DropFlag| c.ui.toast = Some("applied".into()),
+        async move { result_async },
+        |c: &mut Ctl, _secret: DropFlag| {
+            c.ui.toast = Some("applied".into());
+            Vec::new()
+        },
     );
-    // Before the completion runs on the UI thread.
+    AppController::dispatch_blocking(
+        rig.ctl(d),
+        &rig.handle(),
+        move || result_blocking,
+        |c: &mut Ctl, _secret: DropFlag| {
+            c.ui.toast = Some("applied".into());
+            Vec::new()
+        },
+    );
+    // Before the completions run on the UI thread.
     let followups = rig.guard(d).handle_event(CoreEvent::Locked);
     assert_eq!(followups, []);
-    rig.settle(|_| dropped.load(Ordering::SeqCst), WAIT);
+    rig.settle(
+        |_| dropped_async.load(Ordering::SeqCst) && dropped_blocking.load(Ordering::SeqCst),
+        WAIT,
+    );
 
     let c = rig.guard(d);
-    assert_eq!(c.ui.toast, None, "the stale completion did not apply");
+    assert_eq!(c.ui.toast, None, "the stale completions did not apply");
     assert_eq!(c.ui.page, Page::Lock);
 }
 
@@ -331,27 +416,39 @@ fn lagged_events_recover_lock_state() {
     // it before the checks.
     rig.core(d).lock();
     let followups = rig.guard(d).on_events_lagged();
-    {
+    let after_lag = {
         let c = rig.guard(d);
         assert_ne!(c.epoch(), before, "a lag starts a new session");
         assert_entry_state_cleared(&c);
         assert_eq!(c.ui.page, Page::Lock);
-    }
+        c.epoch()
+    };
     assert_eq!(
         followups,
         [Followup::ReloadStatus],
         "nothing to load while locked"
     );
-    // The late `Locked` changes nothing that shows.
-    rig.drain();
+    // The late `Locked` arrives (it starts one more session) and changes nothing that shows.
+    rig.settle(|c| c.epoch() != after_lag, WAIT);
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
     assert_entry_state_cleared(&rig.guard(d));
 
-    // While unlocked, a lag keeps the main window and reloads everything.
+    // While unlocked, a lag clears the entry state too, keeps the main window and reloads
+    // everything.
     rig.core(d).unlock(PASSWORD).expect("unlock");
     rig.settle(|c| c.ui.page == Page::Main, WAIT);
+    let before = {
+        let mut c = rig.guard(d);
+        fill_entry_state(&mut c, vault);
+        c.epoch()
+    };
     let followups = rig.guard(d).on_events_lagged();
-    assert_eq!(rig.guard(d).ui.page, Page::Main);
+    {
+        let c = rig.guard(d);
+        assert_ne!(c.epoch(), before, "a lag starts a new session");
+        assert_entry_state_cleared(&c);
+        assert_eq!(c.ui.page, Page::Main);
+    }
     assert_eq!(followups, [Followup::ReloadStatus, Followup::ReloadAll]);
 
     // A core that needs setup goes to onboarding.
@@ -361,27 +458,88 @@ fn lagged_events_recover_lock_state() {
     assert_eq!(followups, [Followup::ReloadStatus]);
 }
 
+/// The pump's `RecvError::Lagged` arm (R14), with a real lag: both async workers are blocked,
+/// so the pump cannot receive while core sends more events than its receiver holds (64).
+#[test]
+fn event_pump_recovers_from_a_real_lag() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let vault = rig.core(d).vault().create("Work").expect("create vault");
+    let before = {
+        let mut c = rig.guard(d);
+        fill_entry_state(&mut c, vault);
+        c.epoch()
+    };
+
+    let (started_tx, started) = mpsc::channel();
+    let mut holds = Vec::new();
+    for _ in 0..2 {
+        let (hold, release) = mpsc::channel::<()>();
+        holds.push(hold);
+        let started_tx = started_tx.clone();
+        rig.handle().spawn(async move {
+            started_tx.send(()).unwrap();
+            // Blocks this worker until the test drops `hold`.
+            let _ = release.recv();
+        });
+    }
+    for _ in 0..2 {
+        started.recv_timeout(WAIT).expect("both workers block");
+    }
+    // 100 `VaultsChanged` events: none of them starts a session.
+    for i in 0..100 {
+        rig.core(d)
+            .vault()
+            .set_allow_relay(vault, i % 2 == 0)
+            .expect("set allow relay");
+    }
+    drop(holds);
+
+    rig.settle(|c| c.epoch() != before, WAIT);
+    let c = rig.guard(d);
+    assert_eq!(c.epoch(), Epoch(before.0 + 1), "one lag, one new session");
+    assert_entry_state_cleared(&c);
+    assert_eq!(c.ui.page, Page::Main, "the core is still unlocked");
+}
+
 #[test]
 fn panicking_call_clears_busy() {
     let mut rig = TestRig::new();
     let d = rig.add_unlocked("Mac A");
-    rig.guard(d).ui.busy = true;
 
+    rig.guard(d).ui.busy = true;
     AppController::dispatch(
         rig.ctl(d),
         &rig.handle(),
-        async { panic!("a core call panics on purpose") },
-        |_: &mut Ctl, (): ()| {},
+        async { panic!("an async call panics on purpose") },
+        |_: &mut Ctl, (): ()| Vec::new(),
     );
     rig.settle(|c| !c.ui.busy, WAIT);
     assert_eq!(rig.guard(d).ui.toast.as_deref(), Some(PANIC_TOAST));
 
-    // The runtime still runs calls after the panic.
+    {
+        let mut c = rig.guard(d);
+        c.ui.busy = true;
+        c.ui.toast = None;
+    }
+    AppController::dispatch_blocking(
+        rig.ctl(d),
+        &rig.handle(),
+        || panic!("a synchronous call panics on purpose"),
+        |_: &mut Ctl, (): ()| Vec::new(),
+    );
+    rig.settle(|c| !c.ui.busy, WAIT);
+    assert_eq!(rig.guard(d).ui.toast.as_deref(), Some(PANIC_TOAST));
+
+    // The runtime still runs calls after the panics.
     AppController::dispatch(
         rig.ctl(d),
         &rig.handle(),
         async { 2 + 2 },
-        |c: &mut Ctl, four: i32| c.ui.toast = Some(format!("{four}")),
+        |c: &mut Ctl, four: i32| {
+            c.ui.toast = Some(format!("{four}"));
+            Vec::new()
+        },
     );
     rig.settle(|c| c.ui.toast.as_deref() == Some("4"), WAIT);
 }
@@ -394,23 +552,28 @@ fn panicking_call_after_lock_changes_nothing() {
     let marker = DropFlag(Arc::clone(&completed));
     let (release, wait) = mpsc::channel::<()>();
 
-    AppController::dispatch(
+    AppController::dispatch_blocking(
         rig.ctl(d),
         &rig.handle(),
-        async move {
+        move || {
             // Held until the lock below; then the call ends with a panic.
             let _ = wait.recv_timeout(WAIT);
-            panic!("a core call panics on purpose after a lock");
+            panic!("a synchronous call panics on purpose after a lock");
         },
-        move |_: &mut Ctl, (): ()| drop(marker),
+        move |_: &mut Ctl, (): ()| {
+            drop(marker);
+            Vec::new()
+        },
     );
     let _ = rig.guard(d).handle_event(CoreEvent::Locked);
+    // A call of the new session (an unlock on the lock screen) is in progress.
+    rig.guard(d).ui.busy = true;
     release.send(()).expect("the call waits");
     rig.settle(|_| completed.load(Ordering::SeqCst), WAIT);
 
     let c = rig.guard(d);
     assert_eq!(c.ui.toast, None, "a panic of an old session shows nothing");
-    assert!(!c.ui.busy);
+    assert!(c.ui.busy, "the new session's call is still in progress");
     assert_eq!(c.ui.page, Page::Lock);
 }
 
