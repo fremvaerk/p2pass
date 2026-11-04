@@ -316,14 +316,15 @@ impl BiometricApi<'_> {
     pub fn status(&self) -> BiometricStatus;
     pub fn enroll(&self) -> Result<()>;         // needs Unlocked; stores local key under biometryCurrentSet
     pub fn disable(&self) -> Result<()>;
-    /// Shows the Touch ID prompt; Ok → Unlocked. `Core::lock()` cancels it (BiometricCancelled).
+    /// Shows the Touch ID prompt; Ok → Unlocked. `Core::lock()` cancels it (BiometricCancelled), also while
+    /// locked; in the desktop only ⌘L / menu Lock calls it then (idle and sleep do not lock while locked, 1D R16).
     pub fn unlock(&self) -> impl Future<Output = Result<()>> + Send;
 }
 ```
 
 ### Desktop
 
-1D consumes the items above and, from `p2pass-net-iroh` (1C), `IrohTransport::{bind, online, close}`, `IrohConfig::default()` and `RelayChoice`. It adds three core items of its own, each implemented inside `crates/core`: `BiometricApi` (1D Task 12, with a lock-request watch in `core.rs` so a `lock()` while locked cancels a pending Touch ID prompt), `Core::diagnostics()` / `Diagnostics` (1D Task 4a, R7), and `pub const TEST_FEATURES_ENABLED: bool` in `crates/core/src/lib.rs` (1D Task 2: true when `test-keystore`, `mem-transport` or `testutil` is on; the desktop refuses to start then).
+1D consumes the items above and, from `p2pass-net-iroh` (1C), `IrohTransport::{bind, online, close}`, `IrohConfig::default()` and `RelayChoice`. It adds three core items of its own, each implemented inside `crates/core`: `BiometricApi` (1D Task 12, with a lock-request watch in `core.rs` so a `lock()` while locked — in the desktop only ⌘L / menu Lock — cancels a pending Touch ID prompt), `Core::diagnostics()` / `Diagnostics` (1D Task 4a, R7), and `pub const TEST_FEATURES_ENABLED: bool` in `crates/core/src/lib.rs` (1D Task 2: true when `test-keystore`, `mem-transport` or `testutil` is on; the desktop refuses to start then).
 
 Room left for later phases (not planned here): the connected-app socket server goes in a `apps/desktop/src/connected_apps/` module on the Rust side (phase 2); the `clients` table and the ACL clean-up in Leave come with a phase-2 migration; `crates/ffi` wraps the same `Core`/`Node` API (phase 3).
 
@@ -342,7 +343,7 @@ Run in 1D Task 13 on two Apple Silicon Macs ("A" and "B"). Each line maps to a p
 | "correct pause + opt-in on relay-only paths" | Block UDP on B (`pf` rule from 1C Task 6 notes); A shows "B reachable only via relay — sync paused"; turn on "Allow relayed sync" on both; sync resumes. | 1B Task 5, 1C Task 6 |
 | (2026-11-01) LAN with the signed app | First launch of the signed app shows the macOS Local Network alert; "Allow" → LAN sync works; "Don't Allow" → the LAN-blocked banner, internet sync still works. | 1C Task 5, 1D Task 13 D9 |
 | (2026-11-01) parallel edit visible | A and B edit one Login offline; after sync both show the lost-version notice; Dismiss clears it. | 1A Tasks 11, 14; 1B Task 9; 1D Task 6 |
-| "lock/unlock with Touch ID" | Lock (menu, auto-lock, sleep); unlock with Touch ID; lock while the Touch ID prompt is open closes it; after reboot the password is required. Blocked on Open decision 1 (fork a). | 1D Task 12 |
+| "lock/unlock with Touch ID" | Lock (menu, auto-lock, sleep); unlock with Touch ID; lock while the Touch ID prompt is open closes it (met by ⌘L / menu Lock; idle and sleep do not lock while locked, 1D R16); after reboot the password is required. Blocked on Open decision 1 (fork a). | 1D Task 12 |
 
 ## Open decisions for the user
 
