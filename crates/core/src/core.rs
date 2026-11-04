@@ -1028,7 +1028,8 @@ impl Core {
 
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
     /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`,
-    /// `search_before_mark_lost`, `session_settled`, `session_ingested`).
+    /// `search_before_mark_lost`, `session_settled`, `session_ingested`,
+    /// `diagnostics_after_ids`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,

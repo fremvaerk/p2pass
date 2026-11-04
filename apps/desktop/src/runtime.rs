@@ -272,45 +272,27 @@ mod tests {
     #[test]
     fn quit_returns_within_its_bound_when_both_workers_are_blocked() {
         let rt = test_rt();
-        // Which worker runs a task is up to tokio: it may move a batch of new tasks into the
-        // local queue of one worker, and that worker then blocks on the first of them. So a
-        // task blocks only after it sees the thread of another task too. Until then it yields,
-        // and a task that stays on a worker lets the other worker steal the rest.
-        let (started_tx, started) = mpsc::channel();
-        let threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        // Sequential setup: the second task starts only after the first one blocks its worker,
+        // so it can run only on the one free worker. No dependence on stealing or batching.
+        let (ack_tx, ack) = mpsc::channel();
+        let mut blocked = Vec::new();
         let mut holds = Vec::new();
         for _ in 0..2 {
             let (hold, release) = mpsc::channel::<()>();
             holds.push(hold);
-            let started_tx = started_tx.clone();
-            let threads = Arc::clone(&threads);
+            let ack_tx = ack_tx.clone();
             rt.handle().spawn(async move {
-                let give_up = Instant::now() + Duration::from_secs(4);
-                loop {
-                    // A task may move to the other worker between two polls: note each one.
-                    let seen = {
-                        let mut threads = threads.lock().unwrap();
-                        threads.insert(thread::current().id());
-                        threads.len()
-                    };
-                    if seen == 2 {
-                        break;
-                    }
-                    if Instant::now() > give_up {
-                        return;
-                    }
-                    tokio::task::yield_now().await;
-                }
-                started_tx.send(()).unwrap();
+                ack_tx.send(thread::current().id()).unwrap();
                 // Blocks this worker until the test drops `hold`.
                 let _ = release.recv();
             });
+            // Wait for the ack before the next spawn.
+            blocked.push(
+                ack.recv_timeout(Duration::from_secs(5))
+                    .expect("a worker blocks"),
+            );
         }
-        for _ in 0..2 {
-            started
-                .recv_timeout(Duration::from_secs(5))
-                .expect("both workers block");
-        }
+        assert_ne!(blocked[0], blocked[1], "two distinct workers block");
 
         let begun = Instant::now();
         let in_time = rt.quit(
