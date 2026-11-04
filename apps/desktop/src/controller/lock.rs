@@ -4,8 +4,9 @@
 //! `setup` and `unlock_password` derive an Argon2id key (64 MiB on the desktop), so they run
 //! through `dispatch_blocking` (R23) with `busy` on while the key derives: the fields and the
 //! button of the screen are disabled. Their results apply only in the session they started in.
-//! Every `lock()` starts a new session first, so a completion after it is dropped, and `lock()`
-//! has already put the screen back to idle (review N1).
+//! A `lock()` on the lock screen starts a new session first, so an unlock completion after it is
+//! dropped, and `lock()` has already put the screen back to idle (review N1). On the onboarding
+//! page `lock()` does nothing (R27): the setup runs to its end.
 //!
 //! The passwords come as `Zeroizing<String>` (the bridge copies the Slint string into one): the
 //! blocking call owns its copy and wipes it when the call ends.
@@ -50,6 +51,7 @@ impl<T: Transport> AppController<T> {
                 return;
             }
             c.ui.setup_error = None;
+            c.ui.toast = None;
             c.ui.busy = true;
             c.node.core().clone()
         };
@@ -62,9 +64,9 @@ impl<T: Transport> AppController<T> {
                 c.ui.busy = false;
                 match result {
                     Ok(()) => c.ui.page = Page::Main,
-                    // Set up already. A setup that a `lock()` cut short still stores its salt
-                    // and check (core.rs `setup`), and that `lock()` left onboarding on screen:
-                    // the lock screen takes over.
+                    // Set up already: a setup whose completion a new session dropped (an event
+                    // lag, R14) still stored its salt and check (core.rs `setup`), and onboarding
+                    // stayed on screen. The lock screen takes over.
                     Err(Error::AlreadySetUp) => c.ui.page = Page::Lock,
                     // A lock in this session: no text (the `Locked` event shows the lock screen).
                     Err(Error::Locked) => {}
@@ -85,6 +87,7 @@ impl<T: Transport> AppController<T> {
                 return;
             }
             c.ui.lock_error = None;
+            c.ui.toast = None;
             c.ui.busy = true;
             c.node.core().clone()
         };
@@ -111,21 +114,25 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The explicit lock: ⌘L and the menu's Lock (Task 11); idle and sleep call it only while
-    /// unlocked (Task 11). First a new session (R13, review N1): epoch + 1, so a setup or an
-    /// unlock that still derives is dropped when it completes, and the entry state, `busy` and
-    /// the screen messages reset. Then `core.lock()` on the UI thread (it only swaps the core
-    /// state), always, also while an unlock is in progress (R16): core then refuses that unlock
-    /// with `Err(Locked)`. While locked, core sends no `Locked` event, so this method alone
-    /// resets the lock screen.
+    /// unlocked (Task 11). First a new session (R13, review N1): epoch + 1, so an unlock that
+    /// still derives is dropped when it completes, and the entry state, `busy`, the screen
+    /// messages and (through the rendered epoch, R25) every mounted password field reset. Then
+    /// `core.lock()` on the UI thread (it only swaps the core state), always, also while an
+    /// unlock is in progress (R16): core then refuses that unlock with `Err(Locked)`. While
+    /// locked, core sends no `Locked` event, so this method alone resets the lock screen.
+    ///
+    /// On the onboarding page it does nothing (R27): nothing is unlocked there, and core stores
+    /// a setup even when a lock comes during it (core.rs `setup`), so a lock would only put the
+    /// UI out of step with core and give back the form for a second setup.
     ///
     /// Call it on the guard (`AppController::guard(&ctl).lock()`), not as `Mutex::lock` on the
     /// `Arc<Mutex<_>>`.
     pub fn lock(&mut self) {
+        if self.ui.page == Page::Onboarding {
+            return;
+        }
         self.new_session();
         self.node.core().lock();
-        // A core that needs setup has nothing to lock: onboarding stays.
-        if self.ui.page != Page::Onboarding {
-            self.ui.page = Page::Lock;
-        }
+        self.ui.page = Page::Lock;
     }
 }

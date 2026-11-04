@@ -15,9 +15,9 @@ use p2pass_net_iroh::IrohTransport;
 use slint::{ComponentHandle, SharedString};
 use zeroize::Zeroizing;
 
-use crate::controller::{AppController, Page, UiState};
+use crate::controller::{AppController, Page};
 use crate::runtime::{Rt, RtHandle};
-use crate::{AppWindow, Page as UiPage};
+use crate::{AppWindow, Page as UiPage, Session};
 
 type Ctl = AppController<IrohTransport>;
 
@@ -40,7 +40,7 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) {
         AppController::guard(&ctl).set_on_change(move || {
             // On the UI thread; `upgrade` fails on any other.
             if let (Some(app), Some(ctl)) = (app.upgrade(), weak_ctl.upgrade()) {
-                render(&app, &AppController::guard(&ctl).ui);
+                render(&app, &AppController::guard(&ctl));
             }
         });
     }
@@ -48,7 +48,7 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) {
     let followups = AppController::guard(&ctl).page_followups();
     AppController::run_followups(&ctl, &rt, followups);
     install_callbacks(app, &ctl, &rt);
-    render(app, &AppController::guard(&ctl).ui);
+    render(app, &AppController::guard(&ctl));
 }
 
 /// The Slint callbacks of Task 4. Each calls its controller method without holding the guard
@@ -96,7 +96,7 @@ impl Link {
         };
         f(&ctl, &self.rt);
         if let Some(app) = self.app.upgrade() {
-            render(&app, &AppController::guard(&ctl).ui);
+            render(&app, &AppController::guard(&ctl));
         }
     }
 }
@@ -105,12 +105,19 @@ fn secret(text: &SharedString) -> Zeroizing<String> {
     Zeroizing::new(text.as_str().to_owned())
 }
 
-/// Maps `ui` to the properties and models of `app`: the page, `busy` and the messages of the
-/// lock and onboarding screens (Task 4); Task 5 adds the lists, and so on.
+/// Maps the controller's state to the properties and models of `app`: the session, the page,
+/// `busy`, the toast and the messages of the lock and onboarding screens (Task 4); Task 5 adds
+/// the lists, and so on.
 ///
 /// It runs with the controller guard held (Task 3 review m7): it never calls back into the
-/// controller, and no property it sets has a `changed` handler that calls a Rust callback.
-fn render(app: &AppWindow, ui: &UiState) {
+/// controller, and no property it sets has a `changed` handler that calls a Rust callback (the
+/// `PasswordField` handler on `Session.epoch` only clears the field, after this call returns).
+fn render(app: &AppWindow, c: &Ctl) {
+    // R25: every `new_session()` changes the epoch; each mounted `PasswordField` then empties and
+    // conceals itself. Only a change matters, so the epoch wraps into the Slint `int`.
+    app.global::<Session>()
+        .set_epoch((c.epoch().0 & 0x7FFF_FFFF) as i32);
+    let ui = &c.ui;
     app.set_page(match ui.page {
         Page::Onboarding => UiPage::Onboarding,
         Page::Lock => UiPage::Lock,
@@ -119,4 +126,5 @@ fn render(app: &AppWindow, ui: &UiState) {
     app.set_busy(ui.busy);
     app.set_lock_error(ui.lock_error.as_deref().unwrap_or_default().into());
     app.set_setup_error(ui.setup_error.as_deref().unwrap_or_default().into());
+    app.set_toast(ui.toast.as_deref().unwrap_or_default().into());
 }

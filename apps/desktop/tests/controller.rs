@@ -801,15 +801,18 @@ fn wrong_password_shows_message_and_stays_locked() {
     assert_eq!(rig.guard(d).ui.lock_error, None);
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
 
-    // A second wrong password, then the right one: the message goes when the attempt starts.
+    // A second wrong password, then the right one: the message (and a toast of an earlier
+    // failure, which the lock screen shows in the same row) goes when the attempt starts.
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret("wrong again"));
     rig.settle(|c| !c.ui.busy, WAIT);
     assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
+    rig.guard(d).ui.toast = Some(PANIC_TOAST.into());
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
     {
         let c = rig.guard(d);
         assert!(c.ui.busy);
         assert_eq!(c.ui.lock_error, None);
+        assert_eq!(c.ui.toast, None);
     }
     rig.settle(|c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
     assert_eq!(rig.guard(d).ui.lock_error, None);
@@ -914,4 +917,53 @@ fn lock_during_unlock_resets_lock_screen() {
         LockState::Locked,
         "core refused the unlock (`Err(Locked)`)"
     );
+}
+
+/// R27: ⌘L on the onboarding page while the setup derives changes nothing. Core stores a setup
+/// even when a lock comes during it, so a lock there would only put the UI out of step with core
+/// (and give back the form for a second setup).
+#[test]
+fn lock_during_setup_is_ignored() {
+    const SLOW: Duration = Duration::from_secs(30);
+    let mut rig = TestRig::new();
+    let d = rig.add_device_with_kdf("Mac A", slow_kdf(Duration::from_millis(1500)));
+
+    AppController::setup(
+        rig.ctl(d),
+        &rig.handle(),
+        secret(PASSWORD),
+        secret(PASSWORD),
+    );
+    let before = {
+        let c = rig.guard(d);
+        assert!(c.ui.busy, "busy during the derive");
+        c.epoch()
+    };
+    // The blocking thread runs `core.setup` now.
+    thread::sleep(Duration::from_millis(100));
+    rig.guard(d).lock();
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.page, Page::Onboarding);
+        assert!(c.ui.busy, "the setup is still in progress");
+        assert_eq!(c.epoch(), before, "no new session");
+    }
+    assert_eq!(
+        rig.core(d).lock_state(),
+        LockState::NeedsSetup,
+        "the lock came during the derive"
+    );
+
+    // The setup completes in this session: core unlocks, the main window shows.
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+
+    // The stored password is the first (and only) one.
+    rig.guard(d).lock();
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
+    assert_eq!(rig.guard(d).ui.lock_error, None);
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
 }

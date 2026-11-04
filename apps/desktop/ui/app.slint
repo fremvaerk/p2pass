@@ -7,6 +7,10 @@ import { LockPage } from "lock.slint";
 import { OnboardingPage } from "onboarding.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { Wordmark } from "widgets/wordmark.slint";
+import { Session } from "session.slint";
+
+// For the bridge (`bridge::render`).
+export { Session }
 
 // The page the controller shows (`controller::Page`).
 export enum Page {
@@ -33,6 +37,9 @@ export component AppWindow inherits Window {
     in property <string> lock-error;
     // The message under the onboarding fields; empty for none.
     in property <string> setup-error;
+    // The toast (a core call that failed with no message of its own); empty for none. The lock
+    // and onboarding pages show it in their message row; Task 5 shows it on the main window.
+    in property <string> toast;
 
     callback setup(string, string);
     callback unlock-password(string);
@@ -51,6 +58,7 @@ export component AppWindow inherits Window {
         height: 100%;
         busy: root.busy;
         error: root.setup-error;
+        toast: root.toast;
         setup(password, confirm) => {
             root.setup(password, confirm);
         }
@@ -61,6 +69,7 @@ export component AppWindow inherits Window {
         height: 100%;
         busy: root.busy;
         error: root.lock-error;
+        toast: root.toast;
         unlock-password(password) => {
             root.unlock-password(password);
         }

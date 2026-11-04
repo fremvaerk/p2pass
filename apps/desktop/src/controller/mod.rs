@@ -366,8 +366,10 @@ impl<T: Transport> AppController<T> {
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,
     /// `ui.busy = false`, and the lock screen back to idle (field enabled, no error text, no
-    /// unlock or Touch ID attempt shown; Task 12 adds its fields to this reset). R17: it also
-    /// clears the clipboard if it still holds the value p2pass put there.
+    /// unlock or Touch ID attempt shown; Task 12 adds its fields to this reset). The bridge
+    /// renders the new epoch, and every mounted `PasswordField` empties and conceals itself
+    /// (R25), also when the page stays the same. R17: it also clears the clipboard if it still
+    /// holds the value p2pass put there.
     fn new_session(&mut self) {
         self.epoch = Epoch(self.epoch.0 + 1);
         self.clear_entry_state();

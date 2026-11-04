@@ -16,6 +16,10 @@ What it checks: the headless test `password_field_hides_text_from_accessibility`
 (`apps/desktop/tests/snapshots.rs`) proves that no Slint element exposes the typed text, but it
 cannot see the tree that macOS gets from Slint's accesskit adapter. This check looks at that tree.
 
+The pass/fail rule covers the **concealed** state only. A **revealed** password ("Show") is
+exposed to accessibility like any visible text, by design: user decision 2026-11-04 (the macOS
+secure-field convention; VoiceOver users can hear a password they chose to show).
+
 Caution: the app uses its real data directory, `~/Library/Application Support/p2pass/`. If no
 setup is stored there, the first screen is onboarding, and the password you set there becomes the
 master password of this Mac's store. Use a throwaway password, and move the directory away
@@ -34,11 +38,12 @@ afterwards if you do not want to keep that store.
    characters. It must never show `hunter2` or any part of it.
 6. In the hierarchy, open the field's children (the text runs) and check each one: no value,
    title or description shows `hunter2` or any part of it.
-7. Not part of the result, but note it: click **Show**. The text is now on screen, and the field
-   is a plain text field, so its value and children can show `hunter2` (shown text is exposed
-   like any shown text). Click **Hide**: the value is `●` characters again.
+7. Click **Show**. The text is now on screen, and the field is a plain text field, so its value
+   and children can show `hunter2`: expected, by design (user decision 2026-11-04, above).
+8. Click **Hide**. Check that the subrole is `AXSecureTextField` again and the value is `●`
+   characters again, with no part of `hunter2` in the field or its children.
 
-Pass: steps 5 and 6 show no part of `hunter2`.
+Pass: steps 5, 6 and 8 show no part of `hunter2`, and step 8 shows `AXSecureTextField`.
 
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|

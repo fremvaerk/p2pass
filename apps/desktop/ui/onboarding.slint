@@ -11,6 +11,9 @@ export component OnboardingPage inherits Rectangle {
     in property <bool> busy;
     // The message under the fields; empty for none.
     in property <string> error;
+    // A failure that is not about the fields ("Something went wrong. Try again."), shown in the
+    // same row when there is no `error`; empty for none.
+    in property <string> toast;
     callback setup(string, string);
 
     background: Theme.bg;
@@ -91,8 +94,8 @@ export component OnboardingPage inherits Rectangle {
 
         Rectangle {
             height: 16px;
-            if root.error != "": Text {
-                text: root.error;
+            if root.error != "" || root.toast != "": Text {
+                text: root.error != "" ? root.error : root.toast;
                 color: Theme.danger;
                 font-size: 12px;
                 horizontal-alignment: center;

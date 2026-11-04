@@ -1,0 +1,6 @@
+// The session of the controller (R25): the bridge renders the controller's epoch here after
+// every render. It changes on every `new_session()` (a lock, a `Locked` event, an event lag),
+// also when the page stays the same. Each `PasswordField` clears itself when it changes.
+export global Session {
+    in property <int> epoch;
+}

@@ -17,7 +17,8 @@
 //! goldens in `tests/snapshots/`. A failed case writes what it drew and a diff (differing pixels
 //! red) to `$CARGO_TARGET_TMPDIR/snapshots/`. The libtest options apply: case-name filters,
 //! `--exact`, `--skip <name>`, `--list`; the options that take a value (`--test-threads`,
-//! `--logfile`, `--format`, `--color`, `--shuffle-seed`, `-Z`) are read and ignored, and so are
+//! `--logfile`, `--format`, `--color`, `--shuffle-seed`, `-Z`, also joined as `-Z<value>`) are
+//! read and ignored, and so are
 //! the other libtest flags (`--nocapture`, `--quiet`, …). As in libtest (R21), filters that select
 //! no case print "0 passed; N filtered out" and pass (`cargo test -p p2pass-desktop <name of a
 //! controller test>` runs this binary too); an unknown option, or a run with no case at all,
@@ -37,7 +38,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
-use p2pass_desktop::{AppWindow, Page};
+use p2pass_desktop::{AppWindow, Page, Session};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
     Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
@@ -116,21 +117,38 @@ fn main() {
         app.set_page(Page::Lock);
         app.set_lock_error("Wrong password".into());
     });
+    // A toast with no field error (review m4): in the message row, the field border stays grey.
+    snapshot("lock-toast", |app| {
+        app.set_page(Page::Lock);
+        app.set_toast("Something went wrong. Try again.".into());
+    });
+    // The concealment itself (review m2): `hunter2` typed, drawn as seven dots.
+    snapshot_with(
+        "lock-typed-concealed",
+        |app| app.set_page(Page::Lock),
+        |app| {
+            click(app, &one_field(app, "Master password")?);
+            type_text(app, SECRET);
+            Ok(())
+        },
+    );
 
     check("comparison_self_test", comparison_self_test);
     check(
         "password_field_hides_text_from_accessibility",
         password_field_hides_text_from_accessibility,
     );
+    check("password_field_refuses_copy", password_field_refuses_copy);
     check(
-        "password_field_refuses_copy_while_concealed",
-        password_field_refuses_copy_while_concealed,
+        "password_field_clears_on_new_session",
+        password_field_clears_on_new_session,
     );
     finish();
 }
 
 /// R19: the comparison sees small content of `empty_window-light`: its accent bar (96×6 pixels)
-/// recoloured, and its wordmark removed.
+/// recoloured, and the text of its wordmark removed (only the rows above the bar change: the
+/// wordmark is the only thing there, so the check is about removed text alone).
 fn comparison_self_test() -> Result<String, String> {
     let (width, height, golden) = read_png(&golden_path("empty_window-light"))?;
     let accent = [0x0E, 0x7C, 0x66];
@@ -161,19 +179,26 @@ fn comparison_self_test() -> Result<String, String> {
         ));
     }
 
-    let mut no_wordmark = golden.clone();
-    for px in no_wordmark.as_chunks_mut::<4>().0 {
-        if !near(px, background) && !near(px, accent) {
+    let row = width as usize * 4;
+    let Some(bar_top) = golden
+        .chunks(row)
+        .position(|line| line.as_chunks::<4>().0.iter().any(|px| near(px, accent)))
+    else {
+        return Err("the golden has no accent bar".into());
+    };
+    let mut no_text = golden.clone();
+    for px in no_text[..bar_top * row].as_chunks_mut::<4>().0 {
+        if !near(px, background) {
             px[..3].copy_from_slice(&background);
         }
     }
-    let wordmark = differing_pixels(&golden, &no_wordmark);
-    if wordmark <= MAX_DIFFERING_PIXELS {
-        return Err(format!("a removed wordmark passes: {wordmark} differ"));
+    let text = differing_pixels(&golden, &no_text);
+    if text <= MAX_DIFFERING_PIXELS {
+        return Err(format!("a removed wordmark text passes: {text} differ"));
     }
     Ok(format!(
-        " ({width}x{height} golden: recoloured accent bar {bar} pixels, removed wordmark \
-         {wordmark} pixels > {MAX_DIFFERING_PIXELS})"
+        " ({width}x{height} golden: recoloured accent bar {bar} pixels, removed wordmark text \
+         above row {bar_top} {text} pixels > {MAX_DIFFERING_PIXELS})"
     ))
 }
 
@@ -244,10 +269,12 @@ fn password_field_hides_text_from_accessibility() -> Result<String, String> {
     Ok(format!(" ({})", notes.join("; ")))
 }
 
-/// A concealed `PasswordField` refuses ⌘C and ⌘X (the Slint `TextInput` would copy the plain
-/// text of a password input, `items/text.rs` `copy_clipboard`). The control case: revealed,
-/// ⌘C copies, so the shortcut reaches the field and the refusal is the field's.
-fn password_field_refuses_copy_while_concealed() -> Result<String, String> {
+/// R26: a `PasswordField` refuses ⌘C and ⌘X, concealed and revealed (the Slint `TextInput`
+/// copies the plain text of a password input too, `items/text.rs` `copy_clipboard`); copying a
+/// secret goes only through the controller's Copy action. The control case: ⌘V (the same ⌘ key
+/// path) pastes into the field, so the refusal is the field's; Return then sends the whole
+/// text, so ⌘X cut nothing.
+fn password_field_refuses_copy() -> Result<String, String> {
     let app = shown_window(Page::Lock);
     let unlocks = Rc::new(RefCell::new(Vec::<String>::new()));
     app.on_unlock_password({
@@ -257,34 +284,69 @@ fn password_field_refuses_copy_while_concealed() -> Result<String, String> {
     let field = one_field(&app, "Master password")?;
     click(&app, &field);
     type_text(&app, SECRET);
-    for key in ["c", "x"] {
-        *clipboard_slot() = None;
-        command(&app, "a");
-        command(&app, key);
-        if let Some(copied) = clipboard_slot().take() {
-            return Err(format!("concealed, ⌘{key} put {copied:?} on the clipboard"));
+    *clipboard_slot() = Some("-pasted".into());
+    command(&app, "v");
+    for state in ["concealed", "revealed"] {
+        if state == "revealed" {
+            reveal(&app, &field)?;
+        }
+        for key in ["c", "x"] {
+            *clipboard_slot() = None;
+            command(&app, "a");
+            command(&app, key);
+            if let Some(copied) = clipboard_slot().take() {
+                return Err(format!("{state}, ⌘{key} put {copied:?} on the clipboard"));
+            }
         }
     }
-    reveal(&app, &field)?;
-    command(&app, "a");
-    command(&app, "c");
-    let copied = clipboard_slot().take();
-    if copied.as_deref() != Some(SECRET) {
-        return Err(format!(
-            "revealed, ⌘C copied {copied:?}: the shortcut does not reach the field, so the \
-             refusal proves nothing"
-        ));
-    }
-    // ⌘X did not cut: the field still holds the whole text.
     press(&app, Key::Return);
-    if *unlocks.borrow() != [SECRET] {
+    let expected = format!("{SECRET}-pasted");
+    if *unlocks.borrow() != [expected.as_str()] {
         return Err(format!(
-            "Return sent {:?}: the concealed ⌘X changed the text",
+            "Return sent {:?}, not {expected:?}: ⌘V did not reach the field (then the refusal \
+             proves nothing), or ⌘X cut text",
             unlocks.borrow()
         ));
     }
     app.hide().map_err(|e| e.to_string())?;
-    Ok(" (concealed: ⌘C and ⌘X copy nothing; revealed: ⌘C copies)".into())
+    Ok(" (⌘V pastes; concealed and revealed: ⌘C and ⌘X copy nothing)".into())
+}
+
+/// R25: a new session (a lock) empties and conceals every mounted `PasswordField`, also when the
+/// page stays the same. The bridge renders the session (the controller's epoch) into the
+/// `Session` global; the field clears itself on its change.
+fn password_field_clears_on_new_session() -> Result<String, String> {
+    let app = shown_window(Page::Lock);
+    let unlocks = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.on_unlock_password({
+        let unlocks = Rc::clone(&unlocks);
+        move |password| unlocks.borrow_mut().push(password.into())
+    });
+    let field = one_field(&app, "Master password")?;
+    click(&app, &field);
+    type_text(&app, SECRET);
+    reveal(&app, &field)?;
+
+    // What `render` does after `new_session()` (the page stays Lock).
+    let session = app.global::<Session>();
+    session.set_epoch(session.get_epoch() + 1);
+    settle();
+
+    let concealed = ElementHandle::find_by_accessible_label(&app, "Show password").count();
+    if concealed != 1 {
+        return Err(format!(
+            "after the new session {concealed} \"Show password\" buttons: still revealed"
+        ));
+    }
+    press(&app, Key::Return);
+    if *unlocks.borrow() != [""] {
+        return Err(format!(
+            "after the new session Return sent {:?}: the field kept text",
+            unlocks.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (typed and revealed, then a new session: empty and concealed)".into())
 }
 
 /// A shown window of the snapshot size on `page`, in light mode, settled.
@@ -499,6 +561,8 @@ impl Options {
                 | "-Z" => {
                     value()?;
                 }
+                // `-Z<value>`, joined (`-Zunstable-options`).
+                f if f.starts_with("-Z") => {}
                 "--exact" => options.exact = true,
                 "--list" => options.list = true,
                 "-h" | "--help" => options.help = true,
@@ -581,6 +645,16 @@ fn record(name: &str, outcome: Result<String, String>) {
 /// `tests/snapshots/<name>-{light,dark}.png`. `setup` runs once; the dark snapshot is of the
 /// same window after `set-dark(true)` and `settle()`, so colour animations have ended.
 fn snapshot(name: &str, setup: impl FnOnce(&AppWindow)) {
+    snapshot_with(name, setup, |_| Ok(()));
+}
+
+/// `snapshot`, with `shown` run once after the window is shown (for input: clicks, typing). An
+/// `Err` of `shown` fails both variants.
+fn snapshot_with(
+    name: &str,
+    setup: impl FnOnce(&AppWindow),
+    shown: impl FnOnce(&AppWindow) -> Result<(), String>,
+) {
     if !select(name) {
         return;
     }
@@ -595,6 +669,13 @@ fn snapshot(name: &str, setup: impl FnOnce(&AppWindow)) {
     setup(&app);
     app.invoke_set_dark(false);
     app.show().expect("show the headless window");
+    if let Err(why) = shown(&app) {
+        for variant in ["light", "dark"] {
+            record(&format!("{name}-{variant}"), Err(why.clone()));
+        }
+        app.hide().expect("hide the headless window");
+        return;
+    }
     for (variant, dark) in [("light", false), ("dark", true)] {
         let file = format!("{name}-{variant}");
         app.invoke_set_dark(dark);
