@@ -33,7 +33,9 @@ pub mod transport;
 mod vault;
 pub mod wire;
 
-pub use crate::core::{Core, CoreConfig, CoreEvent, JoinRequestId, LockState, Sas, SyncStatus};
+pub use crate::core::{
+    Core, CoreConfig, CoreEvent, Diagnostics, JoinRequestId, LockState, Sas, SyncStatus,
+};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
 pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
 pub use hlc::{Clock, Hlc};

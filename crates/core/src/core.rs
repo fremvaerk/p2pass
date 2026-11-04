@@ -208,14 +208,14 @@ pub(crate) struct Unlocked {
     /// no entry in `vault_keys`.
     unreadable_vaults: Vec<VaultId>,
     /// What processing found after unlock. A leaf lock (see above).
-    diagnostics: Mutex<Diagnostics>,
+    diagnostics: Mutex<ProcessingDiagnostics>,
 }
 
 /// Damage and errors that processing (§7, `ingest`) went on after, so one damaged row does
-/// not end the session or block the other entries. Diagnostics: the damage warning of plan
-/// 1D reads them; tests read them now.
+/// not end the session or block the other entries. `Core::diagnostics` turns them into the
+/// public `Diagnostics`.
 #[derive(Default, Debug)]
-pub(crate) struct Diagnostics {
+pub(crate) struct ProcessingDiagnostics {
     /// Entries whose processing failed (a record that does not decode, for example). Each
     /// keeps its unprocessed flags and its index row; every later processing step tries it
     /// again and removes it from here when it succeeds.
@@ -229,6 +229,24 @@ pub(crate) struct Diagnostics {
     /// flagged unprocessed wait for the next processing step.
     #[allow(dead_code)]
     pub(crate) unlock_errors: Vec<Error>,
+}
+
+/// What this device could not read or cannot sync. Ids and counts only (§3): no key, no
+/// ciphertext. `Core::diagnostics` returns it; it is `Err(Locked)` while locked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    /// Wrapped key did not unwrap at unlock, only vaults still in the store.
+    pub unreadable_vaults: Vec<VaultId>,
+    /// Record headers did not load in unlock processing.
+    pub damaged_vaults: Vec<VaultId>,
+    /// Entries whose processing failed.
+    pub damaged_entries: usize,
+    /// Index rows skipped at unlock, plus member rows the store skipped, all vaults.
+    pub skipped_rows: usize,
+    /// Vaults whose topic-key item is missing or not 32 bytes: such a vault never syncs. A
+    /// key store read error is also listed here, per vault. Note that in `vault_topics` one
+    /// error aborts the whole list, so the scheduler then gets no topics until a read works.
+    pub missing_topic_keys: Vec<VaultId>,
 }
 
 /// Vault keys by vault. Boxed, so a table resize moves pointers only and leaves no key bytes
@@ -257,7 +275,7 @@ impl Unlocked {
     }
 
     /// The processing diagnostics. A leaf lock: take nothing while the guard lives.
-    pub(crate) fn diagnostics(&self) -> MutexGuard<'_, Diagnostics> {
+    pub(crate) fn diagnostics(&self) -> MutexGuard<'_, ProcessingDiagnostics> {
         self.diagnostics
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -848,6 +866,40 @@ impl Core {
         &self.inner.cfg.device_name
     }
 
+    /// What this device could not read or cannot sync (see `Diagnostics`). `Err(Locked)` while
+    /// locked. Read-only: one key store read per vault, never a write (R7). Call it off the UI
+    /// thread, on `Unlocked` and on `VaultsChanged`.
+    pub fn diagnostics(&self) -> Result<Diagnostics> {
+        let (mut out, index_skipped) = self.with_unlocked(|u| {
+            let processing = u.diagnostics();
+            let out = Diagnostics {
+                unreadable_vaults: u.unreadable_vaults().to_vec(),
+                damaged_vaults: processing.damaged_vaults.iter().copied().collect(),
+                damaged_entries: processing.damaged_entries.len(),
+                ..Diagnostics::default()
+            };
+            Ok((out, u.index_skipped))
+        })?;
+        let mut member_skipped = 0;
+        let vaults = {
+            let store = self.store();
+            let vaults = store.vault_ids()?;
+            for vault in &vaults {
+                member_skipped += store.members(*vault)?.1;
+            }
+            vaults
+        };
+        // `unreadable_vaults` is a snapshot of the unlock: a vault left since is not listed.
+        out.unreadable_vaults.retain(|v| vaults.contains(v));
+        out.skipped_rows = index_skipped + member_skipped;
+        for vault in vaults {
+            if !matches!(self.vault_topic(vault), Ok(Some(_))) {
+                out.missing_topic_keys.push(vault);
+            }
+        }
+        Ok(out)
+    }
+
     /// The rendezvous topic of every vault on this device (§4.5), in vault id order:
     /// `Store::vault_ids`, the topic key from the key store, `crypto::topic`. Works while
     /// locked: the topic keys are not wrapped. A vault whose topic key item is missing or not
@@ -1435,6 +1487,105 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn diagnostics_of_a_clean_core_are_empty() {
+        let (_dir, c, _) = setup_core();
+        assert_eq!(c.diagnostics().unwrap(), Diagnostics::default());
+        c.vault().create("one").unwrap();
+        assert_eq!(c.diagnostics().unwrap(), Diagnostics::default());
+    }
+
+    #[test]
+    fn diagnostics_need_unlocked() {
+        let (_dir, c, _) = setup_core();
+        c.lock();
+        assert!(matches!(c.diagnostics(), Err(Error::Locked)));
+    }
+
+    #[test]
+    fn diagnostics_report_a_missing_topic_key() {
+        let (_dir, c, _) = setup_core();
+        let (first, second) = (
+            c.vault().create("one").unwrap(),
+            c.vault().create("two").unwrap(),
+        );
+        c.keystore().delete(&topic_key_account(first)).unwrap();
+        let d = c.diagnostics().unwrap();
+        assert_eq!(d.missing_topic_keys, [first]);
+        assert!(d.unreadable_vaults.is_empty() && d.damaged_vaults.is_empty());
+        // An item that is not 32 bytes counts as missing too.
+        c.keystore()
+            .put(&topic_key_account(second), b"short")
+            .unwrap();
+        let mut want = vec![first, second];
+        want.sort();
+        assert_eq!(c.diagnostics().unwrap().missing_topic_keys, want);
+        // Read only: nothing was written back.
+        assert!(
+            c.keystore()
+                .get(&topic_key_account(first))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn diagnostics_report_an_unreadable_vault() {
+        let (dir, c, _) = setup_core();
+        let damaged = VaultId([2; 32]);
+        store_at(dir.path())
+            .tx(|tx| {
+                Store::insert_vault(tx, damaged, c.peer_id())?;
+                Store::put_wrapped_key(tx, damaged, 0, &[0; 72])
+            })
+            .unwrap();
+        c.lock();
+        c.unlock(PW).unwrap();
+        let d = c.diagnostics().unwrap();
+        assert_eq!(d.unreadable_vaults, [damaged]);
+        // No topic key item was ever written for it.
+        assert_eq!(d.missing_topic_keys, [damaged]);
+        assert_eq!(d.damaged_entries, 0);
+    }
+
+    #[test]
+    fn diagnostics_count_skipped_index_and_member_rows() {
+        let (dir, c, _) = setup_core();
+        let vault = c.vault().create("one").unwrap();
+        let me = c.peer_id();
+        c.lock();
+        store_at(dir.path())
+            .tx(|tx| {
+                // An index row that does not decrypt, and a member row that does not decode.
+                Store::put_index_row(tx, vault, EntryId([2; 16]), (0, 0), (1, 0, me), b"junk")?;
+                tx.execute(
+                    "INSERT INTO members (vault_id, member, added_by, wire) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![vault.0, [7u8; 32], [8u8; 32], b"junk".to_vec()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        c.unlock(PW).unwrap();
+        assert_eq!(c.diagnostics().unwrap().skipped_rows, 2);
+    }
+
+    #[test]
+    fn diagnostics_drop_a_left_vault() {
+        let (dir, c, _) = setup_core();
+        let damaged = VaultId([2; 32]);
+        store_at(dir.path())
+            .tx(|tx| {
+                Store::insert_vault(tx, damaged, c.peer_id())?;
+                Store::put_wrapped_key(tx, damaged, 0, &[0; 72])
+            })
+            .unwrap();
+        c.lock();
+        c.unlock(PW).unwrap();
+        assert_eq!(c.diagnostics().unwrap().unreadable_vaults, [damaged]);
+        c.leave_vault(damaged).unwrap();
+        assert_eq!(c.diagnostics().unwrap(), Diagnostics::default());
     }
 
     #[test]

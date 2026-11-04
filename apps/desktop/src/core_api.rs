@@ -10,6 +10,7 @@ pub use p2pass_core::Clock;
 pub use p2pass_core::Core;
 pub use p2pass_core::CoreConfig;
 pub use p2pass_core::CoreEvent;
+pub use p2pass_core::Diagnostics;
 pub use p2pass_core::EntryApi;
 pub use p2pass_core::EntryId;
 pub use p2pass_core::EntrySummary;

@@ -22,7 +22,7 @@
 //!
 //! Damage stays local: each entry is processed in its own savepoint, so an entry whose records
 //! do not load is rolled back alone and stays flagged, and unlock skips a vault whose record
-//! headers do not load. Both are recorded in `core::Diagnostics`, never an unlock error.
+//! headers do not load. Both are recorded in `core::ProcessingDiagnostics`, never an unlock error.
 //!
 //! Index rows and the in-memory index change only under the store mutex of a live session
 //! (`Core::is_live`), as in `commit_write`.
@@ -312,7 +312,7 @@ impl Core {
     /// one entry's records in memory at a time. `QuarantineChanged` for each vault whose
     /// quarantine grew.
     ///
-    /// Damage does not stop it (`Diagnostics`): a vault whose record headers do not load is
+    /// Damage does not stop it (`ProcessingDiagnostics`): a vault whose record headers do not load is
     /// skipped (`damaged_vaults`), an entry whose processing fails is skipped
     /// (`damaged_entries`, see `process_entries`), and any other error of one vault is
     /// recorded in `unlock_errors` before the next vault. So its only error is `Error::Locked`
@@ -367,7 +367,7 @@ impl Core {
     /// Damage does not stop it: the in-memory row of an entry whose processing fails (its
     /// savepoint rolls back), and every in-memory row of a vault whose record headers do not
     /// load, are written again under the new generation as they are, so the vault list and
-    /// the entry list do not lose them. Both are recorded in `Diagnostics`.
+    /// the entry list do not lose them. Both are recorded in `ProcessingDiagnostics`.
     // Plan 1D: the index repair action of the desktop UI calls it. Tests use
     // `rebuild_index_for_test`.
     #[allow(dead_code)]
@@ -482,7 +482,7 @@ impl Core {
     ///
     /// Each entry runs in its own savepoint. An entry whose processing fails (a record whose
     /// wire bytes do not decode, for example) is rolled back alone: it keeps its unprocessed
-    /// flags and its index row, is listed in `Diagnostics::damaged_entries`, and the other
+    /// flags and its index row, is listed in `ProcessingDiagnostics::damaged_entries`, and the other
     /// entries are processed. `Err` is a failure of the transaction itself.
     fn process_entries(
         &self,
