@@ -2,8 +2,16 @@
 //!
 //! The crate root for `main.rs` (a thin binary over it) and for the tests in `tests/`, which use
 //! `AppWindow` and, from Task 3, `AppController`.
+//!
+//! macOS only (phase 1): the macOS dependencies sit in a `cfg(target_os = "macos")` section of
+//! `Cargo.toml`, and the code that uses them (`platform`) has the same `cfg`.
+
+/// The bundle id (SQ16).
+pub const BUNDLE_ID: &str = "dk.fremvaerk.p2pass.desktop";
 
 pub mod core_api;
+pub mod instance;
+#[cfg(target_os = "macos")]
 pub mod platform;
 pub mod runtime;
 

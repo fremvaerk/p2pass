@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Every path below is relative to the repository root.
+cd "$(dirname "$0")/.."
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -15,6 +17,8 @@ grep -E 'test-keystore|mem-transport|testutil' <<<"$desktop_tree" \
     && { echo "check: p2pass-desktop enables a core test feature in a normal build" >&2; exit 1; } || true
 
 # The core allowlist of the desktop (§3; plan 1D "Core and net-iroh API as built").
+[[ -f apps/desktop/src/core_api.rs ]] \
+    || { echo "check: apps/desktop/src/core_api.rs is missing; the allowlist guards cannot run" >&2; exit 1; }
 # (a) Only core_api.rs names the core crate.
 desktop_core_files=$(grep -rln 'p2pass_core' apps/desktop/src || true)
 grep -vx 'apps/desktop/src/core_api.rs' <<<"$desktop_core_files" | grep . \

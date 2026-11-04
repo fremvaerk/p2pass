@@ -8,6 +8,7 @@
 //! (for example a completion on the UI thread that starts a timer) take an [`RtHandle`].
 
 use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 /// Puts a closure on the UI thread.
@@ -27,10 +28,17 @@ impl UiPost for SlintPost {
 }
 
 /// Owns the tokio runtime. Drop it only on the main thread or a test thread, never inside an
-/// async context (dropping a `Runtime` there panics): so no closure captures it.
+/// async context (dropping a `Runtime` there panics): so no closure captures it. `Rt` is not
+/// `Send`, so it cannot move into a future, a `done` closure or another thread:
+///
+/// ```compile_fail
+/// fn needs_send<T: Send>() {}
+/// needs_send::<p2pass_desktop::runtime::Rt>();
+/// ```
 pub struct Rt {
     runtime: tokio::runtime::Runtime,
     handle: RtHandle,
+    _not_send: PhantomData<*const ()>,
 }
 
 impl Rt {
@@ -46,7 +54,11 @@ impl Rt {
             tokio: runtime.handle().clone(),
             ui,
         };
-        Rt { runtime, handle }
+        Rt {
+            runtime,
+            handle,
+            _not_send: PhantomData,
+        }
     }
 
     /// A handle that closures can own.
@@ -56,7 +68,7 @@ impl Rt {
 
     /// The tokio handle, for example for `rt.tokio().enter()`.
     pub fn tokio(&self) -> &tokio::runtime::Handle {
-        self.handle.tokio()
+        &self.handle.tokio
     }
 
     /// Start-up (bind) and the quit sequence (Task 3) only; never from another UI callback.
@@ -95,10 +107,6 @@ impl RtHandle {
             let result = fut.await;
             ui.post(Box::new(move || done(result)));
         });
-    }
-
-    pub fn tokio(&self) -> &tokio::runtime::Handle {
-        &self.tokio
     }
 }
 

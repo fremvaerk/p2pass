@@ -1,11 +1,13 @@
 //! p2pass desktop: start-up. A thin binary over the `p2pass_desktop` library.
 //!
 //! Order: refuse a build with core test features (R6), the data directory, the single-instance
-//! lock, the core, the window. Task 3 adds the runtime, the transport, the `Node` and the quit
-//! sequence.
+//! lock (R20), the core, the window. Task 3 adds the runtime, the transport, the `Node` and the
+//! quit sequence.
 
-use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
-use std::io::{Read, Write};
+#[cfg(not(target_os = "macos"))]
+compile_error!("p2pass-desktop is a macOS app (phase 1)");
+
+use std::fs::{DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,10 +15,12 @@ use std::process::ExitCode;
 use p2pass_desktop::core_api::{
     Clock, Core, CoreConfig, KdfParams, KeyStore, TEST_FEATURES_ENABLED,
 };
-use p2pass_desktop::{AppWindow, platform};
+use p2pass_desktop::instance::{InstanceLock, LOCK_RETRY};
+use p2pass_desktop::platform::{self, Activation};
+use p2pass_desktop::{AppWindow, BUNDLE_ID};
 use slint::ComponentHandle;
 
-/// The Keychain service of the generic passwords; also the bundle id.
+/// The Keychain service of the generic passwords (the same string as the bundle id).
 const KEYCHAIN_SERVICE: &str = "dk.fremvaerk.p2pass.desktop";
 
 fn main() -> ExitCode {
@@ -38,8 +42,8 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let data = data_dir()?;
-    // Held until the process ends: dropping the file releases the lock.
-    let Some(_lock) = single_instance(&data)? else {
+    // Held until the process ends: dropping it releases the lock.
+    let Some(_lock) = single_instance(&data.join("app.lock"))? else {
         return Ok(());
     };
     // On an unsigned build this can show a keychain prompt before the window.
@@ -72,32 +76,29 @@ fn data_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Takes `app.lock` and writes this process id into it. `None` when another instance holds the
-/// lock: that instance is asked to come to the front, and this one ends.
-fn single_instance(data: &Path) -> Result<Option<File>, String> {
-    let path = data.join("app.lock");
+/// R20: the lock decides. `None`: another instance runs, and this one ends.
+///
+/// When the lock is taken, the other app with the bundle id is brought to the front. When no
+/// such app runs (an unbundled dev build, or the owner is quitting), this one waits up to
+/// `LOCK_RETRY` for the lock and becomes the primary instance if it gets it.
+fn single_instance(path: &Path) -> Result<Option<InstanceLock>, String> {
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(fail)?;
-    match file.try_lock() {
-        Ok(()) => {
-            file.set_len(0).map_err(fail)?;
-            write!(file, "{}", std::process::id()).map_err(fail)?;
-            Ok(Some(file))
+    if let Some(lock) = InstanceLock::try_acquire(path).map_err(fail)? {
+        return Ok(Some(lock));
+    }
+    match platform::activate_other_instance(BUNDLE_ID) {
+        Activation::Activated => return Ok(None),
+        Activation::Refused => {
+            eprintln!("p2pass is already running; macOS did not bring it to the front.");
+            return Ok(None);
         }
-        Err(TryLockError::WouldBlock) => {
-            let mut pid = String::new();
-            file.read_to_string(&mut pid).map_err(fail)?;
-            if let Ok(pid) = pid.trim().parse::<i32>() {
-                platform::activate_process(pid);
-            }
+        Activation::NotFound => {}
+    }
+    match InstanceLock::acquire_within(path, LOCK_RETRY).map_err(fail)? {
+        Some(lock) => Ok(Some(lock)),
+        None => {
+            eprintln!("p2pass is already running.");
             Ok(None)
         }
-        Err(TryLockError::Error(e)) => Err(fail(e)),
     }
 }

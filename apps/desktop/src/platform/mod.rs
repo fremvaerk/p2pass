@@ -6,12 +6,32 @@ mod device_name;
 pub use device_name::device_name;
 
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+use objc2_foundation::NSString;
 
-/// Brings the app of process `pid` to the front (the instance that holds `app.lock`).
-/// False when no such app runs or macOS refuses.
-pub fn activate_process(pid: i32) -> bool {
-    match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-        Some(app) => app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows),
-        None => false,
+/// What [`activate_other_instance`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Activation {
+    /// Another app with the bundle id runs and was asked to come to the front.
+    Activated,
+    /// Another app with the bundle id runs, but macOS refused to activate it.
+    Refused,
+    /// No other app with the bundle id runs (for example an unbundled dev build holds the lock).
+    NotFound,
+}
+
+/// Brings the first other running app with `bundle_id` (not this process) to the front.
+pub fn activate_other_instance(bundle_id: &str) -> Activation {
+    let own_pid = std::process::id() as i32;
+    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        bundle_id,
+    ));
+    match apps.iter().find(|app| app.processIdentifier() != own_pid) {
+        Some(app)
+            if app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows) =>
+        {
+            Activation::Activated
+        }
+        Some(_) => Activation::Refused,
+        None => Activation::NotFound,
     }
 }

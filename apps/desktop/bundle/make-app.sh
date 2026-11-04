@@ -46,13 +46,23 @@ if [[ -n "$identity" ]]; then
     [[ -n "$profile" ]] || { echo "make-app: --sign needs --profile (TN3125)" >&2; exit 2; }
     [[ -f "$profile" ]] || { echo "make-app: no provisioning profile at $profile" >&2; exit 2; }
     [[ -f "$entitlements" ]] || { echo "make-app: $entitlements is missing" >&2; exit 2; }
+    # Absolute, because the script changes to the repository root below.
+    profile="$(cd "$(dirname "$profile")" && pwd)/$(basename "$profile")"
 elif [[ -n "$profile" ]]; then
     echo "make-app: --profile needs --sign" >&2
     exit 2
 fi
 
 cd "$root"
-cargo build --release -p p2pass-desktop
+# Bundle the executable this build produced (its path depends on `build.target`, for example),
+# taken from Cargo's `compiler-artifact` message for the `p2pass-desktop` binary.
+build_json=$(cargo build --release -p p2pass-desktop --message-format=json-render-diagnostics)
+artifact=$(grep '"reason":"compiler-artifact"' <<<"$build_json" \
+    | grep '"kind":\["bin"\]' | grep '"name":"p2pass-desktop"' | tail -n 1 || true)
+executable=""
+[[ -n "$artifact" ]] && executable=$(plutil -extract executable raw -o - - <<<"$artifact" || true)
+[[ -n "$executable" && -x "$executable" ]] \
+    || { echo "make-app: cargo reported no p2pass-desktop executable" >&2; exit 1; }
 target_dir=$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)
 [[ -d "$target_dir" ]] || { echo "make-app: no target directory: '$target_dir'" >&2; exit 1; }
 pkgid=$(cargo pkgid p2pass-desktop)
@@ -64,11 +74,12 @@ mkdir -p "$app/Contents/MacOS"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
-cp "$target_dir/release/p2pass-desktop" "$app/Contents/MacOS/p2pass-desktop"
+cp "$executable" "$app/Contents/MacOS/p2pass-desktop"
 
 if [[ -n "$identity" ]]; then
     cp "$profile" "$app/Contents/embedded.provisionprofile"
     codesign --force --options runtime --entitlements "$entitlements" --sign "$identity" "$app"
     codesign --verify --strict "$app"
 fi
+echo "make-app: bundled $executable" >&2
 echo "$app"
