@@ -237,7 +237,7 @@ fn install_edit_callbacks(app: &AppWindow, link: &Link) {
     });
     edit.on_cancel({
         let link = link.clone();
-        move || link.call(|ctl, _| AppController::guard(ctl).cancel_edit())
+        move || link.call(AppController::cancel_edit)
     });
     edit.on_open_generator({
         let link = link.clone();

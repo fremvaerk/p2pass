@@ -51,7 +51,7 @@ use p2pass_desktop::controller::{
 };
 use p2pass_desktop::core_api::{
     Clock, Core, CoreConfig, Diagnostics, Entry, EntryBody, EntryId, EntrySummary, FolderSummary,
-    KdfParams, KeyStore, Kind, Login, Node, VaultId, VaultSummary,
+    KdfParams, KeyStore, Kind, Login, Node, VaultId, VaultSummary, code,
 };
 use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{AppWindow, DetailState, EditState, MainState, Page, Session};
@@ -238,6 +238,10 @@ fn main() {
     check(
         "edit_fields_clear_on_new_session",
         edit_fields_clear_on_new_session,
+    );
+    check(
+        "form_hides_the_detail_secrets",
+        form_hides_the_detail_secrets,
     );
     finish();
 }
@@ -1104,6 +1108,9 @@ fn real_controller(dir: &Path) -> Result<(Ctl, Rt, Core), String> {
     Ok((c, rt, core))
 }
 
+/// The one-time code secret of `bank_login`.
+const TOTP: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
 /// A Login with a password and a one-time code secret.
 fn bank_login() -> Entry {
     Entry::new(EntryBody::Login(Login {
@@ -1111,7 +1118,7 @@ fn bank_login() -> Entry {
         username: "me@example.com".into(),
         password: SECRET.into(),
         urls: vec!["https://bank.example".into()],
-        totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+        totp_secret: Some(TOTP.into()),
         notes: "Branch 12".into(),
     }))
 }
@@ -1633,6 +1640,85 @@ fn edit_fields_clear_on_new_session() -> Result<String, String> {
         return Err(format!("after the new session the fields hold {left:?}"));
     }
     Ok(" (Title, Number and Notes typed, then a new session: all three empty)".into())
+}
+
+/// §7, R54: while a form shows (here New Card over a Login with a one-time code), the detail pane
+/// is not mounted, and `DetailState` holds none of its values: no field, no code. No element of
+/// the window exposes the Login's password, its code secret or its code.
+fn form_hides_the_detail_secrets() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, core) = real_controller(dir.path())?;
+    let vault = core.vault().create("Work").map_err(|e| e.to_string())?;
+    let bank = bank_login();
+    core.entry().save(vault, &bank).map_err(|e| e.to_string())?;
+    c.ui.selected_vault = Some(vault);
+    c.ui.rows = vec![summary_of(vault, &bank)];
+    c.ui.selected_entry = Some(bank.entry_id);
+    c.ui.detail = Some(EntryDetail::of(vault, &bank));
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let detail = app.global::<DetailState>();
+    if detail.get_totp_code().is_empty() || detail.get_rows().row_count() == 0 {
+        return Err("the Login's detail does not show".into());
+    }
+
+    c.new_entry(Kind::Card);
+    bridge::render(&app, &c);
+    settle();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let codes: Vec<String> = [now.saturating_sub(30), now, now + 30]
+        .into_iter()
+        .filter_map(|t| code(TOTP, t).ok().map(|(code, _)| code))
+        .collect();
+    let mut left = Vec::new();
+    for (what, text) in [
+        ("title", detail.get_title()),
+        ("subtitle", detail.get_subtitle()),
+        ("code", detail.get_totp_code()),
+        ("code seconds", detail.get_totp_left()),
+    ] {
+        if !text.is_empty() {
+            left.push(format!("{what} {text:?}"));
+        }
+    }
+    if detail.get_shown() || detail.get_rows().row_count() > 0 || detail.get_totp_running() {
+        left.push("a shown detail with rows or a running code".into());
+    }
+    let exposed = app
+        .root_element()
+        .query_descendants()
+        .find_all()
+        .into_iter()
+        .filter(|e| {
+            [e.accessible_value(), e.accessible_label()]
+                .into_iter()
+                .flatten()
+                .any(|t| {
+                    t.contains(SECRET)
+                        || t.contains(TOTP)
+                        || codes.iter().any(|code| t.contains(code.as_str()))
+                })
+        })
+        .count();
+    if exposed > 0 {
+        left.push(format!(
+            "{exposed} elements that expose a secret or the code"
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    if !left.is_empty() {
+        return Err(format!(
+            "with New Card open the window holds: {}",
+            left.join(", ")
+        ));
+    }
+    Ok(" (New Card over a Login with a code: no detail field, no code, no secret exposed)".into())
 }
 
 // ------------------------------------------------------------------------ PasswordField

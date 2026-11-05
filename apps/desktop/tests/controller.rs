@@ -3374,7 +3374,7 @@ fn title_over_512_bytes_refused_in_form() {
         );
         assert!(!form.busy, "no core call");
     }
-    rig.guard(d).cancel_edit();
+    AppController::cancel_edit(rig.ctl(d), &rig.handle());
     rig.guard(d).new_entry(Kind::Card);
     AppController::save_edit(
         rig.ctl(d),
@@ -3395,7 +3395,7 @@ fn title_over_512_bytes_refused_in_form() {
     );
     // 512 bytes fit.
     let fits = "é".repeat(256);
-    rig.guard(d).cancel_edit();
+    AppController::cancel_edit(rig.ctl(d), &rig.handle());
     rig.guard(d).new_entry(Kind::Login);
     AppController::save_edit(
         rig.ctl(d),
@@ -3557,5 +3557,39 @@ fn lost_version_notice_dismiss_and_save() {
         da,
         |c| detail_title(c).as_deref() == Some("Bank saved") && lost(c).is_none(),
         Duration::from_secs(20),
+    );
+}
+
+/// §7, R54: a form shows instead of the detail, so the detail and its one-time code secret go
+/// when a form opens (a new item or an edit); Cancel shows the detail of the selected item again.
+#[test]
+fn open_form_drops_the_detail_and_cancel_reloads_it() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let mut bank = login_with("Bank", "me", "hunter2");
+    if let EntryBody::Login(l) = &mut bank.body {
+        l.totp_secret = Some(TOTP_SECRET.into());
+    }
+    rig.core(d).entry().save(work, &bank).expect("save");
+    open_entry(&rig, d, work, bank.entry_id);
+    assert!(rig.guard(d).totp_vm(59).is_some(), "the code shows");
+
+    let gone = |c: &Ctl| c.ui.detail.is_none() && c.totp_vm(59).is_none() && vm(c).detail.is_none();
+    rig.guard(d).new_entry(Kind::Card);
+    assert!(gone(&rig.guard(d)), "a new form drops the detail");
+    AppController::cancel_edit(rig.ctl(d), &rig.handle());
+    rig.settle(
+        |c| c.ui.edit.is_none() && detail_title(c).as_deref() == Some("Bank"),
+        WAIT,
+    );
+    assert!(rig.guard(d).totp_vm(59).is_some(), "the code shows again");
+
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    assert!(gone(&rig.guard(d)), "an edit form drops the detail");
+    AppController::cancel_edit(rig.ctl(d), &rig.handle());
+    rig.settle(
+        |c| c.ui.edit.is_none() && detail_title(c).as_deref() == Some("Bank"),
+        WAIT,
     );
 }

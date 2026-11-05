@@ -265,6 +265,11 @@ pub struct EditForm {
     pub busy: bool,
     /// The generator panel of a Login form, while it is open.
     pub generator: Option<GeneratorState>,
+    /// A passkey's site (`rp_id`): the form shows it and does not edit it.
+    pub site: Option<String>,
+    /// The item whose detail showed when the form opened (R54: a form drops the detail, §7);
+    /// Cancel shows it again.
+    pub shown_before: Option<(VaultId, EntryId)>,
 }
 
 impl EditForm {
@@ -285,6 +290,8 @@ impl EditForm {
             error: None,
             busy: false,
             generator: None,
+            site: None,
+            shown_before: None,
         }
     }
 }

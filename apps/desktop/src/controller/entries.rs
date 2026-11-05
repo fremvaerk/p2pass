@@ -800,8 +800,12 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The detail pane now (`unix_s`: the time of the one-time code). `None` while nothing is
-    /// selected and while the first read runs.
+    /// selected, while the first read runs, and while a form shows (R54).
     pub fn detail_vm(&self, unix_s: u64) -> Option<DetailVm> {
+        // R54: no detail while a form shows instead of it.
+        if self.ui.edit.is_some() {
+            return None;
+        }
         let detail = self.shown_detail()?;
         let summary = self.summary(detail.entry);
         if detail.failed.is_some() {
@@ -831,8 +835,12 @@ impl<T: Transport> AppController<T> {
         })
     }
 
-    /// The one-time code of the item shown, at `unix_s` (the window's 1 s timer).
+    /// The one-time code of the item shown, at `unix_s` (the window's 1 s timer); none while a
+    /// form shows (R54).
     pub fn totp_vm(&self, unix_s: u64) -> Option<TotpVm> {
+        if self.ui.edit.is_some() {
+            return None;
+        }
         let secret = self.shown_detail()?.view.as_ref()?.totp.as_ref()?;
         Some(totp_at(secret, unix_s))
     }
@@ -1113,18 +1121,24 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The form shows instead of the detail: the revealed value goes (§7).
+    /// R54 (§7: the UI keeps a secret only while it shows it): the form shows instead of the
+    /// detail, so the detail goes, with its one-time code secret and the revealed value, and a
+    /// read of it that still runs is dropped (`detail_token`). Cancel shows it again.
     fn open_form(
         &mut self,
         vault: VaultId,
         entry: Option<EntryId>,
         folder: Option<EntryId>,
         kind: KindForm,
-    ) {
+    ) -> &mut EditForm {
         self.form_generation += 1;
         let mut form = EditForm::new(vault, entry, folder, kind);
         form.generation = self.form_generation;
+        form.shown_before = self.shown_detail().map(|d| (d.vault, d.entry));
         self.ui.revealed = None;
-        self.ui.edit = Some(form);
+        self.ui.detail = None;
+        self.detail_token += 1;
+        self.ui.edit.insert(form)
     }
 
     /// "Edit": the item is read again and its form opens with the stored fields.
@@ -1145,7 +1159,11 @@ impl<T: Transport> AppController<T> {
             match result {
                 Ok(read) => {
                     if let Some(form) = KindForm::of(&read.body) {
-                        c.open_form(vault, Some(entry), read.folder, form);
+                        let site = match &read.body {
+                            EntryBody::Passkey(p) => Some(p.rp_id.clone()),
+                            _ => None,
+                        };
+                        c.open_form(vault, Some(entry), read.folder, form).site = site;
                     }
                     Vec::new()
                 }
@@ -1221,21 +1239,30 @@ impl<T: Transport> AppController<T> {
     }
 
     /// "Cancel": the form closes; nothing is saved.
-    pub fn cancel_edit(&mut self) {
-        self.ui.edit = None;
+    pub fn cancel_edit(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        let followups = Self::guard(this).close_form();
+        Self::run_followups(this, rt, followups);
     }
 
-    /// The site of the passkey that the open form edits (its `rp_id`, the detail's title): the form
-    /// shows it and does not edit it.
-    pub fn form_site(&self) -> Option<String> {
-        let form = self.ui.edit.as_ref()?;
-        if !matches!(form.kind, KindForm::Passkey(_)) {
-            return None;
+    /// The form closes; the detail of the selected item, which the form replaced, is read again
+    /// (R54).
+    fn close_form(&mut self) -> Vec<Followup> {
+        let Some(form) = self.ui.edit.take() else {
+            return Vec::new();
+        };
+        match form.shown_before {
+            Some((vault, entry)) if self.ui.selected_entry == Some(entry) => {
+                self.ui.detail = Some(EntryDetail::loading(vault, entry));
+                vec![Followup::LoadDetail]
+            }
+            _ => Vec::new(),
         }
-        let detail = self
-            .shown_detail()
-            .filter(|d| Some(d.entry) == form.entry)?;
-        detail.view.as_ref().map(|v| v.title.clone())
+    }
+
+    /// The site of the passkey that the open form edits (its `rp_id`, kept when the form was
+    /// filled): the form shows it and does not edit it.
+    pub fn form_site(&self) -> Option<String> {
+        self.ui.edit.as_ref()?.site.clone()
     }
 
     /// The warning over Save when this Mac's own device identity is forked in the form's vault
