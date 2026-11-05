@@ -13,7 +13,8 @@ export struct SidebarItem {
 }
 
 // One row of the entry list (`controller::EntryRow`). `kind` is `Kind::as_u8()` (it picks the
-// tile colour), `letter` the tile's letter.
+// tile colour), `letter` the tile's letter. The selected row is `MainState.selected-entry`, not
+// a field here: a new selection does not rebuild the list (R42).
 export struct EntryItem {
     key: string,
     title: string,
@@ -21,22 +22,26 @@ export struct EntryItem {
     kind: int,
     letter: string,
     lost-version: bool,
-    selected: bool,
 }
 
 // The status line of the selected vault (`controller::VaultStatusVm`); `shown` false: none.
+// `devices` (names from other devices, elides) shows before `text` (never elides).
 export struct StatusItem {
     shown: bool,
+    devices: string,
     text: string,
     detail: string,
     warning: bool,
+    in-sync: bool,
     show-toggle: bool,
     allow-relay: bool,
 }
 
-// A warning banner (`controller::Banner`). `subject`: device names (plain text that elides);
-// `action`: the button label, empty for none; `action-id`: what the button does.
+// A warning banner (`controller::Banner`). `vault` and `subject` (device names): one line of
+// plain text that elides; `text`: the message, never elided; `action`: the button label, empty
+// for none; `action-id`: what the button does.
 export struct BannerItem {
+    vault: string,
     subject: string,
     text: string,
     action: string,
@@ -47,8 +52,13 @@ export global MainState {
     in property <[SidebarItem]> vault-rows;
     in property <[SidebarItem]> kind-rows;
     in property <[EntryItem]> entries;
+    // The key of the selected entry row; empty for none.
+    in property <string> selected-entry;
     in property <string> list-title;
-    in property <string> list-subtitle;
+    // The folder part of the line under the title (elides) and the kind filter and count (never
+    // elides).
+    in property <string> list-place;
+    in property <string> list-count;
     // What the list says when it has no row.
     in property <string> empty-text;
     in property <bool> searching;

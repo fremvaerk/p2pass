@@ -46,8 +46,8 @@ mod lock;
 mod vaults;
 
 pub use vaults::{
-    Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, RowKey,
-    SLOW_SYNC_AFTER, SidebarRow, SyncMap, VaultStatusVm, VaultSync, VaultView, device_label,
+    Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Reads,
+    RowKey, SidebarRow, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView, device_label,
     status_detail, vault_status_vm,
 };
 
@@ -76,9 +76,8 @@ pub struct AppController<T: Transport> {
     /// A `lock()` came while a setup ran (R28): the lock runs when the setup ends. It survives
     /// `new_session()`.
     lock_after_setup: bool,
-    /// How long `Syncing` lasts before the slow-sync line shows (R34): `SLOW_SYNC_AFTER`;
-    /// tests make it short.
-    pub slow_sync_after: Duration,
+    /// The timers of the main window (R33, R34): `Timing::DEFAULT`; tests make them short.
+    timing: Timing,
     /// The reads of the list models, one at a time each (`vaults.rs`). They end in any session.
     loads: vaults::Loads,
     /// Counts the `SyncStatus` and `LanBlocked` events, so a status read that an event
@@ -88,6 +87,8 @@ pub struct AppController<T: Transport> {
     lan_event: u64,
     /// A vault this session created: selected when the vault list shows it.
     new_vault: Option<VaultId>,
+    /// The slow-sync timer of each vault that syncs (R38): its token and abort handle.
+    slow_timers: vaults::SlowTimers,
     pub ui: UiState,
 }
 
@@ -117,8 +118,9 @@ pub enum Followup {
     Search,
     /// `core.diagnostics()` (R7, Task 4a).
     Diagnostics,
-    /// The one-shot timer of a new `Syncing` (R34): a render when `slow_sync_after` has passed.
-    SlowSyncCheck,
+    /// The one-shot timer of a new `Syncing` of `vault` (R34, R38): a render when
+    /// `Timing::slow_sync_after` has passed, unless a newer status (a newer `token`) replaced it.
+    SlowSyncCheck { vault: VaultId, token: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -309,11 +311,12 @@ impl<T: Transport> AppController<T> {
             epoch: Epoch(0),
             on_change: None,
             lock_after_setup: false,
-            slow_sync_after: SLOW_SYNC_AFTER,
+            timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),
             status_events: 0,
             lan_event: 0,
             new_vault: None,
+            slow_timers: vaults::SlowTimers::default(),
             ui: UiState::new(page),
         }
     }
@@ -463,6 +466,8 @@ impl<T: Transport> AppController<T> {
         self.epoch = Epoch(self.epoch.0 + 1);
         self.clear_entry_state();
         self.new_vault = None;
+        // R38: no slow-sync render from an earlier session.
+        self.slow_timers.abort_all();
         // The field of the lock screen (and of onboarding) is enabled again: it is `!busy`.
         self.ui.busy = false;
         self.ui.lock_error = None;
@@ -623,7 +628,9 @@ impl<T: Transport> AppController<T> {
                 Followup::LoadList => Self::load_list(this, rt),
                 Followup::Search => Self::load_search(this, rt),
                 Followup::Diagnostics => Self::load_diagnostics(this, rt),
-                Followup::SlowSyncCheck => Self::slow_sync_timer(this, rt),
+                Followup::SlowSyncCheck { vault, token } => {
+                    Self::slow_sync_timer(this, rt, vault, token);
+                }
             }
         }
     }

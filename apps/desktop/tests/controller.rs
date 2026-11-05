@@ -30,12 +30,13 @@ use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, ConfirmAction, EditForm, EntryRow, Epoch, Followup,
     KindForm, LOCAL_NETWORK_SETTINGS_URL, MainVm, Modal, OnlineCheck, Page, RowKey, SidebarRow,
-    VaultStatusVm, VaultView,
+    Timing, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
-    Folder, FolderFilter, JoinRequestId, KdfParams, KeyStore, Kind, LockState, Login, MemberInfo,
-    Node, PeerId, Sas, SyncStatus, VaultId, VaultSummary,
+    Error, Folder, FolderFilter, JoinRequestId, KdfParams, KeyStore, Kind, LockState, Login,
+    MemberInfo, Node, Passkey, PeerId, Sas, Secret, SecretField, SecretValue, SyncStatus, VaultId,
+    VaultSummary,
 };
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
 use tempfile::TempDir;
@@ -1194,7 +1195,7 @@ fn lag_during_setup_keeps_form_busy() {
 /// The texts of the main window (plan 1D Task 5, verbatim).
 const IN_SYNC: &str = "In sync";
 const NO_PEERS: &str = "No other device online";
-const PAUSED: &str = " reachable only via relay — sync paused";
+const PAUSED: &str = "reachable only via relay — sync paused";
 const RELAY_DETAIL: &str = "No relay server is reachable from this network, so devices on other \
                             networks cannot be found. Devices on this network still sync.";
 const SLOW_PATH_DETAIL: &str = "If your other device is on, the path to it may be relay-only. A \
@@ -1218,17 +1219,38 @@ fn missing_key_text(vault: &str) -> String {
 
 fn lan_banner() -> Banner {
     Banner {
+        vault: None,
         subject: None,
         text: LAN_TEXT.into(),
         action: Some(BannerAction::OpenLocalNetworkSettings),
     }
 }
 
-fn text_banner(text: String) -> Banner {
+/// A window warning (no vault).
+fn window_banner(text: &str) -> Banner {
     Banner {
+        vault: None,
+        subject: None,
+        text: text.into(),
+        action: None,
+    }
+}
+
+/// A warning about `vault` (R40, R42: the vault on its own line).
+fn vault_banner(vault: &str, text: String) -> Banner {
+    Banner {
+        vault: Some(vault.into()),
         subject: None,
         text,
         action: None,
+    }
+}
+
+/// The fork banner of `vault`, naming `devices`.
+fn fork_banner(vault: &str, devices: String) -> Banner {
+    Banner {
+        subject: Some(devices),
+        ..vault_banner(vault, FORK_TEXT.into())
     }
 }
 
@@ -1407,16 +1429,39 @@ fn fork_banner_names_device() {
             is_self: false,
         },
     ];
+    // The vault list is sorted by name: Home, then Work.
+    let devices = format!("Mac B, {}", short(unnamed));
     c.ui.vaults[0].summary.forked = forked.clone();
-    let fork_banner = Banner {
-        subject: Some(format!("Mac B, {}", short(unnamed))),
-        text: FORK_TEXT.into(),
-        action: None,
-    };
-    assert_eq!(vm(&c).banners, std::slice::from_ref(&fork_banner));
-    // The same devices forked in a second vault: one banner.
+    assert_eq!(vm(&c).banners, [fork_banner("Home", devices.clone())]);
+    // The same devices forked in a second vault: a banner for each vault, each naming its vault
+    // (R40).
     c.ui.vaults[1].summary.forked = forked;
-    assert_eq!(vm(&c).banners, [fork_banner]);
+    assert_eq!(
+        vm(&c).banners,
+        [
+            fork_banner("Home", devices.clone()),
+            fork_banner("Work", devices)
+        ]
+    );
+    // Two devices with one name are two devices: no merge by name, only by `PeerId`.
+    let twin = MemberInfo {
+        peer: PeerId([0x22; 32]),
+        name: Some("Mac B".into()),
+        is_self: false,
+    };
+    c.ui.vaults[0].summary.forked = vec![
+        MemberInfo {
+            peer: named,
+            name: Some("Mac B".into()),
+            is_self: false,
+        },
+        twin.clone(),
+        twin,
+    ];
+    assert_eq!(
+        vm(&c).banners[0],
+        fork_banner("Home", "Mac B, Mac B".into())
+    );
 }
 
 #[test]
@@ -1491,7 +1536,18 @@ fn kind_filter_and_folder_filter_combine() {
     assert_eq!(rig.guard(d).ui.selected_kind, None);
 
     select(&rig, d, RowKey::Vault(work));
-    rig.settle(|c| titles(&vm(c)) == ["Bank", "GitHub", "Visa"], WAIT);
+    rig.settle(
+        |c| titles(&vm(c)) == ["Bank", "GitHub", "Visa"] && c.reads().idle,
+        WAIT,
+    );
+
+    // R42: the row of the list already shown starts no read (a read in flight would show as
+    // not idle: its end runs on this thread, which has not run since).
+    select(&rig, d, RowKey::Vault(work));
+    assert!(
+        rig.guard(d).reads().idle,
+        "no list read for the same selection"
+    );
 }
 
 #[test]
@@ -1541,12 +1597,15 @@ fn search_spans_vaults_and_clears_selection() {
         ]
     );
 
-    // Each edit searches again; a slower result of an older query never shows.
+    // Each edit searches again; a slower result of an older query never shows. Both searches
+    // end (the second runs after the first, R41), then the result is the newer query's.
+    let before = rig.guard(d).reads();
     AppController::set_query(rig.ctl(d), &rig.handle(), "ban".into());
     AppController::set_query(rig.ctl(d), &rig.handle(), "oth".into());
-    rig.settle(|c| titles(&vm(c)) == ["Other"], WAIT);
-    thread::sleep(Duration::from_millis(200));
-    rig.drain();
+    rig.settle(
+        |c| c.reads().searches >= before.searches + 2 && c.reads().idle,
+        WAIT,
+    );
     assert_eq!(titles(&vm(&rig.guard(d))), ["Other"]);
 
     // An empty query shows the list of the selection again.
@@ -1593,9 +1652,11 @@ fn paused_status_names_device_and_shows_toggle() {
     assert_eq!(
         vm(&rig.guard(d)).status,
         Some(VaultStatusVm {
-            text: format!("Mac B, {}{PAUSED}", short(unnamed)),
+            devices: Some(format!("Mac B, {}", short(unnamed))),
+            text: PAUSED.into(),
             detail: None,
             warning: true,
+            in_sync: false,
             show_relay_toggle: true,
             allow_relay: false,
         })
@@ -1621,9 +1682,11 @@ fn paused_status_names_device_and_shows_toggle() {
     assert_eq!(
         vm(&rig.guard(d)).status,
         Some(VaultStatusVm {
+            devices: None,
             text: IN_SYNC.into(),
             detail: None,
             warning: false,
+            in_sync: true,
             show_relay_toggle: true,
             allow_relay: true,
         })
@@ -1654,7 +1717,7 @@ fn quarantine_banner_appears() {
     assert_eq!(core.vault().quarantine_count(work).expect("count"), 1);
 
     rig.settle(
-        |c| vm(c).banners == [text_banner(quarantine_text("Work"))],
+        |c| vm(c).banners == [vault_banner("Work", quarantine_text("Work"))],
         WAIT,
     );
 }
@@ -1741,14 +1804,10 @@ fn fork_detected_after_window_populated_shows_banner() {
     rig.net.set_reachable(pa, pb, true);
     rig.node(da).sync_now();
     rig.node(db).sync_now();
-    let fork_banner = Banner {
-        subject: Some(short(member.peer_id())),
-        text: FORK_TEXT.into(),
-        action: None,
-    };
+    let expected = fork_banner("paired vault", short(member.peer_id()));
     rig.settle_on(
         da,
-        |c| vm(c).banners == std::slice::from_ref(&fork_banner),
+        |c| vm(c).banners == std::slice::from_ref(&expected),
         Duration::from_secs(20),
     );
 }
@@ -1772,7 +1831,7 @@ fn damage_and_missing_sync_key_warnings() {
         .expect("delete the topic key");
     rig.core(d).unlock(PASSWORD).expect("unlock");
     rig.settle(
-        |c| vm(c).banners == [text_banner(missing_key_text("Work"))],
+        |c| vm(c).banners == [vault_banner("Work", missing_key_text("Work"))],
         WAIT,
     );
 
@@ -1800,7 +1859,7 @@ fn damage_and_missing_sync_key_warnings() {
         c.ui.diagnostics = Some(diagnostics.clone());
         assert_eq!(
             vm(&c).banners,
-            [text_banner(DAMAGE_TEXT.into())],
+            [window_banner(DAMAGE_TEXT)],
             "{diagnostics:?}"
         );
     }
@@ -1808,57 +1867,96 @@ fn damage_and_missing_sync_key_warnings() {
     assert_eq!(vm(&c).banners, []);
 }
 
-/// R33: the relay poll asks the `OnlineCheck` with 5 s first, and its result applies also after
-/// a new session (relay status is not session state).
-#[test]
-fn relay_poll_result_survives_a_new_session() {
-    let mut rig = TestRig::new();
-    let (asked_tx, asked) = mpsc::channel::<Duration>();
-    let asked_tx = Mutex::new(asked_tx);
+/// An `OnlineCheck` that records each call (its timeout and when it came) and answers `false`
+/// after `delay`.
+fn recording_check(delay: Duration) -> (OnlineCheck, mpsc::Receiver<(Duration, Instant)>) {
+    let (calls_tx, calls) = mpsc::channel();
+    let calls_tx = Mutex::new(calls_tx);
     let online: OnlineCheck = Arc::new(
         move |timeout: Duration| -> Pin<Box<dyn Future<Output = bool> + Send>> {
-            let _ = asked_tx.lock().unwrap().send(timeout);
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = calls_tx.lock().unwrap().send((timeout, Instant::now()));
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
                 false
             })
         },
     );
+    (online, calls)
+}
+
+/// R33: the relay poll asks the `OnlineCheck` with 5 s first, then with 2 s, one period after the
+/// check before ended (a short period through `Timing`); each result reaches `relay_online`.
+#[test]
+fn relay_poll_asks_5s_then_2s_each_period() {
+    let mut rig = TestRig::new();
+    let (online, calls) = recording_check(Duration::ZERO);
+    let d = rig.add_device_with("Mac A", KdfParams::TEST, online, false);
+    let period = Duration::from_millis(150);
+    rig.guard(d).set_timing(Timing {
+        relay_period: period,
+        ..Timing::DEFAULT
+    });
+
+    AppController::start_relay_poll(rig.ctl(d), &rig.handle());
+    let seen: Vec<(Duration, Instant)> = (0..3)
+        .map(|_| calls.recv_timeout(WAIT).expect("a relay check"))
+        .collect();
+    let timeouts: Vec<Duration> = seen.iter().map(|(timeout, _)| *timeout).collect();
+    assert_eq!(
+        timeouts,
+        [
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            Duration::from_secs(2)
+        ]
+    );
+    for pair in seen.windows(2) {
+        let gap = pair[1].1.duration_since(pair[0].1);
+        assert!(
+            gap >= period,
+            "two checks {gap:?} apart, the period is {period:?}"
+        );
+    }
+    rig.settle(|c| c.ui.relay_online == Some(false), WAIT);
+}
+
+/// R33: a relay result applies also after a new session (relay status is not session state).
+#[test]
+fn relay_poll_result_survives_a_new_session() {
+    let mut rig = TestRig::new();
+    let (online, calls) = recording_check(Duration::from_millis(300));
     let d = rig.add_device_with("Mac A", KdfParams::TEST, online, true);
     rig.core(d).setup(PASSWORD).expect("setup");
     rig.settle(|c| c.ui.page == Page::Main, WAIT);
 
     AppController::start_relay_poll(rig.ctl(d), &rig.handle());
-    assert_eq!(
-        asked.recv_timeout(WAIT).expect("the first check"),
-        Duration::from_secs(5)
-    );
+    calls.recv_timeout(WAIT).expect("the first check");
     // A lock while the check runs.
+    let before = rig.guard(d).epoch();
     rig.guard(d).lock();
+    assert_ne!(rig.guard(d).epoch(), before, "a new session");
     rig.settle(|c| c.ui.relay_online == Some(false), WAIT);
-    assert!(
-        asked.recv_timeout(Duration::from_millis(500)).is_err(),
-        "the next check waits 60 s"
-    );
 }
 
-/// R34: `Syncing` for longer than the limit shows the slow-sync line; a one-shot timer per
-/// `Syncing` re-renders when the limit is reached.
+/// R34: `Syncing` for longer than the limit shows the slow-sync line; the timer of that
+/// `Syncing` re-renders when the limit is reached. The device has no event pump (R41), so no
+/// real `SyncStatus` can end the `Syncing` inside the test's window.
 #[test]
 fn long_syncing_shows_detail_after_its_timer() {
     let mut rig = TestRig::new();
-    let d = rig.add_unlocked("Mac A");
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
     let work = rig.core(d).vault().create("Work").expect("create vault");
-    rig.settle(
-        |c| c.ui.selected_vault == Some(work) && vm(c).status.is_some(),
-        WAIT,
-    );
+    let after = Duration::from_millis(300);
+    rig.guard(d).set_timing(Timing {
+        slow_sync_after: after,
+        ..Timing::DEFAULT
+    });
+    load_main(&rig, d);
     let renders = Arc::new(Mutex::new(Vec::<Instant>::new()));
     {
-        let mut c = rig.guard(d);
-        c.slow_sync_after = Duration::from_millis(300);
         let renders = Arc::clone(&renders);
-        c.set_on_change(move || renders.lock().unwrap().push(Instant::now()));
+        rig.guard(d)
+            .set_on_change(move || renders.lock().unwrap().push(Instant::now()));
     }
 
     let since = Instant::now();
@@ -1866,20 +1964,17 @@ fn long_syncing_shows_detail_after_its_timer() {
         vault: work,
         status: SyncStatus::Syncing,
     });
-    assert_eq!(followups, [Followup::SlowSyncCheck]);
+    assert!(
+        matches!(followups[..], [Followup::SlowSyncCheck { vault, .. }] if vault == work),
+        "{followups:?}"
+    );
     AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
     let status = |c: &Ctl| vm(c).status.expect("the status");
     assert_eq!(status(&rig.guard(d)).text, "Syncing…");
     assert_eq!(status(&rig.guard(d)).detail, None);
 
     rig.settle(
-        |_| {
-            renders
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|t| *t >= since + Duration::from_millis(300))
-        },
+        |_| renders.lock().unwrap().iter().any(|t| *t >= since + after),
         WAIT,
     );
     assert_eq!(
@@ -1938,30 +2033,22 @@ fn create_vault_checks_name_and_selects_it() {
 
 /// Task 3 m9 and R35: a reload that a lock raced ends with `Err(Locked)`; it changes nothing
 /// and shows no toast. This device has no event pump, so its `Locked` event never starts a new
-/// session and the completions apply in the session they started in.
+/// session and the completions apply in the session they started in. The test waits until every
+/// read has ended (R41) before it checks that nothing changed.
 #[test]
 fn reloads_that_race_a_lock_change_nothing() {
     let mut rig = TestRig::new();
-    let d = rig.add_device_with("Mac A", KdfParams::TEST, always_online(), false);
-    rig.core(d).setup(PASSWORD).expect("setup");
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
     let work = rig.core(d).vault().create("Work").expect("create vault");
     rig.core(d)
         .entry()
         .save(work, &login("Bank", "me"))
         .expect("save");
-    rig.guard(d).ui.page = Page::Main;
-    AppController::run_followups(
-        rig.ctl(d),
-        &rig.handle(),
-        vec![Followup::ReloadAll, Followup::Diagnostics],
-    );
-    rig.settle(
-        |c| vm(c).rows.len() == 1 && c.ui.diagnostics.is_some(),
-        WAIT,
-    );
+    load_main(&rig, d);
     AppController::set_query(rig.ctl(d), &rig.handle(), "ban".into());
-    rig.settle(|c| vm(c).rows.len() == 1, WAIT);
+    rig.settle(|c| vm(c).rows.len() == 1 && c.reads().idle, WAIT);
     let before = vm(&rig.guard(d));
+    let started = rig.guard(d).reads();
 
     rig.core(d).lock();
     AppController::run_followups(
@@ -1975,32 +2062,299 @@ fn reloads_that_race_a_lock_change_nothing() {
             Followup::Diagnostics,
         ],
     );
-    thread::sleep(Duration::from_millis(500));
-    rig.drain();
+    // Every kind of read ran (and ended) after the lock.
+    rig.settle(
+        |c| {
+            let now = c.reads();
+            now.vaults > started.vaults
+                && now.statuses > started.statuses
+                && now.lists > started.lists
+                && now.searches > started.searches
+                && now.diagnostics > started.diagnostics
+                && now.idle
+        },
+        WAIT,
+    );
     let c = rig.guard(d);
     assert_eq!(c.ui.toast, None, "no toast");
     assert!(c.ui.diagnostics.is_some(), "the diagnostics stay");
     assert_eq!(vm(&c), before, "nothing changed");
 }
 
-/// `EntryRow.subtitle`: the username of a Login (Task 5 interface).
+/// R41: the guard of a search result itself (the one-search-at-a-time rule hides it in the
+/// flow): a result read for an older query is dropped; `Err(Locked)` shows nothing.
+#[test]
+fn search_result_of_an_older_query_is_dropped() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.core(d)
+        .entry()
+        .save(work, &login("Bank", "me"))
+        .expect("save");
+    load_main(&rig, d);
+    let found = rig.core(d).search("bank").expect("search");
+    assert_eq!(found.len(), 1);
+
+    let mut c = rig.guard(d);
+    c.ui.query = "other".into();
+    assert_eq!(c.apply_search("bank", Ok(found.clone())), []);
+    assert!(
+        c.ui.results.is_empty(),
+        "the older query's result is dropped"
+    );
+    c.ui.query = "bank".into();
+    c.apply_search("bank", Ok(found));
+    assert_eq!(c.ui.results.len(), 1, "the current query's result applies");
+    c.apply_search("bank", Err(Error::Locked));
+    assert_eq!(c.ui.toast, None);
+    assert_eq!(c.ui.results.len(), 1);
+}
+
+/// `EntryRow` (Task 5 interface): the subtitle is the username of a Login (its first URL when
+/// it has none), the `rp_id` of a Passkey, the field names of a Secret; `lost_version` comes
+/// from the summary (R41).
 #[test]
 fn entry_rows_carry_kind_and_subtitle() {
     let mut rig = TestRig::new();
     let d = rig.add_unlocked("Mac A");
     let work = rig.core(d).vault().create("Work").expect("create vault");
-    let entry = login("Bank", "me");
-    rig.core(d).entry().save(work, &entry).expect("save");
-    rig.settle(|c| vm(c).rows.len() == 1, WAIT);
+    let bank = login("Bank", "me");
+    let mut web = login("Web", "");
+    if let EntryBody::Login(l) = &mut web.body {
+        l.urls = vec!["https://web.example".into(), "https://two.example".into()];
+    }
+    let passkey = Entry::new(EntryBody::Passkey(Passkey {
+        rp_id: "example.org".into(),
+        rp_name: "Example".into(),
+        user_handle: vec![1, 2, 3],
+        user_name: "ala".into(),
+        credential_id: vec![9; 16],
+        private_key: vec![7; 48],
+        created_at: 1,
+    }));
+    let secret = Entry::new(EntryBody::Secret(Secret {
+        title: "Deploy".into(),
+        fields: vec![
+            SecretField {
+                name: "env file".into(),
+                value: SecretValue::Text("A=1".into()),
+                concealed: true,
+            },
+            SecretField {
+                name: "keystore".into(),
+                value: SecretValue::Bytes(vec![1, 2]),
+                concealed: true,
+            },
+        ],
+        notes: String::new(),
+        confirm_on_use: false,
+    }));
+    for entry in [&bank, &web, &passkey, &secret] {
+        rig.core(d).entry().save(work, entry).expect("save");
+    }
+    rig.settle(|c| vm(c).rows.len() == 4, WAIT);
+    let row = |id: EntryId| {
+        vm(&rig.guard(d))
+            .rows
+            .into_iter()
+            .find(|r| r.id == id)
+            .expect("the row")
+    };
     assert_eq!(
-        vm(&rig.guard(d)).rows,
-        [EntryRow {
+        row(bank.entry_id),
+        EntryRow {
             vault: work,
-            id: entry.entry_id,
+            id: bank.entry_id,
             kind: Kind::Login,
             title: "Bank".into(),
             subtitle: "me".into(),
             lost_version: false,
-        }]
+        }
+    );
+    assert_eq!(row(web.entry_id).subtitle, "https://web.example");
+    assert_eq!(row(passkey.entry_id).kind, Kind::Passkey);
+    assert_eq!(row(passkey.entry_id).subtitle, "example.org");
+    assert_eq!(row(secret.entry_id).kind, Kind::Secret);
+    assert_eq!(row(secret.entry_id).subtitle, "env file, keystore");
+
+    // A lost version (a parallel edit, Task 6) marks its row.
+    let mut c = rig.guard(d);
+    let lost =
+        c.ui.rows
+            .iter_mut()
+            .find(|r| r.id == bank.entry_id)
+            .expect("the summary");
+    lost.lost_version = true;
+    let rows = vm(&c).rows;
+    assert!(rows.iter().any(|r| r.id == bank.entry_id && r.lost_version));
+    assert!(!rows.iter().any(|r| r.id != bank.entry_id && r.lost_version));
+}
+
+/// A device with no event pump, unlocked, on page Main with its vault list loaded: the test
+/// plays every core event itself.
+fn add_quiet_unlocked(rig: &mut TestRig, name: &str) -> usize {
+    let d = rig.add_device_with(name, KdfParams::TEST, always_online(), false);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.guard(d).ui.page = Page::Main;
+    d
+}
+
+/// Loads what the main window shows on device `d` (as `Unlocked` would) and waits until the
+/// reads have ended.
+fn load_main(rig: &TestRig, d: usize) {
+    AppController::run_followups(
+        rig.ctl(d),
+        &rig.handle(),
+        vec![Followup::ReloadAll, Followup::Diagnostics],
+    );
+    rig.settle_on(
+        d,
+        |c| c.reads().vaults > 0 && c.reads().diagnostics > 0 && c.reads().idle,
+        WAIT,
+    );
+}
+
+/// R37: the "No folder" count is `entry_count - Σ folder counts`, equal to the length of
+/// `list(vault, NoFolder)`, and the vault list reads no list: an entry change in a vault that
+/// the list does not show calls no `entry().list`.
+#[test]
+fn no_folder_count_comes_without_a_list_read() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let core = rig.core(d).clone();
+    let home = core.vault().create("Home").expect("create vault");
+    let work = core.vault().create("Work").expect("create vault");
+    let filed = folder("Filed");
+    let gone = folder("Gone");
+    let deleted = login("Deleted", "x");
+    for entry in [
+        filed.clone(),
+        gone.clone(),
+        in_folder(login("In filed", "a"), &filed),
+        in_folder(login("In gone", "b"), &gone),
+        login("Loose", "c"),
+        deleted.clone(),
+    ] {
+        core.entry().save(work, &entry).expect("save");
+    }
+    core.entry()
+        .delete(work, deleted.entry_id)
+        .expect("delete an item");
+    core.entry()
+        .delete(work, gone.entry_id)
+        .expect("delete a folder");
+    let unfiled = core
+        .entry()
+        .list(work, FolderFilter::NoFolder)
+        .expect("list")
+        .len();
+    assert_eq!(unfiled, 2, "Loose, and the item of the deleted folder");
+    let no_folder = |n: usize| sidebar_row(RowKey::NoFolder(work), "No folder", n, 1);
+    rig.settle(
+        |c| {
+            c.ui.selected_vault == Some(home)
+                && vault_rows(&vm(c)).contains(&no_folder(unfiled))
+                && c.reads().idle
+        },
+        WAIT,
+    );
+
+    let before = rig.guard(d).reads();
+    core.entry().save(work, &login("More", "d")).expect("save");
+    rig.settle(
+        |c| {
+            c.reads().vaults > before.vaults
+                && c.reads().idle
+                && vault_rows(&vm(c)).contains(&no_folder(unfiled + 1))
+        },
+        WAIT,
+    );
+    assert_eq!(
+        rig.guard(d).reads().entry_list_calls,
+        before.entry_list_calls,
+        "the vault list read no list"
+    );
+}
+
+/// R38: one slow-sync timer per vault. A new status ends the timer of the last `Syncing`, so
+/// only the timer of the newest `Syncing` renders.
+#[test]
+fn only_the_last_syncing_timer_renders() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let after = Duration::from_millis(300);
+    rig.guard(d).set_timing(Timing {
+        slow_sync_after: after,
+        ..Timing::DEFAULT
+    });
+    load_main(&rig, d);
+    let renders = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    {
+        let renders = Arc::clone(&renders);
+        rig.guard(d)
+            .set_on_change(move || renders.lock().unwrap().push(Instant::now()));
+    }
+    let play = |status: SyncStatus| {
+        let followups = rig.guard(d).handle_event(CoreEvent::SyncStatus {
+            vault: work,
+            status,
+        });
+        AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    };
+
+    play(SyncStatus::Syncing);
+    thread::sleep(Duration::from_millis(100));
+    play(SyncStatus::InSync);
+    thread::sleep(Duration::from_millis(100));
+    let last = Instant::now();
+    play(SyncStatus::Syncing);
+    rig.settle(
+        |_| renders.lock().unwrap().iter().any(|t| *t >= last + after),
+        WAIT,
+    );
+    let early: Vec<Duration> = renders
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| **t < last + after)
+        .map(|t| t.duration_since(last))
+        .collect();
+    assert_eq!(
+        early,
+        Vec::<Duration>::new(),
+        "only the newest Syncing renders"
+    );
+}
+
+/// R42: a vault-list reload drops the status of a vault it does not list (a left vault), but
+/// keeps a status that came after the reload was asked for (a vault created or joined meanwhile,
+/// which that read could not see yet).
+#[test]
+fn vault_reload_keeps_a_newer_status_of_an_unlisted_vault() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    rig.core(d).vault().create("Work").expect("create vault");
+    load_main(&rig, d);
+    let (old, new) = (VaultId([1; 32]), VaultId([2; 32]));
+    let status = |vault: VaultId| CoreEvent::SyncStatus {
+        vault,
+        status: SyncStatus::InSync,
+    };
+
+    let _ = rig.guard(d).handle_event(status(old));
+    let before = rig.guard(d).reads();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::ReloadVaults]);
+    let _ = rig.guard(d).handle_event(status(new));
+    rig.settle(|c| c.reads().vaults > before.vaults && c.reads().idle, WAIT);
+    let c = rig.guard(d);
+    assert!(
+        !c.ui.sync.contains_key(&old),
+        "an unlisted vault's older status goes"
+    );
+    assert!(
+        c.ui.sync.contains_key(&new),
+        "a status newer than the read stays"
     );
 }

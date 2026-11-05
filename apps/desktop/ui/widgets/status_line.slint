@@ -4,9 +4,10 @@ import { IconButton } from "buttons.slint";
 import { ClippedText } from "clipped_text.slint";
 import { Toggle } from "toggle.slint";
 
-// The sync status line of the selected vault (§2, §8): a dot, the status text (it can name
-// devices: plain text that elides), "?" for the "About sync" sheet, the relayed-sync toggle
-// while it applies, and the detail line under it.
+// The sync status line of the selected vault (§2, §8): a dot, the status text, "?" for the
+// "About sync" sheet, the relayed-sync toggle while it applies, and the detail line under it.
+// While paused the text names the devices first: they come from other devices (plain text that
+// elides), and the rest of the sentence never elides (R39).
 export component StatusLine inherits Rectangle {
     in property <StatusItem> status;
     callback help();
@@ -31,18 +32,33 @@ export component StatusLine inherits Rectangle {
                     width: 8px;
                     height: 8px;
                     border-radius: 4px;
-                    background: root.status.warning ? Theme.warning-text : (root.status.text == "In sync" ? Theme.accent : Theme.secondary);
+                    background: root.status.warning ? Theme.warning-text : (root.status.in-sync ? Theme.accent : Theme.secondary);
                 }
             }
 
-            ClippedText {
+            HorizontalLayout {
                 horizontal-stretch: 1;
                 max-width: self.preferred-width;
-                min-width: 40px;
-                text: root.status.text;
-                text-color: root.status.warning ? Theme.warning-text : Theme.text;
-                font-size: 13px;
-                font-weight: 500;
+                spacing: 4px;
+
+                if root.status.devices != "": ClippedText {
+                    horizontal-stretch: 1;
+                    max-width: self.preferred-width;
+                    min-width: 40px;
+                    text: root.status.devices;
+                    text-color: Theme.warning-text;
+                    font-size: 13px;
+                    font-weight: 500;
+                }
+
+                Text {
+                    min-width: self.preferred-width;
+                    text: root.status.text;
+                    color: root.status.warning ? Theme.warning-text : Theme.text;
+                    font-size: 13px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
             }
 
             VerticalLayout {
@@ -64,12 +80,11 @@ export component StatusLine inherits Rectangle {
                 horizontal-stretch: 0;
                 spacing: 8px;
 
-                relay-label := Text {
+                relay-label := ClippedText {
+                    min-width: 80px;
                     text: "Allow relayed sync (still end-to-end encrypted)";
-                    color: root.status.warning ? Theme.warning-text : Theme.text;
+                    text-color: root.status.warning ? Theme.warning-text : Theme.text;
                     font-size: 12px;
-                    vertical-alignment: center;
-                    accessible-role: none;
                 }
 
                 VerticalLayout {

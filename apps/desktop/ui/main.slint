@@ -55,6 +55,10 @@ export component MainPage inherits Rectangle {
     // ⌘K (Slint's `control` is ⌘ on macOS) focuses the search, also from inside a field.
     keys := FocusScope {
         capture-key-pressed(event) => {
+            // R42: not while a sheet is open (its keys are its own).
+            if MainState.create-vault-open || root.about-open {
+                return reject;
+            }
             if event.modifiers.control && (event.text == "k" || event.text == "K") {
                 search.focus();
                 return accept;
@@ -200,10 +204,21 @@ export component MainPage inherits Rectangle {
                 VerticalLayout {
                     horizontal-stretch: 1;
 
-                    for banner in MainState.banners: BannerView {
-                        item: banner;
-                        action(id) => {
-                            MainState.banner-action(id);
+                    // The banners take at most a third of the window; more scroll (R42), so many
+                    // vault warnings never push the list out of the window.
+                    banner-area := Flickable {
+                        height: min(banner-column.preferred-height, root.height / 3);
+                        content-height: banner-column.preferred-height;
+
+                        banner-column := VerticalLayout {
+                            width: banner-area.width;
+
+                            for banner in MainState.banners: BannerView {
+                                item: banner;
+                                action(id) => {
+                                    MainState.banner-action(id);
+                                }
+                            }
                         }
                     }
 
@@ -241,11 +256,36 @@ export component MainPage inherits Rectangle {
                                         font-weight: 600;
                                     }
 
-                                    ClippedText {
-                                        min-width: 24px;
-                                        text: MainState.list-subtitle;
-                                        text-color: Theme.secondary;
-                                        font-size: 12px;
+                                    // The folder elides; the kind filter and the count stay (R42).
+                                    HorizontalLayout {
+                                        spacing: 4px;
+
+                                        if MainState.list-place != "": ClippedText {
+                                            horizontal-stretch: 1;
+                                            max-width: self.preferred-width;
+                                            min-width: 24px;
+                                            text: MainState.list-place;
+                                            text-color: Theme.secondary;
+                                            font-size: 12px;
+                                        }
+
+                                        if MainState.list-place != "" && MainState.list-count != "": Text {
+                                            text: "·";
+                                            color: Theme.secondary;
+                                            font-size: 12px;
+                                            accessible-role: none;
+                                        }
+
+                                        Text {
+                                            min-width: self.preferred-width;
+                                            text: MainState.list-count;
+                                            color: Theme.secondary;
+                                            font-size: 12px;
+                                        }
+
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
                                     }
                                 }
 
@@ -289,6 +329,7 @@ export component MainPage inherits Rectangle {
                                             y: 1px;
                                             width: parent.width - 16px;
                                             item: entry;
+                                            selected: entry.key == MainState.selected-entry;
                                         }
                                     }
                                 }
@@ -313,6 +354,9 @@ export component MainPage inherits Rectangle {
 
     if MainState.create-vault-open: Sheet {
         title: "New vault";
+        dismissed => {
+            MainState.cancel-create-vault();
+        }
 
         name := TextField {
             label: "Vault name";
@@ -360,6 +404,12 @@ export component MainPage inherits Rectangle {
     if root.about-open: Sheet {
         title: "About sync";
         card-width: 520px;
+        init => {
+            self.focus();
+        }
+        dismissed => {
+            root.about-open = false;
+        }
 
         for paragraph in [
             "Relayed sync is off by default. When two of your devices find no direct path to each other, a relay server can pass the data between them. It stays end-to-end encrypted. Both devices must turn on \"Allow relayed sync\" for the vault.",

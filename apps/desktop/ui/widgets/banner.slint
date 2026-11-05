@@ -3,9 +3,9 @@ import { BannerItem } from "../main_model.slint";
 import { PrimaryButton } from "buttons.slint";
 import { ClippedText } from "clipped_text.slint";
 
-// A warning banner over the list: an optional subject line (device names from other devices:
-// plain text that elides, never styled text), the message (at most three lines), and an
-// optional button.
+// A warning banner over the list: an optional line with the vault and the device names (names
+// from other devices: plain text that elides, never styled text), the message (it wraps and
+// never elides, R42), and an optional button.
 export component BannerView inherits Rectangle {
     in property <BannerItem> item;
     callback action(string);
@@ -47,12 +47,40 @@ export component BannerView inherits Rectangle {
             alignment: center;
             spacing: 2px;
 
-            if root.item.subject != "": ClippedText {
-                min-width: 24px;
-                text: root.item.subject;
-                text-color: Theme.warning-text;
-                font-size: 13px;
-                font-weight: 600;
+            if root.item.vault != "" || root.item.subject != "": HorizontalLayout {
+                spacing: 6px;
+
+                if root.item.vault != "": ClippedText {
+                    horizontal-stretch: 1;
+                    max-width: self.preferred-width;
+                    min-width: 24px;
+                    text: root.item.vault;
+                    text-color: Theme.warning-text;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+
+                if root.item.vault != "" && root.item.subject != "": Text {
+                    text: "·";
+                    color: Theme.warning-text;
+                    font-size: 13px;
+                    font-weight: 600;
+                    accessible-role: none;
+                }
+
+                if root.item.subject != "": ClippedText {
+                    horizontal-stretch: 1;
+                    max-width: self.preferred-width;
+                    min-width: 24px;
+                    text: root.item.subject;
+                    text-color: Theme.warning-text;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
             }
 
             Text {
@@ -60,8 +88,6 @@ export component BannerView inherits Rectangle {
                 color: Theme.warning-text;
                 font-size: 12px;
                 wrap: word-wrap;
-                overflow: elide;
-                max-height: 48px;
             }
         }
 

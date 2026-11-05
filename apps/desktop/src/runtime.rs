@@ -137,11 +137,24 @@ impl RtHandle {
         fut: impl Future<Output = R> + Send + 'static,
         done: impl FnOnce(R) + Send + 'static,
     ) {
+        let _ = self.spawn_ui_abortable(fut, done);
+    }
+
+    /// [`RtHandle::spawn_ui`], with the handle that aborts it. Once aborted, `fut` stops at its
+    /// next await and `done` is not posted; a `done` posted before the abort still runs, so the
+    /// caller checks in `done` whether its result is still wanted.
+    pub fn spawn_ui_abortable<R: Send + 'static>(
+        &self,
+        fut: impl Future<Output = R> + Send + 'static,
+        done: impl FnOnce(R) + Send + 'static,
+    ) -> tokio::task::AbortHandle {
         let ui = Arc::clone(&self.ui);
-        self.tokio.spawn(async move {
-            let result = fut.await;
-            ui.post(Box::new(move || done(result)));
-        });
+        self.tokio
+            .spawn(async move {
+                let result = fut.await;
+                ui.post(Box::new(move || done(result)));
+            })
+            .abort_handle()
     }
 
     /// Runs `fut` on a `p2pass-rt` worker, with no completion (for example a loop that posts

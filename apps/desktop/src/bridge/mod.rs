@@ -229,20 +229,32 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
         main.set_kind_rows(rows);
     }
     main.set_has_vaults(vm.sidebar.iter().any(|r| matches!(r.key, RowKey::Vault(_))));
-    let entries = vm.rows.iter().map(|row| entry_item(row, vm)).collect();
+    let entries = vm.rows.iter().map(entry_item).collect();
     if let Some(rows) = changed(&main.get_entries(), entries) {
         main.set_entries(rows);
     }
+    // A key that matches no row selects none.
+    main.set_selected_entry(
+        vm.rows
+            .iter()
+            .find(|row| vm.selected_entry == Some(row.id))
+            .map(entry_key)
+            .unwrap_or_default()
+            .into(),
+    );
     main.set_searching(vm.searching);
     main.set_list_title(vm.list_title.as_str().into());
-    main.set_list_subtitle(vm.list_subtitle.as_str().into());
+    main.set_list_place(vm.list_place.as_str().into());
+    main.set_list_count(vm.list_count.as_str().into());
     main.set_empty_text(vm.empty_text.as_str().into());
     main.set_status(match &vm.status {
         Some(status) => StatusItem {
             shown: true,
+            devices: status.devices.as_deref().unwrap_or_default().into(),
             text: status.text.as_str().into(),
             detail: status.detail.as_deref().unwrap_or_default().into(),
             warning: status.warning,
+            in_sync: status.in_sync,
             show_toggle: status.show_relay_toggle,
             allow_relay: status.allow_relay,
         },
@@ -277,15 +289,19 @@ fn changed<T: Clone + PartialEq + 'static>(
     (!same).then(|| ModelRc::from(Rc::new(VecModel::from(items))))
 }
 
-fn entry_item(row: &EntryRow, vm: &MainVm) -> EntryItem {
+/// The key of an entry row: `<vault hex>:<entry hex>` (Task 6 reads it back).
+fn entry_key(row: &EntryRow) -> String {
+    format!("{}:{}", row.vault.to_hex(), row.id.to_hex())
+}
+
+fn entry_item(row: &EntryRow) -> EntryItem {
     EntryItem {
-        key: format!("{}:{}", row.vault.to_hex(), row.id.to_hex()).into(),
+        key: entry_key(row).into(),
         title: row.title.as_str().into(),
         subtitle: row.subtitle.as_str().into(),
         kind: i32::from(row.kind.as_u8()),
         letter: kind_letter(row.kind).into(),
         lost_version: row.lost_version,
-        selected: vm.selected_entry == Some(row.id),
     }
 }
 
@@ -310,6 +326,7 @@ fn banner_item(banner: &Banner) -> BannerItem {
         None => ("", ""),
     };
     BannerItem {
+        vault: banner.vault.as_deref().unwrap_or_default().into(),
         subject: banner.subject.as_deref().unwrap_or_default().into(),
         text: banner.text.as_str().into(),
         action: action.into(),

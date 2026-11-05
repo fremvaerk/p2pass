@@ -54,6 +54,7 @@ export component SidebarRowView inherits Rectangle {
 // version (Task 6) shows a small warning mark after the title.
 export component EntryRowView inherits Rectangle {
     in property <EntryItem> item;
+    in property <bool> selected;
     callback clicked();
 
     // The colour of the tile by kind (`Kind::as_u8`). White text on each is at least 4.5:1.
@@ -78,7 +79,7 @@ export component EntryRowView inherits Rectangle {
 
     height: 52px;
     border-radius: 8px;
-    background: root.item.selected ? Theme.accent-soft : (touch.has-hover ? Theme.row-hover : transparent);
+    background: root.selected ? Theme.accent-soft : (touch.has-hover ? Theme.row-hover : transparent);
 
     accessible-role: list-item;
     accessible-label: root.item.title;

@@ -9,9 +9,11 @@
 //! reads: an older read never replaces a newer one. A list or search result applies only if the
 //! selection or the query is still the one it was read for.
 //!
-//! - The vault list: `vault().list()`, then per vault `entry().folders`, the "No folder" count
-//!   (`entry().list(vault, NoFolder)`) and `vault().members` (another member?). On `ReloadAll`,
-//!   `ReloadVaults`, `ReloadSummary`, and `ReloadRows` (the counts change).
+//! - The vault list: `vault().list()`, then per vault `entry().folders` and `vault().members`
+//!   (another member?). On `ReloadAll`, `ReloadVaults`, `ReloadSummary`, and `ReloadRows` (the
+//!   counts change). It calls no `entry().list` (R37): the "No folder" count is
+//!   `entry_count - Σ folder counts`, which equals `list(vault, NoFolder).len()` (both count the
+//!   live entries that are not folders; `folders` buckets them by their live folder).
 //! - The list of the selection: `entry().list(vault, folder)` (about 85 ms at 10,000 entries,
 //!   1A carry-forward), only when the selection changes or the selected vault's entries change,
 //!   never per keystroke. The kind filter applies here, to the loaded list (core has none).
@@ -27,9 +29,11 @@
 //! its `Locked` event shows the lock screen.
 //!
 //! The relay poll (R33) and the sync status are not session state: they stay across a lock.
-//! The list models go with every new session (`clear_entry_state`).
+//! The list models go with every new session (`clear_entry_state`), and so do the slow-sync
+//! timers (R38: one per syncing vault, ended by any new status of that vault).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -44,12 +48,45 @@ use crate::runtime::RtHandle;
 pub const LOCAL_NETWORK_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
 
-/// How long `Syncing` may last before the slow-sync line shows (R34).
-pub const SLOW_SYNC_AFTER: Duration = Duration::from_secs(120);
-/// The relay poll (R33): the first check waits up to 5 s, the later ones 2 s, every 60 s.
-const RELAY_FIRST_CHECK: Duration = Duration::from_secs(5);
-const RELAY_CHECK: Duration = Duration::from_secs(2);
-const RELAY_PERIOD: Duration = Duration::from_secs(60);
+/// The durations of the main window's timers (R41: one setting, not loose fields). The app keeps
+/// [`Timing::DEFAULT`]; a test makes them short with [`AppController::set_timing`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Timing {
+    /// R34: how long `Syncing` lasts before the slow-sync line shows.
+    pub slow_sync_after: Duration,
+    /// R33: the timeout of the first relay check.
+    pub relay_first_check: Duration,
+    /// R33: the timeout of every later relay check.
+    pub relay_check: Duration,
+    /// R33: the time from the end of one relay check to the start of the next.
+    pub relay_period: Duration,
+}
+
+impl Timing {
+    /// 2 minutes; the relay checked with 5 s once, then with 2 s every 60 s.
+    pub const DEFAULT: Timing = Timing {
+        slow_sync_after: Duration::from_secs(120),
+        relay_first_check: Duration::from_secs(5),
+        relay_check: Duration::from_secs(2),
+        relay_period: Duration::from_secs(60),
+    };
+}
+
+/// What the main window has read so far, and whether a read runs ([`AppController::reads`]):
+/// the completed reads of each model (in any session, a dropped one too), and every
+/// `entry().list` call. Tests settle on it instead of sleeping.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Reads {
+    pub vaults: u64,
+    pub lists: u64,
+    pub searches: u64,
+    pub diagnostics: u64,
+    pub statuses: u64,
+    /// `entry().list` calls (about 85 ms each at 10,000 entries).
+    pub entry_list_calls: u64,
+    /// No read runs and none waits to run again.
+    pub idle: bool,
+}
 
 const IN_SYNC: &str = "In sync";
 const SYNCING: &str = "Syncing…";
@@ -140,14 +177,18 @@ pub struct EntryRow {
     pub lost_version: bool,
 }
 
-/// The sync status line of a vault (§2, §8). `detail`: the small text under it.
-/// `show_relay_toggle`: "Allow relayed sync (still end-to-end encrypted)", shown while the vault
-/// is paused, and while relayed sync is on (so that it can be turned off).
+/// The sync status line of a vault (§2, §8). `devices`: while paused, the devices reachable only
+/// through a relay (names from other devices: plain text that elides); the line shows them
+/// before `text`, which never elides (R39). `detail`: the small text under the line. `in_sync`
+/// colours the dot. `show_relay_toggle`: "Allow relayed sync (still end-to-end encrypted)",
+/// shown while the vault is paused, and while relayed sync is on (so that it can be turned off).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct VaultStatusVm {
+    pub devices: Option<String>,
     pub text: String,
     pub detail: Option<String>,
     pub warning: bool,
+    pub in_sync: bool,
     pub show_relay_toggle: bool,
     pub allow_relay: bool,
 }
@@ -159,10 +200,12 @@ pub enum BannerAction {
     OpenLocalNetworkSettings,
 }
 
-/// A warning over the list. `subject`: device names, which come from other devices: the UI
-/// shows them as plain text that elides.
+/// A warning over the list. `vault`: the vault a per-vault warning is about, and `subject`:
+/// device names (from other devices); the UI shows both on their own line as plain text that
+/// elides. `text` is the message, never elided.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Banner {
+    pub vault: Option<String>,
     pub subject: Option<String>,
     pub text: String,
     pub action: Option<BannerAction>,
@@ -187,7 +230,11 @@ pub struct MainVm {
     pub selected: Vec<RowKey>,
     pub searching: bool,
     pub list_title: String,
-    pub list_subtitle: String,
+    /// The folder part of the line under the title ("All items", a folder name, "No folder");
+    /// it elides. Empty while searching.
+    pub list_place: String,
+    /// The rest of that line: the kind filter and the count. It never elides (R42).
+    pub list_count: String,
     /// What the list says when it has no row.
     pub empty_text: String,
     pub rows: Vec<EntryRow>,
@@ -203,7 +250,7 @@ pub struct MainVm {
 pub struct VaultView {
     pub summary: VaultSummary,
     pub folders: Vec<FolderSummary>,
-    /// Items in no folder (`entry().list(vault, NoFolder)`).
+    /// Items in no folder: `entry_count - Σ folder counts` (R37, no list read).
     pub no_folder: usize,
     /// The vault has a member other than this device.
     pub others: bool,
@@ -217,6 +264,63 @@ pub struct VaultSync {
     pub syncing_since: Option<Instant>,
     /// The `AppController::status_events` value of the last event for this vault.
     event: u64,
+}
+
+/// The slow-sync timers (R38): at most one per vault. A timer renders only while its token is
+/// the vault's current one; a status change, a leave or a new session aborts it.
+#[derive(Default)]
+pub(super) struct SlowTimers {
+    next: u64,
+    timers: HashMap<VaultId, SlowTimer>,
+}
+
+struct SlowTimer {
+    token: u64,
+    /// Set when the timer task starts (`slow_sync_timer`).
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+impl SlowTimers {
+    /// A new `Syncing` of `vault`: the token of its timer.
+    fn begin(&mut self, vault: VaultId) -> u64 {
+        self.end(vault);
+        self.next += 1;
+        self.timers.insert(
+            vault,
+            SlowTimer {
+                token: self.next,
+                abort: None,
+            },
+        );
+        self.next
+    }
+
+    /// Ends the timer of `vault`, if any.
+    fn end(&mut self, vault: VaultId) {
+        if let Some(abort) = self.timers.remove(&vault).and_then(|t| t.abort) {
+            abort.abort();
+        }
+    }
+
+    fn current(&self, vault: VaultId, token: u64) -> bool {
+        self.timers.get(&vault).is_some_and(|t| t.token == token)
+    }
+
+    /// Ends the timers of every vault not in `keep`.
+    fn retain(&mut self, keep: impl Fn(&VaultId) -> bool) {
+        let gone: Vec<VaultId> = self.timers.keys().filter(|v| !keep(v)).copied().collect();
+        for vault in gone {
+            self.end(vault);
+        }
+    }
+
+    pub(super) fn abort_all(&mut self) {
+        for (_, timer) in self.timers.drain() {
+            if let Some(abort) = timer.abort {
+                abort.abort();
+            }
+        }
+    }
 }
 
 /// The models with at most one read at a time.
@@ -234,6 +338,10 @@ pub(super) enum LoadKind {
 pub(super) struct Loads {
     next: u64,
     flights: [Flight; 5],
+    /// Completed reads per model.
+    done: [u64; 5],
+    /// `entry().list` calls; the blocking pool counts them.
+    list_calls: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -265,6 +373,7 @@ impl Loads {
             return Vec::new();
         }
         flight.running = None;
+        self.done[kind as usize] += 1;
         if !std::mem::take(&mut flight.again) {
             return Vec::new();
         }
@@ -276,6 +385,32 @@ impl Loads {
             LoadKind::Status => Followup::ReloadStatus,
         }]
     }
+}
+
+impl Loads {
+    fn reads(&self) -> Reads {
+        let [vaults, lists, searches, diagnostics, statuses] = self.done;
+        Reads {
+            vaults,
+            lists,
+            searches,
+            diagnostics,
+            statuses,
+            entry_list_calls: self.list_calls.load(Ordering::SeqCst),
+            idle: self.flights.iter().all(|f| f.running.is_none() && !f.again),
+        }
+    }
+}
+
+/// `entry().list`, counted in `calls`.
+fn list_entries(
+    core: &Core,
+    vault: VaultId,
+    filter: FolderFilter,
+    calls: &AtomicU64,
+) -> Result<Vec<EntrySummary>> {
+    calls.fetch_add(1, Ordering::SeqCst);
+    core.entry().list(vault, filter)
 }
 
 /// R34: the small text under the status line, from the status, the start of a `Syncing`, the
@@ -307,18 +442,19 @@ pub fn vault_status_vm(
     detail: Option<&str>,
     allow_relay: bool,
 ) -> VaultStatusVm {
-    let (text, warning, paused) = match status {
-        SyncStatus::InSync => (IN_SYNC.to_owned(), false, false),
-        SyncStatus::Syncing => (SYNCING.to_owned(), false, false),
-        SyncStatus::NoPeers => (NO_PEERS.to_owned(), false, false),
-        SyncStatus::Paused { relay_only } => {
-            (format!("{} {PAUSED}", device_names(relay_only)), true, true)
-        }
+    let (devices, text) = match status {
+        SyncStatus::InSync => (None, IN_SYNC),
+        SyncStatus::Syncing => (None, SYNCING),
+        SyncStatus::NoPeers => (None, NO_PEERS),
+        SyncStatus::Paused { relay_only } => (Some(device_names(relay_only)), PAUSED),
     };
+    let paused = devices.is_some();
     VaultStatusVm {
-        text,
+        devices,
+        text: text.into(),
         detail: detail.map(str::to_owned),
-        warning,
+        warning: paused,
+        in_sync: *status == SyncStatus::InSync,
         show_relay_toggle: paused || allow_relay,
         allow_relay,
     }
@@ -420,7 +556,10 @@ fn read_vaults(core: &Core) -> Result<Vec<VaultView>> {
         let vault = summary.id;
         let read = (|| {
             let folders = core.entry().folders(vault)?;
-            let no_folder = core.entry().list(vault, FolderFilter::NoFolder)?.len();
+            let filed: usize = folders.iter().map(|f| f.entry_count).sum();
+            // R37: no list read. Saturating: the summary and the folders are two reads, so an
+            // entry change between them can make them disagree for one reload.
+            let no_folder = summary.entry_count.saturating_sub(filed);
             let others = core.vault().members(vault)?.iter().any(|m| !m.is_self);
             Ok::<_, Error>((folders, no_folder, others))
         })();
@@ -482,9 +621,10 @@ impl<T: Transport> AppController<T> {
                 .collect()
         };
 
-        let (list_title, list_subtitle) = if searching {
+        let (list_title, list_place, list_count) = if searching {
             (
                 "Search".to_owned(),
+                String::new(),
                 format!("{} in all vaults", items(rows.len())),
             )
         } else if let Some(view) = shown {
@@ -497,12 +637,15 @@ impl<T: Transport> AppController<T> {
                     .find(|x| x.id == f)
                     .map_or_else(|| "All items".to_owned(), |x| x.name.clone()),
             };
-            let mut parts = vec![folder];
-            parts.extend(ui.selected_kind.map(|k| kind_label(k).to_owned()));
-            parts.push(items(rows.len()));
-            (vault_label(&view.summary.name), parts.join(" · "))
+            let mut count: Vec<String> = ui
+                .selected_kind
+                .map(|k| kind_label(k).to_owned())
+                .into_iter()
+                .collect();
+            count.push(items(rows.len()));
+            (vault_label(&view.summary.name), folder, count.join(" · "))
         } else {
-            ("No vault".to_owned(), String::new())
+            ("No vault".to_owned(), String::new(), String::new())
         };
         let empty_text = if searching {
             "No items match the search."
@@ -519,7 +662,7 @@ impl<T: Transport> AppController<T> {
                 status,
                 sync.and_then(|s| s.syncing_since),
                 now,
-                self.slow_sync_after,
+                self.timing.slow_sync_after,
                 ui.relay_online,
                 view.others,
             );
@@ -531,7 +674,8 @@ impl<T: Transport> AppController<T> {
             selected,
             searching,
             list_title,
-            list_subtitle,
+            list_place,
+            list_count,
             empty_text: empty_text.into(),
             rows,
             selected_entry: ui.selected_entry,
@@ -579,11 +723,18 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The window banners (LAN, damage), then the warnings of each vault in sidebar order
-    /// (missing sync key, quarantine, forked device identity). A fork banner that another vault
-    /// shows already is not repeated.
+    /// (missing sync key, quarantine, forked device identity), each naming its vault (R40: one
+    /// fork banner per forked vault; a device is named once per vault, by its `PeerId`).
     fn banners(&self) -> Vec<Banner> {
         let ui = &self.ui;
-        let plain = |text: String| Banner {
+        let window = |text: &str| Banner {
+            vault: None,
+            subject: None,
+            text: text.into(),
+            action: None,
+        };
+        let of_vault = |vault: &str, text: String| Banner {
+            vault: Some(vault.into()),
             subject: None,
             text,
             action: None,
@@ -591,15 +742,14 @@ impl<T: Transport> AppController<T> {
         let mut out = Vec::new();
         if ui.lan_blocked {
             out.push(Banner {
-                subject: None,
-                text: LAN_BLOCKED.into(),
                 action: Some(BannerAction::OpenLocalNetworkSettings),
+                ..window(LAN_BLOCKED)
             });
         }
         let missing: Vec<VaultId> = match &ui.diagnostics {
             Some(d) => {
                 if damaged(d) {
-                    out.push(plain(DAMAGE.into()));
+                    out.push(window(DAMAGE));
                 }
                 d.missing_topic_keys.clone()
             }
@@ -611,37 +761,43 @@ impl<T: Transport> AppController<T> {
         for view in &ui.vaults {
             let name = vault_label(&view.summary.name);
             if missing.contains(&view.summary.id) {
-                out.push(plain(missing_text(&name)));
+                out.push(of_vault(&name, missing_text(&name)));
             }
             if view.summary.quarantined > 0 {
-                out.push(plain(format!(
-                    "Some items in {name} could not be read on this device."
-                )));
+                out.push(of_vault(
+                    &name,
+                    format!("Some items in {name} could not be read on this device."),
+                ));
             }
             if !view.summary.forked.is_empty() {
-                let fork = Banner {
-                    subject: Some(device_names(&view.summary.forked)),
-                    text: FORK.into(),
-                    action: None,
-                };
-                if !out.contains(&fork) {
-                    out.push(fork);
-                }
+                let mut seen = HashSet::new();
+                let devices: Vec<MemberInfo> = view
+                    .summary
+                    .forked
+                    .iter()
+                    .filter(|m| seen.insert(m.peer))
+                    .cloned()
+                    .collect();
+                out.push(Banner {
+                    subject: Some(device_names(&devices)),
+                    ..of_vault(&name, FORK.into())
+                });
             }
         }
         // A vault that this session cannot read is not in the sidebar: its id names it.
         let listed: HashSet<VaultId> = ui.vaults.iter().map(|v| v.summary.id).collect();
         for vault in missing.iter().filter(|v| !listed.contains(v)) {
-            out.push(plain(missing_text(&vault.to_hex()[..8])));
+            let name = &vault.to_hex()[..8];
+            out.push(of_vault(name, missing_text(name)));
         }
         out
     }
 
     // --------------------------------------------------------------------- user actions
 
-    /// A click on a sidebar row. A vault, folder or "No folder" row loads that list (and ends a
-    /// search); a kind row sets the kind filter, or clears it when it is the filter already, with
-    /// no core call.
+    /// A click on a sidebar row. A vault, folder or "No folder" row ends a search and loads that
+    /// list when it is not the one shown (R42); a kind row sets the kind filter, or clears it when
+    /// it is the filter already, with no core call.
     pub fn select_row(this: &Arc<Mutex<Self>>, rt: &RtHandle, key: RowKey) {
         let followups = Self::guard(this).select(key);
         Self::run_followups(this, rt, followups);
@@ -671,14 +827,17 @@ impl<T: Transport> AppController<T> {
             RowKey::Folder(v, f) => (v, FolderFilter::Folder(f)),
             RowKey::NoFolder(v) => (v, FolderFilter::NoFolder),
         };
-        if ui.selected_vault != Some(vault) || ui.selected_folder != folder {
-            ui.selected_vault = Some(vault);
-            ui.selected_folder = folder;
-            ui.rows.clear();
-            ui.selected_entry = None;
-        } else if searching {
-            ui.selected_entry = None;
+        if ui.selected_vault == Some(vault) && ui.selected_folder == folder {
+            // The same list: it stays loaded (entry changes reload it), also during a search.
+            if searching {
+                ui.selected_entry = None;
+            }
+            return Vec::new();
         }
+        ui.selected_vault = Some(vault);
+        ui.selected_folder = folder;
+        ui.rows.clear();
+        ui.selected_entry = None;
         vec![Followup::LoadList]
     }
 
@@ -797,6 +956,16 @@ impl<T: Transport> AppController<T> {
         );
     }
 
+    /// Tests only: shorter timers (R41). The app keeps [`Timing::DEFAULT`].
+    pub fn set_timing(&mut self, timing: Timing) {
+        self.timing = timing;
+    }
+
+    /// What the main window has read so far ([`Reads`]).
+    pub fn reads(&self) -> Reads {
+        self.loads.reads()
+    }
+
     /// A click on the toast.
     pub fn dismiss_toast(&mut self) {
         self.ui.toast = None;
@@ -814,11 +983,14 @@ impl<T: Transport> AppController<T> {
     /// no epoch check (relay status is not session state). The task holds the controller weakly
     /// and ends with it, or at the runtime shutdown (a pending check does not delay quit).
     pub fn start_relay_poll(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let online = Arc::clone(&Self::guard(this).online);
+        let (online, timing) = {
+            let c = Self::guard(this);
+            (Arc::clone(&c.online), c.timing)
+        };
         let ctl = Arc::downgrade(this);
         let post = rt.clone();
         rt.spawn(async move {
-            let mut timeout = RELAY_FIRST_CHECK;
+            let mut timeout = timing.relay_first_check;
             loop {
                 let up = online(timeout).await;
                 if ctl.strong_count() == 0 {
@@ -827,8 +999,8 @@ impl<T: Transport> AppController<T> {
                 let ctl = Weak::clone(&ctl);
                 post.post(move || Self::relay_checked(&ctl, up));
                 // Built here, on a runtime worker (a sleep built outside the runtime panics).
-                tokio::time::sleep(RELAY_PERIOD).await;
-                timeout = RELAY_CHECK;
+                tokio::time::sleep(timing.relay_period).await;
+                timeout = timing.relay_check;
             }
         });
     }
@@ -866,6 +1038,7 @@ impl<T: Transport> AppController<T> {
         self.ui.lan_blocked = blocked;
     }
 
+    /// R34, R38: a new status ends the vault's slow-sync timer; a new `Syncing` starts one.
     fn set_status(&mut self, vault: VaultId, status: SyncStatus, now: Instant) -> Vec<Followup> {
         let sync = self.ui.sync.entry(vault).or_insert(VaultSync {
             status: SyncStatus::NoPeers,
@@ -873,12 +1046,17 @@ impl<T: Transport> AppController<T> {
             event: 0,
         });
         let was_syncing = sync.status == SyncStatus::Syncing && sync.syncing_since.is_some();
+        let changed = sync.status != status;
         sync.status = status;
         if sync.status != SyncStatus::Syncing {
             sync.syncing_since = None;
         } else if !was_syncing {
             sync.syncing_since = Some(now);
-            return vec![Followup::SlowSyncCheck];
+            let token = self.slow_timers.begin(vault);
+            return vec![Followup::SlowSyncCheck { vault, token }];
+        }
+        if changed {
+            self.slow_timers.end(vault);
         }
         Vec::new()
     }
@@ -923,23 +1101,24 @@ impl<T: Transport> AppController<T> {
     }
 
     pub(super) fn load_vaults(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (token, core) = {
+        let (token, core, asked) = {
             let mut c = Self::guard(this);
             let Some(token) = c.loads.start(LoadKind::Vaults) else {
                 return;
             };
-            (token, c.node.core().clone())
+            (token, c.node.core().clone(), c.status_events)
         };
         Self::dispatch_blocking_finally(
             this,
             rt,
             move || read_vaults(&core),
             move |c| c.loads.end(LoadKind::Vaults, token),
-            |c, result| c.apply_vaults(result),
+            move |c, result| c.apply_vaults(asked, result),
         );
     }
 
-    fn apply_vaults(&mut self, result: Result<Vec<VaultView>>) -> Vec<Followup> {
+    /// The result of a vault-list read asked for when `status_events` was `asked`.
+    fn apply_vaults(&mut self, asked: u64, result: Result<Vec<VaultView>>) -> Vec<Followup> {
         match result {
             Ok(vaults) => self.ui.vaults = vaults,
             Err(Error::Locked) => return Vec::new(),
@@ -949,8 +1128,14 @@ impl<T: Transport> AppController<T> {
             }
         }
         let listed: HashSet<VaultId> = self.ui.vaults.iter().map(|v| v.summary.id).collect();
-        // A vault that was left gets no final `SyncStatus` (1B carry-forward).
-        self.ui.sync.retain(|vault, _| listed.contains(vault));
+        // A vault that was left gets no final `SyncStatus` (1B carry-forward). A status that came
+        // after the read was asked stays (R42): it can be of a vault that the read did not see
+        // yet (created or joined meanwhile).
+        self.ui
+            .sync
+            .retain(|vault, sync| listed.contains(vault) || sync.event > asked);
+        let kept: HashSet<VaultId> = self.ui.sync.keys().copied().collect();
+        self.slow_timers.retain(|vault| kept.contains(vault));
         if self.new_vault.is_some_and(|v| listed.contains(&v)) {
             return self.select_new_vault();
         }
@@ -987,7 +1172,7 @@ impl<T: Transport> AppController<T> {
     }
 
     pub(super) fn load_list(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (token, core, vault, folder) = {
+        let (token, core, vault, folder, calls) = {
             let mut c = Self::guard(this);
             let Some(vault) = c.ui.selected_vault else {
                 return;
@@ -995,12 +1180,19 @@ impl<T: Transport> AppController<T> {
             let Some(token) = c.loads.start(LoadKind::List) else {
                 return;
             };
-            (token, c.node.core().clone(), vault, c.ui.selected_folder)
+            let calls = Arc::clone(&c.loads.list_calls);
+            (
+                token,
+                c.node.core().clone(),
+                vault,
+                c.ui.selected_folder,
+                calls,
+            )
         };
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || core.entry().list(vault, folder),
+            move || list_entries(&core, vault, folder, &calls),
             move |c| c.loads.end(LoadKind::List, token),
             move |c, result| c.apply_list(vault, folder, result),
         );
@@ -1046,19 +1238,27 @@ impl<T: Transport> AppController<T> {
             rt,
             move || core.search(&query),
             move |c| c.loads.end(LoadKind::Search, token),
-            move |c, result| {
-                // A result of an older query: the search of the current one follows.
-                if c.ui.query != asked {
-                    return Vec::new();
-                }
-                match result {
-                    Ok(found) => c.ui.results = found,
-                    Err(Error::Locked) => {}
-                    Err(e) => c.ui.toast = Some(format!("Could not search: {e}")),
-                }
-                Vec::new()
-            },
+            move |c, result| c.apply_search(&asked, result),
         );
+    }
+
+    /// The completion of `core.search(asked)`: it applies only while the query is still `asked`
+    /// (a result of an older query is dropped; the search of the current one follows). Public
+    /// so that a test can check the guard itself (R41): the one-search-at-a-time rule hides it.
+    pub fn apply_search(
+        &mut self,
+        asked: &str,
+        result: Result<Vec<EntrySummary>>,
+    ) -> Vec<Followup> {
+        if self.ui.query != asked {
+            return Vec::new();
+        }
+        match result {
+            Ok(found) => self.ui.results = found,
+            Err(Error::Locked) => {}
+            Err(e) => self.ui.toast = Some(format!("Could not search: {e}")),
+        }
+        Vec::new()
     }
 
     pub(super) fn load_diagnostics(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
@@ -1106,22 +1306,44 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// R34: one timer per `Syncing` transition. When it ends, the window renders again, and the
-    /// status line shows the slow-sync text if the vault still syncs since then. Not
-    /// epoch-guarded: a render is harmless in any session. The sleep is built inside the async
-    /// block, on a runtime worker (a sleep built outside the runtime panics).
-    pub(super) fn slow_sync_timer(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let after = Self::guard(this).slow_sync_after;
+    /// R34, R38: the timer of the `Syncing` of `vault` that has `token`. When it ends, the
+    /// window renders again, and the status line shows the slow-sync text. A newer status, a
+    /// leave or a new session aborts it; a `done` that was posted before the abort sees a stale
+    /// token and does not render. The sleep is built inside the async block, on a runtime worker
+    /// (a sleep built outside the runtime panics).
+    pub(super) fn slow_sync_timer(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        vault: VaultId,
+        token: u64,
+    ) {
+        let mut c = Self::guard(this);
+        // Replaced before it started.
+        if !c.slow_timers.current(vault, token) {
+            return;
+        }
+        let after = c.timing.slow_sync_after;
         let ctl = Arc::downgrade(this);
-        rt.spawn_ui(async move { tokio::time::sleep(after).await }, move |()| {
-            let Some(ctl) = ctl.upgrade() else {
-                return;
-            };
-            let hook = Self::guard(&ctl).on_change.clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-        });
+        let abort =
+            rt.spawn_ui_abortable(async move { tokio::time::sleep(after).await }, move |()| {
+                let Some(ctl) = ctl.upgrade() else {
+                    return;
+                };
+                let hook = {
+                    let mut c = Self::guard(&ctl);
+                    if !c.slow_timers.current(vault, token) {
+                        return;
+                    }
+                    c.slow_timers.timers.remove(&vault);
+                    c.on_change.clone()
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
+            });
+        if let Some(timer) = c.slow_timers.timers.get_mut(&vault) {
+            timer.abort = Some(abort);
+        }
     }
 }
 
@@ -1197,11 +1419,14 @@ mod tests {
     fn status_lines() {
         let line = |status: &SyncStatus, allow: bool| vault_status_vm(status, None, allow);
         assert_eq!(line(&SyncStatus::InSync, false).text, "In sync");
+        assert!(line(&SyncStatus::InSync, false).in_sync);
         assert_eq!(line(&SyncStatus::Syncing, false).text, "Syncing…");
+        assert!(!line(&SyncStatus::Syncing, false).in_sync);
         assert_eq!(
             line(&SyncStatus::NoPeers, false).text,
             "No other device online"
         );
+        assert_eq!(line(&SyncStatus::NoPeers, false).devices, None);
         let paused = SyncStatus::Paused {
             relay_only: vec![
                 member(1, Some("Mac B")),
@@ -1209,12 +1434,15 @@ mod tests {
                 member(2, Some("")),
             ],
         };
+        // R39: the names apart from the sentence, which never elides.
         assert_eq!(
             line(&paused, false),
             VaultStatusVm {
-                text: "Mac B, cdcdcdcd, 02020202 reachable only via relay — sync paused".into(),
+                devices: Some("Mac B, cdcdcdcd, 02020202".into()),
+                text: "reachable only via relay — sync paused".into(),
                 detail: None,
                 warning: true,
+                in_sync: false,
                 show_relay_toggle: true,
                 allow_relay: false,
             }
@@ -1264,8 +1492,29 @@ mod tests {
         assert_eq!(loads.end(LoadKind::Search, search), []);
         // A stale token ends nothing.
         assert_eq!(loads.end(LoadKind::List, first + 100), []);
+        assert!(!loads.reads().idle, "a list read runs");
         assert_eq!(loads.end(LoadKind::List, first), [Followup::LoadList]);
         let second = loads.start(LoadKind::List).expect("free again");
         assert_eq!(loads.end(LoadKind::List, second), []);
+        let reads = loads.reads();
+        assert!(reads.idle);
+        assert_eq!((reads.lists, reads.searches, reads.vaults), (2, 1, 0));
+    }
+
+    /// R38: one timer per vault; a new one replaces the old, and only the current token counts.
+    #[test]
+    fn slow_timers_keep_one_token_per_vault() {
+        let (a, b) = (VaultId([1; 32]), VaultId([2; 32]));
+        let mut timers = SlowTimers::default();
+        let first = timers.begin(a);
+        let second = timers.begin(a);
+        let other = timers.begin(b);
+        assert!(!timers.current(a, first), "replaced");
+        assert!(timers.current(a, second));
+        timers.retain(|v| *v == b);
+        assert!(!timers.current(a, second), "the vault was left");
+        assert!(timers.current(b, other));
+        timers.abort_all();
+        assert!(!timers.current(b, other), "a new session");
     }
 }

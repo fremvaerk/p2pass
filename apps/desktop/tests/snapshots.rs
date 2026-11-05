@@ -181,6 +181,7 @@ fn main() {
     );
     check("command_k_focuses_search", command_k_focuses_search);
     check("main_state_clears_on_lock", main_state_clears_on_lock);
+    check("sheets_close_on_escape", sheets_close_on_escape);
     check("search_edit_survives_render", search_edit_survives_render);
     finish();
 }
@@ -304,21 +305,40 @@ fn entry(vault: VaultId, n: u8, kind: Kind, title: &str, subtitle: &str) -> Entr
 
 fn status(text: &str) -> VaultStatusVm {
     VaultStatusVm {
+        devices: None,
         text: text.into(),
         detail: None,
         warning: false,
+        in_sync: text == "In sync",
         show_relay_toggle: false,
         allow_relay: false,
     }
 }
 
-fn warning(subject: Option<&str>, text: &str) -> Banner {
+/// The paused line: `devices`, then the sentence (R39).
+fn paused(devices: &str, allow_relay: bool) -> VaultStatusVm {
+    VaultStatusVm {
+        devices: Some(devices.into()),
+        text: "reachable only via relay — sync paused".into(),
+        detail: None,
+        warning: true,
+        in_sync: false,
+        show_relay_toggle: true,
+        allow_relay,
+    }
+}
+
+fn warning(vault: Option<&str>, subject: Option<&str>, text: &str) -> Banner {
     Banner {
+        vault: vault.map(Into::into),
         subject: subject.map(Into::into),
         text: text.into(),
         action: None,
     }
 }
+
+const FORK: &str = "This device identity is in use on two computers. Remove p2pass data on one of \
+                    them and pair it again.";
 
 /// Unlocked, no vault yet.
 fn empty_vm() -> MainVm {
@@ -327,7 +347,8 @@ fn empty_vm() -> MainVm {
         selected: Vec::new(),
         searching: false,
         list_title: "No vault".into(),
-        list_subtitle: String::new(),
+        list_place: String::new(),
+        list_count: String::new(),
         empty_text: "Create a vault to store your items.".into(),
         rows: Vec::new(),
         selected_entry: None,
@@ -355,7 +376,8 @@ fn two_vaults_vm() -> MainVm {
         selected: vec![RowKey::Vault(personal)],
         searching: false,
         list_title: "Personal".into(),
-        list_subtitle: "All items · 5 items".into(),
+        list_place: "All items".into(),
+        list_count: "5 items".into(),
         empty_text: "No items here.".into(),
         rows: vec![
             entry(personal, 1, Kind::Login, "Bank", "you@example.com"),
@@ -393,20 +415,15 @@ fn paused_vm() -> MainVm {
         selected: vec![RowKey::Vault(work)],
         searching: false,
         list_title: "Work".into(),
-        list_subtitle: "All items · 2 items".into(),
+        list_place: "All items".into(),
+        list_count: "2 items".into(),
         empty_text: "No items here.".into(),
         rows: vec![
             entry(work, 1, Kind::Login, "AWS console", "you@example.com"),
             entry(work, 2, Kind::Login, "VPN", "ops"),
         ],
         selected_entry: None,
-        status: Some(VaultStatusVm {
-            text: "Mac mini reachable only via relay — sync paused".into(),
-            detail: None,
-            warning: true,
-            show_relay_toggle: true,
-            allow_relay: false,
-        }),
+        status: Some(paused("Mac mini", false)),
         banners: Vec::new(),
         create_vault: None,
     }
@@ -417,14 +434,11 @@ fn forked_vm() -> MainVm {
     MainVm {
         banners: vec![
             warning(
+                Some("Personal"),
                 None,
                 "Some items in Personal could not be read on this device.",
             ),
-            warning(
-                Some("Mac B"),
-                "This device identity is in use on two computers. Remove p2pass data on one \
-                 of them and pair it again.",
-            ),
+            warning(Some("Work"), Some("Mac B"), FORK),
         ],
         ..paused_vm_in_sync()
     }
@@ -442,6 +456,7 @@ fn paused_vm_in_sync() -> MainVm {
 fn lan_blocked_vm() -> MainVm {
     MainVm {
         banners: vec![Banner {
+            vault: None,
             subject: None,
             text: "LAN sync is blocked by macOS settings. Allow p2pass in System Settings → \
                    Privacy & Security → Local Network."
@@ -458,9 +473,11 @@ fn diagnostics_vm() -> MainVm {
         banners: vec![
             warning(
                 None,
+                None,
                 "Some data on this Mac could not be read. Your other devices still hold it.",
             ),
             warning(
+                Some("Work"),
                 None,
                 "Work cannot sync on this Mac: its sync key is missing from the keychain.",
             ),
@@ -509,7 +526,8 @@ fn long_names_vm() -> MainVm {
         ],
         searching: false,
         list_title: arabic_name.clone(),
-        list_subtitle: format!("{emoji_folder} · Logins · 999 items"),
+        list_place: emoji_folder.clone(),
+        list_count: "Logins · 999 items".into(),
         empty_text: "No items here.".into(),
         rows: vec![
             entry(arabic, 1, Kind::Login, &long_title, &fit("user.name+tag")),
@@ -518,18 +536,39 @@ fn long_names_vm() -> MainVm {
             entry(arabic, 4, Kind::Secret, &fit("密钥 "), &fit("field name, ")),
         ],
         selected_entry: Some(entry_id(1)),
-        status: Some(VaultStatusVm {
-            text: format!("{device} reachable only via relay — sync paused"),
-            detail: None,
-            warning: true,
-            show_relay_toggle: true,
-            allow_relay: true,
-        }),
-        banners: vec![warning(
-            Some(&device),
-            "This device identity is in use on two computers. Remove p2pass data on one of \
-             them and pair it again.",
-        )],
+        status: Some(paused(&device, true)),
+        // More banners than fit in a third of the window: the area scrolls (R42). The message
+        // of a 512-byte vault name wraps and never elides; the name line elides.
+        banners: vec![
+            Banner {
+                action: Some(BannerAction::OpenLocalNetworkSettings),
+                ..warning(
+                    None,
+                    None,
+                    "LAN sync is blocked by macOS settings. Allow p2pass in System Settings → \
+                     Privacy & Security → Local Network.",
+                )
+            },
+            warning(
+                None,
+                None,
+                "Some data on this Mac could not be read. Your other devices still hold it.",
+            ),
+            warning(Some(&arabic_name), Some(&device), FORK),
+            warning(
+                Some(&arabic_name),
+                None,
+                &format!("Some items in {arabic_name} could not be read on this device."),
+            ),
+            warning(
+                Some(&latin_name),
+                None,
+                &format!(
+                    "{latin_name} cannot sync on this Mac: its sync key is missing from the \
+                     keychain."
+                ),
+            ),
+        ],
         create_vault: None,
     }
 }
@@ -637,7 +676,9 @@ fn main_state_clears_on_lock() -> Result<String, String> {
     .chain(
         [
             ("list title", main.get_list_title()),
-            ("list subtitle", main.get_list_subtitle()),
+            ("list place", main.get_list_place()),
+            ("list count", main.get_list_count()),
+            ("selected entry", main.get_selected_entry()),
             ("empty text", main.get_empty_text()),
             ("status text", main.get_status().text),
             ("status detail", main.get_status().detail),
@@ -664,6 +705,74 @@ fn main_state_clears_on_lock() -> Result<String, String> {
         ));
     }
     Ok(" (populated, then a lock: every model empty, every string blank)".into())
+}
+
+/// R42: Escape closes the open sheet, and ⌘K does nothing while one is open (the keys stay in
+/// the sheet; the search behind it gets none).
+fn sheets_close_on_escape() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let main = app.global::<MainState>();
+    let edits = Rc::new(RefCell::new(Vec::<String>::new()));
+    main.on_search_edited({
+        let edits = Rc::clone(&edits);
+        move |query| edits.borrow_mut().push(query.into())
+    });
+    let cancels = Rc::new(RefCell::new(0));
+    main.on_cancel_create_vault({
+        let cancels = Rc::clone(&cancels);
+        move || *cancels.borrow_mut() += 1
+    });
+
+    // The name dialog: its field has the keyboard.
+    bridge::render_main(
+        &app,
+        &MainVm {
+            create_vault: Some(CreateVaultForm::default()),
+            ..two_vaults_vm()
+        },
+    );
+    settle();
+    command(&app, "k");
+    type_text(&app, "x");
+    press(&app, Key::Escape);
+    if !edits.borrow().is_empty() || *cancels.borrow() != 1 {
+        return Err(format!(
+            "name dialog: search edits {:?}, cancels {} (want none and 1)",
+            edits.borrow(),
+            cancels.borrow()
+        ));
+    }
+
+    // "About sync", opened by "?" of the status line; its "Done" button shows it is open.
+    bridge::render_main(&app, &two_vaults_vm());
+    settle();
+    let open = || ElementHandle::find_by_accessible_label(&app, "Done").count() == 1;
+    let help: Vec<_> = ElementHandle::find_by_accessible_label(&app, "About sync")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+        .collect();
+    let [help] = help.as_slice() else {
+        return Err(format!("{} \"About sync\" buttons", help.len()));
+    };
+    if open() {
+        return Err("the About sync sheet shows before \"?\"".into());
+    }
+    help.invoke_accessible_default_action();
+    settle();
+    if !open() {
+        return Err("\"?\" did not open the About sync sheet".into());
+    }
+    command(&app, "k");
+    type_text(&app, "y");
+    press(&app, Key::Escape);
+    if open() || !edits.borrow().is_empty() {
+        return Err(format!(
+            "about sheet: open after Escape {}, search edits {:?}",
+            open(),
+            edits.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (name dialog and About sync: ⌘K reaches no search, Escape closes)".into())
 }
 
 /// ⌘K focuses the search field (§8): typed text reaches it only after ⌘K, and each edit goes to
