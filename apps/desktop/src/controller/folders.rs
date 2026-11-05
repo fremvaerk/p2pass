@@ -40,6 +40,8 @@ use crate::runtime::RtHandle;
 const NAME_EMPTY: &str = "Enter a folder name.";
 const NAME_LONG: &str = "A folder name can have at most 512 bytes.";
 const FOLDER_DELETED: &str = "This folder was deleted on another device.";
+/// R84: core refused the delete of a folder that is still listed.
+const DELETE_REFUSED: &str = "This folder could not be deleted on this device.";
 
 /// The "New folder" or "Rename folder" sheet (R69).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -99,11 +101,14 @@ pub struct FolderChoice {
     pub label: String,
 }
 
-/// Why a folder save wrote nothing.
+/// Why a folder save or delete wrote nothing.
 enum FolderFailure {
     Core(Error),
     /// R69: the folder to rename is gone (deleted, maybe on another device).
     Deleted,
+    /// R84: core refused the delete (`NotFound`) of a folder that is still listed: it has no
+    /// readable record on this device.
+    Refused,
 }
 
 /// A folder's name as the window shows it: an empty name (another client can store one) shows
@@ -143,6 +148,7 @@ fn folder_error(failure: &FolderFailure) -> String {
     match failure {
         FolderFailure::Deleted | FolderFailure::Core(Error::NotFound) => FOLDER_DELETED.into(),
         FolderFailure::Core(Error::Schema(_)) => NAME_LONG.into(),
+        FolderFailure::Refused => DELETE_REFUSED.into(),
         FolderFailure::Core(e) => write_error(e, "Could not save the folder"),
     }
 }
@@ -164,6 +170,24 @@ fn move_text(title: &str, target: &str, source: &str) -> String {
          show the item. Earlier versions stay in {source}'s history.",
         item_name(title)
     )
+}
+
+/// The delete on the blocking pool (R84). Core needs a readable current record to write the
+/// tombstone, so its `NotFound` is either "gone" (deleted, maybe on another device) or a refusal;
+/// a read of the folders of `vault` tells them apart.
+fn delete_folder_record(
+    core: &Core,
+    vault: VaultId,
+    folder: EntryId,
+) -> std::result::Result<(), FolderFailure> {
+    match core.entry().delete(vault, folder) {
+        Err(Error::NotFound) => match core.entry().folders(vault) {
+            Ok(listed) if listed.iter().any(|f| f.id == folder) => Err(FolderFailure::Refused),
+            Ok(_) | Err(Error::NotFound) => Ok(()),
+            Err(e) => Err(FolderFailure::Core(e)),
+        },
+        result => result.map_err(FolderFailure::Core),
+    }
 }
 
 /// The rename on the blocking pool: the folder read again, its new name, one save.
@@ -393,7 +417,8 @@ impl<T: Transport> AppController<T> {
         });
     }
 
-    /// The confirmed delete of `folder`: one tombstone, no item rewritten (ADR 0022).
+    /// The confirmed delete of `folder`: one tombstone, no item rewritten (ADR 0022). R84: a
+    /// delete that core refuses says so.
     pub(super) fn folder_delete(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
@@ -404,7 +429,7 @@ impl<T: Transport> AppController<T> {
         Self::dispatch_blocking(
             this,
             rt,
-            move || core.entry().delete(vault, folder),
+            move || delete_folder_record(&core, vault, folder),
             move |c, result| c.folder_deleted(vault, folder, result),
         );
     }
@@ -413,12 +438,12 @@ impl<T: Transport> AppController<T> {
         &mut self,
         vault: VaultId,
         folder: EntryId,
-        result: Result<()>,
+        result: std::result::Result<(), FolderFailure>,
     ) -> Vec<Followup> {
         match result {
             // Gone, also when another device deleted it first. R73: the selected folder row
             // goes, so its vault's "All items" shows (the vault list's reload does it too, later).
-            Ok(()) | Err(Error::NotFound) => {
+            Ok(()) | Err(FolderFailure::Deleted) => {
                 if self.ui.selected_vault == Some(vault)
                     && self.ui.selected_folder == FolderFilter::Folder(folder)
                 {
@@ -427,8 +452,12 @@ impl<T: Transport> AppController<T> {
                     return vec![Followup::LoadList];
                 }
             }
-            Err(Error::Locked) => {}
-            Err(e) => self.ui.toast = Some(write_error(&e, "Could not delete the folder")),
+            // R84: the folder and the selection stay.
+            Err(FolderFailure::Refused) => self.ui.toast = Some(DELETE_REFUSED.into()),
+            Err(FolderFailure::Core(Error::Locked)) => {}
+            Err(FolderFailure::Core(e)) => {
+                self.ui.toast = Some(write_error(&e, "Could not delete the folder"));
+            }
         }
         Vec::new()
     }

@@ -6034,3 +6034,43 @@ fn reloads_before_the_move_result_keep_its_selection() {
         "the move has ended"
     );
 }
+
+/// R84 (the R68 analog for folders): a folder delete that core refuses (`NotFound` for a folder
+/// that is still listed but has no readable record) is not a success: "This folder could not be
+/// deleted on this device." shows as a toast, and the folder and the selection stay.
+#[test]
+fn folder_delete_that_core_refuses_shows_the_text() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let core = rig.core(d).clone();
+    let dev = folder("Dev");
+    let github = in_folder(login("GitHub", "me"), &dev);
+    for e in [&dev, &github] {
+        core.entry().save(work, e).expect("save");
+    }
+    rig.settle(
+        |c| folder_rows(&vm(c), work) == [("Dev".to_owned(), 1)],
+        WAIT,
+    );
+    select(&rig, d, RowKey::Folder(work, dev.entry_id));
+    rig.settle(|c| titles(&vm(c)) == ["GitHub"], WAIT);
+    damage_records(&rig, d, work, dev.entry_id);
+    assert_eq!(
+        folder_names(&rig, d, work),
+        ["Dev"],
+        "the index still lists it"
+    );
+
+    rig.guard(d).delete_folder(work, dev.entry_id);
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.toast.is_some(), WAIT);
+    let c = rig.guard(d);
+    assert_eq!(
+        c.ui.toast.as_deref(),
+        Some("This folder could not be deleted on this device.")
+    );
+    assert_eq!(vm(&c).selected, [RowKey::Folder(work, dev.entry_id)]);
+    assert_eq!(c.ui.selected_folder, FolderFilter::Folder(dev.entry_id));
+    drop(c);
+    assert_eq!(folder_names(&rig, d, work), ["Dev"], "still listed");
+}
