@@ -51,12 +51,19 @@ component Words inherits Text {
 }
 
 export component JoinConfirmDialog inherits Sheet {
+    front: true;
     accessible-text: JoinConfirmState.label;
     cancel-text: "Decline";
     confirm-text: "Allow";
     // R98: refused (click, Return, the accessible action) until the request has shown 500 ms.
     confirm-enabled: JoinConfirmState.allow-ready;
     init => {
+        self.focus();
+    }
+    // R101: the next request in the same dialog (its `init` does not run again) takes the
+    // keyboard too.
+    property <string> request: JoinConfirmState.request;
+    changed request => {
         self.focus();
     }
     dismissed => {
@@ -146,6 +153,7 @@ export component JoinConfirmDialog inherits Sheet {
 }
 
 export component NoAckDialog inherits Sheet {
+    front: true;
     accessible-text: JoinConfirmState.notice-label;
     confirm-text: "OK";
     init => {

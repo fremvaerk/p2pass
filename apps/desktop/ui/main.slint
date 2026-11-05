@@ -61,26 +61,39 @@ export component MainPage inherits Rectangle {
         keys.focus();
     }
 
-    // A closed sheet takes the focus with it: ⌘K works again. Slint-only handlers: they call
-    // no Rust callback (Task 3 m7).
+    // R101: a sheet closed: the keyboard goes to the topmost thing that shows: a dialog in front
+    // (a join request, the no-ack message), else another open sheet, else the page.
+    function give-focus() {
+        if root.front-dialog {
+            SheetFocus.front-restore += 1;
+        } else if root.sheet-open {
+            SheetFocus.restore += 1;
+        } else {
+            keys.focus();
+        }
+    }
+
+    // A closed sheet takes the focus with it: ⌘K works again (R101: unless a dialog or another
+    // sheet still shows; it takes the keyboard then). Slint-only handlers: they call no Rust
+    // callback (Task 3 m7).
     changed about-open => {
         if !self.about-open {
-            keys.focus();
+            root.give-focus();
         }
     }
     changed naming => {
         if !self.naming {
-            keys.focus();
+            root.give-focus();
         }
     }
     changed confirming => {
         if !self.confirming {
-            keys.focus();
+            root.give-focus();
         }
     }
     changed folder-naming => {
         if !self.folder-naming {
-            keys.focus();
+            root.give-focus();
         }
     }
     // R86: the move picker gives the keyboard back to its opener, the detail's "Move to vault…"
@@ -88,22 +101,22 @@ export component MainPage inherits Rectangle {
     // confirmation, which takes it.
     changed moving => {
         if !self.moving && !MainState.confirm-open && !(DetailState.shown && DetailState.can-move) {
-            keys.focus();
+            root.give-focus();
         }
     }
     changed inviting => {
         if !self.inviting {
-            keys.focus();
+            root.give-focus();
         }
     }
     changed joining => {
         if !self.joining {
-            keys.focus();
+            root.give-focus();
         }
     }
     changed setting => {
         if !self.setting {
-            keys.focus();
+            root.give-focus();
         }
     }
     // A join request or the no-ack message closed: the sheet under it takes the keyboard back

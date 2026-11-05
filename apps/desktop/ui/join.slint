@@ -10,6 +10,7 @@
 // (R50, `TextArea`).
 
 import { Theme } from "theme.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
 import { Sheet } from "widgets/sheet.slint";
 import { TextArea } from "widgets/text_area.slint";
 
@@ -17,14 +18,16 @@ export global JoinState {
     in property <bool> open;
     // While the join waits for the other Mac: the code line; else empty.
     in property <string> code-line;
-    // "Waiting for the other Mac…", the text of a failed join (`error`), or "Joined <vault>".
+    // "Waiting for the other Mac…", or the text of a failed join (`error`).
     in property <string> status;
     in property <bool> error;
     // A join runs: the field and "Join" are disabled.
     in property <bool> busy;
     in property <bool> can-join;
-    // The join succeeded: only "Done".
+    // The join succeeded: "Joined" and the vault's name (R102: from another device, it elides);
+    // only "Done".
     in property <bool> done;
+    in property <string> joined;
 
     callback code-edited(string);
     callback join(string);
@@ -72,6 +75,31 @@ export component JoinSheet inherits Sheet {
         font-size: 15px;
         font-weight: 600;
         wrap: word-wrap;
+    }
+
+    if JoinState.done: HorizontalLayout {
+        spacing: 4px;
+
+        Text {
+            text: "Joined";
+            color: Theme.text;
+            font-size: 13px;
+            vertical-alignment: center;
+            min-width: self.preferred-width;
+        }
+
+        ClippedText {
+            horizontal-stretch: 1;
+            max-width: self.preferred-width;
+            min-width: 24px;
+            text: JoinState.joined;
+            text-color: Theme.text;
+            font-size: 13px;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
     }
 
     if JoinState.status != "": Text {

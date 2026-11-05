@@ -6540,11 +6540,12 @@ fn invite_and_join_by_string_end_to_end() {
     }
     rig.settle_on(
         b,
-        |c| stage(c) == Some(JoinStage::Joined("Joined Work".into())),
+        |c| stage(c) == Some(JoinStage::Joined("Work".into())),
         WAIT,
     );
     let done = rig.guard(b).join_vm().expect("the join sheet");
-    assert_eq!(done.status, "Joined Work");
+    // R102: the fixed word and the vault's name apart (the name elides).
+    assert_eq!((done.status.as_str(), done.joined.as_str()), ("", "Work"));
     assert!(done.done && !done.busy);
     rig.settle_on(
         b,
@@ -7030,7 +7031,7 @@ fn join_outcome_table() {
         allow_relay: false,
         forked: Vec::new(),
     };
-    for (name, text) in [("Work", "Joined Work"), ("", "Joined Unnamed vault")] {
+    for (name, text) in [("Work", "Work"), ("", "Unnamed vault")] {
         c.cancel_join();
         c.open_join();
         let serial = c.ui.join.as_ref().expect("the sheet").serial;

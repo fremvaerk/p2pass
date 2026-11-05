@@ -1,11 +1,13 @@
 import { Theme } from "../theme.slint";
 import { PrimaryButton } from "buttons.slint";
 
-// Task 9: a dialog over a sheet (a join request) gives the keyboard back to the sheet under it
-// when it closes: the page adds one to `restore`, and each open sheet takes the focus (Slint-only
-// handlers, no Rust callback).
+// Task 9 (R101): the keyboard follows the topmost dialog. When a dialog in front (a join request,
+// the no-ack message) closes over a sheet, the page adds one to `restore` and the open sheet takes
+// the keyboard; when a sheet closes under such a dialog, the page adds one to `front-restore` and
+// the dialog takes it. Slint-only handlers, no Rust callback.
 export global SheetFocus {
     in-out property <int> restore;
+    in-out property <int> front-restore;
 }
 
 // A modal sheet: the window dims behind a centred card with a title, the children and an action
@@ -23,6 +25,9 @@ export component Sheet inherits Rectangle {
     // The card's accessible label when it is not the title (Task 9: the whole sentence of a
     // join request).
     in property <string> accessible-text;
+    // A dialog in front of the sheets (a join request, the no-ack message): it follows
+    // `SheetFocus.front-restore`, the other sheets `SheetFocus.restore` (R101).
+    in property <bool> front: false;
     in property <length> card-width: 420px;
     in property <string> cancel-text;
     in property <bool> cancel-enabled: true;
@@ -35,7 +40,7 @@ export component Sheet inherits Rectangle {
     background: Theme.scrim;
     forward-focus: keys;
 
-    property <int> restore: SheetFocus.restore;
+    property <int> restore: root.front ? SheetFocus.front-restore : SheetFocus.restore;
     changed restore => {
         keys.focus();
     }

@@ -138,7 +138,7 @@ pub enum JoinStage {
     Connecting,
     /// `finish` runs: the inviter's dialog shows the same code.
     Waiting(Sas),
-    /// "Joined *vault*".
+    /// Joined: the vault's name as the sidebar shows it ("Joined *vault*", R102: the name apart).
     Joined(String),
 }
 
@@ -147,7 +147,7 @@ pub enum JoinStage {
 pub struct JoinVm {
     /// "Code: 123 456 — check that the other Mac shows the same code" while waiting; else empty.
     pub code_line: String,
-    /// "Waiting for the other Mac…", the text of a failed join, or "Joined *vault*".
+    /// "Waiting for the other Mac…", or the text of a failed join.
     pub status: String,
     /// `status` is a failure.
     pub error: bool,
@@ -157,6 +157,9 @@ pub struct JoinVm {
     pub can_join: bool,
     /// The join succeeded: "Done" closes the sheet.
     pub done: bool,
+    /// R102: with `done`, the joined vault's name as the sidebar shows it (untrusted: it elides
+    /// after the fixed word "Joined").
+    pub joined: String,
 }
 
 /// How a join ended, on the runtime: `accept` failed, or `finish` returned.
@@ -617,7 +620,7 @@ impl<T: Transport> AppController<T> {
         };
         sheet.abort = None;
         if let JoinEnd::Finish(Ok(vault)) = end {
-            // Done; the text follows with the name.
+            // Done; the name follows.
             sheet.stage = JoinStage::Joined(String::new());
             self.new_vault = Some(vault);
             let mut followups = vec![Followup::JoinedName { serial, vault }];
@@ -648,7 +651,7 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// "Joined *vault*", the name as the sidebar shows it, in the sheet of join `serial`.
+    /// "Joined *vault*" (the name as the sidebar shows it) in the sheet of join `serial`.
     /// Public so that a test can give it a list.
     pub fn apply_joined_name(
         &mut self,
@@ -671,7 +674,7 @@ impl<T: Transport> AppController<T> {
                 String::new()
             }
         };
-        sheet.stage = JoinStage::Joined(format!("Joined {}", vault_label(&name)));
+        sheet.stage = JoinStage::Joined(vault_label(&name));
         Vec::new()
     }
 
@@ -693,6 +696,7 @@ impl<T: Transport> AppController<T> {
             busy: false,
             can_join: false,
             done: false,
+            joined: String::new(),
         };
         match &sheet.stage {
             JoinStage::Edit { error } => {
@@ -707,8 +711,8 @@ impl<T: Transport> AppController<T> {
                 vm.status = WAITING.to_owned();
                 vm.busy = true;
             }
-            JoinStage::Joined(text) => {
-                vm.status = text.clone();
+            JoinStage::Joined(vault) => {
+                vm.joined = vault.clone();
                 vm.done = true;
             }
         }

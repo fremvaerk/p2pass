@@ -55,7 +55,7 @@ use p2pass_desktop::controller::{
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
     Folder, FolderSummary, JoinRequestId, KdfParams, KeyStore, Kind, Login, MemberInfo, Node,
-    PeerId, Secret, SecretField, SecretValue, VaultId, VaultSummary, code,
+    PeerId, Sas, Secret, SecretField, SecretValue, VaultId, VaultSummary, code,
 };
 use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, UiPost};
@@ -383,6 +383,11 @@ fn main() {
     );
     check("pairing_sheets_clear_on_lock", pairing_sheets_clear_on_lock);
     check("join_field_refuses_copy", join_field_refuses_copy);
+    check("joined_name_elides", joined_name_elides);
+    check(
+        "join_requests_keep_the_keyboard",
+        join_requests_keep_the_keyboard,
+    );
     check(
         "pairing_actions_reach_their_callbacks",
         pairing_actions_reach_their_callbacks,
@@ -3775,6 +3780,7 @@ fn join_waiting_vm() -> JoinVm {
         busy: true,
         can_join: false,
         done: false,
+        joined: String::new(),
     }
 }
 
@@ -3954,6 +3960,7 @@ fn join_field_refuses_copy() -> Result<String, String> {
             busy: false,
             can_join: true,
             done: false,
+            joined: String::new(),
         }),
     );
     settle();
@@ -3983,6 +3990,123 @@ fn join_field_refuses_copy() -> Result<String, String> {
     app.hide().map_err(|e| e.to_string())?;
     result?;
     Ok(" (⌘V pastes; ⌘C and ⌘X copy nothing, the text stays)".into())
+}
+
+/// R102: the joined vault's name (from another device, 512 bytes here) shows after the fixed
+/// word "Joined" in one eliding line.
+fn joined_name_elides() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let name = "é".repeat(256);
+    bridge::render_main(&app, &two_vaults_vm());
+    bridge::render_join(
+        &app,
+        Some(&JoinVm {
+            code_line: String::new(),
+            status: String::new(),
+            error: false,
+            busy: false,
+            can_join: false,
+            done: true,
+            joined: name.clone(),
+        }),
+    );
+    settle();
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(&app, &name).collect();
+    let words = ElementHandle::find_by_accessible_label(&app, "Joined").count();
+    let result = match found.as_slice() {
+        [shown] if shown.size().height <= 24.0 && words == 1 => Ok(format!(
+            " (\"Joined\" and a 512-byte name in one line of {} px)",
+            shown.size().height
+        )),
+        [shown] => Err(format!(
+            "the name is {} px high, {words} \"Joined\" texts",
+            shown.size().height
+        )),
+        _ => Err(format!("{} elements show the name", found.len())),
+    };
+    app.hide().map_err(|e| e.to_string())?;
+    result
+}
+
+/// R101: the keyboard follows the topmost dialog. Two join requests over an open invite sheet of
+/// their vault, through the bridge's own handlers on a real controller: Escape declines the first,
+/// which closes the invite sheet under it (R88) and shows the second; Escape at once declines the
+/// second too (the dialog has the keyboard after each step).
+fn join_requests_keep_the_keyboard() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (mut c, rt, core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let work = core.vault().create("Work").map_err(|e| e.to_string())?;
+    c.ui.vaults = vec![VaultView {
+        summary: VaultSummary {
+            id: work,
+            name: "Work".into(),
+            entry_count: 0,
+            quarantined: 0,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders: Vec::new(),
+        no_folder: 0,
+        others: false,
+    }];
+    c.ui.invite = Some(InviteSheet {
+        vault: work,
+        serial: 3,
+        state: Invite::Ready {
+            code: Zeroizing::new(fixed_code()),
+            expires_at: u64::MAX,
+        },
+    });
+    for (n, device) in [(1, "Mac B"), (2, "Mac C")] {
+        let followups = c.handle_event(CoreEvent::JoinConfirm {
+            request: JoinRequestId(n),
+            device_name: device.into(),
+            vault_name: "Work".into(),
+            sas: Sas(123_456),
+        });
+        drop(followups);
+    }
+    let ctl = Arc::new(Mutex::new(c));
+    let app = shown_window(Page::Main);
+    bridge::install_join_confirm_callbacks(&app, &ctl, &rt.handle());
+    bridge::render(&app, &lock(&ctl));
+    settle();
+    let shown = |ctl: &Mutex<Ctl>| {
+        lock(ctl)
+            .join_confirm_vm()
+            .map(|vm| vm.device)
+            .unwrap_or_default()
+    };
+    let result = (|| {
+        if shown(&ctl) != "Mac B" || !app.global::<InviteState>().get_open() {
+            return Err("the first request does not show over the invite sheet".to_owned());
+        }
+        press(&app, Key::Escape);
+        if shown(&ctl) != "Mac C" || app.global::<InviteState>().get_open() {
+            return Err(format!(
+                "after the first Escape: {:?} shows, invite sheet open {}",
+                shown(&ctl),
+                app.global::<InviteState>().get_open()
+            ));
+        }
+        press(&app, Key::Escape);
+        if !lock(&ctl).ui.modals.is_empty() {
+            return Err(format!(
+                "the second Escape did not reach the dialog: {:?} still shows",
+                shown(&ctl)
+            ));
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(" (two requests over the invite sheet: Escape, Escape declines both)".into())
 }
 
 /// The controls of Task 9 call their callbacks with the right argument: the "+" menu (New vault…,
@@ -4077,6 +4201,7 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
                 busy: false,
                 can_join: true,
                 done: false,
+                joined: String::new(),
             }),
         );
         settle();

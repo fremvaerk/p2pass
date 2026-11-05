@@ -106,12 +106,13 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     install_edit_callbacks(app, &link);
     install_secret_callbacks(app, &link);
     install_pairing_callbacks(app, &link);
+    install_join_confirm_callbacks(app, ctl, rt);
 }
 
-/// The callbacks of Task 9: the entry points of the sidebar (R87), the invite and join sheets, the
-/// join-confirm dialog and the no-ack message, and Settings. A key or a request id that does not
-/// parse does nothing. The code typed into the join field goes into a `Zeroizing<String>` at
-/// once.
+/// The callbacks of Task 9: the entry points of the sidebar (R87), the invite and join sheets, and
+/// Settings (the join-confirm dialog and the no-ack message: `install_join_confirm_callbacks`). A
+/// key that does not parse does nothing. The code typed into the join field goes into a
+/// `Zeroizing<String>` at once.
 fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
     let main = app.global::<MainState>();
     main.on_open_join({
@@ -188,44 +189,6 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
     join.on_cancel({
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).cancel_join())
-    });
-
-    let confirm = app.global::<JoinConfirmState>();
-    confirm.on_allow({
-        let link = link.clone();
-        move |request| {
-            if let Ok(n) = request.parse::<u64>() {
-                link.call(|ctl, rt| AppController::allow_join(ctl, rt, JoinRequestId(n)));
-            }
-        }
-    });
-    confirm.on_decline({
-        let link = link.clone();
-        move |request| {
-            if let Ok(n) = request.parse::<u64>() {
-                link.call(|ctl, rt| AppController::decline_join(ctl, rt, JoinRequestId(n)));
-            }
-        }
-    });
-    confirm.on_dismiss_notice({
-        let link = link.clone();
-        move || link.call(|ctl, _| AppController::guard(ctl).dismiss_notice())
-    });
-    // R98: while Allow waits, only the dialog is written again.
-    confirm.on_refresh({
-        let link = link.clone();
-        move || {
-            let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) else {
-                return;
-            };
-            let c = AppController::guard(&ctl);
-            let main = c.ui.page == Page::Main;
-            render_join_confirm(
-                &app,
-                c.join_confirm_vm().filter(|_| main).as_ref(),
-                c.notice_vm().as_ref(),
-            );
-        }
     });
 
     app.global::<SettingsState>().on_close({
@@ -309,6 +272,59 @@ pub fn install_move_callbacks<T: Transport + 'static>(
         }
     });
     main.on_cancel_move(move || link.call(|ctl, _| AppController::guard(ctl).cancel_move()));
+}
+
+/// The callbacks of the join-confirm dialog and the no-ack message (R90, R95, R98): Allow and
+/// Decline of the request the dialog shows (its id; one that does not parse does nothing), OK of
+/// the message, and the refresh of the dialog while Allow waits. Generic over the transport, so
+/// the snapshot harness installs these same handlers on its controller (R101).
+pub fn install_join_confirm_callbacks<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+) {
+    let link = Link {
+        app: app.as_weak(),
+        ctl: Arc::downgrade(ctl),
+        rt: rt.clone(),
+    };
+    let confirm = app.global::<JoinConfirmState>();
+    confirm.on_allow({
+        let link = link.clone();
+        move |request| {
+            if let Ok(n) = request.parse::<u64>() {
+                link.call(|ctl, rt| AppController::allow_join(ctl, rt, JoinRequestId(n)));
+            }
+        }
+    });
+    confirm.on_decline({
+        let link = link.clone();
+        move |request| {
+            if let Ok(n) = request.parse::<u64>() {
+                link.call(|ctl, rt| AppController::decline_join(ctl, rt, JoinRequestId(n)));
+            }
+        }
+    });
+    confirm.on_dismiss_notice({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).dismiss_notice())
+    });
+    // R98: while Allow waits, only the dialog is written again.
+    confirm.on_refresh({
+        let link = link.clone();
+        move || {
+            let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) else {
+                return;
+            };
+            let c = AppController::guard(&ctl);
+            let main = c.ui.page == Page::Main;
+            render_join_confirm(
+                &app,
+                c.join_confirm_vm().filter(|_| main).as_ref(),
+                c.notice_vm().as_ref(),
+            );
+        }
+    });
 }
 
 /// R71: the drag and drop of list rows onto the sidebar: the payload of a row (`entry-drag-data`,
@@ -856,6 +872,7 @@ pub fn render_join(app: &AppWindow, vm: Option<&JoinVm>) {
     state.set_busy(vm.is_some_and(|v| v.busy));
     state.set_can_join(vm.is_some_and(|v| v.can_join));
     state.set_done(vm.is_some_and(|v| v.done));
+    state.set_joined(vm.map_or("", |v| v.joined.as_str()).into());
 }
 
 /// The join-confirm dialog (R90) and the no-ack message (R95); `None` empties each. Public for
