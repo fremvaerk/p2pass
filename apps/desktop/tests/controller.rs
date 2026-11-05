@@ -7683,7 +7683,7 @@ fn scan_state(c: &Ctl) -> &'static str {
         Some(ScanState::Off(None)) => "off",
         Some(ScanState::Off(Some(_))) => "off, with a text",
         Some(ScanState::Asking) => "asking",
-        Some(ScanState::Starting) => "starting",
+        Some(ScanState::Starting(_)) => "starting",
         Some(ScanState::Running(_)) => "running",
     }
 }

@@ -414,6 +414,10 @@ fn main() {
         "scan_changes_keep_the_keyboard_with_a_join_request",
         scan_changes_keep_the_keyboard_with_a_join_request,
     );
+    check(
+        "quit_stops_a_camera_that_starts_late",
+        quit_stops_a_camera_that_starts_late,
+    );
     finish();
 }
 
@@ -4878,6 +4882,122 @@ fn scan_changes_keep_the_keyboard_with_a_join_request() -> Result<String, String
     Ok(
         " (camera prompt refused under a request: Escape declines it; a scanned code under a \
         request: Escape declines it; then Escape closes the sheet)"
+            .into(),
+    )
+}
+
+/// R116: a camera whose start is slow. `start` says that it began (`began`), waits for
+/// `release`, sends a code and returns a handle whose stop says so (`stopped`).
+struct SlowCamera {
+    began: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+    stopped: Mutex<mpsc::Sender<()>>,
+}
+
+impl ScanCamera for SlowCamera {
+    fn access(&self) -> CameraAccess {
+        CameraAccess::Authorized
+    }
+
+    fn request_access(&self, done: Box<dyn FnOnce(bool) + Send>) {
+        done(true);
+    }
+
+    fn start(
+        &self,
+        _scan: u64,
+        on_code: OnCode,
+        _on_end: Box<dyn FnOnce() + Send>,
+    ) -> Result<ScanHandle, StartError> {
+        let _ = self.began.lock().unwrap().send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        on_code(Zeroizing::new("P2PASS1:LATECODE".into()));
+        let stopped = self.stopped.lock().unwrap().clone();
+        Ok(ScanHandle::new(move || {
+            let _ = stopped.send(());
+        }))
+    }
+}
+
+/// R116 (quit and a late start): the quit's first steps (`bridge::quit_first_steps`, as main.rs
+/// runs them) while the camera still starts. The preview of the starting scan empties at once
+/// (no later render runs at quit); when the start returns, its camera stops on the blocking pool
+/// with no UI-thread completion (the UI thread runs nothing more here); a later frame does not
+/// show; and the code that the late camera sent changes nothing when its closure runs at last.
+fn quit_stops_a_camera_that_starts_late() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (c, rt, _core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let (began_tx, began) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let (stopped_tx, stopped) = mpsc::channel();
+    let camera = Arc::new(SlowCamera {
+        began: Mutex::new(began_tx),
+        release: Mutex::new(release_rx),
+        stopped: Mutex::new(stopped_tx),
+    });
+    let ctl = Arc::new(Mutex::new(c));
+    lock(&ctl).set_camera(camera as Arc<dyn ScanCamera>);
+    let app = shown_window(Page::Main);
+    let result = (|| -> Result<(), String> {
+        lock(&ctl).open_join();
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        AppController::scan_join(&ctl, &rt.handle());
+        let scan = scan_serial(&lock(&ctl));
+        began
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "the camera's start did not begin")?;
+        bridge::render(&app, &lock(&ctl));
+        bridge::show_frame(&app, &lock(&ctl), scan, preview_frame());
+        settle();
+        let join = app.global::<JoinState>();
+        if join.get_preview().size().width == 0 {
+            return Err("no preview while the camera starts".into());
+        }
+
+        // The quit; from here on the UI thread runs no posted closure.
+        bridge::quit_first_steps(Some(&app), &mut lock(&ctl));
+        settle();
+        if join.get_preview().size().width != 0 {
+            return Err("the preview stays after the quit's first steps".into());
+        }
+        release.send(()).map_err(|e| e.to_string())?;
+        stopped.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+            "the camera that started after the quit did not stop (its stop waits for a \
+             UI-thread completion)"
+        })?;
+        bridge::show_frame(&app, &lock(&ctl), scan, preview_frame());
+        settle();
+        if join.get_preview().size().width != 0 {
+            return Err("a frame after the quit shows".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    // At last, the posted closures (the late code, the start's completion): nothing changes.
+    let _ = release.send(());
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
+    let joined = lock(&ctl)
+        .ui
+        .join
+        .as_ref()
+        .map(|s| (s.code.is_empty(), s.filled));
+    drop(ctl);
+    drop(rt);
+    result?;
+    if joined != Some((true, 0)) {
+        return Err(format!("the late code reached the join field: {joined:?}"));
+    }
+    Ok(
+        " (a starting camera at quit: the preview empties at once, the late camera stops with no \
+        UI completion, a late frame and the late code change nothing)"
             .into(),
     )
 }

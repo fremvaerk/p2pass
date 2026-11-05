@@ -789,6 +789,21 @@ fn secret(text: &SharedString) -> Zeroizing<String> {
     Zeroizing::new(text.as_str().to_owned())
 }
 
+/// The first steps of the quit (main.rs, on the main thread, with the controller's guard): R92,
+/// every join request goes (no answer is sent); R56, the clipboard (p2pass's copy, if it is still
+/// there); R109, the camera of a scan stops (on a thread of its own: no wait here), and a camera
+/// that still starts stops when its start returns (R116); the scan's preview empties now, as no
+/// render follows. Public for the snapshot harness, which runs the same steps.
+pub fn quit_first_steps<T: Transport>(app: Option<&AppWindow>, c: &mut AppController<T>) {
+    c.drop_join_confirms();
+    c.prepare_quit();
+    c.stop_scan();
+    if let Some(app) = app {
+        app.global::<JoinState>()
+            .set_preview(slint::Image::default());
+    }
+}
+
 /// Maps the controller's state to the properties and models of `app`: the session, the page,
 /// `busy`, the toast and the messages of the lock and onboarding screens (Task 4), and the main
 /// window (Task 5, `render_main`). `MainState` is a global: it outlives the main page, so every

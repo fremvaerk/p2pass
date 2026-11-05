@@ -96,6 +96,7 @@ fn run() -> Result<(), String> {
     AppController::start_relay_poll(&ctl, &rt.handle());
 
     let quit = Rc::new(Quit(Cell::new(Some(QuitParts {
+        app: app.as_weak(),
         ctl: Arc::clone(&ctl),
         rt,
         node,
@@ -132,6 +133,8 @@ struct Quit(Cell<Option<QuitParts>>);
 
 /// What the quit sequence stops.
 struct QuitParts {
+    /// The window: its scan preview empties (R116).
+    app: slint::Weak<AppWindow>,
     /// R92: its join requests go first; R56: then its copy leaves the clipboard; R109: then the
     /// camera of a scan stops.
     ctl: Arc<Mutex<AppController<IrohTransport>>>,
@@ -151,6 +154,7 @@ impl Quit {
     /// holds also when synchronous work blocks both async workers.
     fn run(&self) {
         let Some(QuitParts {
+            app,
             ctl,
             rt,
             node,
@@ -161,12 +165,9 @@ impl Quit {
         };
         // On the main thread. Only that thread takes the controller's guard; `try_lock` so that a
         // quit that ever came while it is held skips these steps instead of waiting for itself.
-        let first_steps = |c: &mut AppController<IrohTransport>| {
-            c.drop_join_confirms();
-            c.prepare_quit();
-            // R109: the camera of a scan stops (on a thread of its own: no wait here).
-            c.stop_scan();
-        };
+        let app = app.upgrade();
+        let first_steps =
+            |c: &mut AppController<IrohTransport>| bridge::quit_first_steps(app.as_ref(), c);
         match ctl.try_lock() {
             Ok(mut c) => first_steps(&mut c),
             Err(TryLockError::Poisoned(c)) => first_steps(&mut c.into_inner()),

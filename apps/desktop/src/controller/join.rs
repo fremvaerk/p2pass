@@ -26,6 +26,7 @@
 //! could not start. Paste the code." and the scan stops.
 //! R111: the scanned code is in no log, `Debug`, toast or error text.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use zeroize::Zeroizing;
@@ -105,10 +106,30 @@ pub enum ScanState {
     Off(Option<&'static str>),
     /// The macOS camera prompt is open (the permission was not determined).
     Asking,
-    /// The camera starts (on the blocking pool).
-    Starting,
+    /// The camera starts (on the blocking pool); dropping the token cancels the start (R116).
+    Starting(StartToken),
     /// The camera runs; its handle stops it.
     Running(ScanHandle),
+}
+
+/// R116: the token of a camera start that runs on the blocking pool. When the scan leaves
+/// "Starting" (it stops, its sheet closes, its session ends, the app quits), the token drops and
+/// cancels the start: when the start returns, its camera stops at once, on the blocking pool, with
+/// no UI-thread completion needed. (Its drop after the start returned changes nothing.)
+pub struct StartToken(Arc<AtomicBool>);
+
+impl StartToken {
+    /// A token, and the flag that its drop sets.
+    fn new() -> (StartToken, Arc<AtomicBool>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        (StartToken(Arc::clone(&cancelled)), cancelled)
+    }
+}
+
+impl Drop for StartToken {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The text of a scan that could not start (R110).
@@ -443,7 +464,8 @@ impl<T: Transport> AppController<T> {
     /// macOS prompt first; denied or restricted, its text (the field stays). Nothing without the
     /// sheet, while a join runs or once it succeeded, or while a scan asks, starts or runs.
     pub fn scan_join(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (camera, serial, epoch, ask) = {
+        // `start`: the cancel flag of a camera start (none while the prompt asks).
+        let (camera, serial, epoch, start) = {
             let mut c = Self::guard(this);
             c.scan_serial += 1;
             let (serial, epoch, camera) = (c.scan_serial, c.epoch, c.camera.clone());
@@ -467,15 +489,18 @@ impl<T: Transport> AppController<T> {
                 }
             };
             sheet.scan_serial = serial;
-            sheet.scan = if ask {
-                ScanState::Asking
+            let cancelled = if ask {
+                sheet.scan = ScanState::Asking;
+                None
             } else {
-                ScanState::Starting
+                let (token, cancelled) = StartToken::new();
+                sheet.scan = ScanState::Starting(token);
+                Some(cancelled)
             };
-            (camera, serial, epoch, ask)
+            (camera, serial, epoch, cancelled)
         };
-        if !ask {
-            Self::start_scan(this, rt, camera, serial);
+        if let Some(cancelled) = start {
+            Self::start_scan(this, rt, camera, serial, cancelled);
             return;
         }
         let ctl = Arc::downgrade(this);
@@ -512,15 +537,18 @@ impl<T: Transport> AppController<T> {
             else {
                 return;
             };
-            if granted {
-                sheet.scan = ScanState::Starting;
+            let start = if granted {
+                let (token, cancelled) = StartToken::new();
+                sheet.scan = ScanState::Starting(token);
+                camera.map(|camera| (camera, cancelled))
             } else {
                 sheet.scan_failed(CAMERA_OFF);
-            }
-            (camera.filter(|_| granted), hook)
+                None
+            };
+            (start, hook)
         };
-        if let Some(camera) = camera {
-            Self::start_scan(&this, rt, camera, serial);
+        if let Some((camera, cancelled)) = camera {
+            Self::start_scan(&this, rt, camera, serial, cancelled);
         }
         if let Some(hook) = hook {
             hook();
@@ -535,6 +563,7 @@ impl<T: Transport> AppController<T> {
         rt: &RtHandle,
         camera: Arc<dyn ScanCamera>,
         serial: u64,
+        cancelled: Arc<AtomicBool>,
     ) {
         let epoch = Self::guard(this).epoch;
         let ctl = Arc::downgrade(this);
@@ -550,7 +579,17 @@ impl<T: Transport> AppController<T> {
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || camera.start(serial, on_code, on_end),
+            move || {
+                let started = camera.start(serial, on_code, on_end);
+                if cancelled.load(Ordering::SeqCst) {
+                    // R116: the scan left "Starting" while the camera started (a stop, a close,
+                    // a new session, the quit): its camera stops now, here. The completion finds
+                    // the scan gone.
+                    drop(started);
+                    return Err(StartError::Failed);
+                }
+                started
+            },
             move |c| c.scan_start_ended(serial),
             move |c, started| c.scan_started(serial, started),
         );
@@ -564,7 +603,7 @@ impl<T: Transport> AppController<T> {
             .ui
             .join
             .as_mut()
-            .filter(|s| s.scan_serial == serial && matches!(s.scan, ScanState::Starting))
+            .filter(|s| s.scan_serial == serial && matches!(s.scan, ScanState::Starting(_)))
         {
             sheet.scan = ScanState::Off(Some(CAMERA_FAILED));
         }
@@ -604,7 +643,7 @@ impl<T: Transport> AppController<T> {
             let hook = c.on_change.clone();
             let Some(sheet) = c.ui.join.as_mut().filter(|s| {
                 s.scan_serial == serial
-                    && matches!(s.scan, ScanState::Starting | ScanState::Running(_))
+                    && matches!(s.scan, ScanState::Starting(_) | ScanState::Running(_))
             }) else {
                 return;
             };
@@ -652,7 +691,7 @@ impl<T: Transport> AppController<T> {
             let mut c = Self::guard(this);
             let Some(sheet) = c.ui.join.as_mut().filter(|s| {
                 s.scan_serial == serial
-                    && matches!(s.scan, ScanState::Starting | ScanState::Running(_))
+                    && matches!(s.scan, ScanState::Starting(_) | ScanState::Running(_))
                     && matches!(s.stage, JoinStage::Edit { .. })
             }) else {
                 return;
@@ -677,7 +716,7 @@ impl<T: Transport> AppController<T> {
             && self.ui.join.as_ref().is_some_and(|s| {
                 serial != 0
                     && s.scan_serial == serial
-                    && matches!(s.scan, ScanState::Starting | ScanState::Running(_))
+                    && matches!(s.scan, ScanState::Starting(_) | ScanState::Running(_))
             })
     }
 
@@ -704,7 +743,7 @@ impl<T: Transport> AppController<T> {
             scan_text: match &sheet.scan {
                 ScanState::Off(text) => text.unwrap_or_default(),
                 ScanState::Asking => CAMERA_ASKING,
-                ScanState::Starting => CAMERA_STARTING,
+                ScanState::Starting(_) => CAMERA_STARTING,
                 ScanState::Running(_) => CAMERA_RUNNING,
             }
             .to_owned(),

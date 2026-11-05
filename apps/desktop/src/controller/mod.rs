@@ -66,7 +66,7 @@ pub use folders::{
 pub use forms::{GeneratorOptions, GeneratorState, NEW_ITEM_KINDS};
 pub use invite::{InviteSheet, InviteState, InviteVm, JoinConfirmVm, NoAckNotice, NoticeVm};
 pub use join::{
-    JoinEnd, JoinSheet, JoinStage, JoinVm, ScanCamera, ScanHandle, ScanState, join_text,
+    JoinEnd, JoinSheet, JoinStage, JoinVm, ScanCamera, ScanHandle, ScanState, StartToken, join_text,
 };
 pub use secret::{
     CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
