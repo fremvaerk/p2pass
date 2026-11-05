@@ -1668,6 +1668,7 @@ fn entry_data_left(app: &AppWindow) -> Vec<String> {
         ("confirm line", detail.get_confirm_line()),
         ("secret meter", secret.get_size()),
         ("secret messages", secret.get_errors()),
+        ("secret confirm label", secret.get_confirm_label()),
     ]
     .into_iter()
     .filter(|(_, text)| !text.is_empty())

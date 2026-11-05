@@ -19,8 +19,8 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use zeroize::Zeroizing;
 
 use crate::controller::{
-    AppController, Banner, BannerAction, CardForm, DetailVm, EditForm, EntryRow, FieldRow,
-    FieldValueForm, FileTarget, Followup, GeneratorOptions, IdentityForm, KindForm,
+    AppController, Banner, BannerAction, CONFIRM_LINE, CardForm, DetailVm, EditForm, EntryRow,
+    FieldRow, FieldValueForm, FileTarget, Followup, GeneratorOptions, IdentityForm, KindForm,
     LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, Page, PasskeyForm, RowKey,
     SecretFieldForm, SidebarRow, SshKeyForm, TotpVm, unix_now,
 };
@@ -346,19 +346,23 @@ fn install_secret_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move || link.change(AppController::secret_toggle_confirm)
     });
-    // "Add file field…": the field first, then the panel for it (the new field is the last).
+    // "Add file field…": the field first, then the panel for it (the new field is the last); a
+    // cancelled panel removes the field again (R80).
     state.on_add_field({
         let link = link.clone();
         move |bytes| {
             link.change(|c| c.secret_add_field(bytes));
             if bytes {
-                link.load_file(|c| {
-                    let count = match c.ui.edit.as_ref().map(|f| &f.kind) {
-                        Some(KindForm::Secret(form)) => form.fields.len(),
-                        _ => 0,
-                    };
-                    c.file_target(count.checked_sub(1)?)
-                });
+                link.load_file(
+                    |c| {
+                        let count = match c.ui.edit.as_ref().map(|f| &f.kind) {
+                            Some(KindForm::Secret(form)) => form.fields.len(),
+                            _ => 0,
+                        };
+                        c.file_target(count.checked_sub(1)?)
+                    },
+                    AppController::secret_cancel_added_field,
+                );
             }
         }
     });
@@ -366,7 +370,7 @@ fn install_secret_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move |i| {
             if let Some(i) = index(i) {
-                link.load_file(|c| c.file_target(i));
+                link.load_file(|c| c.file_target(i), |_, _| Vec::new());
             }
         }
     });
@@ -427,18 +431,24 @@ impl Link {
     }
 
     /// "Load from file…": the field's target now (`target`), then the open panel; with a file
-    /// chosen, the load (R62). Nothing without a target or a file.
-    fn load_file(&self, target: impl FnOnce(&mut Ctl) -> Option<FileTarget>) {
+    /// chosen, the load (R62); with none, `cancelled`. Nothing without a target.
+    fn load_file(
+        &self,
+        target: impl FnOnce(&mut Ctl) -> Option<FileTarget>,
+        cancelled: impl FnOnce(&mut Ctl, FileTarget) -> Vec<Followup>,
+    ) {
         let Some(ctl) = self.ctl.upgrade() else {
             return;
         };
         let Some(target) = target(&mut AppController::guard(&ctl)) else {
             return;
         };
-        let Some(path) = rfd::FileDialog::new().pick_file() else {
-            return;
-        };
-        self.call(|ctl, rt| AppController::secret_load_file(ctl, rt, target, path));
+        match rfd::FileDialog::new().pick_file() {
+            Some(path) => {
+                self.call(|ctl, rt| AppController::secret_load_file(ctl, rt, target, path));
+            }
+            None => self.change(|c| cancelled(c, target)),
+        }
     }
 }
 
@@ -903,6 +913,8 @@ pub fn render_secret(app: &AppWindow, form: Option<&EditForm>, layout: u64, load
         state.set_layout(layout);
     }
     state.set_confirm_on_use(secret.is_some_and(|(_, s)| s.confirm_on_use));
+    // R64: one source for the toggle's label and the detail's line.
+    state.set_confirm_label(if secret.is_some() { CONFIRM_LINE } else { "" }.into());
     state.set_loading(secret.is_some() && loading);
     state.set_size(
         secret

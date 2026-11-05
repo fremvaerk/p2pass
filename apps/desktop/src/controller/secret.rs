@@ -59,7 +59,7 @@ const FILE_TOO_LARGE: &str = "This file is too large for one item (at most 65,53
 const NOT_REGULAR: &str = "This file cannot be loaded: it is not a regular file.";
 /// R77: the meter while a file of the form loads.
 const LOADING: &str = "Loading the file…";
-/// R64: the detail line of the flag (the form's toggle has the same label, `secret_edit.slint`).
+/// R64: the detail line of the flag, and the label of the form's toggle (the bridge writes it).
 pub const CONFIRM_LINE: &str = "Ask before a connected app uses this item";
 /// The detail row of a field is `field:<name>` (names are unique, ADR 0023), apart from the
 /// rows of the other kinds ("notes", "password", …).
@@ -265,9 +265,13 @@ impl SecretTrack {
     }
 }
 
-/// "20,480 bytes".
+/// "20,480 bytes"; "1 byte" (R64 amended, R80).
 fn bytes_text(len: usize) -> String {
-    format!("{} bytes", grouped(len))
+    if len == 1 {
+        "1 byte".to_owned()
+    } else {
+        format!("{} bytes", grouped(len))
+    }
 }
 
 /// The detail rows of a Secret (§8, ADR 0023): each field in its order, labelled by its name,
@@ -652,6 +656,21 @@ impl<T: Transport> AppController<T> {
         })
     }
 
+    /// The panel of "Add file field…" was cancelled (R80): the empty field that the click added
+    /// goes, if `target` still names it and it holds no bytes yet.
+    pub fn secret_cancel_added_field(&mut self, target: FileTarget) -> Vec<Followup> {
+        let empty = self.secret_form().is_some_and(|(form, _)| {
+            matches!(
+                form.fields.get(target.field).map(|f| &f.value),
+                Some(FieldValueForm::Bytes { len: 0, .. })
+            )
+        });
+        if !empty || !self.target_current(&target) {
+            return Vec::new();
+        }
+        self.secret_remove_field(target.field)
+    }
+
     /// The panel gave a file for `target`: its load starts (R77). It is now the field's last
     /// load, and the form's Save waits for it. `false` for a target that is not current: no load
     /// then. A target whose panel was cancelled never starts, so it changes nothing.
@@ -898,6 +917,14 @@ mod tests {
         assert_eq!(form.size_text(), "65,536 of 65,536 bytes");
         assert_eq!(FIELD_NAME_LIMIT, 128, "LONG_NAME says 128");
         assert_eq!(RECORD_LIMIT, 65_536, "FILE_TOO_LARGE says 65,536");
+    }
+
+    #[test]
+    fn one_byte_is_singular() {
+        assert_eq!(bytes_text(0), "0 bytes");
+        assert_eq!(bytes_text(1), "1 byte");
+        assert_eq!(bytes_text(2), "2 bytes");
+        assert_eq!(bytes_text(20_480), "20,480 bytes");
     }
 
     #[test]

@@ -54,7 +54,9 @@ pub use entries::{
     ConfirmVm, DetailVm, EntryDetail, EntryStats, FieldRow, GeneratorOptions, GeneratorState,
     NEW_ITEM_KINDS, TotpVm,
 };
-pub use secret::{FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm};
+pub use secret::{
+    CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
+};
 pub use vaults::{
     Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Reads,
     RowKey, SidebarRow, SlowTimerProbe, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView,

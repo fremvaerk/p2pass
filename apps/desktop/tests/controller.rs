@@ -5191,3 +5191,40 @@ fn loading_a_fifo_is_refused_without_blocking() {
         Some("This file cannot be loaded: it is not a regular file.")
     );
 }
+
+/// R80: the panel of "Add file field…" was cancelled: the empty field that the click added goes
+/// again. Not a field that a newer change moved, and not a field that holds bytes.
+#[test]
+fn a_cancelled_add_file_field_removes_its_field() {
+    let mut rig = TestRig::new();
+    let (d, _work) = add_with_vault(&mut rig);
+    let mut c = rig.guard(d);
+    c.new_entry(Kind::Secret);
+    c.secret_add_field(false);
+    c.secret_rename_field(0, "note".into());
+
+    // Added, then the panel cancelled: gone.
+    c.secret_add_field(true);
+    let target = c.file_target(1).expect("the new field");
+    c.secret_cancel_added_field(target);
+    assert_eq!(field_names(&secret_form(&c)), ["note"]);
+
+    // A newer change (another field added) makes the target stale: nothing goes.
+    c.secret_add_field(true);
+    let target = c.file_target(1).expect("the new field");
+    c.secret_add_field(false);
+    c.secret_cancel_added_field(target);
+    assert_eq!(secret_form(&c).fields.len(), 3);
+
+    // A field with bytes stays.
+    let target = start_load(&mut c, 1);
+    c.end_secret_load(target.serial);
+    c.apply_secret_load(target, Ok(Zeroizing::new(vec![1])));
+    let target = c.file_target(1).expect("field 1");
+    c.secret_cancel_added_field(target);
+    assert_eq!(secret_form(&c).fields.len(), 3);
+    assert_eq!(
+        secret_form(&c).fields[1].value.size_label().as_deref(),
+        Some("1 byte")
+    );
+}

@@ -105,3 +105,44 @@ export component IconButton inherits Rectangle {
         accessible-role: none;
     }
 }
+
+// A small text button of a row (the detail: "Show", "Hide", "Copy", "Save to file…"; a Secret
+// form's field: "Up", "Down", "Remove", "Load from file…"). `label` is its accessible name.
+export component RowButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: caption.preferred-width + 14px;
+    height: 24px;
+    border-radius: 6px;
+    background: touch.has-hover && root.enabled ? Theme.border : transparent;
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    caption := Text {
+        text: root.text;
+        color: Theme.accent-text;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}

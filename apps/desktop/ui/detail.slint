@@ -9,7 +9,7 @@
 // its size and "Save to file…", never its content (R65): the bridge opens the save panel.
 
 import { Theme } from "theme.slint";
-import { PrimaryButton } from "widgets/buttons.slint";
+import { PrimaryButton, RowButton } from "widgets/buttons.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { KindTile } from "widgets/rows.slint";
 
@@ -61,40 +61,6 @@ export global DetailState {
     callback save-file(string, string);
     // Every second while a one-time code shows: the bridge writes the new code.
     callback totp-tick();
-}
-
-// A small text button of a row: "Show", "Hide", "Copy". `label` is its accessible name.
-component RowButton inherits Rectangle {
-    in property <string> text;
-    in property <string> label;
-    callback clicked();
-
-    width: caption.preferred-width + 14px;
-    height: 24px;
-    border-radius: 6px;
-    background: touch.has-hover ? Theme.border : transparent;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => {
-        root.clicked();
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-
-    caption := Text {
-        text: root.text;
-        color: Theme.accent-text;
-        font-size: 12px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: none;
-    }
 }
 
 // One field: its label over its value, and the Show / Copy buttons.
