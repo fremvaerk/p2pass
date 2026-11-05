@@ -60,7 +60,8 @@ export component PrimaryButton inherits Rectangle {
 }
 
 // A small square button with a one-character label ("+", "?"); `label` is its accessible name.
-// `has-focus`: it has the keyboard focus (a sidebar row shows its hidden actions then).
+// `has-focus`: it has the keyboard focus (a sidebar row shows its hidden actions then). A click
+// gives it the keyboard focus too (R82): a popup that it opens gives the focus back to it.
 export component IconButton inherits Rectangle {
     in property <string> text;
     in property <string> label;
@@ -93,6 +94,7 @@ export component IconButton inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
+            keys.focus();
             root.clicked();
         }
     }

@@ -1,3 +1,5 @@
+import { ChoiceItem } from "widgets/choice_list.slint";
+
 // What the main window shows (Task 5). The bridge (`bridge::render_main`) maps the
 // controller's `MainVm` into the `MainState` global, and wires its callbacks to the
 // controller. No `changed` handler on these properties calls back into Rust (Task 3 m7).
@@ -53,18 +55,7 @@ export struct BannerItem {
     action-id: string,
 }
 
-// One entry of the new-item menu (Task 6): `Kind::as_u8()` and its name.
-export struct NewKindItem {
-    kind: int,
-    label: string,
-}
 
-// A vault that an item can move to (Task 8, `controller::MoveTarget`): `key` is the vault's hex
-// id, `label` its name (plain text that elides).
-export struct MoveTargetItem {
-    key: string,
-    label: string,
-}
 
 export global MainState {
     in property <[SidebarItem]> vault-rows;
@@ -90,7 +81,8 @@ export global MainState {
     in-out property <string> query;
     // Task 6: "New item" (a vault is selected) and its menu.
     in property <bool> can-create;
-    in property <[NewKindItem]> new-kinds;
+    // Each: `key` is `Kind::as_u8()`, `label` the kind's name.
+    in property <[ChoiceItem]> new-kinds;
     // The confirmation of an action (the delete of an item): title, text and button.
     in property <bool> confirm-open;
     in property <string> confirm-title;
@@ -105,7 +97,8 @@ export global MainState {
     // Task 8: the target picker of "Move to vault…" (R72).
     in property <bool> move-open;
     in property <string> move-text;
-    in property <[MoveTargetItem]> move-targets;
+    // Each: `key` is the vault's hex id, `label` its name (plain text that elides).
+    in property <[ChoiceItem]> move-targets;
 
     callback select-row(string);
     callback search-edited(string);
@@ -117,7 +110,7 @@ export global MainState {
     callback dismiss-toast();
     // Task 6: a click on a list row (its key), a kind of the new-item menu, the confirmation.
     callback select-entry(string);
-    callback new-entry(int);
+    callback new-entry(string);
     callback confirm-accepted();
     callback confirm-dismissed();
     // Task 8: the row actions (the key of a vault or folder row), the folder sheet (the typed

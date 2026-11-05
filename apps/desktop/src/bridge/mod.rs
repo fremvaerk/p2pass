@@ -27,9 +27,8 @@ use crate::controller::{
 use crate::core_api::{EntryId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
 use crate::{
-    AppWindow, BannerItem, DetailState, EditState, EntryItem, FieldItem, FolderChoiceItem,
-    GeneratorItem, MainState, MoveTargetItem, NewKindItem, Page as UiPage, SecretEditState,
-    SecretFieldItem, Session, SidebarItem, StatusItem,
+    AppWindow, BannerItem, ChoiceItem, DetailState, EditState, EntryItem, FieldItem, GeneratorItem,
+    MainState, Page as UiPage, SecretEditState, SecretFieldItem, Session, SidebarItem, StatusItem,
 };
 
 type Ctl = AppController<IrohTransport>;
@@ -276,8 +275,9 @@ fn install_main_callbacks(app: &AppWindow, link: &Link) {
     });
     main.on_new_entry({
         let link = link.clone();
-        move |kind| {
-            if let Some(kind) = u8::try_from(kind).ok().and_then(Kind::from_u8) {
+        // The key of a choice of the menu: `Kind::as_u8()`.
+        move |key| {
+            if let Some(kind) = key.parse::<u8>().ok().and_then(Kind::from_u8) {
                 link.call(|ctl, rt| {
                     let followups = AppController::guard(ctl).new_entry(kind);
                     AppController::run_followups(ctl, rt, followups);
@@ -676,7 +676,7 @@ pub fn render_folder_picker(app: &AppWindow, choices: &[FolderChoice], current: 
     let edit = app.global::<EditState>();
     let items = choices
         .iter()
-        .map(|choice| FolderChoiceItem {
+        .map(|choice| ChoiceItem {
             key: choice.folder.map(|f| f.to_hex()).unwrap_or_default().into(),
             label: choice.label.as_str().into(),
         })
@@ -759,8 +759,8 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
     let kinds = if vm.can_create {
         NEW_ITEM_KINDS
             .iter()
-            .map(|&kind| NewKindItem {
-                kind: i32::from(kind.as_u8()),
+            .map(|&kind| ChoiceItem {
+                key: kind.as_u8().to_string().into(),
                 label: kind_name(kind).into(),
             })
             .collect()
@@ -793,7 +793,7 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
     let targets = picker.map_or_else(Vec::new, |m| {
         m.targets
             .iter()
-            .map(|t| MoveTargetItem {
+            .map(|t| ChoiceItem {
                 key: t.vault.to_hex().into(),
                 label: t.label.as_str().into(),
             })

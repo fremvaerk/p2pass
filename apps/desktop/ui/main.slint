@@ -12,6 +12,7 @@ import { DetailPane } from "detail.slint";
 import { FolderSheet, MoveToVaultSheet } from "dialogs.slint";
 import { EditPane, EditState } from "edit.slint";
 import { BannerView } from "widgets/banner.slint";
+import { ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { IconButton, PrimaryButton } from "widgets/buttons.slint";
 import { EntryRowView, SidebarRowView } from "widgets/rows.slint";
@@ -311,10 +312,13 @@ export component MainPage inherits Rectangle {
                                         }
                                     }
 
+                                    // R82: the keyboard works in it (`ChoiceList`).
                                     new-menu := PopupWindow {
                                         x: 320px - 16px - 180px;
                                         y: 34px;
                                         width: 180px;
+                                        height: kind-choices.preferred-height;
+                                        forward-focus: kind-choices;
 
                                         Rectangle {
                                             border-radius: 8px;
@@ -322,34 +326,15 @@ export component MainPage inherits Rectangle {
                                             border-color: Theme.border-strong;
                                             background: Theme.card;
 
-                                            VerticalLayout {
-                                                padding: 4px;
-
-                                                for kind in MainState.new-kinds: Rectangle {
-                                                    height: 28px;
-                                                    border-radius: 6px;
-                                                    background: menu-touch.has-hover ? Theme.row-hover : transparent;
-                                                    accessible-role: button;
-                                                    accessible-label: "New " + kind.label;
-                                                    accessible-action-default => {
-                                                        MainState.new-entry(kind.kind);
-                                                    }
-
-                                                    menu-touch := TouchArea {
-                                                        mouse-cursor: pointer;
-                                                        clicked => {
-                                                            MainState.new-entry(kind.kind);
-                                                        }
-                                                    }
-
-                                                    Text {
-                                                        x: 10px;
-                                                        text: kind.label;
-                                                        color: Theme.text;
-                                                        font-size: 13px;
-                                                        vertical-alignment: center;
-                                                        accessible-role: none;
-                                                    }
+                                            kind-choices := ChoiceList {
+                                                items: MainState.new-kinds;
+                                                accessible-prefix: "New ";
+                                                chosen(i) => {
+                                                    new-menu.close();
+                                                    MainState.new-entry(MainState.new-kinds[i].key);
+                                                }
+                                                cancelled => {
+                                                    new-menu.close();
                                                 }
                                             }
                                         }

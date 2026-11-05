@@ -1,0 +1,165 @@
+import { Theme } from "../theme.slint";
+import { ClippedText } from "clipped_text.slint";
+
+// One choice of a `ChoiceList`: `key` is what the caller acts on (a hex id, a kind number; it can
+// be empty), `label` the text that shows (it elides).
+export struct ChoiceItem {
+    key: string,
+    label: string,
+}
+
+// The look of a choice: its label, the focus of the keyboard, the hover of the pointer.
+component ChoiceRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> focused;
+    in property <int> font-weight: 400;
+    callback clicked();
+
+    border-radius: 6px;
+    background: root.focused ? Theme.accent-soft : (touch.has-hover ? Theme.row-hover : transparent);
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    ClippedText {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        text-color: Theme.text;
+        font-size: 13px;
+        font-weight: root.font-weight;
+    }
+}
+
+// A choice of a menu: a button named `accessible-text`.
+component ButtonChoice inherits ChoiceRow {
+    in property <string> accessible-text;
+
+    accessible-role: button;
+    accessible-label: root.accessible-text;
+    accessible-action-default => {
+        root.clicked();
+    }
+}
+
+// A choice of a picker: a radio button, checked when it is the chosen one.
+component RadioChoice inherits ChoiceRow {
+    in property <bool> checked;
+
+    accessible-role: radio-button;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.clicked();
+    }
+}
+
+// R82: the choices of a menu or a picker, for the keyboard as well as the pointer. One focus
+// scope holds the keyboard for the whole list: Up and Down move the focused choice, Return or
+// Space choose it, Escape cancels (a popup closes, and the focus goes back to what opened it).
+// The focused choice is drawn as focused while the list has the focus; it starts on the checked
+// choice, else on the first. Each choice stays an accessible element with its own default action.
+// `radio`: the choices are radio buttons and `checked` is the chosen one (a picker); else they are
+// buttons named `accessible-prefix` + label (a menu). Over `scroll-after` the list scrolls, and the
+// focused choice scrolls into view.
+export component ChoiceList inherits Rectangle {
+    in property <[ChoiceItem]> items;
+    in property <bool> radio;
+    in property <int> checked: -1;
+    in property <string> accessible-prefix;
+    in property <length> row-height: 28px;
+    in property <length> inset: 4px;
+    in property <length> scroll-after: 100000px;
+    in-out property <int> current: max(0, root.checked);
+    callback chosen(int);
+    callback cancelled();
+
+    preferred-height: min(column.preferred-height, root.scroll-after);
+    min-height: min(column.preferred-height, root.scroll-after);
+    forward-focus: keys;
+
+    // The focused choice into view.
+    function reveal() {
+        let top = root.inset + root.current * root.row-height;
+        let bottom = top + root.row-height;
+        if top < -flick.content-y {
+            flick.content-y = -top;
+        } else if bottom > flick.height - flick.content-y {
+            flick.content-y = flick.height - bottom;
+        }
+    }
+
+    init => {
+        root.reveal();
+    }
+    changed current => {
+        root.reveal();
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.UpArrow {
+                root.current = max(0, root.current - 1);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.current = min(root.items.length - 1, root.current + 1);
+                return accept;
+            }
+            if event.text == Key.Return || event.text == " " {
+                if root.current >= 0 && root.current < root.items.length {
+                    root.chosen(root.current);
+                }
+                return accept;
+            }
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            reject
+        }
+
+        flick := Flickable {
+            content-height: column.preferred-height;
+
+            column := VerticalLayout {
+                width: flick.width;
+                padding: root.inset;
+
+                for item[i] in root.items: Rectangle {
+                    height: root.row-height;
+
+                    if root.radio: RadioChoice {
+                        width: 100%;
+                        height: 100%;
+                        label: item.label;
+                        checked: i == root.checked;
+                        focused: keys.has-focus && i == root.current;
+                        font-weight: i == root.checked ? 600 : 400;
+                        clicked => {
+                            root.current = i;
+                            root.chosen(i);
+                        }
+                    }
+
+                    if !root.radio: ButtonChoice {
+                        width: 100%;
+                        height: 100%;
+                        label: item.label;
+                        accessible-text: root.accessible-prefix + item.label;
+                        focused: keys.has-focus && i == root.current;
+                        clicked => {
+                            root.current = i;
+                            root.chosen(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

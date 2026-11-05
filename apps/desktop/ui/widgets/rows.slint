@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { EntryItem, SidebarItem } from "../main_model.slint";
 import { IconButton } from "buttons.slint";
+import { ChoiceList } from "choice_list.slint";
 import { ClippedText } from "clipped_text.slint";
 
 // The colour of an item's tile by kind (`Kind::as_u8`). White text on each is at least 4.5:1.
@@ -43,37 +44,6 @@ export component KindTile inherits Rectangle {
         font-size: root.size * 0.4375;
         font-weight: 600;
         horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: none;
-    }
-}
-
-// One entry of the menu of a folder row.
-component MenuRow inherits Rectangle {
-    in property <string> text;
-    callback clicked();
-
-    height: 28px;
-    border-radius: 6px;
-    background: touch.has-hover ? Theme.row-hover : transparent;
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-action-default => {
-        root.clicked();
-    }
-
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-
-    Text {
-        x: 10px;
-        text: root.text;
-        color: Theme.text;
-        font-size: 13px;
         vertical-alignment: center;
         accessible-role: none;
     }
@@ -178,10 +148,13 @@ export component SidebarRowView inherits Rectangle {
         }
     }
 
+    // R82: the keyboard works in it (`ChoiceList`).
     menu := PopupWindow {
         x: root.width - 170px;
         y: root.height;
         width: 170px;
+        height: menu-choices.preferred-height;
+        forward-focus: menu-choices;
 
         Rectangle {
             border-radius: 8px;
@@ -189,23 +162,21 @@ export component SidebarRowView inherits Rectangle {
             border-color: Theme.border-strong;
             background: Theme.card;
 
-            VerticalLayout {
-                padding: 4px;
-
-                MenuRow {
-                    text: "Rename folder…";
-                    clicked => {
-                        menu.close();
+            menu-choices := ChoiceList {
+                items: [
+                    { key: "rename", label: "Rename folder…" },
+                    { key: "delete", label: "Delete folder…" },
+                ];
+                chosen(i) => {
+                    menu.close();
+                    if i == 0 {
                         root.rename-folder();
-                    }
-                }
-
-                MenuRow {
-                    text: "Delete folder…";
-                    clicked => {
-                        menu.close();
+                    } else {
                         root.delete-folder();
                     }
+                }
+                cancelled => {
+                    menu.close();
                 }
             }
         }

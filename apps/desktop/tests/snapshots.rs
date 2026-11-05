@@ -345,6 +345,10 @@ fn main() {
         "folder_actions_reach_their_callbacks",
         folder_actions_reach_their_callbacks,
     );
+    check(
+        "popups_work_with_the_keyboard",
+        popups_work_with_the_keyboard,
+    );
     finish();
 }
 
@@ -3340,6 +3344,138 @@ fn folder_actions_reach_their_callbacks() -> Result<String, String> {
     Ok(
         " (New folder ×2, Rename, Delete, a click on \"+\" without a select, Move to vault…, a \
         target, Save, Cancel, a Folder choice)"
+            .into(),
+    )
+}
+
+/// R82: each popup works with the keyboard alone, through real key events: a click on its button
+/// opens it with the keyboard in it; Escape closes it with no choice and gives the keyboard back
+/// to the button; Space on the button opens it again; Down moves to the next choice and Return
+/// chooses it. The folder menu of a sidebar row, the Folder picker of a form and the new-item
+/// menu; and the target list of "Move to vault…", which has the keyboard when its sheet opens.
+fn popups_work_with_the_keyboard() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let shown = MainVm {
+        selected_entry: Some(entry_id(4)),
+        detail: Some(login_detail()),
+        ..folders_vm()
+    };
+    bridge::render_main(&app, &shown);
+    settle();
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = |prefix: &'static str| {
+        let calls = Rc::clone(&calls);
+        move |arg: SharedString| calls.borrow_mut().push(format!("{prefix} {arg}"))
+    };
+    let main = app.global::<MainState>();
+    main.on_select_row(log("select"));
+    main.on_rename_folder(log("rename"));
+    main.on_delete_folder(log("delete"));
+    main.on_new_entry({
+        let calls = Rc::clone(&calls);
+        move |kind| calls.borrow_mut().push(format!("new {kind}"))
+    });
+    main.on_move_target_chosen(log("target"));
+    main.on_cancel_move({
+        let calls = Rc::clone(&calls);
+        move || calls.borrow_mut().push("cancel-move".into())
+    });
+    app.global::<EditState>().on_pick_folder(log("pick"));
+    // The popup's first choice shows: `label` with `role` (a sidebar row can have the same name).
+    let shows = |(label, role): (&str, AccessibleRole)| {
+        ElementHandle::find_by_accessible_label(&app, label)
+            .any(|e| e.accessible_role() == Some(role))
+    };
+    // Click, Escape, Space, Down, Return on a popup whose first choice is `first`.
+    let operate = |what: &str, opener: &ElementHandle, first: (&str, AccessibleRole)| {
+        click(&app, opener);
+        if !shows(first) {
+            return Err(format!("{what}: the click did not open it"));
+        }
+        press(&app, Key::Escape);
+        if shows(first) {
+            return Err(format!("{what}: Escape did not close it"));
+        }
+        key(&app, " ");
+        settle();
+        if !shows(first) {
+            return Err(format!("{what}: Space on its button did not open it again"));
+        }
+        press(&app, Key::DownArrow);
+        press(&app, Key::Return);
+        if shows(first) {
+            return Err(format!("{what}: Return did not close it"));
+        }
+        Ok::<(), String>(())
+    };
+
+    operate(
+        "the folder menu",
+        &one_button(&app, "Actions for Dev")?,
+        ("Rename folder…", AccessibleRole::Button),
+    )?;
+    operate(
+        "the new-item menu",
+        &one_button(&app, "New item")?,
+        ("New Login", AccessibleRole::Button),
+    )?;
+    bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
+    bridge::render_folder_picker(&app, &personal_folders(), 1);
+    settle();
+    let pickers: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Folder")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+        .collect();
+    let [picker] = pickers.as_slice() else {
+        return Err(format!("{} Folder pickers", pickers.len()));
+    };
+    operate(
+        "the Folder picker",
+        picker,
+        ("No folder", AccessibleRole::RadioButton),
+    )?;
+
+    // The target list: the keyboard is in it when the sheet opens.
+    bridge::render_main(
+        &app,
+        &MainVm {
+            move_sheet: Some(MoveSheetVm {
+                text: "Move “GitHub” to:".into(),
+                targets: vec![
+                    MoveTarget {
+                        vault: vault_id(2),
+                        label: "Work".into(),
+                    },
+                    MoveTarget {
+                        vault: vault_id(3),
+                        label: "Family".into(),
+                    },
+                ],
+            }),
+            ..shown.clone()
+        },
+    );
+    settle();
+    press(&app, Key::Escape);
+    press(&app, Key::DownArrow);
+    press(&app, Key::Return);
+    app.hide().map_err(|e| e.to_string())?;
+
+    let expected = [
+        format!(
+            "delete {}",
+            RowKey::Folder(vault_id(1), entry_id(10)).token()
+        ),
+        "new 4".to_owned(),
+        format!("pick {}", entry_id(11).to_hex()),
+        "cancel-move".into(),
+        format!("target {}", vault_id(3).to_hex()),
+    ];
+    if *calls.borrow() != expected {
+        return Err(format!("calls {:?}, expected {expected:?}", calls.borrow()));
+    }
+    Ok(
+        " (folder menu, new-item menu, Folder picker: click, Escape, Space, Down, Return; the \
+        move targets: Escape, Down, Return)"
             .into(),
     )
 }
