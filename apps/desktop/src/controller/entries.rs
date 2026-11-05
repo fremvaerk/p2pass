@@ -30,7 +30,7 @@
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
@@ -311,6 +311,9 @@ impl Spec {
         }
     }
 }
+
+/// R55: the tries of a clipboard clear whose read or clear fails (the first, and 2 retries).
+const CLEAR_TRIES: u32 = 3;
 
 /// The one-time code row: its value is the current code (`DetailVm.totp`), not a stored text.
 const TOTP_CODE: &str = "totp_code";
@@ -1102,25 +1105,35 @@ impl<T: Transport> AppController<T> {
     }
 
     /// Clears the clipboard if it still holds the last copy: with `Some(n)` (the timer of copy
-    /// `n`) only while no newer copy came; with `None` (a new session, R17) at once. A clipboard
-    /// that changed since the copy stays as it is, and is then not p2pass's any more.
+    /// `n`) only while no newer copy came; with `None` (a new session, R17; quit) at once. A
+    /// clipboard that changed since the copy stays as it is, and is then not p2pass's any more.
     ///
     /// One `copied` slot is enough: each copy replaces it, and a timer passes the number check
     /// only while its copy is the newest, so the slot then belongs to that copy.
-    pub(super) fn clear_clipboard_if_unchanged(&mut self, copy: Option<u64>) {
+    ///
+    /// R55: the copy stays tracked until a clear succeeds or the content is known to differ. A
+    /// read or a clear that fails is logged (no content) and returns false; the caller may try
+    /// again.
+    pub(super) fn clear_clipboard_if_unchanged(&mut self, copy: Option<u64>) -> bool {
         if copy.is_some_and(|n| n != self.clipboard_copies) {
-            return;
+            return true;
         }
-        let Some(digest) = self.copied.take() else {
-            return;
+        let Some(digest) = self.copied else {
+            return true;
         };
-        let holds = self
-            .clipboard
-            .text()
-            .is_some_and(|text| self.clipboard_key.hash_one(text.as_str()) == digest);
-        if holds && let Err(e) = self.clipboard.clear() {
+        let ours = match self.clipboard.text() {
+            Ok(text) => text.is_some_and(|t| self.clipboard_key.hash_one(t.as_str()) == digest),
+            Err(e) => {
+                eprintln!("p2pass-desktop: could not read the clipboard: {e}");
+                return false;
+            }
+        };
+        if ours && let Err(e) = self.clipboard.clear() {
             eprintln!("p2pass-desktop: could not clear the clipboard: {e}");
+            return false;
         }
+        self.copied = None;
+        true
     }
 
     /// The clear timer of copy `copy` (R17): `spawn_ui` itself, not the epoch-guarded
@@ -1130,11 +1143,30 @@ impl<T: Transport> AppController<T> {
     /// only with the runtime (the app quits).
     pub(super) fn clipboard_timer(this: &Arc<Mutex<Self>>, rt: &RtHandle, copy: u64) {
         let after = Self::guard(this).timing.clipboard_clear_after;
+        Self::clipboard_try(this, rt, copy, 1, after);
+    }
+
+    /// Try `attempt` of the clear of copy `copy`, after `after`. A failed read or clear (R55)
+    /// tries again after `Timing::clipboard_retry`, up to `CLEAR_TRIES` tries in all.
+    fn clipboard_try(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        copy: u64,
+        attempt: u32,
+        after: Duration,
+    ) {
         let ctl = Arc::clone(this);
+        let again = rt.clone();
         rt.spawn_ui(async move { tokio::time::sleep(after).await }, move |()| {
-            let mut c = Self::guard(&ctl);
-            c.clear_clipboard_if_unchanged(Some(copy));
-            c.clear_timers += 1;
+            let retry = {
+                let mut c = Self::guard(&ctl);
+                let failed = !c.clear_clipboard_if_unchanged(Some(copy));
+                c.clear_timers += 1;
+                (failed && attempt < CLEAR_TRIES).then_some(c.timing.clipboard_retry)
+            };
+            if let Some(after) = retry {
+                Self::clipboard_try(&ctl, &again, copy, attempt + 1, after);
+            }
         });
     }
 

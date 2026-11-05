@@ -6,6 +6,7 @@
 //! `org.nspasteboard.ConcealedType`), which clipboard managers honour by keeping it out of their
 //! history. arboard 3.7 has no `org.nspasteboard.TransientType`.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arboard::SetExtApple;
@@ -20,14 +21,19 @@ pub enum Clipboard {
     Memory(MemoryClipboard),
 }
 
-/// A clipboard in memory. Clones share one slot.
+/// A clipboard in memory. Clones share one slot, and its failure switches: a test makes the
+/// controller's next reads or clears fail (R55), as a pasteboard error would.
 #[derive(Clone, Default)]
-pub struct MemoryClipboard(Arc<Mutex<Option<String>>>);
+pub struct MemoryClipboard {
+    slot: Arc<Mutex<Option<String>>>,
+    read_failures: Arc<AtomicU32>,
+    clear_failures: Arc<AtomicU32>,
+}
 
 impl MemoryClipboard {
-    /// What the slot holds; `None` when it is empty.
+    /// What the slot holds; `None` when it is empty. A test's look: no failure switch applies.
     pub fn text(&self) -> Option<String> {
-        self.0
+        self.slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -35,11 +41,28 @@ impl MemoryClipboard {
 
     /// Puts `text` there, as another app or the user would.
     pub fn set_text(&self, text: &str) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
+    }
+
+    /// The next `n` reads through [`Clipboard::text`] fail.
+    pub fn fail_reads(&self, n: u32) {
+        self.read_failures.store(n, Ordering::SeqCst);
+    }
+
+    /// The next `n` clears through [`Clipboard::clear`] fail (the content stays).
+    pub fn fail_clears(&self, n: u32) {
+        self.clear_failures.store(n, Ordering::SeqCst);
+    }
+
+    /// Uses up one failure of `switch`, if one is left.
+    fn fails(switch: &AtomicU32) -> bool {
+        switch
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
     }
 
     fn clear(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -58,14 +81,25 @@ impl Clipboard {
         }
     }
 
-    /// The text on the clipboard now, if any (wiped when dropped).
-    pub fn text(&mut self) -> Option<Zeroizing<String>> {
+    /// The text on the clipboard now (wiped when dropped): `Ok(None)` when it holds no text, an
+    /// error when it could not be read (R55: not the same as other content). The error text names
+    /// no content.
+    pub fn text(&mut self) -> Result<Option<Zeroizing<String>>, String> {
         match self {
-            Clipboard::Arboard => arboard::Clipboard::new()
-                .and_then(|mut c| c.get_text())
-                .ok()
-                .map(Zeroizing::new),
-            Clipboard::Memory(slot) => slot.text().map(Zeroizing::new),
+            Clipboard::Arboard => {
+                let read = arboard::Clipboard::new().and_then(|mut c| c.get_text());
+                match read {
+                    Ok(text) => Ok(Some(Zeroizing::new(text))),
+                    Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            Clipboard::Memory(slot) => {
+                if MemoryClipboard::fails(&slot.read_failures) {
+                    return Err("the memory clipboard failed a read".into());
+                }
+                Ok(slot.text().map(Zeroizing::new))
+            }
         }
     }
 
@@ -76,6 +110,9 @@ impl Clipboard {
                 .and_then(|mut c| c.clear())
                 .map_err(|e| e.to_string()),
             Clipboard::Memory(slot) => {
+                if MemoryClipboard::fails(&slot.clear_failures) {
+                    return Err("the memory clipboard failed a clear".into());
+                }
                 slot.clear();
                 Ok(())
             }

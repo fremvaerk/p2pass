@@ -63,17 +63,20 @@ pub struct Timing {
     pub relay_period: Duration,
     /// SQ15, R48 (Task 6): how long a copied value stays on the clipboard.
     pub clipboard_clear_after: Duration,
+    /// R55: the wait before the next try of a clear that failed (3 tries at most).
+    pub clipboard_retry: Duration,
 }
 
 impl Timing {
     /// 2 minutes; the relay checked with 5 s once, then with 2 s every 60 s; a copy cleared
-    /// after 90 s.
+    /// after 90 s, a failed clear tried again after 5 s.
     pub const DEFAULT: Timing = Timing {
         slow_sync_after: Duration::from_secs(120),
         relay_first_check: Duration::from_secs(5),
         relay_check: Duration::from_secs(2),
         relay_period: Duration::from_secs(60),
         clipboard_clear_after: Duration::from_secs(90),
+        clipboard_retry: Duration::from_secs(5),
     };
 }
 

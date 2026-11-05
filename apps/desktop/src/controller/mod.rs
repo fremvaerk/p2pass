@@ -623,7 +623,8 @@ impl<T: Transport> AppController<T> {
         // Task 12: the Touch ID attempt goes back to idle here.
         // R17: the clipboard is cleared now if it still holds p2pass's copy (no copy-number
         // check). Directly, not through `dispatch_blocking` or `dispatch`, which an epoch change
-        // would drop; a pending clear timer is not epoch-guarded either.
+        // would drop; a pending clear timer is not epoch-guarded either. R55: one try; after a
+        // failure the copy stays tracked, and its timer clears it later.
         self.clear_clipboard_if_unchanged(None);
     }
 

@@ -3663,3 +3663,92 @@ fn late_show_copy_and_edit_results_are_dropped() {
         "the edit form opens"
     );
 }
+
+/// Timing of the clipboard tests of R55: a quick clear, a quick retry.
+fn quick_clipboard(rig: &TestRig, d: usize, clear_after_ms: u64, retry_ms: u64) {
+    rig.guard(d).set_timing(Timing {
+        clipboard_clear_after: Duration::from_millis(clear_after_ms),
+        clipboard_retry: Duration::from_millis(retry_ms),
+        ..Timing::DEFAULT
+    });
+}
+
+/// R55: a clipboard read that fails is not "other content": the copy stays tracked, and the timer
+/// tries again after `Timing::clipboard_retry`, which clears it.
+#[test]
+fn clipboard_read_error_keeps_tracking_and_the_retry_clears() {
+    assert_eq!(Timing::DEFAULT.clipboard_retry, Duration::from_secs(5));
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    quick_clipboard(&rig, d, 200, 200);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let clip = rig.clipboard(d).clone();
+    open_entry(&rig, d, work, bank.entry_id);
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    clip.fail_reads(1);
+    rig.settle(|_| clip.text().is_none(), WAIT);
+    assert_eq!(
+        rig.guard(d).entry_stats().clear_timers,
+        2,
+        "the retry cleared it"
+    );
+}
+
+/// R55: a lock whose clear fails keeps the copy tracked, so its timer still clears it.
+#[test]
+fn lock_with_a_failed_clear_leaves_the_timer_able_to_clear() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    quick_clipboard(&rig, d, 500, 200);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let clip = rig.clipboard(d).clone();
+    open_entry(&rig, d, work, bank.entry_id);
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    clip.fail_clears(1);
+    rig.guard(d).lock();
+    assert_eq!(
+        clip.text().as_deref(),
+        Some("hunter2"),
+        "the lock's clear failed"
+    );
+    rig.settle(|_| clip.text().is_none(), WAIT);
+}
+
+/// R55: content that another app put there is never cleared, also after a failed read; and the
+/// timer tries at most 3 times.
+#[test]
+fn changed_content_is_never_cleared_and_retries_stop() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    quick_clipboard(&rig, d, 200, 100);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let clip = rig.clipboard(d).clone();
+    open_entry(&rig, d, work, bank.entry_id);
+    let timers = |rig: &TestRig| rig.guard(d).entry_stats().clear_timers;
+
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    clip.fail_reads(1);
+    clip.set_text("mine");
+    rig.settle(|c| c.entry_stats().clear_timers == 2, WAIT);
+    assert_eq!(
+        clip.text().as_deref(),
+        Some("mine"),
+        "another app's content stays"
+    );
+
+    // A clipboard that never reads: 3 tries, then the timer stops.
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 2, WAIT);
+    clip.fail_reads(100);
+    rig.settle(|c| c.entry_stats().clear_timers == 5, WAIT);
+    thread::sleep(Duration::from_millis(600));
+    rig.drain();
+    assert_eq!(timers(&rig), 5, "no fourth try");
+    assert_eq!(clip.text().as_deref(), Some("hunter2"));
+}
