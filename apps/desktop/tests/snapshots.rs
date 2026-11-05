@@ -314,11 +314,16 @@ fn main() {
     });
     // Task 10: the join sheet's "Scan QR code" with a fixed preview frame, and the paste view
     // with the text of a camera that is off (R110).
-    snapshot("join-scan", |app| {
-        show_main(app, &two_vaults_vm());
-        bridge::render_join(app, Some(&join_scan_vm(true, CAMERA_RUNNING)));
-        bridge::render_preview(app, preview_frame());
-    });
+    snapshot_checked(
+        "join-scan",
+        |app| {
+            show_main(app, &two_vaults_vm());
+            bridge::render_join(app, Some(&join_scan_vm(true, CAMERA_RUNNING)));
+            bridge::render_preview(app, preview_frame());
+        },
+        |_| Ok(()),
+        preview_shows_the_qr_code,
+    );
     snapshot("join-camera-off", |app| {
         show_main(app, &two_vaults_vm());
         bridge::render_join(app, Some(&join_scan_vm(false, CAMERA_OFF)));
@@ -4587,6 +4592,45 @@ fn preview_frame() -> SharedPixelBuffer<Rgb8Pixel> {
     frame
 }
 
+/// R117: the camera preview of `shot` shows the fixed frame's QR code: inside the "Camera
+/// preview" image, at least 1,000 pixels of its dark modules (every channel under 60) and 1,000
+/// of its light ones (every channel over 200); the frame's grey room is neither.
+fn preview_shows_the_qr_code(
+    app: &AppWindow,
+    shot: &SharedPixelBuffer<Rgba8Pixel>,
+) -> Result<(), String> {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, "Camera preview").collect();
+    let [preview] = found.as_slice() else {
+        return Err(format!("{} camera previews", found.len()));
+    };
+    let (at, size) = (preview.absolute_position(), preview.size());
+    let px = |v: f32| (v * SCALE) as usize;
+    let width = shot.width() as usize;
+    let (x0, y0) = (px(at.x), px(at.y));
+    let (x1, y1) = (
+        px(at.x + size.width).min(width),
+        px(at.y + size.height).min(shot.height() as usize),
+    );
+    let pixels = shot.as_slice();
+    let (mut dark, mut light) = (0, 0);
+    for y in y0..y1 {
+        for p in &pixels[y * width + x0..y * width + x1] {
+            if p.r < 60 && p.g < 60 && p.b < 60 {
+                dark += 1;
+            } else if p.r > 200 && p.g > 200 && p.b > 200 {
+                light += 1;
+            }
+        }
+    }
+    if dark < 1_000 || light < 1_000 {
+        return Err(format!(
+            "the camera preview ({x0},{y0})–({x1},{y1}) shows no QR code: {dark} dark and \
+             {light} light module pixels"
+        ));
+    }
+    Ok(())
+}
+
 type OnCode = Box<dyn FnOnce(Zeroizing<String>) + Send>;
 /// The answer of a macOS camera prompt.
 type OnAnswer = Box<dyn FnOnce(bool) + Send>;
@@ -5146,6 +5190,17 @@ fn snapshot_with(
     setup: impl FnOnce(&AppWindow),
     shown: impl FnOnce(&AppWindow) -> Result<(), String>,
 ) {
+    snapshot_checked(name, setup, shown, |_, _| Ok(()));
+}
+
+/// `snapshot_with`, and `content` checks each variant's shot before it is compared with (or, in
+/// update mode, written as) its golden (R117: a golden must show what the case draws).
+fn snapshot_checked(
+    name: &str,
+    setup: impl FnOnce(&AppWindow),
+    shown: impl FnOnce(&AppWindow) -> Result<(), String>,
+    content: impl Fn(&AppWindow, &SharedPixelBuffer<Rgba8Pixel>) -> Result<(), String>,
+) {
     if !select(name) {
         return;
     }
@@ -5175,7 +5230,10 @@ fn snapshot_with(
             .window()
             .take_snapshot()
             .map_err(|e| format!("take_snapshot failed: {e}"))
-            .and_then(|shot| compare(&file, &shot));
+            .and_then(|shot| {
+                content(&app, &shot)?;
+                compare(&file, &shot)
+            });
         record(&file, outcome);
     }
     app.hide().expect("hide the headless window");
