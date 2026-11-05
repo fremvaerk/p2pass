@@ -1,32 +1,9 @@
-//! The detail pane and the edit forms (Task 6; spec §7, §8): Login, SshKey, Card, Identity and
-//! Passkey; the password generator; Copy and its clipboard clear; the one-time code. The Secret
-//! kind (Task 7) has its rows, its form and its files in `secret.rs`; this module calls into it.
+//! The shared part of the entry controller (Task 6; spec §7, §8): the delete of an item and the
+//! confirmation modal, the stats, the shared texts and the lookups of the shown item. The detail
+//! pane is in `detail.rs`, Copy in `copy.rs`, the edit forms and the generator in `forms.rs`,
+//! and the Secret kind (Task 7) in `secret.rs`.
 //!
-//! Reads (R13, R23, R49). Every read of an item is `entry().get` on the blocking pool
-//! (`dispatch_blocking_finally`), applied only in the session it started in and only while the
-//! item is still the selected one: the detail (on a selection, and when the entries of its vault
-//! change), a reveal, a copy and the fill of an edit form. A concealed value is never part of the
-//! detail (§7): each reveal reads the item again and keeps the value only in `UiState.revealed`;
-//! each copy reads it again too. The detail keeps the one-time code secret while the item shows:
-//! the code changes every second.
-//!
-//! `get` errors (R11). `NotFound` for an item that the list still shows (no usable record):
-//! "This item could not be read on this device." and the list reloads; for an item that the list
-//! no longer shows (deleted elsewhere): the selection goes. `Schema`, `Storage` and the other
-//! errors: the same text. `Locked`: nothing (its `Locked` event shows the lock screen).
-//!
-//! Copy (SQ15, R17, R49). In the completion of the read, on the UI thread, the value goes to the
-//! clipboard and the copy gets a number (`clipboard_copies`). Its clear timer
-//! (`Followup::ClipboardTimer`) is a plain `spawn_ui`, not epoch-guarded, so no new session
-//! cancels it. When it fires it clears the clipboard only if no newer copy came and the clipboard
-//! still holds the copied text; `new_session()` clears at once, with no number check, under the
-//! same content condition. The controller keeps a keyed digest of the copied text, not the text.
-//!
-//! Saves. The fields of an open form live in the window while the user types; Save hands them
-//! over (`save_edit`). The title limit (512 bytes, §4.3) is checked before any core call. A new
-//! item is `Entry::new(body)` in the form's folder; an edit reads the item again and replaces its
-//! body (a passkey: only `rp_name` and `user_name`, SQ12), so the id, the folder and `created_at`
-//! stay as stored. A delete asks first (R12: it syncs to every device, and v1 has no restore).
+//! A delete asks first (R12: it syncs to every device, and v1 has no restore).
 
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};

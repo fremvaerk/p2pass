@@ -1,4 +1,11 @@
 //! The clipboard flow of the controller: Copy, its clear timer and the clear on lock or quit.
+//!
+//! Copy (SQ15, R17, R49). In the completion of the read, on the UI thread, the value goes to the
+//! clipboard and the copy gets a number (`clipboard_copies`). Its clear timer
+//! (`Followup::ClipboardTimer`) is a plain `spawn_ui`, not epoch-guarded, so no new session
+//! cancels it. When it fires it clears the clipboard only if no newer copy came and the clipboard
+//! still holds the copied text; `new_session()` clears at once, with no number check, under the
+//! same content condition. The controller keeps a keyed digest of the copied text, not the text.
 
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};

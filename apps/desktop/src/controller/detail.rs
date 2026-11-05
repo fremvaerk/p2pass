@@ -1,4 +1,18 @@
-//! The detail pane: its view model, its rows, the one-time code, and the reveal of a concealed value.
+//! The detail pane: its view model, its rows, the one-time code, and the reveal of a concealed
+//! value.
+//!
+//! Reads (R13, R23, R49). Every read of an item is `entry().get` on the blocking pool
+//! (`dispatch_blocking_finally`), applied only in the session it started in and only while the
+//! item is still the selected one: the detail (on a selection, and when the entries of its vault
+//! change), a reveal, a copy and the fill of an edit form. A concealed value is never part of the
+//! detail (§7): each reveal reads the item again and keeps the value only in `UiState.revealed`;
+//! each copy reads it again too. The detail keeps the one-time code secret while the item shows:
+//! the code changes every second.
+//!
+//! `get` errors (R11). `NotFound` for an item that the list still shows (no usable record):
+//! "This item could not be read on this device." and the list reloads; for an item that the list
+//! no longer shows (deleted elsewhere): the selection goes. `Schema`, `Storage` and the other
+//! errors: the same text. `Locked`: nothing (its `Locked` event shows the lock screen).
 
 use std::fmt;
 use std::sync::{Arc, Mutex};

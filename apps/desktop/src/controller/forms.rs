@@ -1,4 +1,10 @@
 //! The edit forms: new item, edit, save and cancel; the password generator.
+//!
+//! Saves. The fields of an open form live in the window while the user types; Save hands them
+//! over (`save_edit`). The title limit (512 bytes, §4.3) is checked before any core call. A new
+//! item is `Entry::new(body)` in the form's folder; an edit reads the item again and replaces its
+//! body (a passkey: only `rp_name` and `user_name`, SQ12), so the id and `created_at` stay as
+//! stored; the folder changes only when the user picks one in the Folder picker (R70).
 
 use std::sync::{Arc, Mutex};
 
