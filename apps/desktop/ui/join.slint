@@ -4,7 +4,7 @@
 //
 // R89: the "Invite code" field takes a paste of several lines (core drops the white space around
 // the code); each edit goes to the controller, which holds the code and decides whether "Join"
-// is enabled. While the join runs the field and "Join" are disabled and Cancel aborts it; the
+// is enabled. ⌘C and ⌘X do nothing in it (R97): the code is a secret. While the join runs the field and "Join" are disabled and Cancel aborts it; the
 // sheet shows the code of the session ("Code: 123 456 — check that the other Mac shows the same
 // code") and "Waiting for the other Mac…", then the result. A new session empties the field
 // (R50, `TextArea`).
@@ -56,6 +56,8 @@ export component JoinSheet inherits Sheet {
         height: JoinState.done ? 0px : 96px;
         label: "Invite code";
         enabled: !JoinState.busy;
+        // R97: the code is a secret; it leaves the field only by Join.
+        refuse-copy: true;
         init => {
             self.focus();
         }

@@ -11,6 +11,9 @@ export component TextArea inherits Rectangle {
     // The accessible label, also the placeholder.
     in property <string> label;
     in property <bool> enabled: true;
+    // Task 9 (R97, the R26 shape of `PasswordField`): the text is a secret (an invite code):
+    // ⌘C and ⌘X do nothing; paste and typing stay.
+    in property <bool> refuse-copy: false;
     in-out property <string> text <=> input.text;
     callback edited(string);
 
@@ -61,6 +64,14 @@ export component TextArea inherits Rectangle {
 
             edited => {
                 root.edited(self.text);
+            }
+
+            key-pressed(event) => {
+                // The copy and cut shortcuts of `TextInput` (Slint's `control` is ⌘ on macOS).
+                if root.refuse-copy && event.modifiers.control && !event.modifiers.shift && (event.text == "c" || event.text == "x") {
+                    return accept;
+                }
+                reject
             }
 
             // The line of the cursor stays in the box.

@@ -382,6 +382,7 @@ fn main() {
         move_picker_gives_the_focus_back,
     );
     check("pairing_sheets_clear_on_lock", pairing_sheets_clear_on_lock);
+    check("join_field_refuses_copy", join_field_refuses_copy);
     check(
         "pairing_actions_reach_their_callbacks",
         pairing_actions_reach_their_callbacks,
@@ -3935,6 +3936,52 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         all empty, the message waits in the controller)"
             .into(),
     )
+}
+
+/// R97 (R26 shape): the "Invite code" field of the join sheet holds a secret: ⌘V pastes into it
+/// and typing works, but ⌘C and ⌘X put nothing on the clipboard (the headless platform's slot,
+/// never the system clipboard) and leave the text as it is.
+fn join_field_refuses_copy() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &two_vaults_vm());
+    bridge::render_join(
+        &app,
+        Some(&JoinVm {
+            code_line: String::new(),
+            status: String::new(),
+            error: false,
+            busy: false,
+            can_join: true,
+            done: false,
+        }),
+    );
+    settle();
+    let result = (|| {
+        let field = one_field(&app, "Invite code")?;
+        click(&app, &field);
+        type_text(&app, "P2PASS1:SECRET");
+        *clipboard_slot() = Some("-pasted".into());
+        command(&app, "v");
+        for key in ["c", "x"] {
+            *clipboard_slot() = None;
+            command(&app, "a");
+            command(&app, key);
+            if let Some(copied) = clipboard_slot().take() {
+                return Err(format!("⌘{key} put {copied:?} on the clipboard"));
+            }
+        }
+        let text = field.accessible_value().unwrap_or_default();
+        if text != "P2PASS1:SECRET-pasted" {
+            return Err(format!(
+                "the field holds {text:?}: ⌘V did not paste (then the refusal proves nothing), \
+                 or ⌘X cut text"
+            ));
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+    Ok(" (⌘V pastes; ⌘C and ⌘X copy nothing, the text stays)".into())
 }
 
 /// The controls of Task 9 call their callbacks with the right argument: the "+" menu (New vault…,
