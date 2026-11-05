@@ -30,10 +30,10 @@ use p2pass_core::transport::mem::{MemNetwork, MemTransport};
 use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, CardForm, ConfirmAction, DetailVm, EditForm, EntryDetail,
-    EntryRow, Epoch, FieldRow, FieldValueForm, Followup, GeneratorOptions, IdentityForm, KindForm,
-    LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, NEW_ITEM_KINDS, OnlineCheck, Page,
-    PasskeyForm, RowKey, SecretFieldForm, SecretForm, SidebarRow, SlowTimerProbe, SshKeyForm,
-    Timing, VaultStatusVm, VaultView,
+    EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget, Followup, GeneratorOptions,
+    IdentityForm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, NEW_ITEM_KINDS,
+    OnlineCheck, Page, PasskeyForm, RowKey, SecretFieldForm, SecretForm, SidebarRow,
+    SlowTimerProbe, SshKeyForm, Timing, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
@@ -4759,9 +4759,6 @@ fn reorder_and_remove_fields() {
             .map(str::to_owned)
             .collect()
     };
-    let revision = |rig: &TestRig| rig.guard(d).file_target(0).expect("a field").revision;
-    let start = revision(&rig);
-
     change(&rig, d, |c| c.secret_move_field(0, 2));
     assert_eq!(names(&rig), ["b", "c", "a"]);
     change(&rig, d, |c| c.secret_move_field(2, 1));
@@ -4780,12 +4777,10 @@ fn reorder_and_remove_fields() {
     assert_eq!(names(&rig), ["b", "c"]);
     change(&rig, d, |c| c.secret_remove_field(9));
     assert_eq!(names(&rig), ["b", "c"]);
-    assert_eq!(revision(&rig), start + 3, "two moves and a remove");
 
-    // A toggle is no reorder: the revision stays.
+    // The toggles (R62: no reorder; `file_load_lands_only_in_the_chosen_field`).
     change(&rig, d, |c| c.secret_toggle_concealed(1));
     change(&rig, d, |c| c.secret_toggle_confirm());
-    assert_eq!(revision(&rig), start + 3);
     let form = secret_form(&rig.guard(d));
     assert!(!form.fields[0].concealed && form.fields[1].concealed && form.confirm_on_use);
 
@@ -4889,20 +4884,20 @@ fn file_load_lands_only_in_the_chosen_field() {
     c.secret_rename_field(1, "b".into());
 
     // Current: it lands, also after a toggle.
-    let target = c.file_target(1).expect("field 1");
+    let target = start_load(&mut c, 1);
     c.secret_toggle_concealed(0);
     c.secret_toggle_confirm();
     c.apply_secret_load(target, Ok(data(1)));
     assert_eq!(bytes_of(&c, 1), [1, 1, 1]);
 
     // A reorder, an added field, a removed field: dropped.
-    let target = c.file_target(0).expect("field 0");
+    let target = start_load(&mut c, 0);
     c.secret_move_field(1, 0);
     c.apply_secret_load(target, Ok(data(2)));
-    let target = c.file_target(0).expect("field 0");
-    c.secret_add_field(false);
+    let target = start_load(&mut c, 0);
+    c.secret_add_field(true);
     c.apply_secret_load(target, Ok(data(3)));
-    let target = c.file_target(2).expect("field 2");
+    let target = start_load(&mut c, 2);
     c.secret_remove_field(2);
     c.apply_secret_load(target, Ok(data(4)));
     assert_eq!(field_names(&secret_form(&c)), ["b", "a"]);
@@ -4912,11 +4907,11 @@ fn file_load_lands_only_in_the_chosen_field() {
     );
 
     // A stale error shows nothing; a current one shows in the form.
-    let target = c.file_target(1).expect("field 1");
+    let target = start_load(&mut c, 1);
     c.secret_move_field(0, 1);
     c.apply_secret_load(target, Err("Could not read “a.bin”: denied".into()));
     assert_eq!(c.ui.edit.as_ref().and_then(|f| f.error.clone()), None);
-    let target = c.file_target(1).expect("field 1");
+    let target = start_load(&mut c, 1);
     c.apply_secret_load(target, Err("Could not read “a.bin”: denied".into()));
     assert_eq!(
         c.ui.edit.as_ref().and_then(|f| f.error.as_deref()),
@@ -4924,17 +4919,111 @@ fn file_load_lands_only_in_the_chosen_field() {
     );
 
     // Another form: the target of the old one is dropped.
-    let target = c.file_target(0).expect("field 0");
+    let target = start_load(&mut c, 0);
     c.ui.edit = None;
     c.new_entry(Kind::Secret);
     c.secret_add_field(true);
     c.apply_secret_load(target, Ok(data(5)));
     assert_eq!(bytes_of(&c, 0), Vec::<u8>::new());
     // An older action generation (R53): dropped.
-    let mut target = c.file_target(0).expect("field 0");
+    let mut target = start_load(&mut c, 0);
     target.generation -= 1;
     c.apply_secret_load(target, Ok(data(6)));
     assert_eq!(bytes_of(&c, 0), Vec::<u8>::new());
+}
+
+/// The target of field `field` (as before an open panel), and its load started (as
+/// `secret_load_file` does once the panel gave a file).
+fn start_load(c: &mut Ctl, field: usize) -> FileTarget {
+    let target = c.file_target(field).expect("a file field");
+    assert!(c.begin_secret_load(target), "the load starts");
+    target
+}
+
+/// R77: the bytes of the file chosen last for a field win, whatever load ends last; a panel that
+/// the user cancelled (a target with no load) changes nothing. While a load runs, the meter
+/// says "Loading the file…" and Save is refused; after it, Save runs. A text field takes no file.
+#[test]
+fn the_last_chosen_file_wins_and_save_waits_for_a_load() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let data = |b: u8| Zeroizing::new(vec![b; 3]);
+    let bytes_of = |c: &Ctl| match &secret_form(c).fields[0].value {
+        FieldValueForm::Bytes { data, .. } => data.to_vec(),
+        FieldValueForm::Text(_) => panic!("text"),
+    };
+    {
+        let mut c = rig.guard(d);
+        c.new_entry(Kind::Secret);
+        c.secret_set_title("Load".into());
+        c.secret_add_field(true);
+        c.secret_rename_field(0, "blob".into());
+        c.secret_add_field(false);
+        c.secret_rename_field(1, "note".into());
+        assert!(c.file_target(1).is_none(), "a text field takes no file");
+        for b_ends_first in [true, false] {
+            let a = start_load(&mut c, 0);
+            let b = start_load(&mut c, 0);
+            let order = if b_ends_first {
+                [(b, 2), (a, 1)]
+            } else {
+                [(a, 1), (b, 2)]
+            };
+            // As a completion: the end of the load, then its result.
+            for (target, byte) in order {
+                c.end_secret_load(target.serial);
+                c.apply_secret_load(target, Ok(data(byte)));
+            }
+            assert_eq!(
+                bytes_of(&c),
+                [2, 2, 2],
+                "B chosen last; B ends first: {b_ends_first}"
+            );
+        }
+        // A cancelled panel: its target starts no load; the load that runs still lands.
+        let started = start_load(&mut c, 0);
+        let _cancelled = c.file_target(0).expect("field 0");
+        c.end_secret_load(started.serial);
+        c.apply_secret_load(started, Ok(data(7)));
+        assert_eq!(bytes_of(&c), [7, 7, 7]);
+        assert!(!c.secret_loading());
+    }
+
+    // Save while a load runs: refused, and the meter says so.
+    let pending = start_load(&mut rig.guard(d), 0);
+    {
+        let c = rig.guard(d);
+        assert!(c.secret_loading());
+        assert_eq!(
+            secret_form(&c).meter_text(c.secret_loading()),
+            "Loading the file…"
+        );
+    }
+    let saves = rig.guard(d).entry_stats().saves;
+    let form = secret_form(&rig.guard(d));
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    assert!(
+        rig.guard(d).ui.edit.as_ref().is_some_and(|f| !f.busy),
+        "no save runs while a load runs"
+    );
+    assert_eq!(rig.guard(d).entry_stats().saves, saves);
+
+    // The load ends: Save runs, with its bytes.
+    {
+        let mut c = rig.guard(d);
+        c.end_secret_load(pending.serial);
+        c.apply_secret_load(pending, Ok(data(9)));
+        assert!(!c.secret_loading());
+        assert_eq!(secret_form(&c).meter_text(false), "");
+    }
+    let form = secret_form(&rig.guard(d));
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
+    let id = rig.guard(d).ui.selected_entry.expect("saved");
+    assert!(
+        stored_secret(&rig, d, work, id).fields[0].value == SecretValue::Bytes(vec![9; 3]),
+        "the loaded bytes are saved"
+    );
 }
 
 /// R63 (apply level): a measure of an older state of the form (any change since: a text, a name,

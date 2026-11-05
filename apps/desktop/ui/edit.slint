@@ -496,11 +496,11 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                // R64: a Secret form with a message does not save.
+                // R64: a Secret form with a message does not save; R77: nor while a file loads.
                 PrimaryButton {
                     width: 96px;
                     text: EditState.busy ? "Saving…" : "Save";
-                    enabled: !EditState.busy && (EditState.kind != 7 || SecretEditState.errors == "");
+                    enabled: !EditState.busy && (EditState.kind != 7 || (SecretEditState.errors == "" && !SecretEditState.loading));
                     clicked => {
                         EditState.save();
                     }

@@ -425,11 +425,11 @@ impl Link {
 
     /// "Load from file…": the field's target now (`target`), then the open panel; with a file
     /// chosen, the load (R62). Nothing without a target or a file.
-    fn load_file(&self, target: impl FnOnce(&Ctl) -> Option<FileTarget>) {
+    fn load_file(&self, target: impl FnOnce(&mut Ctl) -> Option<FileTarget>) {
         let Some(ctl) = self.ctl.upgrade() else {
             return;
         };
-        let Some(target) = target(&AppController::guard(&ctl)) else {
+        let Some(target) = target(&mut AppController::guard(&ctl)) else {
             return;
         };
         let Some(path) = rfd::FileDialog::new().pick_file() else {
@@ -494,7 +494,7 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
 fn render_form<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     let form = c.ui.edit.as_ref().filter(|_| c.ui.page == Page::Main);
     render_edit(app, form, c.own_fork_warning(), c.form_site().as_deref());
-    render_secret(app, form, c.secret_layout());
+    render_secret(app, form, c.secret_layout(), c.secret_loading());
 }
 
 /// Maps the main window's view model into `MainState`. Public for the snapshot tests, which
@@ -880,8 +880,9 @@ fn read_form(edit: &EditState<'_>, kind: Kind) -> Option<KindForm> {
 /// (`AppController::secret_layout`) changes, so the typing stays in the inputs; then as a new
 /// model, so that every row is made again with the controller's values (an input that the user
 /// typed into no longer follows its binding). A row holds a text value, or a bytes value's size,
-/// never its bytes (R65). Public for the snapshot tests.
-pub fn render_secret(app: &AppWindow, form: Option<&EditForm>, layout: u64) {
+/// never its bytes (R65). `loading`: a file of the form loads (R77): the meter says so and Save
+/// waits. Public for the snapshot tests.
+pub fn render_secret(app: &AppWindow, form: Option<&EditForm>, layout: u64, loading: bool) {
     let state = app.global::<SecretEditState>();
     let secret = form.and_then(|f| match &f.kind {
         KindForm::Secret(s) => Some((f.generation, s)),
@@ -899,9 +900,10 @@ pub fn render_secret(app: &AppWindow, form: Option<&EditForm>, layout: u64) {
         state.set_layout(layout);
     }
     state.set_confirm_on_use(secret.is_some_and(|(_, s)| s.confirm_on_use));
+    state.set_loading(secret.is_some() && loading);
     state.set_size(
         secret
-            .map_or_else(String::new, |(_, s)| s.size_text())
+            .map_or_else(String::new, |(_, s)| s.meter_text(loading))
             .into(),
     );
     state.set_errors(

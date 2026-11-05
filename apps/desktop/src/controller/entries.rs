@@ -1360,6 +1360,8 @@ impl<T: Transport> AppController<T> {
         let (core, vault, target, folder, filled_from, generation, change) = {
             let mut c = Self::guard(this);
             let core = c.node.core().clone();
+            // R77: a Secret form waits for the load of a file.
+            let loading = c.secret_loading();
             let Some(form) = c.ui.edit.as_mut() else {
                 return;
             };
@@ -1379,7 +1381,7 @@ impl<T: Transport> AppController<T> {
             if let KindForm::Secret(s) = &mut form.kind {
                 s.size = size;
                 s.check();
-                if !s.errors.is_empty() {
+                if !s.errors.is_empty() || loading {
                     return;
                 }
             }

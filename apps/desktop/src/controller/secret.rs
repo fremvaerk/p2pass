@@ -11,7 +11,9 @@
 //! Three counters ([`SecretTrack`]):
 //! - `revision` (R62) goes up when a field is added, moved or removed. A file load carries it,
 //!   with the form number and the action generation (R53), so its bytes land only in the field
-//!   that the user chose, or nowhere.
+//!   that the user chose, or nowhere. Each target has its own serial too (R77): of the loads
+//!   started for one field, only the last one lands, whatever order they end in; and while a
+//!   load of the form runs, Save waits ("Loading the file…").
 //! - `changes` (R63) goes up on every change. A measure carries it; the result of an older state
 //!   is dropped.
 //! - `layout` goes up on every change that the window does not draw by itself.
@@ -30,7 +32,7 @@
 //! `dispatch_blocking_finally`; a message names the file, never a folder above it, and never a
 //! byte of its content. The panels (`rfd`) open in the bridge, which hands over the path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
@@ -55,6 +57,8 @@ const DUPLICATE_NAME: &str = "Two fields have the same name.";
 const LONG_NAME: &str = "A field name can have at most 128 bytes.";
 const FILE_TOO_LARGE: &str = "This file is too large for one item (at most 65,536 bytes).";
 const NOT_REGULAR: &str = "This file cannot be loaded: it is not a regular file.";
+/// R77: the meter while a file of the form loads.
+const LOADING: &str = "Loading the file…";
 /// R64: the detail line of the flag (the form's toggle has the same label, `secret_edit.slint`).
 pub const CONFIRM_LINE: &str = "Ask before a connected app uses this item";
 /// The detail row of a field is `field:<name>` (names are unique, ADR 0023), apart from the
@@ -120,6 +124,16 @@ impl FieldValueForm {
 }
 
 impl SecretForm {
+    /// The meter line: "Loading the file…" while a file of the form loads (R77, `loading`),
+    /// else `size_text`.
+    pub fn meter_text(&self, loading: bool) -> String {
+        if loading {
+            LOADING.to_owned()
+        } else {
+            self.size_text()
+        }
+    }
+
     /// The meter: "1,234 of 65,536 bytes"; empty before the first measure (no record is 0
     /// bytes).
     pub fn size_text(&self) -> String {
@@ -215,13 +229,14 @@ impl SecretForm {
 }
 
 /// Where the bytes of a file go (R62): the action generation (R53), the form's number, its
-/// revision, and the field.
+/// revision, the field, and the target's own serial (R77).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FileTarget {
     pub generation: u64,
     pub form: u64,
     pub revision: u64,
     pub field: usize,
+    pub serial: u64,
 }
 
 /// The state of the form that a measure is for (R63): the form's number and its change count.
@@ -239,6 +254,12 @@ pub(super) struct SecretTrack {
     changes: u64,
     layout: u64,
     timer: Option<tokio::task::AbortHandle>,
+    /// R77: the last serial given to a file target.
+    serials: u64,
+    /// R77: the serial of the last load started for each (form, field).
+    latest: HashMap<(u64, usize), u64>,
+    /// R77: the loads that run (they end in any session): serial → form.
+    pending: HashMap<u64, u64>,
     pub(super) measures: u64,
     pub(super) files: u64,
 }
@@ -628,46 +649,100 @@ impl<T: Transport> AppController<T> {
 
     // ------------------------------------------------------------------------------- files
 
-    /// Where the bytes of a file for field `field` of the open Secret form go (R62); `None`
-    /// without such a field. The bridge takes it before the open panel shows.
-    pub fn file_target(&self, field: usize) -> Option<FileTarget> {
+    /// Where the bytes of a file for field `field` of the open Secret form go (R62), with a new
+    /// serial (R77); `None` without such a field, and for a text field. The bridge takes it
+    /// before the open panel shows.
+    pub fn file_target(&mut self, field: usize) -> Option<FileTarget> {
         let (form, number) = self.secret_form()?;
-        (field < form.fields.len()).then_some(FileTarget {
-            generation: self.ui.action_generation,
+        if !matches!(form.fields.get(field)?.value, FieldValueForm::Bytes { .. }) {
+            return None;
+        }
+        let (generation, revision) = (self.ui.action_generation, self.secret.revision);
+        self.secret.serials += 1;
+        Some(FileTarget {
+            generation,
             form: number,
-            revision: self.secret.revision,
+            revision,
             field,
+            serial: self.secret.serials,
         })
     }
 
-    /// "Load from file…" for `target`, with the file that the open panel gave (R62).
+    /// `target` still names the same bytes field of the same form: the same action generation
+    /// (R53), form, revision (R62) and field.
+    fn target_current(&self, target: &FileTarget) -> bool {
+        self.secret_form().is_some_and(|(form, number)| {
+            number == target.form
+                && self.ui.action_generation == target.generation
+                && self.secret.revision == target.revision
+                && matches!(
+                    form.fields.get(target.field).map(|f| &f.value),
+                    Some(FieldValueForm::Bytes { .. })
+                )
+        })
+    }
+
+    /// The panel gave a file for `target`: its load starts (R77). It is now the field's last
+    /// load, and the form's Save waits for it. `false` for a target that is not current: no load
+    /// then. A target whose panel was cancelled never starts, so it changes nothing.
+    pub fn begin_secret_load(&mut self, target: FileTarget) -> bool {
+        if !self.target_current(&target) {
+            return false;
+        }
+        let track = &mut self.secret;
+        track.latest.retain(|(form, _), _| *form == target.form);
+        track
+            .latest
+            .insert((target.form, target.field), target.serial);
+        track.pending.insert(target.serial, target.form);
+        true
+    }
+
+    /// The load with `serial` has ended (in any session, also after a panic).
+    pub fn end_secret_load(&mut self, serial: u64) {
+        self.secret.pending.remove(&serial);
+    }
+
+    /// A load of the open Secret form runs (R77): its meter says so and Save waits.
+    pub fn secret_loading(&self) -> bool {
+        self.secret_form()
+            .is_some_and(|(_, number)| self.secret.pending.values().any(|f| *f == number))
+    }
+
+    /// "Load from file…" for `target`, with the file that the open panel gave (R62, R77).
     pub fn secret_load_file(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
         target: FileTarget,
         path: PathBuf,
     ) {
+        if !Self::guard(this).begin_secret_load(target) {
+            return;
+        }
         Self::dispatch_blocking_finally(
             this,
             rt,
             move || read_file(&path),
-            |c| {
+            move |c| {
                 c.secret.files += 1;
+                c.end_secret_load(target.serial);
                 Vec::new()
             },
             move |c, result| c.apply_secret_load(target, result),
         );
     }
 
-    /// The result of a file load for `target` (R62): the bytes replace the field's value only
-    /// while the target is current (the same action generation, form, revision and field); a
-    /// failure shows its message in the form. Public so that a test can give it a stale target.
+    /// The result of a file load for `target` (R62, R77): the bytes replace the field's value
+    /// only while the target is current (the same action generation, form, revision and field)
+    /// and its load is the field's last one; a failure shows its message in the form. Public so
+    /// that a test can give it a stale target.
     pub fn apply_secret_load(
         &mut self,
         target: FileTarget,
         result: std::result::Result<Zeroizing<Vec<u8>>, String>,
     ) -> Vec<Followup> {
-        if self.file_target(target.field) != Some(target) {
+        let last = self.secret.latest.get(&(target.form, target.field));
+        if !self.target_current(&target) || last != Some(&target.serial) {
             return Vec::new();
         }
         let Some(form) = self.ui.edit.as_mut() else {

@@ -1177,7 +1177,7 @@ fn secret_edit_form(size: usize, errors: Vec<String>) -> EditForm {
 /// `form` in the edit pane, through the bridge's own mapping (`render_edit`, `render_secret`).
 fn show_secret_form(app: &AppWindow, form: &EditForm) {
     bridge::render_edit(app, Some(form), None, None);
-    bridge::render_secret(app, Some(form), 1);
+    bridge::render_secret(app, Some(form), 1, false);
 }
 
 /// A stored Secret: a concealed text (`SECRET`) and a file of `marker_bytes()`.
