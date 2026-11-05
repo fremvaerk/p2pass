@@ -1136,6 +1136,13 @@ impl<T: Transport> AppController<T> {
         true
     }
 
+    /// R56: the app quits. The copy still on the clipboard is cleared (one try, the same
+    /// unchanged-only rule as a lock: a clipboard that changed since the copy stays). Both quit
+    /// paths of `main` call it before the runtime stops.
+    pub fn prepare_quit(&mut self) {
+        self.clear_clipboard_if_unchanged(None);
+    }
+
     /// The clear timer of copy `copy` (R17): `spawn_ui` itself, not the epoch-guarded
     /// `dispatch`, so a new session does not cancel it. The sleep is built inside the async
     /// block, on a runtime worker (`tokio::time::sleep` panics outside the runtime). Its `done`

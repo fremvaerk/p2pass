@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use p2pass_desktop::bridge;
@@ -96,6 +96,7 @@ fn run() -> Result<(), String> {
     AppController::start_relay_poll(&ctl, &rt.handle());
 
     let quit = Rc::new(Quit(Cell::new(Some(QuitParts {
+        ctl: Arc::clone(&ctl),
         rt,
         node,
         transport,
@@ -131,18 +132,22 @@ struct Quit(Cell<Option<QuitParts>>);
 
 /// What the quit sequence stops.
 struct QuitParts {
+    /// R56: its copy leaves the clipboard first.
+    ctl: Arc<Mutex<AppController<IrohTransport>>>,
     rt: Rt,
     node: Node<IrohTransport>,
     transport: Arc<IrohTransport>,
 }
 
 impl Quit {
-    /// `node.shutdown()`, then `transport.close()` (a drop without `close()` keeps the
-    /// connections about 60 s and iroh logs an error, 1C), at most 5 s together; then at most
-    /// 1 s for the runtime (`Rt::quit`, R23). The main thread waits on a std channel, so the
-    /// bound holds also when synchronous work blocks both async workers.
+    /// R56: first the clipboard (the copy p2pass put there, if it is still there: its 90 s timer
+    /// stops with the runtime). Then `node.shutdown()`, then `transport.close()` (a drop without
+    /// `close()` keeps the connections about 60 s and iroh logs an error, 1C), at most 5 s
+    /// together; then at most 1 s for the runtime (`Rt::quit`, R23). The main thread waits on a
+    /// std channel, so the bound holds also when synchronous work blocks both async workers.
     fn run(&self) {
         let Some(QuitParts {
+            ctl,
             rt,
             node,
             transport,
@@ -150,6 +155,18 @@ impl Quit {
         else {
             return;
         };
+        // On the main thread. Only that thread takes the controller's guard; `try_lock` so that a
+        // quit that ever came while it is held skips the clear instead of waiting for itself.
+        match ctl.try_lock() {
+            Ok(mut c) => c.prepare_quit(),
+            Err(TryLockError::Poisoned(c)) => c.into_inner().prepare_quit(),
+            Err(TryLockError::WouldBlock) => {
+                eprintln!(
+                    "p2pass-desktop: the clipboard was not cleared at quit (controller busy)"
+                );
+            }
+        }
+        drop(ctl);
         // `node` and `transport` move into the stop future: they drop on the runtime, when it
         // ends or when the shutdown drops it.
         let stop = async move {

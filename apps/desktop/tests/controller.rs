@@ -3752,3 +3752,30 @@ fn changed_content_is_never_cleared_and_retries_stop() {
     assert_eq!(timers(&rig), 5, "no fourth try");
     assert_eq!(clip.text().as_deref(), Some("hunter2"));
 }
+
+/// R56: quit clears the copy that is still on the clipboard; a clipboard that another app changed
+/// stays. (No real quit here: `Quit::run` calls this before it stops the runtime.)
+#[test]
+fn prepare_quit_clears_our_copy_only() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let clip = rig.clipboard(d).clone();
+    open_entry(&rig, d, work, bank.entry_id);
+
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    rig.guard(d).prepare_quit();
+    assert_eq!(clip.text(), None, "our copy is cleared");
+
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 2, WAIT);
+    clip.set_text("mine");
+    rig.guard(d).prepare_quit();
+    assert_eq!(
+        clip.text().as_deref(),
+        Some("mine"),
+        "another app's content stays"
+    );
+}
