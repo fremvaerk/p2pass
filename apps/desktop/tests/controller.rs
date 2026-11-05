@@ -3955,3 +3955,40 @@ fn a_save_that_ends_without_a_result_frees_its_form() {
         "its form is free again"
     );
 }
+
+/// R60 (m5): an item whose read fails can still be deleted; the confirmation names its list row.
+#[test]
+fn an_unreadable_item_can_be_deleted() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login("Bank", "me");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    rig.settle(|c| vm(c).rows.len() == 1, WAIT);
+    open_entry(&rig, d, work, bank.entry_id);
+    rig.guard(d)
+        .apply_detail(work, bank.entry_id, Err(Error::NotFound));
+    assert_eq!(
+        detail(&rig.guard(d)).and_then(|x| x.error).as_deref(),
+        Some(UNREADABLE)
+    );
+    rig.guard(d).delete_entry();
+    match rig.guard(d).ui.modals.front() {
+        Some(Modal::Confirm {
+            text,
+            action: ConfirmAction::DeleteEntry { vault, entry },
+        }) => {
+            assert_eq!((*vault, *entry), (work, bank.entry_id));
+            assert!(text.starts_with("Delete “Bank”?"), "{text}");
+        }
+        other => panic!("no delete confirmation: {other:?}"),
+    }
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.settle(
+        |c| c.ui.selected_entry.is_none() && vm(c).rows.is_empty(),
+        WAIT,
+    );
+    assert!(matches!(
+        rig.core(d).entry().get(work, bank.entry_id),
+        Err(Error::NotFound)
+    ));
+}

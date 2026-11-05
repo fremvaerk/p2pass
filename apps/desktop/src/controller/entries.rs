@@ -1461,13 +1461,19 @@ impl<T: Transport> AppController<T> {
     // --------------------------------------------------------- delete, lost versions
 
     /// "Delete": the confirmation first (R12: the delete syncs to every device of the vault,
-    /// and v1 has no restore).
+    /// and v1 has no restore). Also for an item whose read failed (R11): only the ids count.
     pub fn delete_entry(&mut self) {
-        let Some((vault, entry, title)) = self.shown_detail().and_then(|d| {
-            let view = d.view.as_ref()?;
-            Some((d.vault, d.entry, view.title.clone()))
-        }) else {
+        let Some(detail) = self.shown_detail() else {
             return;
+        };
+        let (vault, entry) = (detail.vault, detail.entry);
+        // R60 (m5): an item whose read failed has no view; its list row names it.
+        let title = match &detail.view {
+            Some(view) => view.title.clone(),
+            None => self
+                .summary(entry)
+                .map(|s| s.title.clone())
+                .unwrap_or_default(),
         };
         self.ui.modals.push_front(Modal::Confirm {
             text: delete_text(&title),

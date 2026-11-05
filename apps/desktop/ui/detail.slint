@@ -263,7 +263,8 @@ export component DetailPane inherits Rectangle {
                     }
                 }
 
-                if DetailState.error == "": VerticalLayout {
+                // Also for an item that could not be read (R11): it can still go.
+                VerticalLayout {
                     alignment: center;
                     PrimaryButton {
                         width: 72px;
