@@ -235,6 +235,10 @@ fn main() {
         "actions_reach_their_callbacks",
         actions_reach_their_callbacks,
     );
+    check(
+        "edit_fields_clear_on_new_session",
+        edit_fields_clear_on_new_session,
+    );
     finish();
 }
 
@@ -1590,6 +1594,45 @@ fn actions_reach_their_callbacks() -> Result<String, String> {
         return Err(format!("calls {:?}, expected {expected:?}", calls.borrow()));
     }
     Ok(" (a row, Show, Hide, Copy ×3, Edit, Delete, Dismiss, New → Login)".into())
+}
+
+/// R50 (R25 extended): a new session while the form stays mounted (an event lag keeps the main
+/// page) empties every kind of edit field by itself: a `TextField`, a `PasswordField` and a
+/// `TextArea`, typed into and then the `Session` epoch changed, as `render` does after
+/// `new_session()`.
+fn edit_fields_clear_on_new_session() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &with_detail(2, card_detail()));
+    bridge::render_edit(
+        &app,
+        Some(&EditForm::new(
+            vault_id(1),
+            Some(entry_id(2)),
+            None,
+            KindForm::Card(Default::default()),
+        )),
+        None,
+        None,
+    );
+    settle();
+    for (label, text) in [("Title", "Visa"), ("Number", SECRET), ("Notes", "limit")] {
+        click(&app, &one_field(&app, label)?);
+        type_text(&app, text);
+    }
+    let edit = app.global::<EditState>();
+    let typed = [edit.get_title(), edit.get_number(), edit.get_notes()];
+    if typed != ["Visa", SECRET, "limit"] {
+        return Err(format!("the typing gave {typed:?}"));
+    }
+    let session = app.global::<Session>();
+    session.set_epoch(session.get_epoch() + 1);
+    settle();
+    let left = [edit.get_title(), edit.get_number(), edit.get_notes()];
+    app.hide().map_err(|e| e.to_string())?;
+    if left.iter().any(|t| !t.is_empty()) {
+        return Err(format!("after the new session the fields hold {left:?}"));
+    }
+    Ok(" (Title, Number and Notes typed, then a new session: all three empty)".into())
 }
 
 // ------------------------------------------------------------------------ PasswordField

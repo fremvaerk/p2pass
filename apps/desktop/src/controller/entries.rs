@@ -1060,6 +1060,9 @@ impl<T: Transport> AppController<T> {
     /// Clears the clipboard if it still holds the last copy: with `Some(n)` (the timer of copy
     /// `n`) only while no newer copy came; with `None` (a new session, R17) at once. A clipboard
     /// that changed since the copy stays as it is, and is then not p2pass's any more.
+    ///
+    /// One `copied` slot is enough: each copy replaces it, and a timer passes the number check
+    /// only while its copy is the newest, so the slot then belongs to that copy.
     pub(super) fn clear_clipboard_if_unchanged(&mut self, copy: Option<u64>) {
         if copy.is_some_and(|n| n != self.clipboard_copies) {
             return;
