@@ -1,9 +1,14 @@
 //! The clipboard of the controller's Copy action (Task 6, SQ15). The app writes the macOS
 //! pasteboard with arboard; the tests use a memory slot, so no test touches the system
 //! clipboard. Nothing here knows when to clear: the controller decides (90 s, lock, R17).
+//!
+//! R52: a copy is marked concealed (arboard's `exclude_from_history` adds the type
+//! `org.nspasteboard.ConcealedType`), which clipboard managers honour by keeping it out of their
+//! history. arboard 3.7 has no `org.nspasteboard.TransientType`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use arboard::SetExtApple;
 use zeroize::Zeroizing;
 
 /// Where a copy goes.
@@ -39,11 +44,12 @@ impl MemoryClipboard {
 }
 
 impl Clipboard {
-    /// Replaces the clipboard's content with `text`. The error text names no content.
+    /// Replaces the clipboard's content with `text`, marked concealed (R52). The error text names
+    /// no content.
     pub fn set_text(&mut self, text: &str) -> Result<(), String> {
         match self {
             Clipboard::Arboard => arboard::Clipboard::new()
-                .and_then(|mut c| c.set_text(text))
+                .and_then(|mut c| c.set().exclude_from_history().text(text))
                 .map_err(|e| e.to_string()),
             Clipboard::Memory(slot) => {
                 slot.set_text(text);
