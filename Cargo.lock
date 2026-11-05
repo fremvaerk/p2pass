@@ -5056,6 +5056,7 @@ dependencies = [
 name = "p2pass-desktop"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "block2 0.6.2",
  "i-slint-backend-testing",
  "objc2 0.6.5",

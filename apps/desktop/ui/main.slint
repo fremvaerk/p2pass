@@ -1,11 +1,13 @@
 // The main window (§8, Task 5): a toolbar with the search, then three panes — the sidebar
 // (vaults with their folders and "No folder", and the kinds), the entry list, and the detail
-// pane (Task 6). Banners and the status line of the selected vault sit over the list and the
-// detail. Layout, styling and bindings only: `MainState` comes from the controller.
+// pane or the edit form (Task 6). Banners and the status line of the selected vault sit over the
+// list and the detail. Layout, styling and bindings only: `MainState` comes from the controller.
 
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { MainState } from "main_model.slint";
+import { DetailPane } from "detail.slint";
+import { EditPane, EditState } from "edit.slint";
 import { BannerView } from "widgets/banner.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { IconButton, PrimaryButton } from "widgets/buttons.slint";
@@ -32,6 +34,7 @@ export component MainPage inherits Rectangle {
     // The "About sync" sheet: static text, so its open state lives here.
     property <bool> about-open: false;
     property <bool> naming: MainState.create-vault-open;
+    property <bool> confirming: MainState.confirm-open;
 
     background: Theme.bg;
 
@@ -51,12 +54,17 @@ export component MainPage inherits Rectangle {
             keys.focus();
         }
     }
+    changed confirming => {
+        if !self.confirming {
+            keys.focus();
+        }
+    }
 
     // ⌘K (Slint's `control` is ⌘ on macOS) focuses the search, also from inside a field.
     keys := FocusScope {
         capture-key-pressed(event) => {
             // R42: not while a sheet is open (its keys are its own).
-            if MainState.create-vault-open || root.about-open {
+            if MainState.create-vault-open || root.about-open || MainState.confirm-open {
                 return reject;
             }
             if event.modifiers.control && (event.text == "k" || event.text == "K") {
@@ -248,12 +256,73 @@ export component MainPage inherits Rectangle {
                                     padding-bottom: 10px;
                                     spacing: 3px;
 
-                                    ClippedText {
-                                        min-width: 24px;
-                                        text: MainState.list-title;
-                                        text-color: Theme.text;
-                                        font-size: 18px;
-                                        font-weight: 600;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+
+                                        ClippedText {
+                                            horizontal-stretch: 1;
+                                            min-width: 24px;
+                                            text: MainState.list-title;
+                                            text-color: Theme.text;
+                                            font-size: 18px;
+                                            font-weight: 600;
+                                        }
+
+                                        // Task 6: the new-item menu (no passkey, SQ12).
+                                        if MainState.can-create: VerticalLayout {
+                                            alignment: center;
+                                            IconButton {
+                                                text: "+";
+                                                label: "New item";
+                                                clicked => {
+                                                    new-menu.show();
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    new-menu := PopupWindow {
+                                        x: 320px - 16px - 180px;
+                                        y: 34px;
+                                        width: 180px;
+
+                                        Rectangle {
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: Theme.border-strong;
+                                            background: Theme.card;
+
+                                            VerticalLayout {
+                                                padding: 4px;
+
+                                                for kind in MainState.new-kinds: Rectangle {
+                                                    height: 28px;
+                                                    border-radius: 6px;
+                                                    background: menu-touch.has-hover ? Theme.row-hover : transparent;
+                                                    accessible-role: button;
+                                                    accessible-label: "New " + kind.label;
+                                                    accessible-action-default => {
+                                                        MainState.new-entry(kind.kind);
+                                                    }
+
+                                                    menu-touch := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => {
+                                                            MainState.new-entry(kind.kind);
+                                                        }
+                                                    }
+
+                                                    Text {
+                                                        x: 10px;
+                                                        text: kind.label;
+                                                        color: Theme.text;
+                                                        font-size: 13px;
+                                                        vertical-alignment: center;
+                                                        accessible-role: none;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
 
                                     // The folder elides; the kind filter and the count stay (R42).
@@ -330,6 +399,9 @@ export component MainPage inherits Rectangle {
                                             width: parent.width - 16px;
                                             item: entry;
                                             selected: entry.key == MainState.selected-entry;
+                                            clicked => {
+                                                MainState.select-entry(entry.key);
+                                            }
                                         }
                                     }
                                 }
@@ -341,10 +413,20 @@ export component MainPage inherits Rectangle {
                             background: Theme.border;
                         }
 
-                        // The detail pane (Task 6).
+                        // The detail pane, or the edit form (Task 6).
                         Rectangle {
                             horizontal-stretch: 1;
                             background: Theme.detail-bg;
+
+                            if !EditState.open: DetailPane {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            if EditState.open: EditPane {
+                                width: 100%;
+                                height: 100%;
+                            }
                         }
                     }
                 }
@@ -396,6 +478,46 @@ export component MainPage inherits Rectangle {
                 enabled: !MainState.create-vault-busy;
                 clicked => {
                     MainState.create-vault(name.text);
+                }
+            }
+        }
+    }
+
+    // Task 6: the confirmation of an action (R12: the delete of an item).
+    if MainState.confirm-open: Sheet {
+        title: MainState.confirm-title;
+        init => {
+            self.focus();
+        }
+        dismissed => {
+            MainState.confirm-dismissed();
+        }
+
+        Text {
+            text: MainState.confirm-text;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            PrimaryButton {
+                width: 96px;
+                text: "Cancel";
+                secondary: true;
+                clicked => {
+                    MainState.confirm-dismissed();
+                }
+            }
+
+            PrimaryButton {
+                width: 96px;
+                text: MainState.confirm-button;
+                clicked => {
+                    MainState.confirm-accepted();
                 }
             }
         }

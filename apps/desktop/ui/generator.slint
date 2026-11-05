@@ -1,0 +1,329 @@
+// The password generator panel of the Login form (§8, SQ14, Task 6): characters (length 4 to
+// 128, the four sets) or a passphrase (3 to 20 words, separator, capitals). Each change asks the
+// controller for a new value (`changed`); core generates it, or refuses the choices (the message
+// shows instead). "Use" puts the value into the password field. Layout and bindings only.
+
+import { CheckBox, Slider } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
+import { TextField } from "widgets/text_field.slint";
+
+// The choices (`controller::GeneratorOptions`).
+export struct GeneratorItem {
+    passphrase: bool,
+    length: int,
+    lower: bool,
+    upper: bool,
+    digits: bool,
+    symbols: bool,
+    words: int,
+    separator: string,
+    capitalize: bool,
+}
+
+// One half of the "Characters | Words" switch.
+component ModeButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked();
+
+    width: caption.preferred-width + 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: root.selected ? Theme.card : (touch.has-hover ? Theme.row-hover : transparent);
+    border-width: root.selected ? 1px : 0px;
+    border-color: Theme.border-strong;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    caption := Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: 12px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+export component GeneratorPanel inherits Rectangle {
+    in property <GeneratorItem> options;
+    // What core made of the choices; empty when it refused them.
+    in property <string> value;
+    // Why core refused the choices; empty for none.
+    in property <string> error;
+    callback changed(GeneratorItem);
+    callback use-value();
+    callback close();
+
+    // A copy of the choices with one change, for `changed`.
+    property <GeneratorItem> draft;
+
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.card;
+    accessible-role: groupbox;
+    accessible-label: "Password generator";
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 4px;
+
+            Rectangle {
+                width: modes.preferred-width + 4px;
+                height: 28px;
+                border-radius: 8px;
+                background: Theme.sidebar;
+
+                modes := HorizontalLayout {
+                    padding: 2px;
+                    spacing: 2px;
+
+                    ModeButton {
+                        text: "Characters";
+                        selected: !root.options.passphrase;
+                        clicked => {
+                            root.draft = root.options;
+                            root.draft.passphrase = false;
+                            root.changed(root.draft);
+                        }
+                    }
+
+                    ModeButton {
+                        text: "Words";
+                        selected: root.options.passphrase;
+                        clicked => {
+                            root.draft = root.options;
+                            root.draft.passphrase = true;
+                            root.changed(root.draft);
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            PrimaryButton {
+                width: 72px;
+                text: "Close";
+                secondary: true;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+
+        if !root.options.passphrase: HorizontalLayout {
+            spacing: 10px;
+
+            Text {
+                width: 56px;
+                text: "Length";
+                color: Theme.text;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            Slider {
+                horizontal-stretch: 1;
+                minimum: 4;
+                maximum: 128;
+                step: 1;
+                value: root.options.length;
+                accessible-label: "Length";
+                changed(length) => {
+                    root.draft = root.options;
+                    root.draft.length = Math.round(length);
+                    root.changed(root.draft);
+                }
+            }
+
+            Text {
+                width: 32px;
+                text: root.options.length;
+                color: Theme.text;
+                font-size: 12px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.options.passphrase: HorizontalLayout {
+            spacing: 16px;
+
+            CheckBox {
+                text: "a–z";
+                checked: root.options.lower;
+                toggled => {
+                    root.draft = root.options;
+                    root.draft.lower = self.checked;
+                    root.changed(root.draft);
+                }
+            }
+
+            CheckBox {
+                text: "A–Z";
+                checked: root.options.upper;
+                toggled => {
+                    root.draft = root.options;
+                    root.draft.upper = self.checked;
+                    root.changed(root.draft);
+                }
+            }
+
+            CheckBox {
+                text: "0–9";
+                checked: root.options.digits;
+                toggled => {
+                    root.draft = root.options;
+                    root.draft.digits = self.checked;
+                    root.changed(root.draft);
+                }
+            }
+
+            CheckBox {
+                text: "!#$%";
+                checked: root.options.symbols;
+                toggled => {
+                    root.draft = root.options;
+                    root.draft.symbols = self.checked;
+                    root.changed(root.draft);
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        if root.options.passphrase: HorizontalLayout {
+            spacing: 10px;
+
+            Text {
+                width: 56px;
+                text: "Words";
+                color: Theme.text;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            Slider {
+                horizontal-stretch: 1;
+                minimum: 3;
+                maximum: 20;
+                step: 1;
+                value: root.options.words;
+                accessible-label: "Words";
+                changed(words) => {
+                    root.draft = root.options;
+                    root.draft.words = Math.round(words);
+                    root.changed(root.draft);
+                }
+            }
+
+            Text {
+                width: 32px;
+                text: root.options.words;
+                color: Theme.text;
+                font-size: 12px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.options.passphrase: HorizontalLayout {
+            spacing: 16px;
+
+            TextField {
+                width: 120px;
+                label: "Separator";
+                text: root.options.separator;
+                edited(separator) => {
+                    root.draft = root.options;
+                    root.draft.separator = separator;
+                    root.changed(root.draft);
+                }
+            }
+
+            CheckBox {
+                text: "Capitalize";
+                checked: root.options.capitalize;
+                toggled => {
+                    root.draft = root.options;
+                    root.draft.capitalize = self.checked;
+                    root.changed(root.draft);
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        // The value, or why core refused the choices.
+        Rectangle {
+            min-height: 36px;
+            border-radius: 6px;
+            background: Theme.sidebar;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+
+                Text {
+                    text: root.error != "" ? root.error : root.value;
+                    color: root.error != "" ? Theme.danger : Theme.text;
+                    font-size: 13px;
+                    wrap: char-wrap;
+                    vertical-alignment: center;
+                    accessible-label: root.error != "" ? "Generator message" : "Generated password";
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            PrimaryButton {
+                width: 104px;
+                text: "Regenerate";
+                secondary: true;
+                enabled: root.error == "";
+                clicked => {
+                    root.changed(root.options);
+                }
+            }
+
+            PrimaryButton {
+                width: 72px;
+                text: "Use";
+                enabled: root.value != "";
+                clicked => {
+                    root.use-value();
+                }
+            }
+        }
+    }
+}

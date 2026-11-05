@@ -28,16 +28,18 @@ use p2pass_core::testutil::{
 use p2pass_core::transport::mem::{MemNetwork, MemTransport};
 use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
-    AppController, Banner, BannerAction, ConfirmAction, EditForm, EntryRow, Epoch, Followup,
-    KindForm, LOCAL_NETWORK_SETTINGS_URL, MainVm, Modal, OnlineCheck, Page, RowKey, SidebarRow,
-    SlowTimerProbe, Timing, VaultStatusVm, VaultView,
+    AppController, Banner, BannerAction, CardForm, ConfirmAction, DetailVm, EditForm, EntryDetail,
+    EntryRow, Epoch, FieldRow, Followup, GeneratorOptions, IdentityForm, KindForm,
+    LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, NEW_ITEM_KINDS, OnlineCheck, Page,
+    PasskeyForm, RowKey, SidebarRow, SlowTimerProbe, SshKeyForm, Timing, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
-    Error, Folder, FolderFilter, JoinRequestId, KdfParams, KeyStore, Kind, LockState, Login,
-    MemberInfo, Node, Passkey, PeerId, Sas, Secret, SecretField, SecretValue, SyncStatus, VaultId,
-    VaultSummary,
+    Error, Folder, FolderFilter, Identity, JoinRequestId, KdfParams, KeyStore, Kind, LockState,
+    Login, MemberInfo, Mode, Node, Passkey, PeerId, Sas, Secret, SecretField, SecretValue, SshKey,
+    SyncStatus, VaultId, VaultSummary, code,
 };
+use p2pass_desktop::platform::clipboard::{Clipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -119,6 +121,9 @@ struct Device {
     /// The key store of the core (it shares its items); `None` for a core made elsewhere
     /// (`add_core`).
     keystore: Option<MemoryKeyStore>,
+    /// The clipboard of the controller (Task 6): every device gets its own memory clipboard, so
+    /// no test writes the system clipboard.
+    clipboard: MemoryClipboard,
 }
 
 /// Fields drop in declaration order: the devices and the queued closures before the runtime,
@@ -214,7 +219,10 @@ impl TestRig {
             let _rt = self.rt.tokio().enter();
             Node::start(core.clone(), self.net.transport(core.peer_id()))
         };
-        let ctl = Arc::new(Mutex::new(AppController::new(node.clone(), online)));
+        let mut controller = AppController::new(node.clone(), online);
+        let clipboard = MemoryClipboard::default();
+        controller.set_clipboard(Clipboard::Memory(clipboard.clone()));
+        let ctl = Arc::new(Mutex::new(controller));
         if events {
             AppController::forward_events(&ctl, &self.handle());
         }
@@ -224,8 +232,14 @@ impl TestRig {
             ctl,
             node,
             keystore,
+            clipboard,
         });
         self.devices.len() - 1
+    }
+
+    /// The memory clipboard of device `d`.
+    fn clipboard(&self, d: usize) -> &MemoryClipboard {
+        &self.devices[d].clipboard
     }
 
     /// A new device, set up with `PASSWORD` and settled on page `Main`.
@@ -316,12 +330,19 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
     c.ui.selected_entry = Some(entry);
     c.ui.query = "bank".into();
     c.ui.revealed = Some((entry, "password".into(), Zeroizing::new("hunter2".into())));
-    c.ui.edit = Some(EditForm {
+    // Task 6: the detail of the item, with its one-time code secret.
+    let mut shown = login("bank", "me");
+    shown.entry_id = entry;
+    if let EntryBody::Login(l) = &mut shown.body {
+        l.totp_secret = Some(TOTP_SECRET.into());
+    }
+    c.ui.detail = Some(EntryDetail::of(vault, &shown));
+    c.ui.edit = Some(EditForm::new(
         vault,
-        entry: Some(entry),
-        folder: None,
-        kind: KindForm::Login(Default::default()),
-    });
+        Some(entry),
+        None,
+        KindForm::Login(Default::default()),
+    ));
     c.ui.modals.push_back(Modal::JoinConfirm {
         request: JoinRequestId(7),
         device_name: "Mac B".into(),
@@ -377,6 +398,7 @@ fn assert_entry_state_cleared(c: &Ctl) {
     assert_eq!(c.ui.selected_entry, None);
     assert_eq!(c.ui.query, "");
     assert!(c.ui.revealed.is_none(), "the revealed value is gone");
+    assert!(c.ui.detail.is_none(), "the detail is gone");
     assert!(c.ui.edit.is_none(), "the edit form is gone");
     assert!(c.ui.modals.is_empty(), "every modal is gone");
     assert_eq!(c.ui.toast, None);
@@ -946,13 +968,13 @@ fn lock_clears_all_entry_state() {
     let before = {
         let mut c = rig.guard(d);
         fill_entry_state(&mut c, vault);
-        // R3: a new entry's form with changes (Tasks 6 and 7 build the real forms).
-        c.ui.edit = Some(EditForm {
+        // R3: a new entry's form with typed fields.
+        c.ui.edit = Some(EditForm::new(
             vault,
-            entry: None,
-            folder: None,
-            kind: KindForm::Login(Default::default()),
-        });
+            None,
+            None,
+            login_form("Bank", "me", "hunter2", "https://bank.example", TOTP_SECRET),
+        ));
         assert!(c.ui.revealed.is_some());
         c.epoch()
     };
@@ -2486,4 +2508,1054 @@ fn earlier_slow_sync_timers_are_aborted() {
     play(work, SyncStatus::Syncing);
     let fourth = probe(work).expect("the status apply arms a timer again");
     assert!(!fourth.is_finished());
+}
+
+// ------------------------------------------------------------------------------------ Task 6
+
+/// A base32 TOTP secret: the RFC 6238 SHA-1 key "12345678901234567890".
+const TOTP_SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+/// A concealed value as the detail shows it.
+const MASK: &str = "••••••";
+/// The texts of the detail and the edit form (plan 1D Task 6, verbatim).
+const UNREADABLE: &str = "This item could not be read on this device.";
+const LOST_TEXT: &str = "Another version of this item was saved on another device at the same \
+                         time. It is stored but not shown.";
+const OWN_FORK_TEXT: &str =
+    "Changes saved on this Mac do not sync while its device identity is in use on two computers.";
+/// A private key with line breaks (they must survive the form).
+const PEM: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n\
+                   QUJDREVGR0hJSktMTU5PUFFS\n-----END OPENSSH PRIVATE KEY-----\n";
+
+/// The detail pane now, if an item shows (loaded or failed).
+fn detail(c: &Ctl) -> Option<DetailVm> {
+    vm(c).detail
+}
+
+fn detail_title(c: &Ctl) -> Option<String> {
+    detail(c).map(|d| d.title)
+}
+
+/// The label and value of each detail row.
+fn rows_of(d: &DetailVm) -> Vec<(String, String)> {
+    d.rows
+        .iter()
+        .map(|r| (r.label.clone(), r.value.clone()))
+        .collect()
+}
+
+fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect()
+}
+
+fn field_row(d: &DetailVm, field: &str) -> FieldRow {
+    d.rows
+        .iter()
+        .find(|r| r.field == field)
+        .cloned()
+        .unwrap_or_else(|| panic!("no detail row {field:?}"))
+}
+
+/// Selects `entry` of `vault` on device `d`, as a click on its list row does, and waits until its
+/// detail shows.
+fn open_entry(rig: &TestRig, d: usize, vault: VaultId, entry: EntryId) {
+    AppController::select_entry(rig.ctl(d), &rig.handle(), vault, entry);
+    rig.settle_on(
+        d,
+        |c| c.ui.selected_entry == Some(entry) && detail(c).is_some(),
+        WAIT,
+    );
+}
+
+/// The value that `UiState.revealed` holds, with its entry and field.
+fn revealed(c: &Ctl) -> Option<(EntryId, String, String)> {
+    c.ui.revealed
+        .as_ref()
+        .map(|(e, f, v)| (*e, f.clone(), v.as_str().to_owned()))
+}
+
+fn copies(c: &Ctl) -> u64 {
+    c.entry_stats().copies
+}
+
+fn login_form(title: &str, username: &str, password: &str, urls: &str, totp: &str) -> KindForm {
+    KindForm::Login(LoginForm {
+        title: title.into(),
+        username: username.into(),
+        password: secret(password),
+        urls: urls.into(),
+        totp_secret: secret(totp),
+        notes: String::new(),
+    })
+}
+
+fn set_form_title(form: &mut KindForm, title: &str) {
+    match form {
+        KindForm::Login(f) => f.title = title.into(),
+        KindForm::SshKey(f) => f.title = title.into(),
+        KindForm::Card(f) => f.title = title.into(),
+        KindForm::Identity(f) => f.title = title.into(),
+        _ => panic!("no title in this form"),
+    }
+}
+
+fn set_login_title(entry: &mut Entry, title: &str) {
+    match &mut entry.body {
+        EntryBody::Login(l) => l.title = title.into(),
+        _ => panic!("not a login"),
+    }
+}
+
+fn login_with(title: &str, username: &str, password: &str) -> Entry {
+    let mut e = login(title, username);
+    if let EntryBody::Login(l) = &mut e.body {
+        l.password = password.into();
+    }
+    e
+}
+
+/// A passkey made by a browser (phase 2): binary fields and a creation time.
+fn passkey_entry() -> Entry {
+    Entry::new(EntryBody::Passkey(Passkey {
+        rp_id: "example.org".into(),
+        rp_name: "Example".into(),
+        user_handle: vec![1, 2, 3, 4],
+        user_name: "ala".into(),
+        credential_id: vec![9; 16],
+        private_key: vec![7; 48],
+        // 2023-11-14 22:13:20 UTC.
+        created_at: 1_700_000_000_000,
+    }))
+}
+
+/// A device on page Main with the vault "Work" selected.
+fn add_with_vault(rig: &mut TestRig) -> (usize, VaultId) {
+    let d = rig.add_unlocked("Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+    (d, work)
+}
+
+/// SQ12 aside, every kind of Task 6: a new form, the save, the filled edit form, an edit that
+/// keeps the id and creation time, and a delete that asks first (R12).
+#[test]
+fn crud_login_card_identity_sshkey() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let cases = [
+        (
+            login_form("Bank", "me", "pw-1", "https://bank.example", ""),
+            EntryBody::Login(Login {
+                title: "Bank".into(),
+                username: "me".into(),
+                password: "pw-1".into(),
+                urls: vec!["https://bank.example".into()],
+                totp_secret: None,
+                notes: String::new(),
+            }),
+        ),
+        (
+            KindForm::Card(CardForm {
+                title: "Visa".into(),
+                holder: "Ada Lovelace".into(),
+                number: secret("4111111111111111"),
+                expiry: "12/30".into(),
+                cvv: secret("123"),
+                notes: "travel".into(),
+            }),
+            EntryBody::Card(Card {
+                title: "Visa".into(),
+                holder: "Ada Lovelace".into(),
+                number: "4111111111111111".into(),
+                expiry: "12/30".into(),
+                cvv: "123".into(),
+                notes: "travel".into(),
+            }),
+        ),
+        (
+            KindForm::Identity(IdentityForm {
+                title: "Me".into(),
+                first_name: "Ada".into(),
+                last_name: "Lovelace".into(),
+                city: "London".into(),
+                email: "ada@example.com".into(),
+                ..IdentityForm::default()
+            }),
+            EntryBody::Identity(Identity {
+                title: "Me".into(),
+                first_name: "Ada".into(),
+                middle_name: String::new(),
+                last_name: "Lovelace".into(),
+                company: String::new(),
+                address_line1: String::new(),
+                address_line2: String::new(),
+                city: "London".into(),
+                region: String::new(),
+                postal_code: String::new(),
+                country: String::new(),
+                phone: String::new(),
+                email: "ada@example.com".into(),
+                notes: String::new(),
+            }),
+        ),
+        (
+            KindForm::SshKey(SshKeyForm {
+                title: "Deploy key".into(),
+                private_key_pem: secret(PEM),
+                public_key: "ssh-ed25519 AAAAC3Nza deploy".into(),
+                comment: "ci".into(),
+                confirm_on_use: true,
+            }),
+            EntryBody::SshKey(SshKey {
+                title: "Deploy key".into(),
+                private_key_pem: PEM.into(),
+                public_key: "ssh-ed25519 AAAAC3Nza deploy".into(),
+                comment: "ci".into(),
+                confirm_on_use: true,
+            }),
+        ),
+    ];
+    for (form, body) in cases {
+        let kind = body.kind();
+        let title = body.title().to_owned();
+        // Create: a new form in the selected vault; the saved item is selected.
+        rig.guard(d).new_entry(kind);
+        assert!(
+            rig.guard(d)
+                .ui
+                .edit
+                .as_ref()
+                .is_some_and(|f| f.entry.is_none() && f.vault == work && f.kind.kind() == kind),
+            "{kind:?}: a new form"
+        );
+        AppController::save_edit(rig.ctl(d), &rig.handle(), form.clone());
+        rig.settle(
+            |c| c.ui.edit.is_none() && detail_title(c).as_deref() == Some(title.as_str()),
+            WAIT,
+        );
+        let id = rig
+            .guard(d)
+            .ui
+            .selected_entry
+            .expect("the new item is selected");
+        let saved = rig.core(d).entry().get(work, id).expect("saved");
+        assert_eq!(saved.body, body, "{kind:?}: the form's fields are saved");
+        rig.settle(|c| vm(c).rows.iter().any(|r| r.id == id), WAIT);
+
+        // Edit: the form holds the stored fields; a save keeps the id and the creation time.
+        AppController::edit_entry(rig.ctl(d), &rig.handle());
+        rig.settle(
+            |c| c.ui.edit.as_ref().is_some_and(|f| f.entry == Some(id)),
+            WAIT,
+        );
+        let mut filled = rig.guard(d).ui.edit.as_ref().expect("form").kind.clone();
+        assert!(
+            filled == form,
+            "{kind:?}: the edit form holds the saved fields"
+        );
+        let renamed = format!("{title} 2");
+        set_form_title(&mut filled, &renamed);
+        AppController::save_edit(rig.ctl(d), &rig.handle(), filled);
+        rig.settle(
+            |c| c.ui.edit.is_none() && detail_title(c).as_deref() == Some(renamed.as_str()),
+            WAIT,
+        );
+        let edited = rig.core(d).entry().get(work, id).expect("edited");
+        assert_eq!(edited.body.title(), renamed);
+        assert_eq!(
+            (edited.entry_id, edited.created_at, edited.folder),
+            (saved.entry_id, saved.created_at, saved.folder)
+        );
+
+        // Delete: a confirmation first, then the item is gone.
+        rig.guard(d).delete_entry();
+        let modal = rig.guard(d).ui.modals.front().cloned();
+        match modal {
+            Some(Modal::Confirm {
+                text,
+                action: ConfirmAction::DeleteEntry { vault, entry },
+            }) => {
+                assert_eq!((vault, entry), (work, id));
+                assert!(text.starts_with(&format!("Delete “{renamed}”?")), "{text}");
+            }
+            other => panic!("{kind:?}: no delete confirmation: {other:?}"),
+        }
+        assert!(
+            rig.core(d).entry().get(work, id).is_ok(),
+            "nothing deleted yet"
+        );
+        AppController::confirm_modal(rig.ctl(d), &rig.handle());
+        rig.settle(
+            |c| {
+                c.ui.modals.is_empty()
+                    && c.ui.selected_entry.is_none()
+                    && !vm(c).rows.iter().any(|r| r.id == id)
+            },
+            WAIT,
+        );
+        assert!(matches!(
+            rig.core(d).entry().get(work, id),
+            Err(Error::NotFound)
+        ));
+    }
+}
+
+/// SQ12: a passkey shows its site, names and creation date; its edit form has only the two
+/// names; the new-item menu has no passkey.
+#[test]
+fn passkey_edit_limited_and_no_new_passkey() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    // Task 7 adds Secret.
+    assert_eq!(
+        NEW_ITEM_KINDS,
+        [Kind::Login, Kind::Card, Kind::Identity, Kind::SshKey]
+    );
+    rig.guard(d).new_entry(Kind::Passkey);
+    assert!(rig.guard(d).ui.edit.is_none(), "no passkey form");
+
+    let passkey = passkey_entry();
+    rig.core(d).entry().save(work, &passkey).expect("save");
+    open_entry(&rig, d, work, passkey.entry_id);
+    let shown = detail(&rig.guard(d)).expect("the detail");
+    assert_eq!(
+        (shown.kind, shown.title.as_str()),
+        (Kind::Passkey, "example.org")
+    );
+    assert_eq!(
+        rows_of(&shown),
+        pairs(&[
+            ("Website", "example.org"),
+            ("Name", "Example"),
+            ("User name", "ala"),
+            ("Created", "2023-11-14"),
+        ])
+    );
+    assert!(shown.can_edit);
+
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    let form = rig.guard(d).ui.edit.as_ref().expect("form").kind.clone();
+    assert!(
+        form == KindForm::Passkey(PasskeyForm {
+            rp_name: "Example".into(),
+            user_name: "ala".into(),
+        }),
+        "only the two names"
+    );
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        KindForm::Passkey(PasskeyForm {
+            rp_name: "Example Inc".into(),
+            user_name: "ala@example.org".into(),
+        }),
+    );
+    rig.settle(
+        |c| {
+            c.ui.edit.is_none()
+                && detail(c).is_some_and(|x| field_row(&x, "rp_name").value == "Example Inc")
+        },
+        WAIT,
+    );
+
+    rig.guard(d).delete_entry();
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.selected_entry.is_none(), WAIT);
+    assert!(matches!(
+        rig.core(d).entry().get(work, passkey.entry_id),
+        Err(Error::NotFound)
+    ));
+}
+
+/// A passkey save gets the stored passkey again and changes only `rp_name` and `user_name`.
+#[test]
+fn passkey_save_keeps_binary_fields_and_created_at() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let passkey = passkey_entry();
+    rig.core(d).entry().save(work, &passkey).expect("save");
+    let stored = rig
+        .core(d)
+        .entry()
+        .get(work, passkey.entry_id)
+        .expect("get");
+    open_entry(&rig, d, work, passkey.entry_id);
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        KindForm::Passkey(PasskeyForm {
+            rp_name: "Renamed".into(),
+            user_name: "new-user".into(),
+        }),
+    );
+    rig.settle(
+        |c| {
+            c.ui.edit.is_none()
+                && detail(c).is_some_and(|x| field_row(&x, "user_name").value == "new-user")
+        },
+        WAIT,
+    );
+    let after = rig
+        .core(d)
+        .entry()
+        .get(work, passkey.entry_id)
+        .expect("get");
+    let (EntryBody::Passkey(before), EntryBody::Passkey(now)) = (&stored.body, &after.body) else {
+        panic!("not a passkey");
+    };
+    assert_eq!(
+        (now.rp_name.as_str(), now.user_name.as_str()),
+        ("Renamed", "new-user")
+    );
+    assert_eq!(
+        (
+            &now.rp_id,
+            &now.user_handle,
+            &now.credential_id,
+            &now.private_key,
+            now.created_at
+        ),
+        (
+            &before.rp_id,
+            &before.user_handle,
+            &before.credential_id,
+            &before.private_key,
+            before.created_at
+        )
+    );
+    assert_eq!(
+        (after.entry_id, after.created_at),
+        (stored.entry_id, stored.created_at)
+    );
+}
+
+/// A Login form takes one URL per line (trimmed, empty lines dropped) and an empty one-time code
+/// secret as none; the edit form joins the URLs with line breaks. The detail shows the code.
+#[test]
+fn login_urls_one_per_line_and_empty_totp_is_none() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).new_entry(Kind::Login);
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        login_form(
+            "Shop",
+            "me",
+            "pw",
+            " https://a.example \n\nhttps://b.example\n   \n",
+            "",
+        ),
+    );
+    rig.settle(
+        |c| c.ui.edit.is_none() && c.ui.selected_entry.is_some(),
+        WAIT,
+    );
+    let id = rig.guard(d).ui.selected_entry.expect("selected");
+    let EntryBody::Login(saved) = rig.core(d).entry().get(work, id).expect("get").body else {
+        panic!("not a login");
+    };
+    assert_eq!(saved.urls, ["https://a.example", "https://b.example"]);
+    assert_eq!(saved.totp_secret, None);
+
+    rig.settle(|c| detail(c).is_some(), WAIT);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(
+        rows_of(&shown),
+        pairs(&[
+            ("Username", "me"),
+            ("Password", MASK),
+            ("Website", "https://a.example"),
+            ("Website", "https://b.example"),
+        ])
+    );
+    assert!(shown.totp.is_none(), "no one-time code");
+
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    let form = rig.guard(d).ui.edit.as_ref().expect("form").kind.clone();
+    assert!(
+        form == login_form(
+            "Shop",
+            "me",
+            "pw",
+            "https://a.example\nhttps://b.example",
+            ""
+        ),
+        "the URLs one per line, no secret"
+    );
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        login_form("Shop", "me", "pw", "https://a.example", TOTP_SECRET),
+    );
+    rig.settle(
+        |c| c.ui.edit.is_none() && detail(c).is_some_and(|x| x.totp.is_some()),
+        WAIT,
+    );
+    let EntryBody::Login(saved) = rig.core(d).entry().get(work, id).expect("get").body else {
+        panic!("not a login");
+    };
+    assert_eq!(saved.totp_secret.as_deref(), Some(TOTP_SECRET));
+    // RFC 6238, SHA-1, T = 59 s: 94287082, of which the 6-digit code is the last six digits.
+    let at_59 = rig
+        .guard(d)
+        .detail_vm(59)
+        .expect("detail")
+        .totp
+        .expect("a code");
+    assert_eq!((at_59.code.as_str(), at_59.seconds_left), ("287082", 1));
+    assert_eq!(
+        code(TOTP_SECRET, 59).expect("code"),
+        ("287082".to_owned(), 1)
+    );
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert!(
+        field_row(&shown, "totp").concealed,
+        "the secret is concealed"
+    );
+}
+
+/// §8, §7: a concealed value shows only after a click, from a new `get` each time, and only in
+/// `UiState.revealed`: one value at a time; hide and a selection change drop it.
+#[test]
+fn reveal_is_one_shot_and_cleared_on_selection_change() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    let visa = card("Visa");
+    for e in [&bank, &visa] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    open_entry(&rig, d, work, bank.entry_id);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    let password = field_row(&shown, "password");
+    assert_eq!(
+        (
+            password.value.as_str(),
+            password.concealed,
+            password.copyable
+        ),
+        (MASK, true, true)
+    );
+    assert!(revealed(&rig.guard(d)).is_none());
+
+    AppController::reveal(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| c.ui.revealed.is_some(), WAIT);
+    assert_eq!(
+        revealed(&rig.guard(d)),
+        Some((bank.entry_id, "password".into(), "hunter2".into()))
+    );
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(
+        field_row(&shown, "password").value,
+        MASK,
+        "the value is not in the view model"
+    );
+    rig.guard(d).hide();
+    assert!(revealed(&rig.guard(d)).is_none(), "hide drops it");
+
+    // Nothing is cached: the next reveal reads the item again.
+    let mut changed = rig.core(d).entry().get(work, bank.entry_id).expect("get");
+    if let EntryBody::Login(l) = &mut changed.body {
+        l.password = "hunter3".into();
+    }
+    rig.core(d).entry().save(work, &changed).expect("save");
+    AppController::reveal(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(
+        |c| revealed(c).is_some_and(|(_, _, v)| v == "hunter3"),
+        WAIT,
+    );
+
+    // A selection change drops it at once.
+    AppController::select_entry(rig.ctl(d), &rig.handle(), work, visa.entry_id);
+    assert!(
+        revealed(&rig.guard(d)).is_none(),
+        "a new selection drops it"
+    );
+    rig.settle(|c| detail_title(c).as_deref() == Some("Visa"), WAIT);
+    // One value at a time.
+    AppController::reveal(rig.ctl(d), &rig.handle(), "number");
+    rig.settle(|c| revealed(c).is_some_and(|(_, f, _)| f == "number"), WAIT);
+    AppController::reveal(rig.ctl(d), &rig.handle(), "cvv");
+    rig.settle(
+        |c| revealed(c) == Some((visa.entry_id, "cvv".into(), "123".into())),
+        WAIT,
+    );
+    // A vault row click (a list change) drops it too.
+    select(&rig, d, RowKey::NoFolder(work));
+    assert!(revealed(&rig.guard(d)).is_none());
+    assert!(rig.guard(d).ui.selected_entry.is_none());
+}
+
+/// SQ15, R17, R48: a copy clears after `Timing::clipboard_clear_after` (90 s; 300 ms here), and
+/// at once on a lock, but only while the clipboard still holds the copied value. A copy that a
+/// lock raced writes nothing (R13).
+#[test]
+fn clipboard_cleared_after_90s_and_on_lock_if_unchanged() {
+    assert_eq!(
+        Timing::DEFAULT.clipboard_clear_after,
+        Duration::from_secs(90)
+    );
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).set_timing(Timing {
+        clipboard_clear_after: Duration::from_millis(300),
+        ..Timing::DEFAULT
+    });
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let clip = rig.clipboard(d).clone();
+    let reopen = |rig: &TestRig| {
+        rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+        open_entry(rig, d, work, bank.entry_id);
+    };
+    reopen(&rig);
+
+    // The timer.
+    let started = Instant::now();
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("hunter2"));
+    rig.settle(|_| clip.text().is_none(), WAIT);
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "cleared after {:?}",
+        started.elapsed()
+    );
+
+    // A lock clears at once.
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 2, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("hunter2"));
+    rig.guard(d).lock();
+    assert_eq!(clip.text(), None, "the lock cleared it");
+
+    // A clipboard that the user changed stays: after the timer, and on a lock.
+    rig.core(d).unlock(PASSWORD).expect("unlock");
+    reopen(&rig);
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 3, WAIT);
+    clip.set_text("mine");
+    rig.settle(|c| c.entry_stats().clear_timers == 3, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("mine"), "the timer left it");
+    AppController::copy(rig.ctl(d), &rig.handle(), "username");
+    rig.settle(|c| copies(c) == 4, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("me"));
+    clip.set_text("mine too");
+    rig.guard(d).lock();
+    assert_eq!(clip.text().as_deref(), Some("mine too"), "the lock left it");
+
+    // R13: a copy whose read a lock raced writes nothing.
+    rig.core(d).unlock(PASSWORD).expect("unlock");
+    reopen(&rig);
+    let gets = rig.guard(d).entry_stats().gets;
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.guard(d).lock();
+    rig.settle(|c| c.entry_stats().gets > gets, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("mine too"));
+    assert_eq!(copies(&rig.guard(d)), 4);
+}
+
+/// R17: an event lag while unlocked starts a new session (no lock): it clears the clipboard at
+/// once. The timers of the copies, which no epoch change cancels, run later without harm; a
+/// clipboard the user changed before the lag stays.
+#[test]
+fn clipboard_cleared_after_lag_while_unlocked() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).set_timing(Timing {
+        clipboard_clear_after: Duration::from_millis(300),
+        ..Timing::DEFAULT
+    });
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let clip = rig.clipboard(d).clone();
+    let lag = |rig: &TestRig| {
+        let followups = rig.guard(d).on_events_lagged();
+        assert_eq!(rig.guard(d).ui.page, Page::Main, "the lag locks nothing");
+        AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    };
+    let reopen = |rig: &TestRig| {
+        rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+        open_entry(rig, d, work, bank.entry_id);
+    };
+
+    reopen(&rig);
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("hunter2"));
+    lag(&rig);
+    assert_eq!(clip.text(), None, "the new session cleared it");
+
+    reopen(&rig);
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 2, WAIT);
+    lag(&rig);
+    assert_eq!(clip.text(), None);
+    rig.settle(|c| c.entry_stats().clear_timers == 2, WAIT);
+    assert_eq!(clip.text(), None, "both timers ran");
+
+    reopen(&rig);
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 3, WAIT);
+    clip.set_text("mine");
+    lag(&rig);
+    assert_eq!(clip.text().as_deref(), Some("mine"), "the lag left it");
+    rig.settle(|c| c.entry_stats().clear_timers == 3, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("mine"), "the timer left it");
+}
+
+/// The copy counter: the timer of copy A does not clear the newer copy B.
+#[test]
+fn clipboard_timer_of_older_copy_does_not_clear_newer_copy() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).set_timing(Timing {
+        clipboard_clear_after: Duration::from_secs(1),
+        ..Timing::DEFAULT
+    });
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let clip = rig.clipboard(d).clone();
+    open_entry(&rig, d, work, bank.entry_id);
+
+    // Copy A: the write and the timer start in the completion.
+    AppController::copy(rig.ctl(d), &rig.handle(), "password");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    let a = Instant::now();
+    thread::sleep(Duration::from_millis(500));
+    // Copy B.
+    AppController::copy(rig.ctl(d), &rig.handle(), "username");
+    rig.settle(|c| copies(c) == 2, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("me"));
+    thread::sleep((a + Duration::from_millis(1250)).saturating_duration_since(Instant::now()));
+    // A's timer has fired (about 1 s after A), B's has not (about 1.5 s).
+    rig.settle(|c| c.entry_stats().clear_timers >= 1, WAIT);
+    assert_eq!(rig.guard(d).entry_stats().clear_timers, 1);
+    assert_eq!(clip.text().as_deref(), Some("me"), "A's timer left B");
+    rig.settle(|_| clip.text().is_none(), WAIT);
+    assert_eq!(rig.guard(d).entry_stats().clear_timers, 2);
+}
+
+/// The generator options map to `generator::Mode`; the panel of the Login form shows what core
+/// generates, or core's refusal.
+#[test]
+fn generator_options_map_to_core_mode() {
+    let defaults = GeneratorOptions::default();
+    assert_eq!(
+        defaults.mode(),
+        Mode::Chars {
+            length: 20,
+            lower: true,
+            upper: true,
+            digits: true,
+            symbols: true,
+        }
+    );
+    let chars = GeneratorOptions {
+        length: 32,
+        upper: false,
+        symbols: false,
+        ..GeneratorOptions::default()
+    };
+    assert_eq!(
+        chars.mode(),
+        Mode::Chars {
+            length: 32,
+            lower: true,
+            upper: false,
+            digits: true,
+            symbols: false,
+        }
+    );
+    let words = GeneratorOptions {
+        passphrase: true,
+        words: 4,
+        separator: ".".into(),
+        capitalize: true,
+        ..GeneratorOptions::default()
+    };
+    assert_eq!(
+        words.mode(),
+        Mode::Passphrase {
+            words: 4,
+            separator: ".".into(),
+            capitalize: true,
+        }
+    );
+
+    let mut rig = TestRig::new();
+    let (d, _) = add_with_vault(&mut rig);
+    let mut c = rig.guard(d);
+    c.new_entry(Kind::Login);
+    c.open_generator();
+    let value = |c: &Ctl| {
+        let generator = c.ui.edit.as_ref()?.generator.as_ref()?;
+        generator.value.as_ref().map(|v| v.as_str().to_owned())
+    };
+    let error = |c: &Ctl| {
+        c.ui.edit
+            .as_ref()
+            .and_then(|f| f.generator.as_ref())
+            .and_then(|g| g.error.clone())
+    };
+    assert_eq!(value(&c).expect("a first value").chars().count(), 20);
+    c.generate(chars);
+    let v = value(&c).expect("a value");
+    assert_eq!(v.len(), 32);
+    assert!(
+        v.chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+    );
+    c.generate(words);
+    let v = value(&c).expect("a value");
+    let parts: Vec<&str> = v.split('.').collect();
+    assert_eq!(parts.len(), 4, "{v}");
+    assert!(
+        parts
+            .iter()
+            .all(|w| w.starts_with(|ch: char| ch.is_uppercase()))
+    );
+    assert_eq!(error(&c), None);
+    // Core refuses a bad length, a bad word count and no character set.
+    for bad in [
+        GeneratorOptions {
+            length: 3,
+            ..GeneratorOptions::default()
+        },
+        GeneratorOptions {
+            length: 129,
+            ..GeneratorOptions::default()
+        },
+        GeneratorOptions {
+            lower: false,
+            upper: false,
+            digits: false,
+            symbols: false,
+            ..GeneratorOptions::default()
+        },
+        GeneratorOptions {
+            passphrase: true,
+            words: 21,
+            ..GeneratorOptions::default()
+        },
+    ] {
+        c.generate(bad);
+        assert_eq!(value(&c), None);
+        assert!(error(&c).is_some());
+    }
+    c.close_generator();
+    assert!(c.ui.edit.as_ref().is_some_and(|f| f.generator.is_none()));
+}
+
+/// §4.3: a title over 512 bytes is refused in the form, before any core call.
+#[test]
+fn title_over_512_bytes_refused_in_form() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).new_entry(Kind::Login);
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        login_form(&"x".repeat(513), "me", "pw", "", ""),
+    );
+    {
+        let c = rig.guard(d);
+        let form = c.ui.edit.as_ref().expect("the form stays");
+        assert_eq!(
+            form.title_error.as_deref(),
+            Some("This title is too long (513 of 512 bytes).")
+        );
+        assert!(!form.busy, "no core call");
+    }
+    rig.guard(d).cancel_edit();
+    rig.guard(d).new_entry(Kind::Card);
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        KindForm::Card(CardForm {
+            title: "y".repeat(600),
+            ..CardForm::default()
+        }),
+    );
+    assert_eq!(
+        rig.guard(d)
+            .ui
+            .edit
+            .as_ref()
+            .and_then(|f| f.title_error.clone())
+            .as_deref(),
+        Some("This title is too long (600 of 512 bytes).")
+    );
+    // 512 bytes fit.
+    let fits = "é".repeat(256);
+    rig.guard(d).cancel_edit();
+    rig.guard(d).new_entry(Kind::Login);
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        login_form(&fits, "me", "pw", "", ""),
+    );
+    rig.settle(|c| c.ui.edit.is_none(), WAIT);
+    let listed = rig
+        .core(d)
+        .entry()
+        .list(work, FolderFilter::All)
+        .expect("list");
+    assert_eq!(
+        listed.iter().map(|s| s.title.clone()).collect::<Vec<_>>(),
+        [fits]
+    );
+}
+
+/// 1B carry-forward, SQ40: the edit form warns when this device's own identity is forked.
+#[test]
+fn own_forked_identity_warns_in_edit_form() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let mut c = rig.guard(d);
+    c.new_entry(Kind::Login);
+    assert_eq!(c.own_fork_warning(), None);
+    let me =
+        c.ui.vaults
+            .iter_mut()
+            .find(|v| v.summary.id == work)
+            .expect("the vault");
+    me.summary.forked = vec![MemberInfo {
+        peer: PeerId([3; 32]),
+        name: Some("Mac B".into()),
+        is_self: false,
+    }];
+    assert_eq!(c.own_fork_warning(), None, "another device's fork");
+    let me =
+        c.ui.vaults
+            .iter_mut()
+            .find(|v| v.summary.id == work)
+            .expect("the vault");
+    me.summary.forked.push(MemberInfo {
+        peer: rig.core(d).peer_id(),
+        name: None,
+        is_self: true,
+    });
+    assert_eq!(c.own_fork_warning(), Some(OWN_FORK_TEXT));
+}
+
+/// R11: a read of a listed item that fails shows "This item could not be read on this device.";
+/// a `NotFound` also reloads the list. An item that is gone (deleted elsewhere) is deselected.
+#[test]
+fn unreadable_listed_item_shows_text_and_reloads() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login("Bank", "me");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    rig.settle(|c| vm(c).rows.len() == 1, WAIT);
+    open_entry(&rig, d, work, bank.entry_id);
+
+    let followups = rig
+        .guard(d)
+        .apply_detail(work, bank.entry_id, Err(Error::NotFound));
+    assert_eq!(followups, [Followup::LoadList]);
+    let shown = detail(&rig.guard(d)).expect("the detail");
+    assert_eq!(
+        (shown.title.as_str(), shown.error.as_deref()),
+        ("Bank", Some(UNREADABLE))
+    );
+    assert!(shown.rows.is_empty() && !shown.can_edit);
+    for e in [
+        Error::Schema("bad row".into()),
+        Error::Storage("disk".into()),
+    ] {
+        let followups = rig.guard(d).apply_detail(work, bank.entry_id, Err(e));
+        assert_eq!(followups, []);
+        assert_eq!(
+            detail(&rig.guard(d)).and_then(|x| x.error).as_deref(),
+            Some(UNREADABLE)
+        );
+    }
+
+    // An item that is not there: the selection goes.
+    let gets = rig.guard(d).entry_stats().gets;
+    AppController::select_entry(rig.ctl(d), &rig.handle(), work, EntryId::random());
+    rig.settle(
+        |c| c.entry_stats().gets > gets && c.ui.selected_entry.is_none(),
+        WAIT,
+    );
+    // An item deleted elsewhere while it shows: the selection goes.
+    open_entry(&rig, d, work, bank.entry_id);
+    rig.core(d)
+        .entry()
+        .delete(work, bank.entry_id)
+        .expect("delete");
+    rig.settle(
+        |c| c.ui.selected_entry.is_none() && c.ui.detail.is_none() && vm(c).rows.is_empty(),
+        WAIT,
+    );
+}
+
+/// §4.4, SQ27: two devices edit one Login while apart; after the heal the detail shows the
+/// lost-version notice. "Dismiss" hides it, a new parallel edit shows it again, a save hides it.
+#[test]
+fn lost_version_notice_dismiss_and_save() {
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    let (pa, pb) = (a.peer_id(), b.peer_id());
+    let da = rig.add_core(a, dir_a);
+    let db = rig.add_core(b, dir_b);
+    rig.settle_on(da, |c| c.ui.selected_vault == Some(vault), WAIT);
+    let bank = login("Bank", "me");
+    rig.core(da).entry().save(vault, &bank).expect("save");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rig.core(db).entry().get(vault, bank.entry_id).is_err() {
+        assert!(Instant::now() < deadline, "B did not get the item");
+        rig.drain();
+        thread::sleep(Duration::from_millis(20));
+    }
+    open_entry(&rig, da, vault, bank.entry_id);
+    assert_eq!(detail(&rig.guard(da)).expect("detail").lost_version, None);
+
+    let parallel = |rig: &TestRig, round: u32| {
+        rig.net.set_reachable(pa, pb, false);
+        for (d, who) in [(da, "A"), (db, "B")] {
+            let mut e = rig.core(d).entry().get(vault, bank.entry_id).expect("get");
+            set_login_title(&mut e, &format!("Bank {who} {round}"));
+            rig.core(d).entry().save(vault, &e).expect("save");
+        }
+        rig.net.set_reachable(pa, pb, true);
+        rig.node(da).sync_now();
+        rig.node(db).sync_now();
+    };
+    let lost = |c: &Ctl| detail(c).and_then(|x| x.lost_version);
+    parallel(&rig, 1);
+    rig.settle_on(
+        da,
+        |c| lost(c).as_deref() == Some(LOST_TEXT),
+        Duration::from_secs(20),
+    );
+
+    AppController::dismiss_lost_version(rig.ctl(da), &rig.handle());
+    rig.settle_on(da, |c| detail(c).is_some() && lost(c).is_none(), WAIT);
+
+    parallel(&rig, 2);
+    rig.settle_on(da, |c| lost(c).is_some(), Duration::from_secs(20));
+
+    AppController::edit_entry(rig.ctl(da), &rig.handle());
+    rig.settle_on(da, |c| c.ui.edit.is_some(), WAIT);
+    let mut form = rig.guard(da).ui.edit.as_ref().expect("form").kind.clone();
+    set_form_title(&mut form, "Bank saved");
+    AppController::save_edit(rig.ctl(da), &rig.handle(), form);
+    rig.settle_on(
+        da,
+        |c| detail_title(c).as_deref() == Some("Bank saved") && lost(c).is_none(),
+        Duration::from_secs(20),
+    );
 }

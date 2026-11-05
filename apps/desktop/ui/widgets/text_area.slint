@@ -1,0 +1,67 @@
+import { Session } from "../session.slint";
+import { Theme } from "../theme.slint";
+
+// A text input of several lines (notes, websites, a public key; Task 6), drawn like `TextField`.
+// Not for secrets: those use `PasswordField` (R8). The inner `TextInput` is the accessible node,
+// labelled `label`. The text scrolls inside the box (the wheel, and the cursor stays in view).
+// A new session (R25, R50) empties it, like `PasswordField` and `TextField`: a Slint-only
+// handler.
+export component TextArea inherits Rectangle {
+    // The accessible label, also the placeholder.
+    in property <string> label;
+    in-out property <string> text <=> input.text;
+
+    property <int> session: Session.epoch;
+
+    changed session => {
+        input.text = "";
+    }
+
+    forward-focus: input;
+    min-width: 120px;
+    height: 76px;
+    border-radius: 8px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.border-strong;
+    background: Theme.card;
+
+    Text {
+        x: 10px;
+        y: 7px;
+        width: parent.width - 20px;
+        text: input.text == "" && input.preedit-text == "" ? root.label : "";
+        color: Theme.secondary;
+        font-size: 13px;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    scroll := Flickable {
+        x: 10px;
+        y: 6px;
+        width: parent.width - 20px;
+        height: parent.height - 12px;
+        content-height: max(self.height, input.preferred-height);
+
+        input := TextInput {
+            width: scroll.width;
+            height: max(scroll.height, self.preferred-height);
+            single-line: false;
+            wrap: word-wrap;
+            font-size: 13px;
+            color: Theme.text;
+            selection-background-color: Theme.accent-soft;
+            selection-foreground-color: Theme.text;
+            accessible-label: root.label;
+
+            // The line of the cursor stays in the box.
+            cursor-position-changed(position) => {
+                if position.y + scroll.content-y < 0px {
+                    scroll.content-y = -position.y;
+                } else if position.y + 18px + scroll.content-y > scroll.height {
+                    scroll.content-y = scroll.height - position.y - 18px;
+                }
+            }
+        }
+    }
+}

@@ -17,6 +17,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
 zeroize = "1.9.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The clipboard of the Copy action (Task 6). No default features: they add image support.
+arboard = { version = "3.7.0", default-features = false }
 block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSRunningApplication", "NSWorkspace"] }

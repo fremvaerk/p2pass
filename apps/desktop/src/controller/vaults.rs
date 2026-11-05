@@ -37,7 +37,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use super::{AppController, Followup};
+use super::entries::unix_now;
+use super::{AppController, ConfirmVm, DetailVm, Followup};
 use crate::core_api::{
     Core, Diagnostics, EntryId, EntrySummary, Error, FolderFilter, FolderSummary, Kind, MemberInfo,
     NAME_LIMIT, Node, Result, SyncStatus, Transport, VaultId, VaultSummary,
@@ -60,15 +61,19 @@ pub struct Timing {
     pub relay_check: Duration,
     /// R33: the time from the end of one relay check to the start of the next.
     pub relay_period: Duration,
+    /// SQ15, R48 (Task 6): how long a copied value stays on the clipboard.
+    pub clipboard_clear_after: Duration,
 }
 
 impl Timing {
-    /// 2 minutes; the relay checked with 5 s once, then with 2 s every 60 s.
+    /// 2 minutes; the relay checked with 5 s once, then with 2 s every 60 s; a copy cleared
+    /// after 90 s.
     pub const DEFAULT: Timing = Timing {
         slow_sync_after: Duration::from_secs(120),
         relay_first_check: Duration::from_secs(5),
         relay_check: Duration::from_secs(2),
         relay_period: Duration::from_secs(60),
+        clipboard_clear_after: Duration::from_secs(90),
     };
 }
 
@@ -243,6 +248,13 @@ pub struct MainVm {
     pub status: Option<VaultStatusVm>,
     pub banners: Vec<Banner>,
     pub create_vault: Option<CreateVaultForm>,
+    /// The detail pane (Task 6): the selected item once its read has ended. Concealed values
+    /// are masked here; a revealed value is not part of the view model (`UiState.revealed`).
+    pub detail: Option<DetailVm>,
+    /// A vault is selected, so "New item" has a target (Task 6).
+    pub can_create: bool,
+    /// The front dialog when it is a confirmation (the delete of an item, Task 6).
+    pub confirm: Option<ConfirmVm>,
 }
 
 /// One vault of the sidebar.
@@ -700,6 +712,9 @@ impl<T: Transport> AppController<T> {
             status,
             banners: self.banners(),
             create_vault: ui.create_vault.clone(),
+            detail: self.detail_vm(unix_now()),
+            can_create: ui.selected_vault.is_some(),
+            confirm: self.confirm_vm(),
         }
     }
 
@@ -836,7 +851,7 @@ impl<T: Transport> AppController<T> {
                         .iter()
                         .any(|r| r.id == entry && ui.selected_kind.is_none_or(|k| r.kind == k));
                     if searching || !shown {
-                        ui.selected_entry = None;
+                        ui.deselect_entry();
                     }
                 }
                 return Vec::new();
@@ -848,14 +863,14 @@ impl<T: Transport> AppController<T> {
         if ui.selected_vault == Some(vault) && ui.selected_folder == folder {
             // The same list: it stays loaded (entry changes reload it), also during a search.
             if searching {
-                ui.selected_entry = None;
+                ui.deselect_entry();
             }
             return Vec::new();
         }
         ui.selected_vault = Some(vault);
         ui.selected_folder = folder;
         ui.rows.clear();
-        ui.selected_entry = None;
+        ui.deselect_entry();
         vec![Followup::LoadList]
     }
 
@@ -868,7 +883,7 @@ impl<T: Transport> AppController<T> {
                 return;
             }
             c.ui.query = query;
-            c.ui.selected_entry = None;
+            c.ui.deselect_entry();
             if c.ui.query.is_empty() {
                 c.ui.results.clear();
                 Vec::new()
@@ -1115,11 +1130,16 @@ impl<T: Transport> AppController<T> {
     // ------------------------------------------------------------------------ the loads
 
     /// `ReloadRows(vault)`: entries of `vault` changed. The counts of the sidebar, the list if
-    /// it shows `vault`, and the search, which spans every vault.
+    /// it shows `vault`, the search, which spans every vault, and the detail of an item of
+    /// `vault`.
     pub(super) fn entries_changed(this: &Arc<Mutex<Self>>, rt: &RtHandle, vault: VaultId) {
-        let (list, search) = {
+        let (list, search, detail) = {
             let c = Self::guard(this);
-            (c.ui.selected_vault == Some(vault), !c.ui.query.is_empty())
+            (
+                c.ui.selected_vault == Some(vault),
+                !c.ui.query.is_empty(),
+                c.ui.detail.as_ref().is_some_and(|d| d.vault == vault),
+            )
         };
         Self::load_vaults(this, rt);
         if list {
@@ -1127,6 +1147,10 @@ impl<T: Transport> AppController<T> {
         }
         if search {
             Self::load_search(this, rt);
+        }
+        // Task 6: the item of the detail pane may have changed (an edit on another device).
+        if detail {
+            Self::load_detail(this, rt);
         }
     }
 
@@ -1194,7 +1218,7 @@ impl<T: Transport> AppController<T> {
                 self.ui.selected_folder = FolderFilter::All;
                 self.ui.rows.clear();
                 if self.ui.query.is_empty() {
-                    self.ui.selected_entry = None;
+                    self.ui.deselect_entry();
                 }
                 first.map(|_| Followup::LoadList).into_iter().collect()
             }
@@ -1239,7 +1263,10 @@ impl<T: Transport> AppController<T> {
             return Vec::new();
         }
         match result {
-            Ok(rows) => self.ui.rows = rows,
+            Ok(rows) => {
+                self.ui.rows = rows;
+                self.drop_gone_detail();
+            }
             Err(Error::Locked) => {}
             // This session can no longer read the vault (left): the vault list moves on.
             Err(Error::NotFound) => {
@@ -1284,7 +1311,10 @@ impl<T: Transport> AppController<T> {
             return Vec::new();
         }
         match result {
-            Ok(found) => self.ui.results = found,
+            Ok(found) => {
+                self.ui.results = found;
+                self.drop_gone_detail();
+            }
             Err(Error::Locked) => {}
             Err(e) => self.ui.toast = Some(format!("Could not search: {e}")),
         }

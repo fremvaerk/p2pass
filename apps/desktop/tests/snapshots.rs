@@ -42,22 +42,25 @@ use std::time::Duration;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
 use p2pass_core::keystore::MemoryKeyStore;
 use p2pass_core::transport::mem::MemNetwork;
+use p2pass_core::transport::mem::MemTransport;
 use p2pass_desktop::bridge;
 use p2pass_desktop::controller::{
-    AppController, Banner, BannerAction, CreateVaultForm, EntryRow, MainVm, OnlineCheck,
-    Page as CtlPage, RowKey, SidebarRow, VaultStatusVm, VaultView,
+    AppController, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm, EditForm,
+    EntryDetail, EntryRow, FieldRow, GeneratorOptions, GeneratorState, KindForm, LoginForm, MainVm,
+    OnlineCheck, Page as CtlPage, RowKey, SidebarRow, TotpVm, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
-    Clock, Core, CoreConfig, Diagnostics, EntryId, EntrySummary, FolderSummary, KdfParams,
-    KeyStore, Kind, Node, VaultId, VaultSummary,
+    Clock, Core, CoreConfig, Diagnostics, Entry, EntryBody, EntryId, EntrySummary, FolderSummary,
+    KdfParams, KeyStore, Kind, Login, Node, VaultId, VaultSummary,
 };
 use p2pass_desktop::runtime::{Rt, UiPost};
-use p2pass_desktop::{AppWindow, MainState, Page, Session};
+use p2pass_desktop::{AppWindow, DetailState, EditState, MainState, Page, Session};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
     Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
 };
 use slint::{ComponentHandle, LogicalPosition, Model, Rgba8Pixel, SharedPixelBuffer, SharedString};
+use zeroize::Zeroizing;
 
 /// Logical window size and scale: the snapshot is 2200×1400 pixels.
 const WIDTH: f32 = 1100.0;
@@ -169,6 +172,41 @@ fn main() {
     // height and nothing overlaps.
     snapshot("long_names_elide", |app| show_main(app, &long_names_vm()));
 
+    // Task 6: the detail pane and the edit form.
+    snapshot("detail-login", |app| {
+        show_main(app, &with_detail(4, login_detail()))
+    });
+    snapshot("detail-login-revealed", |app| {
+        show_main(app, &with_detail(4, login_detail()));
+        bridge::render_revealed(app, Some(("password", REVEALED)));
+    });
+    snapshot("edit-login-generator", |app| {
+        show_main(app, &with_detail(4, login_detail()));
+        bridge::render_edit(app, Some(&login_form_with_generator()), None, None);
+    });
+    snapshot("detail-card", |app| {
+        show_main(app, &with_detail(2, card_detail()))
+    });
+    snapshot("detail-identity", |app| show_main(app, &identity_vm()));
+    snapshot("detail-lost-version", |app| {
+        show_main(app, &lost_version_vm())
+    });
+    snapshot("delete-confirm", |app| {
+        show_main(
+            app,
+            &MainVm {
+                confirm: Some(ConfirmVm {
+                    title: "Delete item".into(),
+                    text: "Delete “GitHub”? It is deleted on every device that has this vault, \
+                           and it cannot be restored."
+                        .into(),
+                    confirm: "Delete".into(),
+                }),
+                ..with_detail(4, login_detail())
+            },
+        )
+    });
+
     check("comparison_self_test", comparison_self_test);
     check(
         "password_field_hides_text_from_accessibility",
@@ -183,6 +221,20 @@ fn main() {
     check("main_state_clears_on_lock", main_state_clears_on_lock);
     check("sheets_close_on_escape", sheets_close_on_escape);
     check("search_edit_survives_render", search_edit_survives_render);
+    check(
+        "detail_and_edit_clear_on_lock",
+        detail_and_edit_clear_on_lock,
+    );
+    check("select_keeps_entries_model", select_keeps_entries_model);
+    check("generator_use_fills_password", generator_use_fills_password);
+    check(
+        "edit_form_keeps_typing_across_renders",
+        edit_form_keeps_typing_across_renders,
+    );
+    check(
+        "actions_reach_their_callbacks",
+        actions_reach_their_callbacks,
+    );
     finish();
 }
 
@@ -355,6 +407,9 @@ fn empty_vm() -> MainVm {
         status: None,
         banners: Vec::new(),
         create_vault: None,
+        detail: None,
+        can_create: false,
+        confirm: None,
     }
 }
 
@@ -396,6 +451,9 @@ fn two_vaults_vm() -> MainVm {
         status: Some(status("In sync")),
         banners: Vec::new(),
         create_vault: None,
+        detail: None,
+        can_create: false,
+        confirm: None,
     }
 }
 
@@ -426,6 +484,9 @@ fn paused_vm() -> MainVm {
         status: Some(paused("Mac mini", false)),
         banners: Vec::new(),
         create_vault: None,
+        detail: None,
+        can_create: false,
+        confirm: None,
     }
 }
 
@@ -570,6 +631,9 @@ fn long_names_vm() -> MainVm {
             ),
         ],
         create_vault: None,
+        detail: None,
+        can_create: false,
+        confirm: None,
     }
 }
 
@@ -838,6 +902,696 @@ fn search_edit_survives_render() -> Result<String, String> {
     Ok(" (each edit set back from Rust; a key typed mid-text lands at the cursor)".into())
 }
 
+// ------------------------------------------------------------------------ Task 6: detail, edit
+
+/// A concealed value as the detail draws it.
+const MASK: &str = "••••••";
+/// The password that "Show" reveals in `detail-login-revealed`.
+const REVEALED: &str = "correct-horse-battery-staple";
+/// The value of the generator panel in `edit-login-generator`.
+const GENERATED: &str = "q7#Vb2!xLm9@Rt4$Kp1&";
+
+fn field(name: &str, label: &str, value: &str) -> FieldRow {
+    FieldRow {
+        field: name.into(),
+        label: label.into(),
+        value: value.into(),
+        concealed: false,
+        copyable: true,
+        multiline: false,
+    }
+}
+
+fn concealed(name: &str, label: &str) -> FieldRow {
+    FieldRow {
+        concealed: true,
+        ..field(name, label, MASK)
+    }
+}
+
+fn multiline(name: &str, label: &str, value: &str) -> FieldRow {
+    FieldRow {
+        multiline: true,
+        ..field(name, label, value)
+    }
+}
+
+/// "GitHub" of `two_vaults_vm`: a Login in "Dev" with a one-time code.
+fn login_detail() -> DetailVm {
+    DetailVm {
+        title: "GitHub".into(),
+        kind: Kind::Login,
+        rows: vec![
+            field("username", "Username", "your-handle"),
+            concealed("password", "Password"),
+            field("totp_code", "One-time code", ""),
+            FieldRow {
+                copyable: false,
+                ..concealed("totp", "One-time code secret")
+            },
+            field("url:0", "Website", "https://github.com/login"),
+            multiline(
+                "notes",
+                "Notes",
+                "Recovery codes are in the fire safe, envelope 3. Rotate the token every quarter.",
+            ),
+        ],
+        folder_name: Some("Dev".into()),
+        lost_version: None,
+        totp: Some(TotpVm {
+            code: "287082".into(),
+            seconds_left: 21,
+            valid: true,
+        }),
+        error: None,
+        can_edit: true,
+    }
+}
+
+/// "Debit card" of `two_vaults_vm`, in "Finance".
+fn card_detail() -> DetailVm {
+    DetailVm {
+        title: "Debit card".into(),
+        kind: Kind::Card,
+        rows: vec![
+            field("holder", "Cardholder", "Ada Lovelace"),
+            concealed("number", "Number"),
+            field("expiry", "Expiry", "12/30"),
+            concealed("cvv", "Security code"),
+            multiline("notes", "Notes", "Daily limit 2,000 DKK."),
+        ],
+        folder_name: Some("Finance".into()),
+        lost_version: None,
+        totp: None,
+        error: None,
+        can_edit: true,
+    }
+}
+
+/// `two_vaults_vm` with item `n` selected and `detail` in the pane; "New item" shows.
+fn with_detail(n: u8, detail: DetailVm) -> MainVm {
+    MainVm {
+        selected_entry: Some(entry_id(n)),
+        detail: Some(detail),
+        can_create: true,
+        ..two_vaults_vm()
+    }
+}
+
+/// An Identity added to `two_vaults_vm` and shown.
+fn identity_vm() -> MainVm {
+    let mut vm = with_detail(
+        6,
+        DetailVm {
+            title: "Me".into(),
+            kind: Kind::Identity,
+            rows: vec![
+                field("name", "Name", "Ada King Lovelace"),
+                field("company", "Company", "Analytical Engines Ltd"),
+                multiline(
+                    "address",
+                    "Address",
+                    "12 St James's Square\nFlat 3\nSW1Y 4JH London\nUnited Kingdom",
+                ),
+                field("phone", "Phone", "+44 20 7946 0000"),
+                field("email", "Email", "ada@example.com"),
+            ],
+            folder_name: None,
+            lost_version: None,
+            totp: None,
+            error: None,
+            can_edit: true,
+        },
+    );
+    vm.rows
+        .push(entry(vault_id(1), 6, Kind::Identity, "Me", "Identity"));
+    vm
+}
+
+/// "GitHub" with a lost parallel edit: the notice in the detail, the mark in the list.
+fn lost_version_vm() -> MainVm {
+    let mut vm = with_detail(
+        4,
+        DetailVm {
+            lost_version: Some(
+                "Another version of this item was saved on another device at the same time. It \
+                 is stored but not shown."
+                    .into(),
+            ),
+            ..login_detail()
+        },
+    );
+    for row in &mut vm.rows {
+        row.lost_version = row.id == entry_id(4);
+    }
+    vm
+}
+
+/// The edit form of "GitHub" with the generator open.
+fn login_form_with_generator() -> EditForm {
+    let mut form = EditForm::new(
+        vault_id(1),
+        Some(entry_id(4)),
+        Some(entry_id(10)),
+        KindForm::Login(LoginForm {
+            title: "GitHub".into(),
+            username: "your-handle".into(),
+            password: Zeroizing::new(REVEALED.into()),
+            urls: "https://github.com/login".into(),
+            totp_secret: Zeroizing::new("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+            notes: "Recovery codes are in the fire safe.".into(),
+        }),
+    );
+    form.generator = Some(GeneratorState {
+        options: GeneratorOptions::default(),
+        value: Some(Zeroizing::new(GENERATED.into())),
+        error: None,
+    });
+    form
+}
+
+type Ctl = AppController<MemTransport>;
+
+/// A controller on an unlocked core of its own (in `dir`), on the main window. Its runtime posts
+/// nothing (no load runs here).
+fn real_controller(dir: &Path) -> Result<(Ctl, Rt, Core), String> {
+    let core = Core::open(CoreConfig {
+        db_path: dir.join("p2pass.sqlite3"),
+        keystore: KeyStore::Memory(MemoryKeyStore::default()),
+        kdf: KdfParams::TEST,
+        clock: Clock::System,
+        device_name: "Mac A".into(),
+    })
+    .map_err(|e| e.to_string())?;
+    core.setup("correct horse").map_err(|e| e.to_string())?;
+    let rt = Rt::start(Arc::new(NoPost));
+    let net = MemNetwork::new();
+    let node = {
+        let _rt = rt.tokio().enter();
+        Node::start(core.clone(), net.transport(core.peer_id()))
+    };
+    let online: OnlineCheck = Arc::new(
+        |_: Duration| -> Pin<Box<dyn Future<Output = bool> + Send>> { Box::pin(async { true }) },
+    );
+    let c = AppController::new(node, online);
+    if c.ui.page != CtlPage::Main {
+        return Err("an unlocked core does not start on the main window".into());
+    }
+    Ok((c, rt, core))
+}
+
+/// A Login with a password and a one-time code secret.
+fn bank_login() -> Entry {
+    Entry::new(EntryBody::Login(Login {
+        title: "Bank".into(),
+        username: "me@example.com".into(),
+        password: SECRET.into(),
+        urls: vec!["https://bank.example".into()],
+        totp_secret: Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()),
+        notes: "Branch 12".into(),
+    }))
+}
+
+/// The summary of `entry` as the list holds it.
+fn summary_of(vault: VaultId, entry: &Entry) -> EntrySummary {
+    EntrySummary {
+        vault,
+        id: entry.entry_id,
+        kind: entry.kind(),
+        title: entry.body.title().into(),
+        username: None,
+        urls: Vec::new(),
+        rp_id: None,
+        folder: None,
+        field_names: Vec::new(),
+        lost_version: false,
+    }
+}
+
+/// Every string of `DetailState` and `EditState` that is not empty, and every model with rows.
+fn entry_data_left(app: &AppWindow) -> Vec<String> {
+    let detail = app.global::<DetailState>();
+    let edit = app.global::<EditState>();
+    let mut left: Vec<String> = [
+        ("detail title", detail.get_title()),
+        ("detail subtitle", detail.get_subtitle()),
+        ("detail letter", detail.get_letter()),
+        ("lost-version notice", detail.get_lost_version()),
+        ("detail error", detail.get_error()),
+        ("revealed field", detail.get_revealed_field()),
+        ("revealed value", detail.get_revealed_value()),
+        ("one-time code", detail.get_totp_code()),
+        ("code seconds", detail.get_totp_left()),
+        ("form heading", edit.get_heading()),
+        ("form title error", edit.get_title_error()),
+        ("form error", edit.get_error()),
+        ("fork warning", edit.get_fork_warning()),
+        ("passkey site", edit.get_rp_id()),
+        ("title", edit.get_title()),
+        ("notes", edit.get_notes()),
+        ("username", edit.get_username()),
+        ("password", edit.get_password()),
+        ("urls", edit.get_urls()),
+        ("one-time code secret", edit.get_totp_secret()),
+        ("private key", edit.get_private_key()),
+        ("public key", edit.get_public_key()),
+        ("comment", edit.get_comment()),
+        ("holder", edit.get_holder()),
+        ("number", edit.get_number()),
+        ("expiry", edit.get_expiry()),
+        ("cvv", edit.get_cvv()),
+        ("first name", edit.get_first_name()),
+        ("middle name", edit.get_middle_name()),
+        ("last name", edit.get_last_name()),
+        ("company", edit.get_company()),
+        ("address line 1", edit.get_address_line1()),
+        ("address line 2", edit.get_address_line2()),
+        ("city", edit.get_city()),
+        ("region", edit.get_region()),
+        ("postal code", edit.get_postal_code()),
+        ("country", edit.get_country()),
+        ("phone", edit.get_phone()),
+        ("email", edit.get_email()),
+        ("passkey name", edit.get_rp_name()),
+        ("user name", edit.get_user_name()),
+        ("generated value", edit.get_generated()),
+        ("generator message", edit.get_generator_error()),
+    ]
+    .into_iter()
+    .filter(|(_, text)| !text.is_empty())
+    .map(|(what, text)| format!("{what} {text:?}"))
+    .collect();
+    let rows = detail.get_rows().row_count();
+    if rows > 0 {
+        left.push(format!("{rows} detail rows"));
+    }
+    for (what, on) in [
+        ("a shown detail", detail.get_shown()),
+        ("a running code timer", detail.get_totp_running()),
+        ("an open form", edit.get_open()),
+        ("an open generator", edit.get_generator_open()),
+        ("a checked confirm-on-use", edit.get_confirm_on_use()),
+    ] {
+        if on {
+            left.push(what.into());
+        }
+    }
+    left
+}
+
+/// R50 (R36 extended, spec §7): the detail pane (with a revealed value and the one-time code)
+/// and an edit form (with typed text) live in the `DetailState` and `EditState` globals, which
+/// outlive the page. A real controller fills them through `bridge::render`; after a lock the same
+/// `render` leaves every one of their strings blank and every model empty, and no element of the
+/// window exposes what was typed or revealed.
+fn detail_and_edit_clear_on_lock() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, core) = real_controller(dir.path())?;
+    let vault = core.vault().create("Work").map_err(|e| e.to_string())?;
+    let bank = bank_login();
+    core.entry().save(vault, &bank).map_err(|e| e.to_string())?;
+    c.ui.vaults = vec![VaultView {
+        summary: VaultSummary {
+            id: vault,
+            name: "Work".into(),
+            entry_count: 1,
+            quarantined: 0,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders: Vec::new(),
+        no_folder: 1,
+        others: false,
+    }];
+    c.ui.selected_vault = Some(vault);
+    c.ui.rows = vec![EntrySummary {
+        lost_version: true,
+        ..summary_of(vault, &bank)
+    }];
+    c.ui.selected_entry = Some(bank.entry_id);
+    c.ui.detail = Some(EntryDetail::of(vault, &bank));
+    c.ui.revealed = Some((
+        bank.entry_id,
+        "password".into(),
+        Zeroizing::new(SECRET.into()),
+    ));
+
+    // The detail, revealed.
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let detail = app.global::<DetailState>();
+    let shown = [
+        ("title", detail.get_title()),
+        ("revealed value", detail.get_revealed_value()),
+        ("one-time code", detail.get_totp_code()),
+        ("lost-version notice", detail.get_lost_version()),
+    ];
+    if let Some((what, _)) = shown.iter().find(|(_, text)| text.is_empty()) {
+        return Err(format!("the populated detail has no {what}"));
+    }
+    if detail.get_revealed_value() != SECRET || detail.get_rows().row_count() == 0 {
+        return Err("the detail does not show the revealed password".into());
+    }
+
+    // The edit form, with typed text.
+    c.ui.edit = Some(EditForm::new(
+        vault,
+        Some(bank.entry_id),
+        None,
+        KindForm::Login(LoginForm {
+            title: "Bank".into(),
+            password: Zeroizing::new(SECRET.into()),
+            ..LoginForm::default()
+        }),
+    ));
+    bridge::render(&app, &c);
+    settle();
+    click(&app, &one_field(&app, "Title")?);
+    command(&app, "a");
+    type_text(&app, "Bank typed");
+    let edit = app.global::<EditState>();
+    if edit.get_title() != "Bank typed" || edit.get_password() != SECRET {
+        return Err(format!(
+            "the open form holds title {:?}: the typing did not reach it",
+            edit.get_title()
+        ));
+    }
+
+    c.lock();
+    bridge::render(&app, &c);
+    settle();
+    let mut left = entry_data_left(&app);
+    let exposed = app
+        .root_element()
+        .query_descendants()
+        .find_all()
+        .into_iter()
+        .filter(|e| {
+            [e.accessible_value(), e.accessible_label()]
+                .into_iter()
+                .flatten()
+                .any(|t| t.contains(SECRET) || t.contains("typed") || t.contains("Bank"))
+        })
+        .count();
+    if exposed > 0 {
+        left.push(format!("{exposed} elements that expose the item"));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    if !left.is_empty() {
+        return Err(format!(
+            "after the lock the window still holds: {}",
+            left.join(", ")
+        ));
+    }
+    Ok(" (revealed detail and typed form, then a lock: every string blank, no model rows)".into())
+}
+
+/// R51 (R43): a row select changes `selected-entry` and the detail, not the entries model (the
+/// same `ModelRc`, so the 10,000-row list is not rebuilt); an entry change updates the rows of
+/// that one model in place. The note gives the time of one `bridge::render` with 10,000 rows
+/// (this build).
+fn select_keeps_entries_model() -> Result<String, String> {
+    const ROWS: usize = 10_000;
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, _core) = real_controller(dir.path())?;
+    let vault = vault_id(1);
+    c.ui.vaults = vec![VaultView {
+        summary: VaultSummary {
+            id: vault,
+            name: "Big".into(),
+            entry_count: ROWS,
+            quarantined: 0,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders: Vec::new(),
+        no_folder: ROWS,
+        others: false,
+    }];
+    c.ui.selected_vault = Some(vault);
+    c.ui.rows = (0..ROWS)
+        .map(|i| {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            EntrySummary {
+                vault,
+                id: EntryId(id),
+                kind: Kind::Login,
+                title: format!("Item {i:05}"),
+                username: Some(format!("user{i}@example.com")),
+                urls: Vec::new(),
+                rp_id: None,
+                folder: None,
+                field_names: Vec::new(),
+                lost_version: false,
+            }
+        })
+        .collect();
+    let app = shown_window(Page::Main);
+    let main = app.global::<MainState>();
+    let render = |c: &Ctl| {
+        let started = std::time::Instant::now();
+        bridge::render(&app, c);
+        started.elapsed()
+    };
+    let first = render(&c);
+    let model = main.get_entries();
+    if model.row_count() != ROWS {
+        return Err(format!("{} rows rendered", model.row_count()));
+    }
+
+    // Selects: the shortest of 5, each to another row.
+    let mut select = Duration::MAX;
+    for i in 0..5 {
+        let mut pick = bank_login();
+        pick.entry_id = c.ui.rows[1_000 * (i + 1)].id;
+        c.ui.selected_entry = Some(pick.entry_id);
+        c.ui.detail = Some(EntryDetail::of(vault, &pick));
+        select = select.min(render(&c));
+        let key = format!("{}:{}", vault.to_hex(), pick.entry_id.to_hex());
+        if main.get_selected_entry() != key.as_str() {
+            return Err(format!("selected-entry is {:?}", main.get_selected_entry()));
+        }
+        if main.get_entries() != model {
+            return Err("a select rebuilt the entries model".into());
+        }
+        if !app.global::<DetailState>().get_shown() {
+            return Err("a select showed no detail".into());
+        }
+    }
+
+    // An entry change (`EntriesChanged`, then the list read): the rows change in place. Each
+    // time is the shortest of 3 renders.
+    let title = |i: usize| main.get_entries().row_data(i).map(|r| r.title.to_string());
+    let mut one_changed = Duration::MAX;
+    for n in 0..3 {
+        c.ui.rows[4_000].title = format!("Item renamed {n}");
+        one_changed = one_changed.min(render(&c));
+        if title(4_000) != Some(format!("Item renamed {n}"))
+            || title(4_001).as_deref() != Some("Item 04001")
+        {
+            return Err(format!("after one change row 4000 is {:?}", title(4_000)));
+        }
+    }
+    let mut one_removed = Duration::MAX;
+    for _ in 0..3 {
+        let gone = c.ui.rows.remove(7_000);
+        one_removed = one_removed.min(render(&c));
+        let shown = main.get_entries().row_count();
+        if shown != ROWS - 1 || title(7_000).as_deref() != Some("Item 07001") {
+            return Err(format!(
+                "after one delete {shown} rows, row 7000 is {:?}",
+                title(7_000)
+            ));
+        }
+        c.ui.rows.insert(7_000, gone);
+        render(&c);
+    }
+    // Another list (every row differs): its content at once.
+    let mut new_list = Duration::MAX;
+    for n in 0..3 {
+        for row in &mut c.ui.rows {
+            row.title = format!("{} (list {n})", &row.title[..10]);
+        }
+        new_list = new_list.min(render(&c));
+        if title(9_999) != Some(format!("Item 09999 (list {n})"))
+            || main.get_entries().row_count() != ROWS
+        {
+            return Err(format!(
+                "after a new list the last row is {:?}",
+                title(9_999)
+            ));
+        }
+    }
+    if main.get_entries() != model {
+        return Err("the entries model of the window changed".into());
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    Ok(format!(
+        " ({ROWS} rows, one render, the shortest of 3 to 5: first {first:.1?}, select \
+         {select:.1?}, one row changed {one_changed:.1?}, one row deleted {one_removed:.1?}, \
+         every row changed {new_list:.1?}; one model, updated in place)"
+    ))
+}
+
+/// "Use" of the generator panel puts its value into the form's password field (Slint-side: the
+/// typing of the other fields stays) and asks the controller to close the panel.
+fn generator_use_fills_password() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &with_detail(4, login_detail()));
+    bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
+    settle();
+    let edit = app.global::<EditState>();
+    let closes = Rc::new(RefCell::new(0));
+    edit.on_close_generator({
+        let closes = Rc::clone(&closes);
+        move || *closes.borrow_mut() += 1
+    });
+    if edit.get_password() != REVEALED {
+        return Err(format!("the form's password is {:?}", edit.get_password()));
+    }
+    let buttons: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Use")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+        .collect();
+    let [use_button] = buttons.as_slice() else {
+        return Err(format!("{} \"Use\" buttons", buttons.len()));
+    };
+    use_button.invoke_accessible_default_action();
+    settle();
+    if edit.get_password() != GENERATED || *closes.borrow() != 1 {
+        return Err(format!(
+            "after Use the password is {:?} and the panel was asked to close {} times",
+            edit.get_password(),
+            closes.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (the value is in the password field; the panel closes)".into())
+}
+
+/// The bridge writes a form's fields once (its number): a render of the same form, as after any
+/// core event, keeps what the user typed; a new form (a new number) replaces it.
+fn edit_form_keeps_typing_across_renders() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &with_detail(4, login_detail()));
+    let form = login_form_with_generator();
+    bridge::render_edit(&app, Some(&form), None, None);
+    settle();
+    click(&app, &one_field(&app, "Username")?);
+    command(&app, "a");
+    type_text(&app, "your-handle-2");
+    bridge::render_edit(&app, Some(&form), None, None);
+    settle();
+    let edit = app.global::<EditState>();
+    if edit.get_username() != "your-handle-2" {
+        return Err(format!(
+            "a render of the same form set the username to {:?}",
+            edit.get_username()
+        ));
+    }
+    let mut next = login_form_with_generator();
+    next.generation += 1;
+    bridge::render_edit(&app, Some(&next), None, None);
+    settle();
+    if edit.get_username() != "your-handle" {
+        return Err(format!(
+            "a new form kept the typed username {:?}",
+            edit.get_username()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (a render of the same form keeps the typing; a new form replaces it)".into())
+}
+
+/// The one button labelled `label`.
+fn one_button(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, label)
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+        .collect();
+    match found.as_slice() {
+        [button] => Ok(button.clone()),
+        _ => Err(format!("{} buttons are labelled {label:?}", found.len())),
+    }
+}
+
+/// Each new control of Task 6 calls its callback with the right argument: a list row, the
+/// row buttons (Show, Hide, Copy), Edit, Delete, Dismiss, and the new-item menu.
+fn actions_reach_their_callbacks() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &lost_version_vm());
+    settle();
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = |prefix: &'static str| {
+        let calls = Rc::clone(&calls);
+        move |arg: SharedString| calls.borrow_mut().push(format!("{prefix} {arg}"))
+    };
+    let mark = |what: &'static str| {
+        let calls = Rc::clone(&calls);
+        move || calls.borrow_mut().push(what.to_owned())
+    };
+    let main = app.global::<MainState>();
+    main.on_select_entry(log("select"));
+    main.on_new_entry({
+        let calls = Rc::clone(&calls);
+        move |kind| calls.borrow_mut().push(format!("new {kind}"))
+    });
+    let detail = app.global::<DetailState>();
+    detail.on_reveal(log("reveal"));
+    detail.on_copy(log("copy"));
+    detail.on_hide(mark("hide"));
+    detail.on_edit(mark("edit"));
+    detail.on_delete(mark("delete"));
+    detail.on_dismiss_lost_version(mark("dismiss"));
+
+    let bank: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Bank")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+        .collect();
+    let [bank] = bank.as_slice() else {
+        return Err(format!("{} list rows labelled \"Bank\"", bank.len()));
+    };
+    bank.invoke_accessible_default_action();
+    for label in [
+        "Show Password",
+        "Copy Username",
+        "Copy One-time code",
+        "Copy Website",
+        "Edit",
+        "Delete",
+        "Dismiss",
+    ] {
+        one_button(&app, label)?.invoke_accessible_default_action();
+    }
+    bridge::render_revealed(&app, Some(("password", REVEALED)));
+    settle();
+    one_button(&app, "Hide Password")?.invoke_accessible_default_action();
+    one_button(&app, "New item")?.invoke_accessible_default_action();
+    settle();
+    one_button(&app, "New Login")?.invoke_accessible_default_action();
+    app.hide().map_err(|e| e.to_string())?;
+    let bank_key = format!("{}:{}", vault_id(1).to_hex(), entry_id(1).to_hex());
+    let expected = [
+        format!("select {bank_key}"),
+        "reveal password".into(),
+        "copy username".into(),
+        "copy totp_code".into(),
+        "copy url:0".into(),
+        "edit".into(),
+        "delete".into(),
+        "dismiss".into(),
+        "hide".into(),
+        "new 2".into(),
+    ];
+    if *calls.borrow() != expected {
+        return Err(format!("calls {:?}, expected {expected:?}", calls.borrow()));
+    }
+    Ok(" (a row, Show, Hide, Copy ×3, Edit, Delete, Dismiss, New → Login)".into())
+}
+
 // ------------------------------------------------------------------------ PasswordField
 
 /// The typed text of the `PasswordField` checks.
@@ -1001,9 +1755,12 @@ fn shown_window(page: Page) -> AppWindow {
     app
 }
 
-/// The one element labelled `label`; it must be a text input.
+/// The one element labelled `label`; it must be a text input. An element with the role `none`
+/// (a visible caption over a field, Task 6) is not in the accessibility tree and does not count.
 fn one_field(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
-    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, label).collect();
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, label)
+        .filter(|e| e.accessible_role() != Some(AccessibleRole::None))
+        .collect();
     let [field] = found.as_slice() else {
         return Err(format!(
             "{} elements are labelled {label:?}, expected one (no element at all: was the UI \

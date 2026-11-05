@@ -5,12 +5,16 @@ import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { LockPage } from "lock.slint";
 import { MainPage } from "main.slint";
-import { BannerItem, EntryItem, MainState, SidebarItem, StatusItem } from "main_model.slint";
+import { BannerItem, EntryItem, MainState, NewKindItem, SidebarItem, StatusItem } from "main_model.slint";
+import { DetailState, FieldItem } from "detail.slint";
+import { EditState } from "edit.slint";
+import { GeneratorItem } from "generator.slint";
 import { OnboardingPage } from "onboarding.slint";
 import { Session } from "session.slint";
 
 // For the bridge (`bridge::render`).
-export { Session, MainState, SidebarItem, EntryItem, StatusItem, BannerItem }
+export { Session, MainState, SidebarItem, EntryItem, StatusItem, BannerItem, NewKindItem }
+export { DetailState, FieldItem, EditState, GeneratorItem }
 
 // The page the controller shows (`controller::Page`).
 export enum Page {

@@ -48,6 +48,12 @@ export struct BannerItem {
     action-id: string,
 }
 
+// One entry of the new-item menu (Task 6): `Kind::as_u8()` and its name.
+export struct NewKindItem {
+    kind: int,
+    label: string,
+}
+
 export global MainState {
     in property <[SidebarItem]> vault-rows;
     in property <[SidebarItem]> kind-rows;
@@ -70,6 +76,14 @@ export global MainState {
     in property <string> create-vault-error;
     // The search field's text: the user edits it, the bridge renders the controller's query.
     in-out property <string> query;
+    // Task 6: "New item" (a vault is selected) and its menu.
+    in property <bool> can-create;
+    in property <[NewKindItem]> new-kinds;
+    // The confirmation of an action (the delete of an item): title, text and button.
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-text;
+    in property <string> confirm-button;
 
     callback select-row(string);
     callback search-edited(string);
@@ -79,4 +93,9 @@ export global MainState {
     callback set-allow-relay(bool);
     callback banner-action(string);
     callback dismiss-toast();
+    // Task 6: a click on a list row (its key), a kind of the new-item menu, the confirmation.
+    callback select-entry(string);
+    callback new-entry(int);
+    callback confirm-accepted();
+    callback confirm-dismissed();
 }

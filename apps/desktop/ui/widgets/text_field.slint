@@ -1,10 +1,13 @@
+import { Session } from "../session.slint";
 import { Theme } from "../theme.slint";
 
-// A one-line text input: the search field and the vault name. Not for passwords: those use
-// `PasswordField` (R8). The inner `TextInput` is the accessible node, labelled `label`.
+// A one-line text input: the search field, the vault name and the plain fields of the edit
+// forms. Not for passwords: those use `PasswordField` (R8). The inner `TextInput` is the
+// accessible node, labelled `label`.
 //
 // `edited` and `accepted` come only from the user's typing; a property set from Rust (the
-// bridge renders `text`) calls neither (Task 3 review m7).
+// bridge renders `text`) calls neither (Task 3 review m7). A new session (R25, R50: a lock, also
+// when the page stays) empties the field, like `PasswordField`: a Slint-only handler.
 export component TextField inherits Rectangle {
     // The accessible label, also the placeholder.
     in property <string> label;
@@ -16,6 +19,12 @@ export component TextField inherits Rectangle {
     out property <bool> has-focus: input.has-focus;
     callback edited(string);
     callback accepted(string);
+
+    property <int> session: Session.epoch;
+
+    changed session => {
+        input.text = "";
+    }
 
     forward-focus: input;
 

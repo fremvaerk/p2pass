@@ -11,20 +11,22 @@
 
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use p2pass_net_iroh::IrohTransport;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use zeroize::Zeroizing;
 
 use crate::controller::{
-    AppController, Banner, BannerAction, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Page,
-    RowKey, SidebarRow,
+    AppController, Banner, BannerAction, CardForm, DetailVm, EditForm, EntryRow, FieldRow,
+    GeneratorOptions, IdentityForm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm,
+    NEW_ITEM_KINDS, Page, PasskeyForm, RowKey, SidebarRow, SshKeyForm, TotpVm,
 };
-use crate::core_api::{Kind, Transport};
+use crate::core_api::{EntryId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
 use crate::{
-    AppWindow, BannerItem, EntryItem, MainState, Page as UiPage, Session, SidebarItem, StatusItem,
+    AppWindow, BannerItem, DetailState, EditState, EntryItem, FieldItem, GeneratorItem, MainState,
+    NewKindItem, Page as UiPage, Session, SidebarItem, StatusItem,
 };
 
 type Ctl = AppController<IrohTransport>;
@@ -90,6 +92,8 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
         }
     });
     install_main_callbacks(app, &link);
+    install_detail_callbacks(app, &link);
+    install_edit_callbacks(app, &link);
 }
 
 /// The callbacks of the main window (`MainState`, Task 5).
@@ -138,6 +142,133 @@ fn install_main_callbacks(app: &AppWindow, link: &Link) {
             eprintln!("p2pass-desktop: could not open {LOCAL_NETWORK_SETTINGS_URL}");
         }
     });
+    // Task 6.
+    main.on_select_entry({
+        let link = link.clone();
+        move |key| {
+            // A key that does not parse (none is rendered) does nothing.
+            if let Some((vault, entry)) = parse_entry_key(&key) {
+                link.call(|ctl, rt| AppController::select_entry(ctl, rt, vault, entry));
+            }
+        }
+    });
+    main.on_new_entry({
+        let link = link.clone();
+        move |kind| {
+            if let Some(kind) = u8::try_from(kind).ok().and_then(Kind::from_u8) {
+                link.call(|ctl, _| AppController::guard(ctl).new_entry(kind));
+            }
+        }
+    });
+    main.on_confirm_accepted({
+        let link = link.clone();
+        move || link.call(AppController::confirm_modal)
+    });
+    main.on_confirm_dismissed({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).dismiss_modal())
+    });
+}
+
+/// The callbacks of the detail pane (`DetailState`, Task 6).
+fn install_detail_callbacks(app: &AppWindow, link: &Link) {
+    let detail = app.global::<DetailState>();
+    detail.on_reveal({
+        let link = link.clone();
+        move |field| link.call(|ctl, rt| AppController::reveal(ctl, rt, &field))
+    });
+    detail.on_hide({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).hide())
+    });
+    detail.on_copy({
+        let link = link.clone();
+        move |field| link.call(|ctl, rt| AppController::copy(ctl, rt, &field))
+    });
+    detail.on_edit({
+        let link = link.clone();
+        move || link.call(AppController::edit_entry)
+    });
+    detail.on_delete({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).delete_entry())
+    });
+    detail.on_dismiss_lost_version({
+        let link = link.clone();
+        move || link.call(AppController::dismiss_lost_version)
+    });
+    // Every second while a one-time code shows: only the code is written, not the window (a
+    // full render compares every list row).
+    detail.on_totp_tick({
+        let link = link.clone();
+        move || {
+            if let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) {
+                let c = AppController::guard(&ctl);
+                let totp = (c.ui.page == Page::Main)
+                    .then(|| c.totp_vm(unix_now()))
+                    .flatten();
+                render_totp(&app, totp.as_ref());
+            }
+        }
+    });
+}
+
+/// The callbacks of the edit form (`EditState`, Task 6). Save reads the fields out of the window
+/// (the typing stays there until then); a concealed one goes into a `Zeroizing<String>` at once.
+fn install_edit_callbacks(app: &AppWindow, link: &Link) {
+    let edit = app.global::<EditState>();
+    edit.on_save({
+        let link = link.clone();
+        move || {
+            let Some(app) = link.app.upgrade() else {
+                return;
+            };
+            link.call(|ctl, rt| {
+                let kind = AppController::guard(ctl)
+                    .ui
+                    .edit
+                    .as_ref()
+                    .map(|f| f.kind.kind());
+                if let Some(form) = kind.and_then(|k| read_form(&app.global::<EditState>(), k)) {
+                    AppController::save_edit(ctl, rt, form);
+                }
+            });
+        }
+    });
+    edit.on_cancel({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).cancel_edit())
+    });
+    edit.on_open_generator({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).open_generator())
+    });
+    edit.on_close_generator({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).close_generator())
+    });
+    edit.on_generate({
+        let link = link.clone();
+        move |item| {
+            link.call(|ctl, _| AppController::guard(ctl).generate(generator_options(&item)));
+        }
+    });
+}
+
+/// The time now in unix seconds (the one-time code).
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A list row's key back: `<vault hex>:<entry hex>` (`entry_key`).
+fn parse_entry_key(key: &str) -> Option<(VaultId, EntryId)> {
+    let (vault, entry) = key.split_once(':')?;
+    Some((
+        VaultId::from_hex(vault).ok()?,
+        EntryId::from_hex(entry).ok()?,
+    ))
 }
 
 /// The `action-id` of the "Open System Settings" button of the LAN banner.
@@ -197,12 +328,22 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     // The search field: an edit set `ui.query` already, so this changes the text only when the
     // controller cleared the query (a sidebar click, a lock). No callback runs on this set.
     main.set_query(ui.query.as_str().into());
-    let vm = if ui.page == Page::Main {
+    let main_page = ui.page == Page::Main;
+    let vm = if main_page {
         c.main_vm(Instant::now())
     } else {
         MainVm::default()
     };
     render_main(app, &vm);
+    // R50 (spec §7): off the main window the revealed value, the code and the form go too.
+    let revealed = ui
+        .revealed
+        .as_ref()
+        .filter(|(entry, _, _)| main_page && ui.selected_entry == Some(*entry))
+        .map(|(_, field, value)| (field.as_str(), value.as_str()));
+    render_revealed(app, revealed);
+    let form = ui.edit.as_ref().filter(|_| main_page);
+    render_edit(app, form, c.own_fork_warning(), c.form_site().as_deref());
 }
 
 /// Maps the main window's view model into `MainState`. Public for the snapshot tests, which
@@ -229,18 +370,14 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
         main.set_kind_rows(rows);
     }
     main.set_has_vaults(vm.sidebar.iter().any(|r| matches!(r.key, RowKey::Vault(_))));
-    let entries = vm.rows.iter().map(entry_item).collect();
-    if let Some(rows) = changed(&main.get_entries(), entries) {
-        main.set_entries(rows);
-    }
+    update_entries(&main, &vm.rows);
     // A key that matches no row selects none.
     main.set_selected_entry(
         vm.rows
             .iter()
             .find(|row| vm.selected_entry == Some(row.id))
             .map(entry_key)
-            .unwrap_or_default()
-            .into(),
+            .unwrap_or_default(),
     );
     main.set_searching(vm.searching);
     main.set_list_title(vm.list_title.as_str().into());
@@ -272,6 +409,339 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
             .unwrap_or_default()
             .into(),
     );
+    // Task 6: the new-item menu, the confirmation and the detail pane.
+    main.set_can_create(vm.can_create);
+    let kinds = if vm.can_create {
+        NEW_ITEM_KINDS
+            .iter()
+            .map(|&kind| NewKindItem {
+                kind: i32::from(kind.as_u8()),
+                label: kind_name(kind).into(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(rows) = changed(&main.get_new_kinds(), kinds) {
+        main.set_new_kinds(rows);
+    }
+    let confirm = vm.confirm.as_ref();
+    main.set_confirm_open(confirm.is_some());
+    main.set_confirm_title(confirm.map_or("", |c| c.title.as_str()).into());
+    main.set_confirm_text(confirm.map_or("", |c| c.text.as_str()).into());
+    main.set_confirm_button(confirm.map_or("", |c| c.confirm.as_str()).into());
+    render_detail(app, vm.detail.as_ref());
+}
+
+/// Maps the detail pane's view model into `DetailState`; `None` empties it. Its rows hold no
+/// concealed value (the masks only); the code of a Login comes with it.
+fn render_detail(app: &AppWindow, detail: Option<&DetailVm>) {
+    let state = app.global::<DetailState>();
+    let rows = detail.map_or_else(Vec::new, |d| d.rows.iter().map(field_item).collect());
+    if let Some(rows) = changed(&state.get_rows(), rows) {
+        state.set_rows(rows);
+    }
+    state.set_shown(detail.is_some());
+    state.set_title(detail.map_or("", |d| d.title.as_str()).into());
+    let kind = detail.map(|d| d.kind);
+    state.set_kind(kind.map_or(0, |k| i32::from(k.as_u8())));
+    state.set_letter(kind.map_or("", kind_letter).into());
+    let subtitle = detail.map_or_else(String::new, |d| match &d.folder_name {
+        Some(folder) => format!("{} · {folder}", kind_name(d.kind)),
+        None => kind_name(d.kind).to_owned(),
+    });
+    state.set_subtitle(subtitle.into());
+    state.set_lost_version(
+        detail
+            .and_then(|d| d.lost_version.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    state.set_error(
+        detail
+            .and_then(|d| d.error.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    state.set_can_edit(detail.is_some_and(|d| d.can_edit));
+    render_totp(app, detail.and_then(|d| d.totp.as_ref()));
+}
+
+fn field_item(row: &FieldRow) -> FieldItem {
+    FieldItem {
+        field: row.field.as_str().into(),
+        label: row.label.as_str().into(),
+        value: row.value.as_str().into(),
+        concealed: row.concealed,
+        copyable: row.copyable,
+        multiline: row.multiline,
+    }
+}
+
+/// The one revealed value of the detail (§7: only here and in `UiState.revealed`): its field and
+/// value; `None` empties both. Public for the snapshot tests.
+pub fn render_revealed(app: &AppWindow, revealed: Option<(&str, &str)>) {
+    let state = app.global::<DetailState>();
+    let (field, value) = revealed.unwrap_or_default();
+    state.set_revealed_field(field.into());
+    state.set_revealed_value(value.into());
+}
+
+/// The one-time code of the detail: "287 082" and the seconds it holds; `None` empties it and
+/// stops the 1 s timer. Public for the snapshot tests.
+pub fn render_totp(app: &AppWindow, totp: Option<&TotpVm>) {
+    let state = app.global::<DetailState>();
+    let (code, left) = match totp {
+        Some(t) if t.valid => (grouped_code(&t.code), format!("{} s", t.seconds_left)),
+        Some(_) => ("Not a valid one-time code secret".to_owned(), String::new()),
+        None => (String::new(), String::new()),
+    };
+    state.set_totp_code(code.into());
+    state.set_totp_left(left.into());
+    state.set_totp_running(totp.is_some_and(|t| t.valid));
+}
+
+/// "287082" as "287 082", "12345678" as "1234 5678".
+fn grouped_code(code: &str) -> String {
+    if code.len() >= 6 && code.len().is_multiple_of(2) && code.is_ascii() {
+        let (a, b) = code.split_at(code.len() / 2);
+        format!("{a} {b}")
+    } else {
+        code.to_owned()
+    }
+}
+
+/// Maps the open edit form into `EditState`; `None` empties it (R50). The fields are written only
+/// when the form's number differs from the one the window holds: the user's typing stays until
+/// Save hands it over (`read_form`). `site`: a passkey's `rp_id`, shown and not edited. Public
+/// for the snapshot tests.
+pub fn render_edit(
+    app: &AppWindow,
+    form: Option<&EditForm>,
+    fork_warning: Option<&str>,
+    site: Option<&str>,
+) {
+    let edit = app.global::<EditState>();
+    // Forms are numbered from 1; 0 is no form.
+    let generation = form.map_or(0, |f| (f.generation % 0x7FFF_FFFF) as i32 + 1);
+    if edit.get_generation() != generation {
+        write_fields(&edit, form.map(|f| &f.kind));
+        edit.set_generation(generation);
+    }
+    edit.set_open(form.is_some());
+    let kind = form.map(|f| f.kind.kind());
+    edit.set_kind(kind.map_or(0, |k| i32::from(k.as_u8())));
+    let heading = form.map_or_else(String::new, |f| {
+        let name = kind_name(f.kind.kind()).to_lowercase();
+        let name = if name == "ssh key" {
+            "SSH key".into()
+        } else {
+            name
+        };
+        match f.entry {
+            None => format!("New {name}"),
+            Some(_) => format!("Edit {name}"),
+        }
+    });
+    edit.set_heading(heading.into());
+    edit.set_busy(form.is_some_and(|f| f.busy));
+    edit.set_title_error(
+        form.and_then(|f| f.title_error.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    edit.set_error(
+        form.and_then(|f| f.error.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    edit.set_fork_warning(form.and(fork_warning).unwrap_or_default().into());
+    edit.set_rp_id(form.and(site).unwrap_or_default().into());
+    let generator = form.and_then(|f| f.generator.as_ref());
+    edit.set_generator_open(generator.is_some());
+    edit.set_generator(generator_item(
+        &generator.map(|g| g.options.clone()).unwrap_or_default(),
+    ));
+    edit.set_generated(
+        generator
+            .and_then(|g| g.value.as_ref())
+            .map_or("", |v| v.as_str())
+            .into(),
+    );
+    edit.set_generator_error(
+        generator
+            .and_then(|g| g.error.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+}
+
+/// Writes the fields of `kind` into the window, and empties every other.
+fn write_fields(edit: &EditState<'_>, kind: Option<&KindForm>) {
+    let s = |text: &str| SharedString::from(text);
+    for set in [
+        EditState::set_title,
+        EditState::set_notes,
+        EditState::set_username,
+        EditState::set_password,
+        EditState::set_urls,
+        EditState::set_totp_secret,
+        EditState::set_private_key,
+        EditState::set_public_key,
+        EditState::set_comment,
+        EditState::set_holder,
+        EditState::set_number,
+        EditState::set_expiry,
+        EditState::set_cvv,
+        EditState::set_first_name,
+        EditState::set_middle_name,
+        EditState::set_last_name,
+        EditState::set_company,
+        EditState::set_address_line1,
+        EditState::set_address_line2,
+        EditState::set_city,
+        EditState::set_region,
+        EditState::set_postal_code,
+        EditState::set_country,
+        EditState::set_phone,
+        EditState::set_email,
+        EditState::set_rp_name,
+        EditState::set_user_name,
+    ] {
+        set(edit, SharedString::new());
+    }
+    edit.set_confirm_on_use(false);
+    match kind {
+        Some(KindForm::Login(f)) => {
+            edit.set_title(s(&f.title));
+            edit.set_username(s(&f.username));
+            edit.set_password(s(&f.password));
+            edit.set_urls(s(&f.urls));
+            edit.set_totp_secret(s(&f.totp_secret));
+            edit.set_notes(s(&f.notes));
+        }
+        Some(KindForm::SshKey(f)) => {
+            edit.set_title(s(&f.title));
+            edit.set_private_key(s(&f.private_key_pem));
+            edit.set_public_key(s(&f.public_key));
+            edit.set_comment(s(&f.comment));
+            edit.set_confirm_on_use(f.confirm_on_use);
+        }
+        Some(KindForm::Card(f)) => {
+            edit.set_title(s(&f.title));
+            edit.set_holder(s(&f.holder));
+            edit.set_number(s(&f.number));
+            edit.set_expiry(s(&f.expiry));
+            edit.set_cvv(s(&f.cvv));
+            edit.set_notes(s(&f.notes));
+        }
+        Some(KindForm::Identity(f)) => {
+            edit.set_title(s(&f.title));
+            edit.set_first_name(s(&f.first_name));
+            edit.set_middle_name(s(&f.middle_name));
+            edit.set_last_name(s(&f.last_name));
+            edit.set_company(s(&f.company));
+            edit.set_address_line1(s(&f.address_line1));
+            edit.set_address_line2(s(&f.address_line2));
+            edit.set_city(s(&f.city));
+            edit.set_region(s(&f.region));
+            edit.set_postal_code(s(&f.postal_code));
+            edit.set_country(s(&f.country));
+            edit.set_phone(s(&f.phone));
+            edit.set_email(s(&f.email));
+            edit.set_notes(s(&f.notes));
+        }
+        Some(KindForm::Passkey(f)) => {
+            edit.set_rp_name(s(&f.rp_name));
+            edit.set_user_name(s(&f.user_name));
+        }
+        // Task 7.
+        Some(KindForm::Secret(_)) | None => {}
+    }
+}
+
+/// The fields of a `kind` form as the window holds them (the user's typing). The concealed ones
+/// go into a `Zeroizing<String>` at once.
+fn read_form(edit: &EditState<'_>, kind: Kind) -> Option<KindForm> {
+    let text = |value: SharedString| value.as_str().to_owned();
+    Some(match kind {
+        Kind::Login => KindForm::Login(LoginForm {
+            title: text(edit.get_title()),
+            username: text(edit.get_username()),
+            password: secret(&edit.get_password()),
+            urls: text(edit.get_urls()),
+            totp_secret: secret(&edit.get_totp_secret()),
+            notes: text(edit.get_notes()),
+        }),
+        Kind::SshKey => KindForm::SshKey(SshKeyForm {
+            title: text(edit.get_title()),
+            private_key_pem: secret(&edit.get_private_key()),
+            public_key: text(edit.get_public_key()),
+            comment: text(edit.get_comment()),
+            confirm_on_use: edit.get_confirm_on_use(),
+        }),
+        Kind::Card => KindForm::Card(CardForm {
+            title: text(edit.get_title()),
+            holder: text(edit.get_holder()),
+            number: secret(&edit.get_number()),
+            expiry: text(edit.get_expiry()),
+            cvv: secret(&edit.get_cvv()),
+            notes: text(edit.get_notes()),
+        }),
+        Kind::Identity => KindForm::Identity(IdentityForm {
+            title: text(edit.get_title()),
+            first_name: text(edit.get_first_name()),
+            middle_name: text(edit.get_middle_name()),
+            last_name: text(edit.get_last_name()),
+            company: text(edit.get_company()),
+            address_line1: text(edit.get_address_line1()),
+            address_line2: text(edit.get_address_line2()),
+            city: text(edit.get_city()),
+            region: text(edit.get_region()),
+            postal_code: text(edit.get_postal_code()),
+            country: text(edit.get_country()),
+            phone: text(edit.get_phone()),
+            email: text(edit.get_email()),
+            notes: text(edit.get_notes()),
+        }),
+        Kind::Passkey => KindForm::Passkey(PasskeyForm {
+            rp_name: text(edit.get_rp_name()),
+            user_name: text(edit.get_user_name()),
+        }),
+        // Task 7.
+        Kind::Secret | Kind::Folder | Kind::VaultMeta => return None,
+    })
+}
+
+fn generator_item(options: &GeneratorOptions) -> GeneratorItem {
+    let int = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+    GeneratorItem {
+        passphrase: options.passphrase,
+        length: int(options.length),
+        lower: options.lower,
+        upper: options.upper,
+        digits: options.digits,
+        symbols: options.symbols,
+        words: int(options.words),
+        separator: options.separator.as_str().into(),
+        capitalize: options.capitalize,
+    }
+}
+
+/// The choices of the panel. A negative number (none is drawn) becomes 0, which core refuses.
+fn generator_options(item: &GeneratorItem) -> GeneratorOptions {
+    let count = |n: i32| usize::try_from(n).unwrap_or(0);
+    GeneratorOptions {
+        passphrase: item.passphrase,
+        length: count(item.length),
+        lower: item.lower,
+        upper: item.upper,
+        digits: item.digits,
+        symbols: item.symbols,
+        words: count(item.words),
+        separator: item.separator.as_str().to_owned(),
+        capitalize: item.capitalize,
+    }
 }
 
 /// A new model of `items`, or `None` when `current` holds the same rows. `render` runs after
@@ -289,19 +759,104 @@ fn changed<T: Clone + PartialEq + 'static>(
     (!same).then(|| ModelRc::from(Rc::new(VecModel::from(items))))
 }
 
-/// The key of an entry row: `<vault hex>:<entry hex>` (Task 6 reads it back).
-fn entry_key(row: &EntryRow) -> String {
-    format!("{}:{}", row.vault.to_hex(), row.id.to_hex())
+/// The length of an entry row's key: 64 + 1 + 32 characters.
+const KEY_LEN: usize = 97;
+
+/// The key of an entry row, `<vault hex>:<entry hex>` (lowercase, as `to_hex`), on the stack.
+fn key_bytes(vault: &VaultId, entry: &EntryId) -> [u8; KEY_LEN] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [b':'; KEY_LEN];
+    for (i, byte) in vault.0.iter().chain(entry.0.iter()).enumerate() {
+        // After the vault's 32 bytes, one place for the ':'.
+        let at = if i < 32 { 2 * i } else { 2 * i + 1 };
+        out[at] = HEX[usize::from(byte >> 4)];
+        out[at + 1] = HEX[usize::from(byte & 0x0F)];
+    }
+    out
+}
+
+/// The key of an entry row: `<vault hex>:<entry hex>` (`parse_entry_key` reads it back).
+fn entry_key(row: &EntryRow) -> SharedString {
+    let bytes = key_bytes(&row.vault, &row.id);
+    std::str::from_utf8(&bytes).map_or_else(|_| SharedString::new(), SharedString::from)
+}
+
+/// `item` shows `row`: its fields compared in place (the letter follows the kind), with no key
+/// string built.
+fn shows(item: &EntryItem, row: &EntryRow) -> bool {
+    item.kind == i32::from(row.kind.as_u8())
+        && item.lost_version == row.lost_version
+        && item.title.as_str() == row.title
+        && item.subtitle.as_str() == row.subtitle
+        && item.key.as_bytes() == key_bytes(&row.vault, &row.id)
+}
+
+/// The most rows that a list update replaces one by one; a larger change replaces the content at
+/// once (a `VecModel` insert or remove moves every row after it).
+const ROW_UPDATES: usize = 64;
+
+/// Makes the entries model show `rows` (R51: up to 10,000 rows, and a render after every core
+/// event and every click, a row select among them). The model is the same `VecModel` for the
+/// whole window: an unchanged list costs one compare of each row and builds no item; a few
+/// changed, added or removed rows (an entry change) replace only the rows between the equal head
+/// and the equal tail, so the list keeps its scroll position. A larger change (another vault, a
+/// first sync) replaces the content at once.
+fn update_entries(main: &MainState<'_>, rows: &[EntryRow]) {
+    let current = main.get_entries();
+    let Some(model) = current.as_any().downcast_ref::<VecModel<EntryItem>>() else {
+        let items: Vec<EntryItem> = rows.iter().map(entry_item).collect();
+        main.set_entries(ModelRc::from(Rc::new(VecModel::from(items))));
+        return;
+    };
+    let old = model.row_count();
+    let same = |i: usize, row: &EntryRow| model.row_data(i).is_some_and(|item| shows(&item, row));
+    let head = (0..old.min(rows.len()))
+        .take_while(|&i| same(i, &rows[i]))
+        .count();
+    if head == old && head == rows.len() {
+        return;
+    }
+    let tail = (0..(old - head).min(rows.len() - head))
+        .take_while(|&k| same(old - 1 - k, &rows[rows.len() - 1 - k]))
+        .count();
+    let (old_middle, new_middle) = (old - head - tail, rows.len() - head - tail);
+    if old_middle.max(new_middle) > ROW_UPDATES {
+        model.set_vec(rows.iter().map(entry_item).collect::<Vec<_>>());
+        return;
+    }
+    let both = old_middle.min(new_middle);
+    for k in 0..both {
+        model.set_row_data(head + k, entry_item(&rows[head + k]));
+    }
+    for _ in both..old_middle {
+        model.remove(head + both);
+    }
+    for k in both..new_middle {
+        model.insert(head + k, entry_item(&rows[head + k]));
+    }
 }
 
 fn entry_item(row: &EntryRow) -> EntryItem {
     EntryItem {
-        key: entry_key(row).into(),
+        key: entry_key(row),
         title: row.title.as_str().into(),
         subtitle: row.subtitle.as_str().into(),
         kind: i32::from(row.kind.as_u8()),
         letter: kind_letter(row.kind).into(),
         lost_version: row.lost_version,
+    }
+}
+
+/// The name of a kind in the detail and the new-item menu.
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Login => "Login",
+        Kind::SshKey => "SSH key",
+        Kind::Card => "Card",
+        Kind::Identity => "Identity",
+        Kind::Passkey => "Passkey",
+        Kind::Secret => "Secret",
+        Kind::VaultMeta | Kind::Folder => "",
     }
 }
 

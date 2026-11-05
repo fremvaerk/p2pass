@@ -29,6 +29,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::hash::RandomState;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -40,11 +41,17 @@ use crate::core_api::{
     CoreEvent, Diagnostics, EntryId, EntrySummary, FolderFilter, JoinRequestId, Kind, LockState,
     Node, Sas, Transport, VaultId,
 };
+use crate::platform::clipboard::Clipboard;
 use crate::runtime::RtHandle;
 
+mod entries;
 mod lock;
 mod vaults;
 
+pub use entries::{
+    ConfirmVm, DetailVm, EntryDetail, EntryStats, FieldRow, GeneratorOptions, GeneratorState,
+    NEW_ITEM_KINDS, TotpVm,
+};
 pub use vaults::{
     Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Reads,
     RowKey, SidebarRow, SlowTimerProbe, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView,
@@ -89,6 +96,24 @@ pub struct AppController<T: Transport> {
     new_vault: Option<VaultId>,
     /// The slow-sync timer of each vault that syncs (R38): its token and abort handle.
     slow_timers: vaults::SlowTimers,
+    /// Where the Copy action writes (Task 6): arboard in the app, a memory slot in tests.
+    clipboard: Clipboard,
+    /// Clipboard writes so far (Task 6). Each clear timer holds the number of its copy, so the
+    /// timer of an older copy does not clear a newer one.
+    clipboard_copies: u64,
+    /// The last copy that may still be on the clipboard: a keyed digest of its text (with
+    /// `clipboard_key`), not the text itself (§7: the UI keeps no copy of a secret).
+    copied: Option<u64>,
+    clipboard_key: RandomState,
+    /// The clear timers that have run, and the entry reads that have ended (tests settle on
+    /// them, R41).
+    clear_timers: u64,
+    entry_gets: u64,
+    /// The newest read of the detail: an older one that ends later does not apply.
+    detail_token: u64,
+    /// The number of the last edit form opened; the bridge writes a form's fields into the window
+    /// once per number.
+    form_generation: u64,
     pub ui: UiState,
 }
 
@@ -121,6 +146,10 @@ pub enum Followup {
     /// The one-shot timer of a new `Syncing` of `vault` (R34, R38): a render when
     /// `Timing::slow_sync_after` has passed, unless a newer status (a newer `token`) replaced it.
     SlowSyncCheck { vault: VaultId, token: u64 },
+    /// The read of the selected item for the detail pane (`entry().get`, Task 6).
+    LoadDetail,
+    /// The clear timer of clipboard write number `copy` (Task 6, SQ15, R17): not epoch-guarded.
+    ClipboardTimer { copy: u64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,6 +171,8 @@ pub struct UiState {
     pub query: String,
     /// The one revealed value: entry, field name, value.
     pub revealed: Option<(EntryId, String, Zeroizing<String>)>,
+    /// The item of the detail pane (Task 6): the one `selected_entry` names.
+    pub detail: Option<EntryDetail>,
     pub edit: Option<EditForm>,
     /// The front modal shows; the others wait behind it.
     pub modals: VecDeque<Modal>,
@@ -185,6 +216,7 @@ impl UiState {
             selected_entry: None,
             query: String::new(),
             revealed: None,
+            detail: None,
             edit: None,
             modals: VecDeque::new(),
             toast: None,
@@ -202,19 +234,64 @@ impl UiState {
             setup_in_flight: false,
         }
     }
+
+    /// The selection goes (a list change, a deleted item): with it the detail, the revealed value
+    /// (§7) and the open edit form.
+    pub fn deselect_entry(&mut self) {
+        self.selected_entry = None;
+        self.detail = None;
+        // `Zeroizing`: the value is wiped on drop.
+        self.revealed = None;
+        self.edit = None;
+    }
 }
 
 /// The open edit form. `VaultId` has no `Default`, so the target sits here and not in the
-/// per-kind payloads.
+/// per-kind payloads. No `Debug`: the payload holds secrets.
 pub struct EditForm {
     pub vault: VaultId,
     /// `None`: a new entry.
     pub entry: Option<EntryId>,
     pub folder: Option<EntryId>,
     pub kind: KindForm,
+    /// The window shows the fields of the form with this number (`AppController` numbers each
+    /// form it opens); the user's typing stays in the window until Save hands it over.
+    pub generation: u64,
+    /// The message under the title (§4.3: at most 512 bytes).
+    pub title_error: Option<String>,
+    /// The message over the buttons: why the last save failed.
+    pub error: Option<String>,
+    /// A save runs.
+    pub busy: bool,
+    /// The generator panel of a Login form, while it is open.
+    pub generator: Option<GeneratorState>,
+}
+
+impl EditForm {
+    /// A form with no message, not busy, the generator closed, number 1.
+    pub fn new(
+        vault: VaultId,
+        entry: Option<EntryId>,
+        folder: Option<EntryId>,
+        kind: KindForm,
+    ) -> EditForm {
+        EditForm {
+            vault,
+            entry,
+            folder,
+            kind,
+            generation: 1,
+            title_error: None,
+            error: None,
+            busy: false,
+            generator: None,
+        }
+    }
 }
 
 /// One payload per kind. Task 6 adds the fields of the first five, Task 7 those of `SecretForm`.
+/// No `Debug`: the concealed values are secrets (`Zeroizing`, wiped on drop).
+#[derive(Clone, PartialEq)]
 pub enum KindForm {
     Login(LoginForm),
     SshKey(SshKeyForm),
@@ -224,17 +301,62 @@ pub enum KindForm {
     Secret(SecretForm),
 }
 
-#[derive(Default)]
-pub struct LoginForm {}
-#[derive(Default)]
-pub struct SshKeyForm {}
-#[derive(Default)]
-pub struct CardForm {}
-#[derive(Default)]
-pub struct IdentityForm {}
-#[derive(Default)]
-pub struct PasskeyForm {}
-#[derive(Default)]
+/// `urls`: one URL per line. `totp_secret`: empty for none.
+#[derive(Clone, Default, PartialEq)]
+pub struct LoginForm {
+    pub title: String,
+    pub username: String,
+    pub password: Zeroizing<String>,
+    pub urls: String,
+    pub totp_secret: Zeroizing<String>,
+    pub notes: String,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct SshKeyForm {
+    pub title: String,
+    pub private_key_pem: Zeroizing<String>,
+    pub public_key: String,
+    pub comment: String,
+    pub confirm_on_use: bool,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct CardForm {
+    pub title: String,
+    pub holder: String,
+    pub number: Zeroizing<String>,
+    pub expiry: String,
+    pub cvv: Zeroizing<String>,
+    pub notes: String,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct IdentityForm {
+    pub title: String,
+    pub first_name: String,
+    pub middle_name: String,
+    pub last_name: String,
+    pub company: String,
+    pub address_line1: String,
+    pub address_line2: String,
+    pub city: String,
+    pub region: String,
+    pub postal_code: String,
+    pub country: String,
+    pub phone: String,
+    pub email: String,
+    pub notes: String,
+}
+
+/// A passkey edit changes only these two (SQ12); the save keeps every other field as stored.
+#[derive(Clone, Default, PartialEq)]
+pub struct PasskeyForm {
+    pub rp_name: String,
+    pub user_name: String,
+}
+
+#[derive(Clone, Default, PartialEq)]
 pub struct SecretForm {}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -317,6 +439,14 @@ impl<T: Transport> AppController<T> {
             lan_event: 0,
             new_vault: None,
             slow_timers: vaults::SlowTimers::default(),
+            clipboard: Clipboard::Arboard,
+            clipboard_copies: 0,
+            copied: None,
+            clipboard_key: RandomState::new(),
+            clear_timers: 0,
+            entry_gets: 0,
+            detail_token: 0,
+            form_generation: 0,
             ui: UiState::new(page),
         }
     }
@@ -445,6 +575,8 @@ impl<T: Transport> AppController<T> {
         ui.query.clear();
         // `Zeroizing`: the value is wiped on drop.
         ui.revealed = None;
+        // Task 6: the detail holds the one-time code secret.
+        ui.detail = None;
         ui.edit = None;
         ui.modals.clear();
         ui.toast = None;
@@ -473,8 +605,10 @@ impl<T: Transport> AppController<T> {
         self.ui.lock_error = None;
         self.ui.setup_error = None;
         // Task 12: the Touch ID attempt goes back to idle here.
-        // R17, Task 6: clear the clipboard here if it still holds p2pass's value. Not through
-        // `dispatch_blocking` or `dispatch`: an epoch change must never cancel that clear.
+        // R17: the clipboard is cleared now if it still holds p2pass's copy (no copy-number
+        // check). Directly, not through `dispatch_blocking` or `dispatch`, which an epoch change
+        // would drop; a pending clear timer is not epoch-guarded either.
+        self.clear_clipboard_if_unchanged(None);
     }
 
     pub fn epoch(&self) -> Epoch {
@@ -621,7 +755,7 @@ impl<T: Transport> AppController<T> {
                     Self::load_vaults(this, rt);
                     Self::load_status(this, rt);
                 }
-                // Task 6: the summary also holds the own-identity warning.
+                // The summary also holds the own-identity warning of the edit form (Task 6).
                 Followup::ReloadVaults | Followup::ReloadSummary(_) => Self::load_vaults(this, rt),
                 Followup::ReloadRows(vault) => Self::entries_changed(this, rt, vault),
                 Followup::ReloadStatus => Self::load_status(this, rt),
@@ -631,6 +765,8 @@ impl<T: Transport> AppController<T> {
                 Followup::SlowSyncCheck { vault, token } => {
                     Self::slow_sync_timer(this, rt, vault, token);
                 }
+                Followup::LoadDetail => Self::load_detail(this, rt),
+                Followup::ClipboardTimer { copy } => Self::clipboard_timer(this, rt, copy),
             }
         }
     }

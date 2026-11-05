@@ -1,0 +1,488 @@
+// The edit form of an item (§8, Task 6): Login (with the generator), SSH key, Card, Identity,
+// and the two names of a passkey (SQ12). Layout, styling and bindings only.
+//
+// The fields are the `in-out` properties of `EditState`, two-way bound to the inputs. The bridge
+// writes them once per form (`generation`, `bridge::render_edit`); after that the typing stays
+// here, and Save hands every field to the controller (`save`). Concealed values are edited in
+// `PasswordField` (R8). A new session empties every field (R25, R50): the bridge writes an empty
+// form, and each input clears itself on the `Session` epoch.
+
+import { Theme } from "theme.slint";
+import { GeneratorItem, GeneratorPanel } from "generator.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
+import { PasswordField } from "widgets/password_field.slint";
+import { TextArea } from "widgets/text_area.slint";
+import { TextField } from "widgets/text_field.slint";
+import { Toggle } from "widgets/toggle.slint";
+
+export global EditState {
+    in property <bool> open;
+    // `Kind::as_u8()`: 2 Login, 3 SSH key, 4 Card, 5 Identity, 6 Passkey.
+    in property <int> kind;
+    // "New login", "Edit card", …
+    in property <string> heading;
+    // The form whose fields the window holds (the bridge compares it).
+    in property <int> generation;
+    // A save runs: Save is disabled.
+    in property <bool> busy;
+    // The message under the title (§4.3); empty for none.
+    in property <string> title-error;
+    // Why the last save failed; empty for none.
+    in property <string> error;
+    // The own-identity fork warning over Save (SQ40); empty for none.
+    in property <string> fork-warning;
+    // A passkey's site, shown and not edited.
+    in property <string> rp-id;
+
+    in-out property <string> title;
+    in-out property <string> notes;
+    // Login.
+    in-out property <string> username;
+    in-out property <string> password;
+    in-out property <string> urls;
+    in-out property <string> totp-secret;
+    // SSH key.
+    in-out property <string> private-key;
+    in-out property <string> public-key;
+    in-out property <string> comment;
+    in-out property <bool> confirm-on-use;
+    // Card.
+    in-out property <string> holder;
+    in-out property <string> number;
+    in-out property <string> expiry;
+    in-out property <string> cvv;
+    // Identity.
+    in-out property <string> first-name;
+    in-out property <string> middle-name;
+    in-out property <string> last-name;
+    in-out property <string> company;
+    in-out property <string> address-line1;
+    in-out property <string> address-line2;
+    in-out property <string> city;
+    in-out property <string> region;
+    in-out property <string> postal-code;
+    in-out property <string> country;
+    in-out property <string> phone;
+    in-out property <string> email;
+    // Passkey.
+    in-out property <string> rp-name;
+    in-out property <string> user-name;
+
+    // The generator panel of a Login form.
+    in property <bool> generator-open;
+    in property <GeneratorItem> generator;
+    in property <string> generated;
+    in property <string> generator-error;
+
+    callback save();
+    callback cancel();
+    callback open-generator();
+    callback close-generator();
+    callback generate(GeneratorItem);
+}
+
+// A field's caption over it.
+component Caption inherits Text {
+    color: Theme.secondary;
+    font-size: 11px;
+    font-weight: 600;
+    // The field below carries the same label.
+    accessible-role: none;
+}
+
+component Labelled inherits VerticalLayout {
+    in property <string> caption;
+    spacing: 4px;
+
+    Caption {
+        text: root.caption;
+    }
+
+    @children
+}
+
+export component EditPane inherits Rectangle {
+    background: Theme.detail-bg;
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 20px;
+            padding-bottom: 8px;
+
+            Text {
+                text: EditState.heading;
+                color: Theme.text;
+                font-size: 18px;
+                font-weight: 600;
+                overflow: elide;
+            }
+        }
+
+        form := Flickable {
+            vertical-stretch: 1;
+            content-height: max(self.height, column.preferred-height);
+
+            column := VerticalLayout {
+                width: form.width;
+                alignment: start;
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 8px;
+                padding-bottom: 16px;
+                spacing: 10px;
+
+                if EditState.kind != 6: Labelled {
+                    caption: "Title";
+                    TextField {
+                        label: "Title";
+                        has-error: EditState.title-error != "";
+                        text <=> EditState.title;
+                    }
+                }
+
+                if EditState.title-error != "": Text {
+                    text: EditState.title-error;
+                    color: Theme.danger;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                // Login.
+                if EditState.kind == 2: Labelled {
+                    caption: "Username";
+                    TextField {
+                        label: "Username";
+                        text <=> EditState.username;
+                    }
+                }
+
+                if EditState.kind == 2: Labelled {
+                    caption: "Password";
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PasswordField {
+                            horizontal-stretch: 1;
+                            label: "Password";
+                            text <=> EditState.password;
+                        }
+                        if !EditState.generator-open: PrimaryButton {
+                            width: 104px;
+                            text: "Generate…";
+                            secondary: true;
+                            clicked => {
+                                EditState.open-generator();
+                            }
+                        }
+                    }
+                }
+
+                if EditState.kind == 2 && EditState.generator-open: GeneratorPanel {
+                    options: EditState.generator;
+                    value: EditState.generated;
+                    error: EditState.generator-error;
+                    changed(options) => {
+                        EditState.generate(options);
+                    }
+                    use-value => {
+                        EditState.password = EditState.generated;
+                        EditState.close-generator();
+                    }
+                    close => {
+                        EditState.close-generator();
+                    }
+                }
+
+                if EditState.kind == 2: Labelled {
+                    caption: "Websites (one per line)";
+                    TextArea {
+                        label: "Websites";
+                        text <=> EditState.urls;
+                    }
+                }
+
+                if EditState.kind == 2: Labelled {
+                    caption: "One-time code secret";
+                    PasswordField {
+                        label: "One-time code secret";
+                        text <=> EditState.totp-secret;
+                    }
+                }
+
+                // SSH key.
+                if EditState.kind == 3: Labelled {
+                    caption: "Private key";
+                    PasswordField {
+                        label: "Private key";
+                        multiline: true;
+                        text <=> EditState.private-key;
+                    }
+                }
+
+                if EditState.kind == 3: Labelled {
+                    caption: "Public key";
+                    TextArea {
+                        label: "Public key";
+                        text <=> EditState.public-key;
+                    }
+                }
+
+                if EditState.kind == 3: Labelled {
+                    caption: "Comment";
+                    TextField {
+                        label: "Comment";
+                        text <=> EditState.comment;
+                    }
+                }
+
+                if EditState.kind == 3: HorizontalLayout {
+                    spacing: 10px;
+                    Toggle {
+                        label: "Confirm each use";
+                        checked: EditState.confirm-on-use;
+                        toggled(on) => {
+                            EditState.confirm-on-use = on;
+                        }
+                    }
+                    Text {
+                        text: "Confirm each use";
+                        color: Theme.text;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                // Card.
+                if EditState.kind == 4: Labelled {
+                    caption: "Cardholder";
+                    TextField {
+                        label: "Cardholder";
+                        text <=> EditState.holder;
+                    }
+                }
+
+                if EditState.kind == 4: Labelled {
+                    caption: "Number";
+                    PasswordField {
+                        label: "Number";
+                        text <=> EditState.number;
+                    }
+                }
+
+                if EditState.kind == 4: HorizontalLayout {
+                    spacing: 12px;
+                    Labelled {
+                        caption: "Expiry";
+                        TextField {
+                            label: "Expiry";
+                            text <=> EditState.expiry;
+                        }
+                    }
+                    Labelled {
+                        caption: "Security code";
+                        PasswordField {
+                            label: "Security code";
+                            text <=> EditState.cvv;
+                        }
+                    }
+                }
+
+                // Identity.
+                if EditState.kind == 5: HorizontalLayout {
+                    spacing: 12px;
+                    Labelled {
+                        caption: "First name";
+                        TextField {
+                            label: "First name";
+                            text <=> EditState.first-name;
+                        }
+                    }
+                    Labelled {
+                        caption: "Middle name";
+                        TextField {
+                            label: "Middle name";
+                            text <=> EditState.middle-name;
+                        }
+                    }
+                    Labelled {
+                        caption: "Last name";
+                        TextField {
+                            label: "Last name";
+                            text <=> EditState.last-name;
+                        }
+                    }
+                }
+
+                if EditState.kind == 5: Labelled {
+                    caption: "Company";
+                    TextField {
+                        label: "Company";
+                        text <=> EditState.company;
+                    }
+                }
+
+                if EditState.kind == 5: Labelled {
+                    caption: "Address";
+                    TextField {
+                        label: "Address line 1";
+                        text <=> EditState.address-line1;
+                    }
+                    TextField {
+                        label: "Address line 2";
+                        text <=> EditState.address-line2;
+                    }
+                }
+
+                if EditState.kind == 5: HorizontalLayout {
+                    spacing: 12px;
+                    Labelled {
+                        caption: "Postal code";
+                        TextField {
+                            label: "Postal code";
+                            text <=> EditState.postal-code;
+                        }
+                    }
+                    Labelled {
+                        caption: "City";
+                        TextField {
+                            label: "City";
+                            text <=> EditState.city;
+                        }
+                    }
+                }
+
+                if EditState.kind == 5: HorizontalLayout {
+                    spacing: 12px;
+                    Labelled {
+                        caption: "Region";
+                        TextField {
+                            label: "Region";
+                            text <=> EditState.region;
+                        }
+                    }
+                    Labelled {
+                        caption: "Country";
+                        TextField {
+                            label: "Country";
+                            text <=> EditState.country;
+                        }
+                    }
+                }
+
+                if EditState.kind == 5: HorizontalLayout {
+                    spacing: 12px;
+                    Labelled {
+                        caption: "Phone";
+                        TextField {
+                            label: "Phone";
+                            text <=> EditState.phone;
+                        }
+                    }
+                    Labelled {
+                        caption: "Email";
+                        TextField {
+                            label: "Email";
+                            text <=> EditState.email;
+                        }
+                    }
+                }
+
+                // Passkey (SQ12): the site shows; only the two names change.
+                if EditState.kind == 6: Labelled {
+                    caption: "Website";
+                    Text {
+                        text: EditState.rp-id;
+                        color: Theme.text;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                }
+
+                if EditState.kind == 6: Labelled {
+                    caption: "Name";
+                    TextField {
+                        label: "Name";
+                        text <=> EditState.rp-name;
+                    }
+                }
+
+                if EditState.kind == 6: Labelled {
+                    caption: "User name";
+                    TextField {
+                        label: "User name";
+                        text <=> EditState.user-name;
+                    }
+                }
+
+                if EditState.kind == 2 || EditState.kind == 4 || EditState.kind == 5: Labelled {
+                    caption: "Notes";
+                    TextArea {
+                        label: "Notes";
+                        text <=> EditState.notes;
+                    }
+                }
+            }
+        }
+
+        // The warnings and the buttons stay under the fields.
+        VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 10px;
+            padding-bottom: 16px;
+            spacing: 8px;
+
+            if EditState.fork-warning != "": Rectangle {
+                border-radius: 8px;
+                background: Theme.warning-bg;
+                accessible-role: groupbox;
+                accessible-label: EditState.fork-warning;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    Text {
+                        text: EditState.fork-warning;
+                        color: Theme.warning-text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if EditState.error != "": Text {
+                text: EditState.error;
+                color: Theme.danger;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+
+                PrimaryButton {
+                    width: 96px;
+                    text: "Cancel";
+                    secondary: true;
+                    clicked => {
+                        EditState.cancel();
+                    }
+                }
+
+                PrimaryButton {
+                    width: 96px;
+                    text: EditState.busy ? "Saving…" : "Save";
+                    enabled: !EditState.busy;
+                    clicked => {
+                        EditState.save();
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,335 @@
+// The detail pane (§8, Task 6): the selected item's title, kind and folder, its fields, the
+// lost-version notice and the one-time code. Layout, styling and bindings only: the bridge maps
+// the controller's `DetailVm` into `DetailState` (`bridge::render_detail`), and each button calls
+// one controller action. No `changed` handler here calls back into Rust (Task 3 m7).
+//
+// A concealed value shows "••••••" until "Show": the controller then reads the item again and
+// the bridge puts the one value into `revealed-value` (§7: nowhere else). Copy goes through the
+// controller (R26), which clears the clipboard after 90 s.
+
+import { Theme } from "theme.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
+import { KindTile } from "widgets/rows.slint";
+
+// One field of the detail (`controller::FieldRow`). `field` names it for reveal and copy.
+export struct FieldItem {
+    field: string,
+    label: string,
+    value: string,
+    concealed: bool,
+    copyable: bool,
+    multiline: bool,
+}
+
+export global DetailState {
+    // An item shows: loaded, or with the message of a failed read.
+    in property <bool> shown;
+    in property <string> title;
+    // `Kind::as_u8()` and the tile's letter.
+    in property <int> kind;
+    in property <string> letter;
+    // The kind, and the folder when the item is in one: "Login · Finance".
+    in property <string> subtitle;
+    in property <[FieldItem]> rows;
+    // The notice of a lost parallel edit (§4.4); empty for none.
+    in property <string> lost-version;
+    // The message of a failed read (R11); empty for none.
+    in property <string> error;
+    in property <bool> can-edit;
+    // The one revealed value and the field it belongs to; empty for none.
+    in property <string> revealed-field;
+    in property <string> revealed-value;
+    // The one-time code ("287 082"), the seconds it holds ("21 s"), and whether the 1 s timer
+    // runs; the row with the field "totp_code" shows them.
+    in property <string> totp-code;
+    in property <string> totp-left;
+    in property <bool> totp-running;
+
+    callback reveal(string);
+    callback hide();
+    callback copy(string);
+    callback edit();
+    callback delete();
+    callback dismiss-lost-version();
+    // Every second while a one-time code shows: the bridge writes the new code.
+    callback totp-tick();
+}
+
+// A small text button of a row: "Show", "Hide", "Copy". `label` is its accessible name.
+component RowButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    callback clicked();
+
+    width: caption.preferred-width + 14px;
+    height: 24px;
+    border-radius: 6px;
+    background: touch.has-hover ? Theme.border : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    caption := Text {
+        text: root.text;
+        color: Theme.accent-text;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// One field: its label over its value, and the Show / Copy buttons.
+component FieldRowView inherits Rectangle {
+    in property <FieldItem> item;
+    in property <bool> last;
+
+    property <bool> revealed: root.item.concealed && DetailState.revealed-field == root.item.field;
+    property <bool> code: root.item.field == "totp_code";
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 8px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 6px;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+
+                Text {
+                    text: root.item.label;
+                    color: Theme.secondary;
+                    font-size: 11px;
+                }
+
+                if root.code: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: DetailState.totp-code;
+                        color: Theme.text;
+                        font-size: 15px;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: DetailState.totp-left;
+                        color: Theme.secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                // A long value without spaces (a key, a URL) breaks anywhere.
+                if !root.code && (root.item.multiline || root.revealed): Text {
+                    text: root.revealed ? DetailState.revealed-value : root.item.value;
+                    color: Theme.text;
+                    font-size: 13px;
+                    wrap: root.item.concealed || root.item.field == "public_key" ? char-wrap : word-wrap;
+                }
+
+                if !root.code && !root.item.multiline && !root.revealed: ClippedText {
+                    min-width: 24px;
+                    text: root.item.value;
+                    text-color: Theme.text;
+                    font-size: 13px;
+                }
+            }
+
+            if root.item.concealed: VerticalLayout {
+                alignment: center;
+                RowButton {
+                    text: root.revealed ? "Hide" : "Show";
+                    label: (root.revealed ? "Hide " : "Show ") + root.item.label;
+                    clicked => {
+                        if root.revealed {
+                            DetailState.hide();
+                        } else {
+                            DetailState.reveal(root.item.field);
+                        }
+                    }
+                }
+            }
+
+            if root.item.copyable: VerticalLayout {
+                alignment: center;
+                RowButton {
+                    text: "Copy";
+                    label: "Copy " + root.item.label;
+                    clicked => {
+                        DetailState.copy(root.item.field);
+                    }
+                }
+            }
+        }
+
+        if !root.last: Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}
+
+export component DetailPane inherits Rectangle {
+    background: Theme.detail-bg;
+
+    // The one-time code changes every second while it shows.
+    Timer {
+        interval: 1s;
+        running: DetailState.totp-running;
+        triggered => {
+            DetailState.totp-tick();
+        }
+    }
+
+    if !DetailState.shown: Text {
+        width: 100%;
+        height: 100%;
+        text: "Select an item to see its details.";
+        color: Theme.secondary;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if DetailState.shown: pane := Flickable {
+        content-height: max(self.height, column.preferred-height);
+
+        column := VerticalLayout {
+            width: pane.width;
+            alignment: start;
+            padding: 24px;
+            spacing: 16px;
+
+            // The header: tile, title, kind and folder; Edit and Delete.
+            HorizontalLayout {
+                spacing: 12px;
+
+                VerticalLayout {
+                    alignment: center;
+                    KindTile {
+                        kind: DetailState.kind;
+                        letter: DetailState.letter;
+                        size: 44px;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    ClippedText {
+                        min-width: 24px;
+                        text: DetailState.title;
+                        text-color: Theme.text;
+                        font-size: 20px;
+                        font-weight: 600;
+                    }
+
+                    ClippedText {
+                        min-width: 24px;
+                        text: DetailState.subtitle;
+                        text-color: Theme.secondary;
+                        font-size: 12px;
+                    }
+                }
+
+                if DetailState.can-edit: VerticalLayout {
+                    alignment: center;
+                    PrimaryButton {
+                        width: 72px;
+                        text: "Edit";
+                        secondary: true;
+                        clicked => {
+                            DetailState.edit();
+                        }
+                    }
+                }
+
+                if DetailState.error == "": VerticalLayout {
+                    alignment: center;
+                    PrimaryButton {
+                        width: 72px;
+                        text: "Delete";
+                        secondary: true;
+                        clicked => {
+                            DetailState.delete();
+                        }
+                    }
+                }
+            }
+
+            // §4.4, SQ27: a parallel edit on another device was lost here.
+            if DetailState.lost-version != "": Rectangle {
+                border-radius: 8px;
+                background: Theme.warning-bg;
+                accessible-role: groupbox;
+                accessible-label: DetailState.lost-version;
+
+                HorizontalLayout {
+                    padding: 12px;
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: DetailState.lost-version;
+                        color: Theme.warning-text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        PrimaryButton {
+                            width: 88px;
+                            text: "Dismiss";
+                            secondary: true;
+                            clicked => {
+                                DetailState.dismiss-lost-version();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if DetailState.error != "": Text {
+                text: DetailState.error;
+                color: Theme.secondary;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+
+            if DetailState.rows.length > 0: Rectangle {
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.card;
+
+                VerticalLayout {
+                    for row[i] in DetailState.rows: FieldRowView {
+                        item: row;
+                        last: i == DetailState.rows.length - 1;
+                    }
+                }
+            }
+        }
+    }
+}

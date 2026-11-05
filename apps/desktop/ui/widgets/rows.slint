@@ -2,6 +2,51 @@ import { Theme } from "../theme.slint";
 import { EntryItem, SidebarItem } from "../main_model.slint";
 import { ClippedText } from "clipped_text.slint";
 
+// The colour of an item's tile by kind (`Kind::as_u8`). White text on each is at least 4.5:1.
+export global KindColours {
+    public pure function tile(kind: int) -> color {
+        if kind == 2 {
+            return #0E7C66; // Login
+        }
+        if kind == 3 {
+            return #3A3A3C; // SshKey
+        }
+        if kind == 4 {
+            return #2F63C8; // Card
+        }
+        if kind == 5 {
+            return #7A4FD0; // Identity
+        }
+        if kind == 6 {
+            return #A3367A; // Passkey
+        }
+        #B4461B // Secret
+    }
+}
+
+// The square tile of an item: its kind's colour and letter.
+export component KindTile inherits Rectangle {
+    in property <int> kind;
+    in property <string> letter;
+    in property <length> size: 32px;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 4;
+    background: KindColours.tile(root.kind);
+
+    Text {
+        text: root.letter;
+        color: #FFFFFF;
+        // 14px on the 32px tile of a list row.
+        font-size: root.size * 0.4375;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
 // One sidebar row: a vault, a folder, "No folder" or a kind, with its count. Labels can be 512
 // bytes, emoji or right-to-left text: they elide, and the row keeps its height.
 export component SidebarRowView inherits Rectangle {
@@ -57,26 +102,6 @@ export component EntryRowView inherits Rectangle {
     in property <bool> selected;
     callback clicked();
 
-    // The colour of the tile by kind (`Kind::as_u8`). White text on each is at least 4.5:1.
-    pure function tile-colour(kind: int) -> color {
-        if kind == 2 {
-            return #0E7C66; // Login
-        }
-        if kind == 3 {
-            return #3A3A3C; // SshKey
-        }
-        if kind == 4 {
-            return #2F63C8; // Card
-        }
-        if kind == 5 {
-            return #7A4FD0; // Identity
-        }
-        if kind == 6 {
-            return #A3367A; // Passkey
-        }
-        #B4461B // Secret
-    }
-
     height: 52px;
     border-radius: 8px;
     background: root.selected ? Theme.accent-soft : (touch.has-hover ? Theme.row-hover : transparent);
@@ -99,21 +124,9 @@ export component EntryRowView inherits Rectangle {
         padding: 8px;
         spacing: 10px;
 
-        Rectangle {
-            width: 32px;
-            height: 32px;
-            border-radius: 8px;
-            background: tile-colour(root.item.kind);
-
-            Text {
-                text: root.item.letter;
-                color: #FFFFFF;
-                font-size: 14px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
+        KindTile {
+            kind: root.item.kind;
+            letter: root.item.letter;
         }
 
         VerticalLayout {

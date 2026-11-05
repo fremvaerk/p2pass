@@ -1,6 +1,7 @@
 //! Calls into macOS (Foundation, AppKit). Each function wraps one OS call; nothing here knows
 //! about the controller or Slint.
 
+pub mod clipboard;
 mod device_name;
 pub mod terminate;
 
