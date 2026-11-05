@@ -177,8 +177,9 @@ pub struct CreateVaultForm {
     pub busy: bool,
 }
 
-/// Everything the main window shows ([`AppController::main_vm`]).
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// Everything the main window shows ([`AppController::main_vm`]). `MainVm::default()` is the
+/// empty window that the bridge renders off the main page (R36).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct MainVm {
     pub sidebar: Vec<SidebarRow>,
     /// The highlighted sidebar rows: the vault, folder or "No folder" row of the list, and the

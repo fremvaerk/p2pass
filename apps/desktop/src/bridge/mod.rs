@@ -21,7 +21,7 @@ use crate::controller::{
     AppController, Banner, BannerAction, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Page,
     RowKey, SidebarRow,
 };
-use crate::core_api::Kind;
+use crate::core_api::{Kind, Transport};
 use crate::runtime::{Rt, RtHandle};
 use crate::{
     AppWindow, BannerItem, EntryItem, MainState, Page as UiPage, Session, SidebarItem, StatusItem,
@@ -170,12 +170,14 @@ fn secret(text: &SharedString) -> Zeroizing<String> {
 
 /// Maps the controller's state to the properties and models of `app`: the session, the page,
 /// `busy`, the toast and the messages of the lock and onboarding screens (Task 4), and the main
-/// window (Task 5, `render_main`, only while it shows).
+/// window (Task 5, `render_main`). `MainState` is a global: it outlives the main page, so every
+/// render writes it, and off the main window it gets the empty view model (R36, spec §7: a lock
+/// drops all entry state, also what Slint holds).
 ///
 /// It runs with the controller guard held (Task 3 review m7): it never calls back into the
 /// controller, and no property it sets has a `changed` handler that calls a Rust callback (the
 /// `PasswordField` handler on `Session.epoch` only clears the field, after this call returns).
-fn render(app: &AppWindow, c: &Ctl) {
+pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     // R25: every `new_session()` changes the epoch; each mounted `PasswordField` then empties and
     // conceals itself. Only a change matters, so the epoch wraps into the Slint `int`.
     app.global::<Session>()
@@ -195,9 +197,12 @@ fn render(app: &AppWindow, c: &Ctl) {
     // The search field: an edit set `ui.query` already, so this changes the text only when the
     // controller cleared the query (a sidebar click, a lock). No callback runs on this set.
     main.set_query(ui.query.as_str().into());
-    if ui.page == Page::Main {
-        render_main(app, &c.main_vm(Instant::now()));
-    }
+    let vm = if ui.page == Page::Main {
+        c.main_vm(Instant::now())
+    } else {
+        MainVm::default()
+    };
+    render_main(app, &vm);
 }
 
 /// Maps the main window's view model into `MainState`. Public for the snapshot tests, which

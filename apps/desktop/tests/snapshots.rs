@@ -30,25 +30,34 @@
 
 use std::cell::RefCell;
 use std::fs::File;
+use std::future::Future;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
+use p2pass_core::keystore::MemoryKeyStore;
+use p2pass_core::transport::mem::MemNetwork;
 use p2pass_desktop::bridge;
 use p2pass_desktop::controller::{
-    Banner, BannerAction, CreateVaultForm, EntryRow, MainVm, RowKey, SidebarRow, VaultStatusVm,
+    AppController, Banner, BannerAction, CreateVaultForm, EntryRow, MainVm, OnlineCheck,
+    Page as CtlPage, RowKey, SidebarRow, VaultStatusVm, VaultView,
 };
-use p2pass_desktop::core_api::{EntryId, Kind, VaultId};
+use p2pass_desktop::core_api::{
+    Clock, Core, CoreConfig, Diagnostics, EntryId, EntrySummary, FolderSummary, KdfParams,
+    KeyStore, Kind, Node, VaultId, VaultSummary,
+};
+use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{AppWindow, MainState, Page, Session};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
     Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
 };
-use slint::{ComponentHandle, LogicalPosition, Rgba8Pixel, SharedPixelBuffer, SharedString};
+use slint::{ComponentHandle, LogicalPosition, Model, Rgba8Pixel, SharedPixelBuffer, SharedString};
 
 /// Logical window size and scale: the snapshot is 2200×1400 pixels.
 const WIDTH: f32 = 1100.0;
@@ -171,6 +180,7 @@ fn main() {
         password_field_clears_on_new_session,
     );
     check("command_k_focuses_search", command_k_focuses_search);
+    check("main_state_clears_on_lock", main_state_clears_on_lock);
     check("search_edit_survives_render", search_edit_survives_render);
     finish();
 }
@@ -522,6 +532,138 @@ fn long_names_vm() -> MainVm {
         )],
         create_vault: None,
     }
+}
+
+/// The `UiPost` of the controller in `main_state_clears_on_lock`: nothing is posted there (no
+/// load runs), and a post would be dropped.
+struct NoPost;
+
+impl UiPost for NoPost {
+    fn post(&self, _: Box<dyn FnOnce() + Send>) {}
+}
+
+/// R36 (spec §7: a lock drops all entry state): the main window's models live in the `MainState`
+/// global, which outlives the page. A real controller fills them through `bridge::render`; after a
+/// lock (a new session, page Lock) the same `render` leaves every model empty and every string of
+/// the main window blank.
+fn main_state_clears_on_lock() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let core = Core::open(CoreConfig {
+        db_path: dir.path().join("p2pass.sqlite3"),
+        keystore: KeyStore::Memory(MemoryKeyStore::default()),
+        kdf: KdfParams::TEST,
+        clock: Clock::System,
+        device_name: "Mac A".into(),
+    })
+    .map_err(|e| e.to_string())?;
+    core.setup("correct horse").map_err(|e| e.to_string())?;
+    let rt = Rt::start(Arc::new(NoPost));
+    let net = MemNetwork::new();
+    let node = {
+        let _rt = rt.tokio().enter();
+        Node::start(core.clone(), net.transport(core.peer_id()))
+    };
+    let online: OnlineCheck = Arc::new(
+        |_: Duration| -> Pin<Box<dyn Future<Output = bool> + Send>> { Box::pin(async { true }) },
+    );
+    let mut c = AppController::new(node, online);
+    if c.ui.page != CtlPage::Main {
+        return Err("an unlocked core does not start on the main window".into());
+    }
+
+    // A session with entry state: a vault, a folder, an item, a warning.
+    let vault = vault_id(1);
+    c.ui.vaults = vec![VaultView {
+        summary: VaultSummary {
+            id: vault,
+            name: "Work".into(),
+            entry_count: 1,
+            quarantined: 1,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders: vec![FolderSummary {
+            id: entry_id(10),
+            name: "Dev".into(),
+            entry_count: 1,
+        }],
+        no_folder: 0,
+        others: true,
+    }];
+    c.ui.selected_vault = Some(vault);
+    c.ui.rows = vec![EntrySummary {
+        vault,
+        id: entry_id(1),
+        kind: Kind::Login,
+        title: "Bank".into(),
+        username: Some("me@example.com".into()),
+        urls: Vec::new(),
+        rp_id: None,
+        folder: Some(entry_id(10)),
+        field_names: Vec::new(),
+        lost_version: false,
+    }];
+    c.ui.diagnostics = Some(Diagnostics {
+        damaged_entries: 1,
+        ..Diagnostics::default()
+    });
+    c.open_create_vault();
+
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let main = app.global::<MainState>();
+    let filled = [
+        ("vault rows", main.get_vault_rows().row_count()),
+        ("entries", main.get_entries().row_count()),
+        ("banners", main.get_banners().row_count()),
+    ];
+    if let Some((what, _)) = filled.iter().find(|(_, n)| *n == 0) {
+        return Err(format!("the populated window has no {what}"));
+    }
+
+    c.lock();
+    bridge::render(&app, &c);
+    settle();
+    let left: Vec<String> = [
+        ("vault rows", main.get_vault_rows().row_count()),
+        ("kind rows", main.get_kind_rows().row_count()),
+        ("entries", main.get_entries().row_count()),
+        ("banners", main.get_banners().row_count()),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(what, n)| format!("{n} {what}"))
+    .chain(
+        [
+            ("list title", main.get_list_title()),
+            ("list subtitle", main.get_list_subtitle()),
+            ("empty text", main.get_empty_text()),
+            ("status text", main.get_status().text),
+            ("status detail", main.get_status().detail),
+            ("name dialog error", main.get_create_vault_error()),
+            ("query", main.get_query()),
+        ]
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(what, text)| format!("{what} {text:?}")),
+    )
+    .chain(main.get_status().shown.then(|| "a status line".to_owned()))
+    .chain(
+        main.get_create_vault_open()
+            .then(|| "an open name dialog".to_owned()),
+    )
+    .collect();
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    if !left.is_empty() {
+        return Err(format!(
+            "after the lock MainState still holds: {}",
+            left.join(", ")
+        ));
+    }
+    Ok(" (populated, then a lock: every model empty, every string blank)".into())
 }
 
 /// ⌘K focuses the search field (§8): typed text reaches it only after ⌘K, and each edit goes to
