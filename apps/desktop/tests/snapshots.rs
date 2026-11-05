@@ -53,6 +53,7 @@ use p2pass_desktop::core_api::{
     Clock, Core, CoreConfig, Diagnostics, Entry, EntryBody, EntryId, EntrySummary, FolderSummary,
     KdfParams, KeyStore, Kind, Login, Node, VaultId, VaultSummary, code,
 };
+use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{AppWindow, DetailState, EditState, MainState, Page, Session};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -678,6 +679,8 @@ fn main_state_clears_on_lock() -> Result<String, String> {
         |_: Duration| -> Pin<Box<dyn Future<Output = bool> + Send>> { Box::pin(async { true }) },
     );
     let mut c = AppController::new(node, online);
+    // R60 (m8): no harness controller touches the system pasteboard.
+    c.set_clipboard(CopyClipboard::Memory(MemoryClipboard::default()));
     if c.ui.page != CtlPage::Main {
         return Err("an unlocked core does not start on the main window".into());
     }
@@ -1101,7 +1104,9 @@ fn real_controller(dir: &Path) -> Result<(Ctl, Rt, Core), String> {
     let online: OnlineCheck = Arc::new(
         |_: Duration| -> Pin<Box<dyn Future<Output = bool> + Send>> { Box::pin(async { true }) },
     );
-    let c = AppController::new(node, online);
+    let mut c = AppController::new(node, online);
+    // R60 (m8): no harness controller touches the system pasteboard.
+    c.set_clipboard(CopyClipboard::Memory(MemoryClipboard::default()));
     if c.ui.page != CtlPage::Main {
         return Err("an unlocked core does not start on the main window".into());
     }

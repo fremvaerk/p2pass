@@ -1624,6 +1624,29 @@ mod tests {
         );
     }
 
+    /// R57, R60 (m6): the texts of a failed save. `OwnHistoryBehind` comes only while a sync
+    /// session restores this device's own records (`Core::block_writes`, crate-private in core),
+    /// so the desktop tests check its text here.
+    #[test]
+    fn save_failures_have_their_texts() {
+        let text = |f: SaveFailure| save_error(&f);
+        assert_eq!(
+            text(SaveFailure::Core(Error::TooLarge {
+                size: 70_123,
+                limit: 65_536
+            })),
+            "This item is too large (70,123 of 65,536 bytes)."
+        );
+        assert_eq!(text(SaveFailure::Core(Error::OwnHistoryBehind)), BEHIND);
+        assert_eq!(
+            BEHIND,
+            "Catching up with your other devices — try again in a moment."
+        );
+        assert_eq!(text(SaveFailure::Core(Error::NotFound)), DELETED);
+        assert_eq!(text(SaveFailure::Deleted), DELETED);
+        assert_eq!(text(SaveFailure::Changed), CHANGED);
+    }
+
     #[test]
     fn one_time_code_copies_only_from_a_valid_secret() {
         let login = |secret: &str| {

@@ -3216,8 +3216,9 @@ fn clipboard_cleared_after_lag_while_unlocked() {
 fn clipboard_timer_of_older_copy_does_not_clear_newer_copy() {
     let mut rig = TestRig::new();
     let (d, work) = add_with_vault(&mut rig);
+    // R60 (m7): about 1 s between each event and the next (copy B, A's timer, B's timer).
     rig.guard(d).set_timing(Timing {
-        clipboard_clear_after: Duration::from_secs(1),
+        clipboard_clear_after: Duration::from_secs(3),
         ..Timing::DEFAULT
     });
     let bank = login_with("Bank", "me", "hunter2");
@@ -3225,17 +3226,21 @@ fn clipboard_timer_of_older_copy_does_not_clear_newer_copy() {
     let clip = rig.clipboard(d).clone();
     open_entry(&rig, d, work, bank.entry_id);
 
-    // Copy A: the write and the timer start in the completion.
+    // Copy A (its timer fires about 3 s after it): the write and the timer start in the
+    // completion.
     AppController::copy(rig.ctl(d), &rig.handle(), "password");
     rig.settle(|c| copies(c) == 1, WAIT);
-    let a = Instant::now();
-    thread::sleep(Duration::from_millis(500));
-    // Copy B.
+    thread::sleep(Duration::from_secs(1));
+    // Copy B, about 2 s before A's timer (B's fires about 1 s after A's).
     AppController::copy(rig.ctl(d), &rig.handle(), "username");
     rig.settle(|c| copies(c) == 2, WAIT);
+    assert_eq!(
+        rig.guard(d).entry_stats().clear_timers,
+        0,
+        "B came before A's timer"
+    );
     assert_eq!(clip.text().as_deref(), Some("me"));
-    thread::sleep((a + Duration::from_millis(1250)).saturating_duration_since(Instant::now()));
-    // A's timer has fired (about 1 s after A), B's has not (about 1.5 s).
+    // As soon as A's timer has run: B's has not.
     rig.settle(|c| c.entry_stats().clear_timers >= 1, WAIT);
     assert_eq!(rig.guard(d).entry_stats().clear_timers, 1);
     assert_eq!(clip.text().as_deref(), Some("me"), "A's timer left B");
@@ -3991,4 +3996,95 @@ fn an_unreadable_item_can_be_deleted() {
         rig.core(d).entry().get(work, bank.entry_id),
         Err(Error::NotFound)
     ));
+}
+
+/// R60 (m6): core refuses an item over 65,536 bytes; the form says how large it is.
+#[test]
+fn too_large_item_shows_its_size() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).new_entry(Kind::Login);
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        KindForm::Login(LoginForm {
+            title: "Big".into(),
+            notes: "x".repeat(70_000),
+            ..LoginForm::default()
+        }),
+    );
+    settle_save(&rig, d);
+    let error = rig
+        .guard(d)
+        .ui
+        .edit
+        .as_ref()
+        .and_then(|f| f.error.clone())
+        .expect("the form stays with its message");
+    let size: usize = error
+        .strip_prefix("This item is too large (")
+        .and_then(|rest| rest.strip_suffix(" of 65,536 bytes)."))
+        .map(|n| n.replace(',', ""))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{error}"));
+    assert!(size > 70_000, "{error}");
+    assert!(
+        rig.core(d)
+            .entry()
+            .list(work, FolderFilter::All)
+            .expect("list")
+            .is_empty()
+    );
+}
+
+/// R60 (m6): a reveal that a lock raced shows nothing, also after the unlock.
+#[test]
+fn reveal_raced_by_a_lock_shows_nothing() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    open_entry(&rig, d, work, bank.entry_id);
+    let gets = rig.guard(d).entry_stats().gets;
+    AppController::reveal(rig.ctl(d), &rig.handle(), "password");
+    rig.guard(d).lock();
+    rig.settle(|c| c.entry_stats().gets > gets, WAIT);
+    assert!(revealed(&rig.guard(d)).is_none());
+    rig.core(d).unlock(PASSWORD).expect("unlock");
+    rig.settle(|c| c.ui.page == Page::Main && c.reads().idle, WAIT);
+    assert!(
+        revealed(&rig.guard(d)).is_none(),
+        "nothing after the unlock"
+    );
+}
+
+/// R60 (m6), ADR 0022: a folder id that is no folder of the vault means "No folder": the detail
+/// names no folder, as for an item in no folder. A real folder is named.
+#[test]
+fn unknown_folder_id_names_no_folder() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let dev = folder("Dev");
+    let filed = in_folder(login("Filed", "me"), &dev);
+    let mut stray = login("Stray", "me");
+    stray.folder = Some(EntryId::random());
+    let loose = login("Loose", "me");
+    for e in [&dev, &filed, &stray, &loose] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    rig.settle(
+        |c| {
+            c.ui.vaults
+                .iter()
+                .any(|v| v.folders.iter().any(|f| f.name == "Dev"))
+        },
+        WAIT,
+    );
+    let folder_of = |rig: &TestRig, entry: &Entry| {
+        open_entry(rig, d, work, entry.entry_id);
+        detail(&rig.guard(d)).expect("detail").folder_name
+    };
+    assert_eq!(folder_of(&rig, &filed).as_deref(), Some("Dev"));
+    assert_eq!(folder_of(&rig, &stray), None, "an unknown folder id");
+    assert_eq!(folder_of(&rig, &loose), None, "no folder");
 }
