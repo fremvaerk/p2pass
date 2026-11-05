@@ -1350,13 +1350,27 @@ impl<T: Transport> AppController<T> {
     }
 
     /// "Save" with the fields the window holds. A title over 512 bytes is refused with its
-    /// message and no core call (§4.3); so is a Secret form with a message (R64: a field name;
-    /// the size over the limit, from the controller's last measure, R63). Otherwise the write
-    /// runs with the form busy. On success the form closes and the item shows; on an error the
-    /// form shows why.
+    /// message and no core call (§4.3). Otherwise the write runs with the form busy. On success
+    /// the form closes and the item shows; on an error the form shows why. A Secret form is the
+    /// controller's own, not the window's: `save_secret` (a `KindForm::Secret` here does
+    /// nothing).
     pub fn save_edit(this: &Arc<Mutex<Self>>, rt: &RtHandle, kind: KindForm) {
-        let followups = Self::guard(this).hand_over_secret(&kind);
-        Self::run_followups(this, rt, followups);
+        if !matches!(kind, KindForm::Secret(_)) {
+            Self::save_form(this, rt, Some(kind));
+        }
+    }
+
+    /// "Save" of a Secret form (Task 7, R79): the controller holds the form, so nothing comes
+    /// from the window and nothing is copied for the call. Refused with no core call as
+    /// `save_edit`, and also with a message of the form (R64: a field name; the size over the
+    /// limit, from the controller's last measure, R63) or while a file loads (R77).
+    pub fn save_secret(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        Self::save_form(this, rt, None);
+    }
+
+    /// The save of the open form: with `fields` from the window (they replace the form's), or
+    /// with none for the controller's own Secret form.
+    fn save_form(this: &Arc<Mutex<Self>>, rt: &RtHandle, fields: Option<KindForm>) {
         let (core, vault, target, folder, filled_from, generation, change) = {
             let mut c = Self::guard(this);
             let core = c.node.core().clone();
@@ -1365,21 +1379,20 @@ impl<T: Transport> AppController<T> {
             let Some(form) = c.ui.edit.as_mut() else {
                 return;
             };
-            if form.busy || form.kind.kind() != kind.kind() {
+            if form.busy {
                 return;
             }
-            let size = match &form.kind {
-                KindForm::Secret(s) => s.size,
-                _ => 0,
-            };
-            form.kind = kind;
+            match fields {
+                Some(kind) if kind.kind() == form.kind.kind() => form.kind = kind,
+                None if matches!(form.kind, KindForm::Secret(_)) => {}
+                _ => return,
+            }
             form.error = None;
             form.title_error = form.kind.title().and_then(title_error);
             if form.title_error.is_some() {
                 return;
             }
             if let KindForm::Secret(s) = &mut form.kind {
-                s.size = size;
                 s.check();
                 if !s.errors.is_empty() || loading {
                     return;

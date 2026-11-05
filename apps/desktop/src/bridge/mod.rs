@@ -248,17 +248,20 @@ fn install_edit_callbacks(app: &AppWindow, link: &Link) {
                 return;
             };
             link.call(|ctl, rt| {
-                let form = {
-                    let c = AppController::guard(ctl);
-                    match c.ui.edit.as_ref().map(|f| &f.kind) {
-                        // Task 7: the controller holds a Secret form (the window holds no bytes).
-                        Some(KindForm::Secret(secret)) => Some(KindForm::Secret(secret.clone())),
-                        Some(kind) => read_form(&app.global::<EditState>(), kind.kind()),
-                        None => None,
+                let kind = AppController::guard(ctl)
+                    .ui
+                    .edit
+                    .as_ref()
+                    .map(|f| f.kind.kind());
+                match kind {
+                    // R79: the controller holds a Secret form; nothing comes from the window.
+                    Some(Kind::Secret) => AppController::save_secret(ctl, rt),
+                    Some(kind) => {
+                        if let Some(form) = read_form(&app.global::<EditState>(), kind) {
+                            AppController::save_edit(ctl, rt, form);
+                        }
                     }
-                };
-                if let Some(form) = form {
-                    AppController::save_edit(ctl, rt, form);
+                    None => {}
                 }
             });
         }
@@ -870,7 +873,7 @@ fn read_form(edit: &EditState<'_>, kind: Kind) -> Option<KindForm> {
             rp_name: text(edit.get_rp_name()),
             user_name: text(edit.get_user_name()),
         }),
-        // A Secret form is the controller's own (the `save` callback hands it over).
+        // A Secret form is the controller's own (`save_secret`).
         Kind::Secret | Kind::Folder | Kind::VaultMeta => return None,
     })
 }

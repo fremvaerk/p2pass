@@ -4382,7 +4382,7 @@ fn secret_text_and_bytes_roundtrip_via_files() {
     );
 
     // Save: the record holds both values as the form had them.
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     rig.settle(
         |c| c.ui.edit.is_none() && detail_title(c).as_deref() == Some("Deploy"),
         WAIT,
@@ -4481,7 +4481,7 @@ fn secret_text_and_bytes_roundtrip_via_files() {
         FieldValueForm::Bytes { len: 20_480, data } if data.as_slice() == content.as_slice()
     ));
     assert_eq!(filled.limit, 65_536);
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(filled));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
     assert!(
         stored_secret(&rig, d, work, id) == saved,
@@ -4593,30 +4593,41 @@ fn duplicate_empty_and_long_field_names_block_save() {
 
     // Save is refused with no core call: the form is not busy, nothing is stored.
     let saves = rig.guard(d).entry_stats().saves;
-    let form = secret_form(&rig.guard(d));
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     {
         let c = rig.guard(d);
         let open = c.ui.edit.as_ref().expect("the form stays");
         assert!(!open.busy, "no save runs");
         assert_eq!(open.error, None);
     }
-    // A form handed over with a duplicate (as from the window) is checked again.
-    let mut handed = secret_form(&rig.guard(d));
-    handed.fields = vec![
-        SecretFieldForm {
-            name: "a".into(),
-            value: FieldValueForm::Text(secret("1")),
-            concealed: false,
-        },
-        SecretFieldForm {
-            name: "a".into(),
-            value: FieldValueForm::Text(secret("2")),
-            concealed: true,
-        },
-    ];
-    handed.errors.clear();
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(handed));
+    // R79: the window hands over no Secret form; `save_edit` with one does nothing.
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        KindForm::Secret(SecretForm::default()),
+    );
+    assert_eq!(errors(&rig), [EMPTY_NAME, DUPLICATE_NAME, LONG_NAME]);
+    // Save checks the form again: fields with a duplicate and no message yet are refused.
+    {
+        let mut c = rig.guard(d);
+        let Some(KindForm::Secret(form)) = c.ui.edit.as_mut().map(|f| &mut f.kind) else {
+            panic!("no Secret form");
+        };
+        form.fields = vec![
+            SecretFieldForm {
+                name: "a".into(),
+                value: FieldValueForm::Text(secret("1")),
+                concealed: false,
+            },
+            SecretFieldForm {
+                name: "a".into(),
+                value: FieldValueForm::Text(secret("2")),
+                concealed: true,
+            },
+        ];
+        form.errors.clear();
+    }
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     assert!(rig.guard(d).ui.edit.as_ref().is_some_and(|f| !f.busy));
     assert_eq!(errors(&rig), [DUPLICATE_NAME]);
     assert_eq!(rig.guard(d).entry_stats().saves, saves);
@@ -4632,8 +4643,7 @@ fn duplicate_empty_and_long_field_names_block_save() {
     // Fixed: it saves.
     change(&rig, d, |c| c.secret_rename_field(1, "b".into()));
     assert!(errors(&rig).is_empty());
-    let form = secret_form(&rig.guard(d));
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
     let id = rig.guard(d).ui.selected_entry.expect("saved");
     let names: Vec<String> = stored_secret(&rig, d, work, id)
@@ -4724,7 +4734,7 @@ fn size_meter_matches_core_measure_and_blocks_over_limit() {
 
     // Save is refused: no core call.
     let saves = rig.guard(d).entry_stats().saves;
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     assert!(rig.guard(d).ui.edit.as_ref().is_some_and(|f| !f.busy));
     assert_eq!(rig.guard(d).entry_stats().saves, saves);
 
@@ -4732,8 +4742,7 @@ fn size_meter_matches_core_measure_and_blocks_over_limit() {
     change(&rig, d, |c| c.secret_set_text(1, secret("short")));
     rig.settle(|c| secret_form(c).size < 65_536, WAIT);
     assert!(secret_form(&rig.guard(d)).errors.is_empty());
-    let form = secret_form(&rig.guard(d));
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
     let saved = stored_secret(&rig, d, work, item.entry_id);
     assert!(saved.fields[1].value == SecretValue::Text("short".into()));
@@ -4784,7 +4793,7 @@ fn reorder_and_remove_fields() {
     let form = secret_form(&rig.guard(d));
     assert!(!form.fields[0].concealed && form.fields[1].concealed && form.confirm_on_use);
 
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
     let id = rig.guard(d).ui.selected_entry.expect("saved");
     let saved = stored_secret(&rig, d, work, id);
@@ -4802,8 +4811,7 @@ fn reorder_and_remove_fields() {
     AppController::edit_entry(rig.ctl(d), &rig.handle());
     rig.settle(|c| c.ui.edit.is_some(), WAIT);
     change(&rig, d, |c| c.secret_toggle_confirm());
-    let form = secret_form(&rig.guard(d));
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     rig.settle(
         |c| c.ui.edit.is_none() && detail(c).is_some_and(|x| x.confirm_on_use.is_none()),
         WAIT,
@@ -5000,8 +5008,7 @@ fn the_last_chosen_file_wins_and_save_waits_for_a_load() {
         );
     }
     let saves = rig.guard(d).entry_stats().saves;
-    let form = secret_form(&rig.guard(d));
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     assert!(
         rig.guard(d).ui.edit.as_ref().is_some_and(|f| !f.busy),
         "no save runs while a load runs"
@@ -5016,8 +5023,7 @@ fn the_last_chosen_file_wins_and_save_waits_for_a_load() {
         assert!(!c.secret_loading());
         assert_eq!(secret_form(&c).meter_text(false), "");
     }
-    let form = secret_form(&rig.guard(d));
-    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    AppController::save_secret(rig.ctl(d), &rig.handle());
     rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
     let id = rig.guard(d).ui.selected_entry.expect("saved");
     assert!(

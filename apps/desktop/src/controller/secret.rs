@@ -218,14 +218,6 @@ impl SecretForm {
             confirm_on_use: self.confirm_on_use,
         })
     }
-
-    /// The same item as `other`: the size and the messages aside.
-    fn same_content(&self, other: &SecretForm) -> bool {
-        self.title == other.title
-            && self.fields == other.fields
-            && self.notes == other.notes
-            && self.confirm_on_use == other.confirm_on_use
-    }
 }
 
 /// Where the bytes of a file go (R62): the action generation (R53), the form's number, its
@@ -621,28 +613,6 @@ impl<T: Transport> AppController<T> {
     pub fn secret_toggle_confirm(&mut self) -> Vec<Followup> {
         self.secret_change(false, false, |f| {
             f.confirm_on_use = !f.confirm_on_use;
-            true
-        })
-    }
-
-    /// The Save of a Secret form (`save_edit`): the window hands over the controller's own form
-    /// (it holds no bytes). A form that differs (a test hands one over) replaces it like the
-    /// fields of any form, and is drawn and measured again.
-    pub(super) fn hand_over_secret(&mut self, kind: &KindForm) -> Vec<Followup> {
-        let KindForm::Secret(handed) = kind else {
-            return Vec::new();
-        };
-        if self.ui.edit.as_ref().is_none_or(|f| f.busy) {
-            return Vec::new();
-        }
-        self.secret_change(true, true, |f| {
-            if f.same_content(handed) {
-                return false;
-            }
-            *f = SecretForm {
-                size: f.size,
-                ..handed.clone()
-            };
             true
         })
     }
