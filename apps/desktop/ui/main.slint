@@ -459,8 +459,17 @@ export component MainPage inherits Rectangle {
 
     if MainState.create-vault-open: Sheet {
         title: "New vault";
+        cancel-text: "Cancel";
+        confirm-text: MainState.create-vault-busy ? "Creating…" : "Create";
+        confirm-enabled: !MainState.create-vault-busy;
         dismissed => {
             MainState.cancel-create-vault();
+        }
+        cancel => {
+            MainState.cancel-create-vault();
+        }
+        confirm => {
+            MainState.create-vault(name.text);
         }
 
         name := TextField {
@@ -481,29 +490,6 @@ export component MainPage inherits Rectangle {
             font-size: 12px;
             wrap: word-wrap;
         }
-
-        HorizontalLayout {
-            alignment: end;
-            spacing: 8px;
-
-            PrimaryButton {
-                width: 96px;
-                text: "Cancel";
-                secondary: true;
-                clicked => {
-                    MainState.cancel-create-vault();
-                }
-            }
-
-            PrimaryButton {
-                width: 96px;
-                text: MainState.create-vault-busy ? "Creating…" : "Create";
-                enabled: !MainState.create-vault-busy;
-                clicked => {
-                    MainState.create-vault(name.text);
-                }
-            }
-        }
     }
 
     // Task 8: the folder name, and the target picker of "Move to vault…".
@@ -513,13 +499,22 @@ export component MainPage inherits Rectangle {
 
     // Task 6: the confirmation of an action (R12: the delete of an item; Task 8: the delete of a
     // folder, the move of an item to another vault).
+    // R83: a long name in the text scrolls; the buttons stay in view.
     if MainState.confirm-open: Sheet {
         title: MainState.confirm-title;
+        cancel-text: "Cancel";
+        confirm-text: MainState.confirm-button;
         init => {
             self.focus();
         }
         dismissed => {
             MainState.confirm-dismissed();
+        }
+        cancel => {
+            MainState.confirm-dismissed();
+        }
+        confirm => {
+            MainState.confirm-accepted();
         }
 
         Text {
@@ -528,37 +523,19 @@ export component MainPage inherits Rectangle {
             font-size: 13px;
             wrap: word-wrap;
         }
-
-        HorizontalLayout {
-            alignment: end;
-            spacing: 8px;
-
-            PrimaryButton {
-                width: 96px;
-                text: "Cancel";
-                secondary: true;
-                clicked => {
-                    MainState.confirm-dismissed();
-                }
-            }
-
-            PrimaryButton {
-                width: 96px;
-                text: MainState.confirm-button;
-                clicked => {
-                    MainState.confirm-accepted();
-                }
-            }
-        }
     }
 
     if root.about-open: Sheet {
         title: "About sync";
         card-width: 520px;
+        confirm-text: "Done";
         init => {
             self.focus();
         }
         dismissed => {
+            root.about-open = false;
+        }
+        confirm => {
             root.about-open = false;
         }
 
@@ -573,17 +550,6 @@ export component MainPage inherits Rectangle {
             color: Theme.text;
             font-size: 13px;
             wrap: word-wrap;
-        }
-
-        HorizontalLayout {
-            alignment: end;
-            PrimaryButton {
-                width: 96px;
-                text: "Done";
-                clicked => {
-                    root.about-open = false;
-                }
-            }
         }
     }
 

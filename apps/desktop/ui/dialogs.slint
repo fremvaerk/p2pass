@@ -4,7 +4,6 @@
 
 import { Theme } from "theme.slint";
 import { MainState } from "main_model.slint";
-import { PrimaryButton } from "widgets/buttons.slint";
 import { ChoiceList } from "widgets/choice_list.slint";
 import { Sheet } from "widgets/sheet.slint";
 import { TextField } from "widgets/text_field.slint";
@@ -15,8 +14,18 @@ import { TextField } from "widgets/text_field.slint";
 // empties the field (R50, `TextField`).
 export component FolderSheet inherits Sheet {
     title: MainState.folder-sheet-title;
+    cancel-text: "Cancel";
+    cancel-enabled: !MainState.folder-sheet-busy;
+    confirm-text: MainState.folder-sheet-busy ? "Saving…" : "Save";
+    confirm-enabled: !MainState.folder-sheet-busy;
     dismissed => {
         MainState.cancel-folder();
+    }
+    cancel => {
+        MainState.cancel-folder();
+    }
+    confirm => {
+        MainState.save-folder(name.text);
     }
 
     name := TextField {
@@ -38,30 +47,6 @@ export component FolderSheet inherits Sheet {
         font-size: 12px;
         wrap: word-wrap;
     }
-
-    HorizontalLayout {
-        alignment: end;
-        spacing: 8px;
-
-        PrimaryButton {
-            width: 96px;
-            text: "Cancel";
-            secondary: true;
-            enabled: !MainState.folder-sheet-busy;
-            clicked => {
-                MainState.cancel-folder();
-            }
-        }
-
-        PrimaryButton {
-            width: 96px;
-            text: MainState.folder-sheet-busy ? "Saving…" : "Save";
-            enabled: !MainState.folder-sheet-busy;
-            clicked => {
-                MainState.save-folder(name.text);
-            }
-        }
-    }
 }
 
 // "Move to vault…" (R72): the item, then every other open vault; a vault gives the confirmation
@@ -70,10 +55,14 @@ export component FolderSheet inherits Sheet {
 // cancels).
 export component MoveToVaultSheet inherits Sheet {
     title: "Move to vault";
+    cancel-text: "Cancel";
     init => {
         targets.focus();
     }
     dismissed => {
+        MainState.cancel-move();
+    }
+    cancel => {
         MainState.cancel-move();
     }
 
@@ -105,16 +94,4 @@ export component MoveToVaultSheet inherits Sheet {
         }
     }
 
-    HorizontalLayout {
-        alignment: end;
-
-        PrimaryButton {
-            width: 96px;
-            text: "Cancel";
-            secondary: true;
-            clicked => {
-                MainState.cancel-move();
-            }
-        }
-    }
 }

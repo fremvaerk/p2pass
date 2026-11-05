@@ -349,6 +349,10 @@ fn main() {
         "popups_work_with_the_keyboard",
         popups_work_with_the_keyboard,
     );
+    check(
+        "long_names_keep_sheet_buttons_in_the_window",
+        long_names_keep_sheet_buttons_in_the_window,
+    );
     finish();
 }
 
@@ -3476,6 +3480,114 @@ fn popups_work_with_the_keyboard() -> Result<String, String> {
     Ok(
         " (folder menu, new-item menu, Folder picker: click, Escape, Space, Down, Return; the \
         move targets: Escape, Down, Return)"
+            .into(),
+    )
+}
+
+/// R83: a name from another device can be 512 bytes of lines (`"A\n"` × 256). At the minimum
+/// window size the sheets stay inside the window: the folder delete and the move confirmations
+/// keep Cancel and their button in the window, a real click on the button reaches its callback,
+/// and the end of the text (the warning after the name) scrolls into view above the buttons; the
+/// move picker with that name keeps its Cancel in the window.
+fn long_names_keep_sheet_buttons_in_the_window() -> Result<String, String> {
+    let (width, height) = (860.0, 520.0);
+    let app = shown_window(Page::Main);
+    app.window()
+        .set_size(slint::LogicalSize::new(width, height));
+    settle();
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let main = app.global::<MainState>();
+    main.on_confirm_accepted({
+        let calls = Rc::clone(&calls);
+        move || calls.borrow_mut().push("confirm".into())
+    });
+    let inside = |label: &str| -> Result<ElementHandle, String> {
+        let button = one_button(&app, label)?;
+        let (at, size) = (button.absolute_position(), button.size());
+        if at.y < 0.0 || at.y + size.height > height || at.x < 0.0 || at.x + size.width > width {
+            return Err(format!(
+                "{label:?} is outside the {width}x{height} window: at {at:?}, size {size:?}"
+            ));
+        }
+        Ok(button)
+    };
+    let name = "A\n".repeat(256);
+    let confirmations = [
+        (
+            "Delete folder",
+            format!("Delete folder “{name}”? Its items move to No folder."),
+            "Delete",
+        ),
+        (
+            "Move to vault",
+            format!(
+                "Move “{name}” to Work? This re-encrypts the item under the other vault's key \
+                 and changes which devices hold it. After sync, devices that hold only Personal \
+                 normally no longer show the item. Earlier versions stay in Personal's history."
+            ),
+            "Move",
+        ),
+    ];
+    for (title, text, button) in confirmations {
+        bridge::render_main(
+            &app,
+            &MainVm {
+                confirm: Some(ConfirmVm {
+                    title: title.into(),
+                    text: text.clone(),
+                    confirm: button.into(),
+                }),
+                ..folders_vm()
+            },
+        );
+        settle();
+        let cancel = inside("Cancel")?;
+        click(&app, &inside(button)?);
+        // The wheel over the text, down to its end.
+        let texts: Vec<_> = ElementHandle::find_by_accessible_label(&app, &text).collect();
+        let [body] = texts.as_slice() else {
+            return Err(format!("{title}: {} elements show the text", texts.len()));
+        };
+        for _ in 0..40 {
+            app.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(width / 2.0, height / 2.0),
+                delta_x: 0.0,
+                delta_y: -400.0,
+            });
+            settle();
+        }
+        let end = body.absolute_position().y + body.size().height;
+        if end > cancel.absolute_position().y {
+            return Err(format!(
+                "{title}: the end of the text stays at {end}, under the buttons at {}",
+                cancel.absolute_position().y
+            ));
+        }
+        inside("Cancel")?;
+    }
+    bridge::render_main(
+        &app,
+        &MainVm {
+            move_sheet: Some(MoveSheetVm {
+                text: format!("Move “{name}” to:"),
+                targets: vec![MoveTarget {
+                    vault: vault_id(2),
+                    label: "Work".into(),
+                }],
+            }),
+            ..folders_vm()
+        },
+    );
+    settle();
+    let picker = inside("Cancel").map(|_| ());
+    app.hide().map_err(|e| e.to_string())?;
+    picker.map_err(|e| format!("the move picker: {e}"))?;
+    if *calls.borrow() != ["confirm", "confirm"] {
+        return Err(format!("the confirm clicks gave {:?}", calls.borrow()));
+    }
+    Ok(
+        " (860x520, a name of 256 lines: the buttons stay in the window and take a click; the \
+        text scrolls to its end; the move picker keeps Cancel)"
             .into(),
     )
 }
