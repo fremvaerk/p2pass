@@ -32,7 +32,7 @@ use std::future::Future;
 use std::hash::RandomState;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast::error::RecvError;
 use zeroize::Zeroizing;
@@ -158,6 +158,8 @@ pub struct AppController<T: Transport> {
     /// R94: the newest read of Settings → Devices, and the reads that have ended.
     devices_token: u64,
     devices_reads: u64,
+    /// R98: the front join request and when it became the front one (`note_front`).
+    front_request: Option<(JoinRequestId, Instant)>,
     pub ui: UiState,
 }
 
@@ -559,6 +561,7 @@ impl<T: Transport> AppController<T> {
             leaving: HashSet::new(),
             devices_token: 0,
             devices_reads: 0,
+            front_request: None,
             ui: UiState::new(page),
         }
     }
@@ -737,6 +740,8 @@ impl<T: Transport> AppController<T> {
         // would drop; a pending clear timer is not epoch-guarded either. R55: one try; after a
         // failure the copy stays tracked, and its timer clears it later.
         self.clear_clipboard_if_unchanged(None);
+        // R98: no join request shows now.
+        self.note_front(Instant::now());
     }
 
     pub fn epoch(&self) -> Epoch {

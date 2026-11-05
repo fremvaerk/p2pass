@@ -211,6 +211,22 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).dismiss_notice())
     });
+    // R98: while Allow waits, only the dialog is written again.
+    confirm.on_refresh({
+        let link = link.clone();
+        move || {
+            let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) else {
+                return;
+            };
+            let c = AppController::guard(&ctl);
+            let main = c.ui.page == Page::Main;
+            render_join_confirm(
+                &app,
+                c.join_confirm_vm().filter(|_| main).as_ref(),
+                c.notice_vm().as_ref(),
+            );
+        }
+    });
 
     app.global::<SettingsState>().on_close({
         let link = link.clone();
@@ -861,6 +877,7 @@ pub fn render_join_confirm(
     state.set_vault(confirm.map_or("", |c| c.vault.as_str()).into());
     state.set_code(confirm.map_or("", |c| c.code.as_str()).into());
     state.set_label(confirm.map_or("", |c| c.label.as_str()).into());
+    state.set_allow_ready(confirm.is_some_and(|c| c.allow_ready));
     state.set_notice_open(notice.is_some());
     state.set_notice_device(notice.map_or("", |n| n.device.as_str()).into());
     state.set_notice_vault(notice.map_or("", |n| n.vault.as_str()).into());

@@ -38,7 +38,7 @@
 
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -185,8 +185,8 @@ pub fn join_text(end: &JoinEnd) -> Option<&'static str> {
 }
 
 /// The join-confirm dialog (R90): the request it answers, the names (untrusted, each its own
-/// eliding text), the code ("123 456", bold), and the whole sentence of §6 as the dialog's
-/// accessible label.
+/// eliding text), the code ("123 456", bold), and the dialog's accessible label: the code, then
+/// the whole sentence of §6 (R105).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct JoinConfirmVm {
     pub request: JoinRequestId,
@@ -194,6 +194,8 @@ pub struct JoinConfirmVm {
     pub vault: String,
     pub code: String,
     pub label: String,
+    /// R98: Allow is enabled (`Timing::allow_delay` has passed since the request showed).
+    pub allow_ready: bool,
 }
 
 /// R95: one "may not have received the key" message (`CoreEvent::JoinAdmittedNoAck`). The names
@@ -224,11 +226,13 @@ fn countdown(ms_left: u64) -> String {
     format!("Expires in {}:{:02}", seconds / 60, seconds % 60)
 }
 
-/// The sentence of the join-confirm dialog (§6 step 3).
+/// The accessible text of the join-confirm dialog: the code first (R105: a device name can hold
+/// a false code; VoiceOver reads the real one before it), then the sentence of §6 step 3, which
+/// the dialog shows verbatim.
 fn confirm_label(device: &str, vault: &str, sas: Sas) -> String {
     format!(
-        "{device} wants to join {vault}. Code: {sas} — does the joining device show the same \
-         code? Allow?"
+        "Join request. Code: {sas}. {device} wants to join {vault}. Code: {sas} — does the \
+         joining device show the same code? Allow?"
     )
 }
 
@@ -729,30 +733,64 @@ impl<T: Transport> AppController<T> {
             vault: vault_name.clone(),
             code: sas.to_string(),
             label: confirm_label(device_name, vault_name, *sas),
+            allow_ready: self.front_request.is_some_and(|(r, since)| {
+                r == *request && Instant::now() >= since + self.timing.allow_delay
+            }),
         })
     }
 
-    /// "Allow" on the dialog of `request`.
+    /// "Allow" on the dialog of `request` (R98: refused within `Timing::allow_delay` of the
+    /// request becoming the front one).
     pub fn allow_join(this: &Arc<Mutex<Self>>, rt: &RtHandle, request: JoinRequestId) {
-        Self::answer_join(this, rt, request, true);
+        Self::allow_join_at(this, rt, request, Instant::now());
     }
 
-    /// "Decline", or Escape, on the dialog of `request`: the invite is burned.
+    /// `allow_join` at `now` (the clock seam of the tests).
+    pub fn allow_join_at(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        request: JoinRequestId,
+        now: Instant,
+    ) {
+        Self::answer_join(this, rt, request, Some(now));
+    }
+
+    /// "Decline", or Escape, on the dialog of `request`: the invite is burned. At once (R98).
     pub fn decline_join(this: &Arc<Mutex<Self>>, rt: &RtHandle, request: JoinRequestId) {
-        Self::answer_join(this, rt, request, false);
+        Self::answer_join(this, rt, request, None);
     }
 
-    /// The answer to `request` (`invite().confirm` on the blocking pool), if its dialog still
-    /// shows: the dialog leaves at once (core sends no `JoinConfirmClosed` after an Allow), and
-    /// so does the invite sheet (R88: the invite was claimed, it is single use).
-    fn answer_join(this: &Arc<Mutex<Self>>, rt: &RtHandle, request: JoinRequestId, allow: bool) {
+    /// R98: when the front join request became the front one (the time its dialog showed).
+    pub fn join_front_since(&self) -> Option<Instant> {
+        self.front_request.map(|(_, since)| since)
+    }
+
+    /// The answer to `request` (`invite().confirm` on the blocking pool): an Allow at `Some(now)`,
+    /// a Decline at `None`. R98: only for the request that shows (the front one; a queued id
+    /// changes nothing), and an Allow only once `Timing::allow_delay` has passed since it showed.
+    /// The dialog leaves at once (core sends no `JoinConfirmClosed` after an Allow), and so does
+    /// the invite sheet (R88: the invite was claimed, it is single use).
+    fn answer_join(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        request: JoinRequestId,
+        allow_at: Option<Instant>,
+    ) {
         let (node, invite) = {
             let mut c = Self::guard(this);
+            let shown = c.front_request.filter(|(r, _)| *r == request);
+            let Some((_, since)) = shown else {
+                return;
+            };
+            if allow_at.is_some_and(|now| now < since + c.timing.allow_delay) {
+                return;
+            }
             if !c.remove_request(request) {
                 return;
             }
             (c.node.clone(), c.take_invite())
         };
+        let allow = allow_at.is_some();
         Self::dispatch_blocking(
             this,
             rt,
@@ -770,7 +808,22 @@ impl<T: Transport> AppController<T> {
         self.ui
             .modals
             .retain(|m| !matches!(m, Modal::JoinConfirm { request: r, .. } if *r == request));
+        self.note_front(Instant::now());
         self.ui.modals.len() != before
+    }
+
+    /// R98: records when the front join request became the front one, `now` for a new one. Join
+    /// requests are always the first modals (R104), so the front one changes only when one is
+    /// added to an empty queue of requests, when the front one leaves, or when a new session
+    /// clears them.
+    pub(super) fn note_front(&mut self, now: Instant) {
+        let front = match self.ui.modals.front() {
+            Some(Modal::JoinConfirm { request, .. }) => Some(*request),
+            _ => None,
+        };
+        if self.front_request.map(|(r, _)| r) != front {
+            self.front_request = front.map(|r| (r, now));
+        }
     }
 
     /// `CoreEvent::JoinConfirm`: after the last queued request, in front of every other modal
@@ -783,6 +836,7 @@ impl<T: Transport> AppController<T> {
             .rposition(|m| matches!(m, Modal::JoinConfirm { .. }))
             .map_or(0, |i| i + 1);
         self.ui.modals.insert(at, modal);
+        self.note_front(Instant::now());
         vec![Followup::Attention]
     }
 
@@ -807,6 +861,7 @@ impl<T: Transport> AppController<T> {
         self.ui
             .modals
             .retain(|m| !matches!(m, Modal::JoinConfirm { .. }));
+        self.note_front(Instant::now());
     }
 
     // ------------------------------------------------------------------ the no-ack message
@@ -858,8 +913,8 @@ mod tests {
     fn sentences_of_the_spec() {
         assert_eq!(
             confirm_label("Mac B", "Work", Sas(123_456)),
-            "Mac B wants to join Work. Code: 123 456 — does the joining device show the same \
-             code? Allow?"
+            "Join request. Code: 123 456. Mac B wants to join Work. Code: 123 456 — does the \
+             joining device show the same code? Allow?"
         );
         assert_eq!(
             no_ack_label("Mac B", "Work"),

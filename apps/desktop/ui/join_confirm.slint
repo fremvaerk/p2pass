@@ -7,7 +7,8 @@
 // elides, never styled text), the fixed words, and the code "123 456" in its own bold text. The
 // dialog's accessible label is the whole sentence. Allow and Decline answer the request the
 // dialog shows; Escape declines (a decline only burns the invite). It sits in front of any open
-// form or sheet, which stay underneath.
+// form or sheet, which stay underneath. R98: Allow is disabled for 500 ms after a request comes
+// to the front (a click or a key press meant for the one before cannot land on it).
 //
 // R95: the no-ack message, the same way: its names apart, the sentence as the accessible label.
 
@@ -23,8 +24,11 @@ export global JoinConfirmState {
     in property <string> vault;
     // "123 456".
     in property <string> code;
-    // The whole sentence.
+    // The accessible text: the code, then the whole sentence (R105).
     in property <string> label;
+    // R98: Allow is enabled (500 ms after the request showed). While it is not, a 100 ms timer
+    // asks for the dialog again (`refresh`).
+    in property <bool> allow-ready;
 
     in property <bool> notice-open;
     in property <string> notice-device;
@@ -34,6 +38,7 @@ export global JoinConfirmState {
     callback allow(string);
     callback decline(string);
     callback dismiss-notice();
+    callback refresh();
 }
 
 // A fixed part of a sentence: it never elides.
@@ -49,6 +54,8 @@ export component JoinConfirmDialog inherits Sheet {
     accessible-text: JoinConfirmState.label;
     cancel-text: "Decline";
     confirm-text: "Allow";
+    // R98: refused (click, Return, the accessible action) until the request has shown 500 ms.
+    confirm-enabled: JoinConfirmState.allow-ready;
     init => {
         self.focus();
     }
@@ -127,6 +134,14 @@ export component JoinConfirmDialog inherits Sheet {
         font-size: 13px;
         wrap: word-wrap;
         accessible-role: none;
+    }
+
+    Timer {
+        interval: 100ms;
+        running: !JoinConfirmState.allow-ready;
+        triggered => {
+            JoinConfirmState.refresh();
+        }
     }
 }
 

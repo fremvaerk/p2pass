@@ -3753,8 +3753,8 @@ fn invite_vm() -> InviteVm<'static> {
     }
 }
 
-const JOIN_TEXT: &str = "Mac B wants to join Personal. Code: 123 456 — does the joining device \
-                         show the same code? Allow?";
+const JOIN_TEXT: &str = "Join request. Code: 123 456. Mac B wants to join Personal. Code: 123 \
+                         456 — does the joining device show the same code? Allow?";
 
 fn join_confirm_vm() -> JoinConfirmVm {
     JoinConfirmVm {
@@ -3763,6 +3763,7 @@ fn join_confirm_vm() -> JoinConfirmVm {
         vault: "Personal".into(),
         code: "123 456".into(),
         label: JOIN_TEXT.into(),
+        allow_ready: true,
     }
 }
 
@@ -4087,6 +4088,17 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         settle();
 
         // The join request: its label, Allow, Decline, Escape; then the no-ack message.
+        // R98: Allow refused while the request is new on screen.
+        bridge::render_join_confirm(
+            &app,
+            Some(&JoinConfirmVm {
+                allow_ready: false,
+                ..join_confirm_vm()
+            }),
+            None,
+        );
+        settle();
+        one_button(&app, "Allow")?.invoke_accessible_default_action();
         bridge::render_join_confirm(&app, Some(&join_confirm_vm()), None);
         settle();
         let dialogs: Vec<_> = ElementHandle::find_by_accessible_label(&app, JOIN_TEXT)

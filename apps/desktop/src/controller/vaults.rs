@@ -68,12 +68,14 @@ pub struct Timing {
     pub clipboard_retry: Duration,
     /// R63 (Task 7): the wait after the last change of a Secret form before its size is measured.
     pub measure_debounce: Duration,
+    /// R98 (Task 9): how long Allow is refused after a join request becomes the front one.
+    pub allow_delay: Duration,
 }
 
 impl Timing {
     /// 2 minutes; the relay checked with 5 s once, then with 2 s every 60 s; a copy cleared
     /// after 90 s, a failed clear tried again after 5 s; a Secret form measured 300 ms after its
-    /// last change.
+    /// last change; Allow of a join request 500 ms after it shows.
     pub const DEFAULT: Timing = Timing {
         slow_sync_after: Duration::from_secs(120),
         relay_first_check: Duration::from_secs(5),
@@ -82,6 +84,7 @@ impl Timing {
         clipboard_clear_after: Duration::from_secs(90),
         clipboard_retry: Duration::from_secs(5),
         measure_debounce: Duration::from_millis(300),
+        allow_delay: Duration::from_millis(500),
     };
 }
 

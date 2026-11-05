@@ -6437,6 +6437,21 @@ fn count_attention(rig: &TestRig, d: usize) -> Arc<AtomicUsize> {
     calls
 }
 
+/// "Allow" on device `d`'s dialog of `request`, as a click a second after it showed (R98: an
+/// Allow within `Timing::allow_delay` of a new front request is refused).
+fn allow(rig: &TestRig, d: usize, request: JoinRequestId) {
+    let shown = rig
+        .guard(d)
+        .join_front_since()
+        .expect("a join request shows");
+    AppController::allow_join_at(
+        rig.ctl(d),
+        &rig.handle(),
+        request,
+        shown + Duration::from_secs(1),
+    );
+}
+
 fn vault_ids(c: &Ctl) -> Vec<VaultId> {
     c.ui.vaults.iter().map(|v| v.summary.id).collect()
 }
@@ -6481,8 +6496,8 @@ fn invite_and_join_by_string_end_to_end() {
     assert_eq!(
         confirm.label,
         format!(
-            "Mac B wants to join Work. Code: {sas} — does the joining device show the same \
-             code? Allow?"
+            "Join request. Code: {sas}. Mac B wants to join Work. Code: {sas} — does the joining \
+             device show the same code? Allow?"
         )
     );
     assert_eq!(
@@ -6491,7 +6506,7 @@ fn invite_and_join_by_string_end_to_end() {
         "one request, one signal"
     );
 
-    AppController::allow_join(rig.ctl(a), &rig.handle(), confirm.request);
+    allow(&rig, a, confirm.request);
     {
         let c = rig.guard(a);
         assert!(requests(&c).is_empty(), "the dialog leaves at once");
@@ -6590,7 +6605,15 @@ fn join_confirm_preempts_and_queues() {
     }
     assert_eq!(attention.load(Ordering::SeqCst), 2);
 
-    let first = requests(&rig.guard(a))[0].0;
+    // R98: an answer to the queued request (not the one that shows) does nothing: no confirm
+    // goes out (else Mac C would be rejected below), and the queue stays.
+    let (first, queued) = {
+        let c = rig.guard(a);
+        (requests(&c)[0].0, requests(&c)[1].0)
+    };
+    AppController::decline_join(rig.ctl(a), &rig.handle(), queued);
+    allow(&rig, a, queued);
+    assert_eq!(requests(&rig.guard(a)).len(), 2, "the queue stays");
     AppController::decline_join(rig.ctl(a), &rig.handle(), first);
     {
         let c = rig.guard(a);
@@ -6600,7 +6623,7 @@ fn join_confirm_preempts_and_queues() {
     }
     rig.settle_on(b, |c| join_error(c) == Some(REJECTED), WAIT);
     let second = requests(&rig.guard(a))[0].0;
-    AppController::allow_join(rig.ctl(a), &rig.handle(), second);
+    allow(&rig, a, second);
     rig.settle_on(c3, |c| vault_ids(c) == [home], WAIT);
     assert_eq!(
         attention.load(Ordering::SeqCst),
@@ -6666,7 +6689,7 @@ fn no_ack_shows_spec_message() {
     rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
     let request = rig.guard(a).join_confirm_vm().expect("the request").request;
     assert!(rig.guard(a).notice_vm().is_none());
-    AppController::allow_join(rig.ctl(a), &rig.handle(), request);
+    allow(&rig, a, request);
     rig.settle_on(a, |c| c.notice_vm().is_some(), WAIT);
     let notice = rig.guard(a).notice_vm().expect("the message");
     assert_eq!(
@@ -7225,4 +7248,65 @@ fn attention_once_per_new_request() {
             "after event {n}"
         );
     }
+}
+
+/// R98: Allow is refused for `Timing::allow_delay` after a request becomes the front one (the
+/// first, and the next one after an answer); Decline is not. The clock is the test's (the
+/// `allow_join_at` seam): no sleep.
+#[test]
+fn allow_waits_after_a_new_front_request() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let join = |n: u64| CoreEvent::JoinConfirm {
+        request: JoinRequestId(n),
+        device_name: format!("Mac {n}"),
+        vault_name: "Work".into(),
+        sas: Sas(111_222),
+    };
+    let ms = Duration::from_millis;
+    for n in 1..=3 {
+        let followups = rig.guard(d).handle_event(join(n));
+        drop(followups);
+    }
+    let front = |rig: &TestRig| requests(&rig.guard(d)).first().map(|r| r.0.0);
+    let since = rig.guard(d).join_front_since().expect("the first shows");
+    AppController::allow_join_at(rig.ctl(d), &rig.handle(), JoinRequestId(1), since + ms(499));
+    assert_eq!(
+        front(&rig),
+        Some(1),
+        "an Allow 499 ms after it showed is refused"
+    );
+    AppController::allow_join_at(rig.ctl(d), &rig.handle(), JoinRequestId(1), since + ms(500));
+    assert_eq!(front(&rig), Some(2), "at 500 ms it is taken");
+
+    // The next request is new on screen: its own delay.
+    let next = rig.guard(d).join_front_since().expect("the second shows");
+    assert!(next >= since);
+    AppController::allow_join_at(rig.ctl(d), &rig.handle(), JoinRequestId(2), next + ms(100));
+    assert_eq!(front(&rig), Some(2), "the second waits too");
+    // Decline is at once.
+    AppController::decline_join(rig.ctl(d), &rig.handle(), JoinRequestId(2));
+    assert_eq!(front(&rig), Some(3));
+
+    // The dialog shows Allow disabled during the delay.
+    rig.guard(d).set_timing(Timing {
+        allow_delay: Duration::from_secs(3600),
+        ..Timing::DEFAULT
+    });
+    assert!(
+        !rig.guard(d)
+            .join_confirm_vm()
+            .expect("the dialog")
+            .allow_ready
+    );
+    rig.guard(d).set_timing(Timing {
+        allow_delay: Duration::ZERO,
+        ..Timing::DEFAULT
+    });
+    assert!(
+        rig.guard(d)
+            .join_confirm_vm()
+            .expect("the dialog")
+            .allow_ready
+    );
 }
