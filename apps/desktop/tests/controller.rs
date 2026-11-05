@@ -365,6 +365,7 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
         device_name: "Mac B".into(),
         vault_name: "Work".into(),
         sas: Sas(123_456),
+        invite: None,
     });
     c.ui.modals.push_back(Modal::Confirm {
         text: "Delete this item?".into(),
@@ -7308,5 +7309,76 @@ fn allow_waits_after_a_new_front_request() {
             .join_confirm_vm()
             .expect("the dialog")
             .allow_ready
+    );
+}
+
+/// R99: a join request names its vault only by name. It closes (and cancels) the invite sheet
+/// only when that sheet was open, for a vault of that name, when the request came; a request of
+/// another vault, or one whose sheet was replaced by another vault's, leaves the open sheet and
+/// its code alone.
+#[test]
+fn a_request_closes_only_its_own_invite_sheet() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let home = rig.core(d).vault().create("Home").expect("create vault");
+    load_main(&rig, d);
+    let event = |c: &mut Ctl, ev: CoreEvent| {
+        let followups = c.handle_event(ev);
+        followups.contains(&Followup::CancelInvites)
+    };
+    let request = |n: u64, vault: &str| CoreEvent::JoinConfirm {
+        request: JoinRequestId(n),
+        device_name: "Mac B".into(),
+        vault_name: vault.into(),
+        sas: Sas(111_222),
+    };
+    let closed = |n: u64| CoreEvent::JoinConfirmClosed {
+        request: JoinRequestId(n),
+    };
+    let decline = |n: u64| AppController::decline_join(rig.ctl(d), &rig.handle(), JoinRequestId(n));
+
+    // Home's sheet; requests for Work (no sheet of theirs): an answer and a close.
+    let code = ready_invite(&rig, d, home);
+    event(&mut rig.guard(d), request(1, "Work"));
+    decline(1);
+    assert!(!event(&mut rig.guard(d), request(2, "Work")));
+    assert!(!event(&mut rig.guard(d), closed(2)));
+    assert_eq!(
+        shown_code(&rig.guard(d)),
+        Some(code.clone()),
+        "Home's sheet stays"
+    );
+
+    // A request that came while Work's sheet showed, whose sheet Home's replaced.
+    AppController::close_invite(rig.ctl(d), &rig.handle());
+    ready_invite(&rig, d, work);
+    event(&mut rig.guard(d), request(3, "Work"));
+    event(&mut rig.guard(d), request(4, "Work"));
+    AppController::close_invite(rig.ctl(d), &rig.handle());
+    let home_code = ready_invite(&rig, d, home);
+    decline(3);
+    assert!(!event(&mut rig.guard(d), closed(4)));
+    assert_eq!(
+        shown_code(&rig.guard(d)),
+        Some(home_code),
+        "the new sheet stays"
+    );
+
+    // Its own sheet: the close, and the answer, close it.
+    event(&mut rig.guard(d), request(5, "Home"));
+    let opened = rig.guard(d).ui.invite.as_ref().map(|s| s.serial);
+    assert!(opened.is_some());
+    assert!(event(&mut rig.guard(d), closed(5)));
+    assert!(
+        rig.guard(d).ui.invite.is_none(),
+        "a close of its request closes it"
+    );
+    ready_invite(&rig, d, home);
+    event(&mut rig.guard(d), request(6, "Home"));
+    decline(6);
+    assert!(
+        rig.guard(d).ui.invite.is_none(),
+        "an answer to its request closes it"
     );
 }

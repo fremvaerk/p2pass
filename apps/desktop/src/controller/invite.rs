@@ -11,7 +11,8 @@
 //! (`invite().cancel` on `dispatch_blocking`). The invite is single use: when the user answers
 //! its join request, or core closes that request, the sheet closes too. A ticket that comes for
 //! a sheet that is no longer open is cancelled at once. One sheet at a time; a new session takes
-//! it (a lock burns every invite in core).
+//! it (a lock burns every invite in core). R99: a request belongs to the sheet that was open for
+//! a vault of its name when it came; only that sheet closes with it.
 //!
 //! The join sheet (R89). The code typed or pasted into its field is in the controller
 //! (`Zeroizing`). "Join" runs one task on `dispatch`: `accept` (it decodes the code: outer white
@@ -723,6 +724,7 @@ impl<T: Transport> AppController<T> {
             device_name,
             vault_name,
             sas,
+            ..
         }) = self.ui.modals.front()
         else {
             return None;
@@ -785,10 +787,10 @@ impl<T: Transport> AppController<T> {
             if allow_at.is_some_and(|now| now < since + c.timing.allow_delay) {
                 return;
             }
-            if !c.remove_request(request) {
+            let Some(sheet) = c.remove_request(request) else {
                 return;
-            }
-            (c.node.clone(), c.take_invite())
+            };
+            (c.node.clone(), c.take_invite_of(sheet))
         };
         let allow = allow_at.is_some();
         Self::dispatch_blocking(
@@ -802,14 +804,28 @@ impl<T: Transport> AppController<T> {
         }
     }
 
-    /// The dialog of `request` leaves; whether it was there.
-    fn remove_request(&mut self, request: JoinRequestId) -> bool {
-        let before = self.ui.modals.len();
-        self.ui
-            .modals
-            .retain(|m| !matches!(m, Modal::JoinConfirm { request: r, .. } if *r == request));
+    /// The dialog of `request` leaves. `None` when it was not there; else the invite sheet it
+    /// belongs to (R99), if any.
+    fn remove_request(&mut self, request: JoinRequestId) -> Option<Option<u64>> {
+        let at =
+            self.ui.modals.iter().position(
+                |m| matches!(m, Modal::JoinConfirm { request: r, .. } if *r == request),
+            )?;
+        let removed = self.ui.modals.remove(at);
         self.note_front(Instant::now());
-        self.ui.modals.len() != before
+        match removed {
+            Some(Modal::JoinConfirm { invite, .. }) => Some(invite),
+            _ => Some(None),
+        }
+    }
+
+    /// R99: the invite sheet `serial` goes, if it is the open one; the code it held, to cancel.
+    fn take_invite_of(&mut self, serial: Option<u64>) -> Option<(Zeroizing<String>, u64)> {
+        let open = self.ui.invite.as_ref().map(|s| s.serial);
+        if serial.is_none() || open != serial {
+            return None;
+        }
+        self.take_invite()
     }
 
     /// R98: records when the front join request became the front one, `now` for a new one. Join
@@ -827,8 +843,21 @@ impl<T: Transport> AppController<T> {
     }
 
     /// `CoreEvent::JoinConfirm`: after the last queued request, in front of every other modal
-    /// (Task 3), and a request for attention (R91).
-    pub(super) fn on_join_confirm(&mut self, modal: Modal) -> Vec<Followup> {
+    /// (Task 3), and a request for attention (R91). R99: the event names its vault only by name;
+    /// the request belongs to the invite sheet open now if that sheet's vault has this name.
+    pub(super) fn on_join_confirm(&mut self, mut modal: Modal) -> Vec<Followup> {
+        if let Modal::JoinConfirm {
+            vault_name, invite, ..
+        } = &mut modal
+        {
+            *invite = self.ui.invite.as_ref().and_then(|sheet| {
+                self.ui
+                    .vaults
+                    .iter()
+                    .any(|v| v.summary.id == sheet.vault && v.summary.name == *vault_name)
+                    .then_some(sheet.serial)
+            });
+        }
         let at = self
             .ui
             .modals
@@ -841,12 +870,13 @@ impl<T: Transport> AppController<T> {
     }
 
     /// `CoreEvent::JoinConfirmClosed` (a timeout, a lock, the joiner went, a leave): the dialog
-    /// leaves; when it was still there, the invite sheet closes too (its invite was claimed).
+    /// leaves; when it was still there, its own invite sheet closes too (its invite was claimed,
+    /// R99).
     pub(super) fn on_join_confirm_closed(&mut self, request: JoinRequestId) -> Vec<Followup> {
-        if !self.remove_request(request) {
+        let Some(sheet) = self.remove_request(request) else {
             return Vec::new();
-        }
-        match self.take_invite() {
+        };
+        match self.take_invite_of(sheet) {
             Some(code) => {
                 self.late_invites.push(code);
                 vec![Followup::CancelInvites]
