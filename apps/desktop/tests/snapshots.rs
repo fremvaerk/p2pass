@@ -281,6 +281,10 @@ fn main() {
         "secret_actions_reach_their_callbacks",
         secret_actions_reach_their_callbacks,
     );
+    check(
+        "shown_multiline_value_scrolls_to_its_cursor",
+        shown_multiline_value_scrolls_to_its_cursor,
+    );
     finish();
 }
 
@@ -1429,6 +1433,90 @@ fn scroll_form_down(app: &AppWindow) {
         delta_y: -2000.0,
     });
     settle();
+}
+
+/// R78: a multiline `PasswordField` (a Secret's concealed text here; Task 6's private key too),
+/// shown, scrolls vertically and keeps its cursor in view: 60 lines typed, the cursor at the end,
+/// so the input has moved up in its box and its last line is in the box; the wheel scrolls it
+/// back to its first line. ⌘C does nothing (R26). Concealed again, no part of the value is in the
+/// accessibility tree (R8).
+fn shown_multiline_value_scrolls_to_its_cursor() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &with_detail(3, secret_detail()));
+    show_secret_form(&app, &secret_edit_form(1_234, Vec::new()));
+    settle();
+    let field = one_field(&app, "Field 1 value")?;
+    reveal(&app, &field)?;
+    click(&app, &field);
+    command(&app, "a");
+    let value: Vec<String> = (1..=60)
+        .map(|i| format!("line {i:02} of the value"))
+        .collect();
+    type_text(&app, &value.join("\n"));
+    let field = one_field(&app, "Field 1 value")?;
+    let inputs = field
+        .query_descendants()
+        .match_type_name("TextInput")
+        .find_all();
+    let [input] = inputs.as_slice() else {
+        return Err(format!("{} inputs in the field", inputs.len()));
+    };
+    let (top, height) = (field.absolute_position().y, field.size().height);
+    let (input_top, input_height) = (input.absolute_position().y, input.size().height);
+    if input_top >= top {
+        return Err(format!(
+            "the shown value did not scroll: the input starts at {input_top}, the field at {top}"
+        ));
+    }
+    let input_bottom = input_top + input_height;
+    if input_bottom > top + height + 1.0 {
+        return Err(format!(
+            "the last line is under the field: the input ends at {input_bottom}, the field at {}",
+            top + height
+        ));
+    }
+    let at = LogicalPosition::new(
+        field.absolute_position().x + field.size().width / 2.0,
+        top + height / 2.0,
+    );
+    app.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: at,
+        delta_x: 0.0,
+        delta_y: 5000.0,
+    });
+    settle();
+    let back = input.absolute_position().y - field.absolute_position().y;
+    if !(0.0..=8.0).contains(&back) {
+        return Err(format!(
+            "the wheel did not scroll back to the first line: the input starts {back} px under \
+             the field's top"
+        ));
+    }
+    *clipboard_slot() = None;
+    command(&app, "a");
+    command(&app, "c");
+    if clipboard_slot().is_some() {
+        return Err("⌘C copied the shown value".into());
+    }
+    let hide: Vec<_> = field
+        .query_descendants()
+        .match_predicate(|e| e.accessible_label().as_deref() == Some("Hide password"))
+        .find_all();
+    let [hide] = hide.as_slice() else {
+        return Err(format!("{} \"Hide password\" buttons", hide.len()));
+    };
+    hide.invoke_accessible_default_action();
+    settle();
+    let exposed = exposing(&app, &["of the value"]);
+    app.hide().map_err(|e| e.to_string())?;
+    if exposed > 0 {
+        return Err(format!("{exposed} elements expose the concealed value"));
+    }
+    Ok(format!(
+        " (60 lines shown: the input moved up by {:.0} px, its end in the box; the wheel back to \
+         the top; ⌘C nothing; concealed: not exposed)",
+        top - input_top
+    ))
 }
 
 /// The one switch labelled `label` that the window shows now.
