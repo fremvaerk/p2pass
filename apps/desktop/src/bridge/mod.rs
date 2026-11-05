@@ -12,7 +12,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use p2pass_net_iroh::IrohTransport;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::controller::{
     AppController, Banner, BannerAction, CardForm, DetailVm, EditForm, EntryRow, FieldRow,
     GeneratorOptions, IdentityForm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm,
-    NEW_ITEM_KINDS, Page, PasskeyForm, RowKey, SidebarRow, SshKeyForm, TotpVm,
+    NEW_ITEM_KINDS, Page, PasskeyForm, RowKey, SidebarRow, SshKeyForm, TotpVm, unix_now,
 };
 use crate::core_api::{EntryId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
@@ -208,6 +208,9 @@ fn install_detail_callbacks(app: &AppWindow, link: &Link) {
                 let totp = (c.ui.page == Page::Main)
                     .then(|| c.totp_vm(unix_now()))
                     .flatten();
+                // With the guard held, as `render`: safe only while `totp-code`, `totp-left` and
+                // `totp-running` have no `changed` handler that calls Rust (Task 3 m7); such a
+                // handler would take the guard again and deadlock.
                 render_totp(&app, totp.as_ref());
             }
         }
@@ -254,13 +257,6 @@ fn install_edit_callbacks(app: &AppWindow, link: &Link) {
             link.call(|ctl, _| AppController::guard(ctl).generate(generator_options(&item)));
         }
     });
-}
-
-/// The time now in unix seconds (the one-time code).
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// A list row's key back: `<vault hex>:<entry hex>` (`entry_key`).

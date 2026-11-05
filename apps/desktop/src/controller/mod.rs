@@ -48,6 +48,7 @@ mod entries;
 mod lock;
 mod vaults;
 
+pub(crate) use entries::unix_now;
 pub use entries::{
     ConfirmVm, DetailVm, EntryDetail, EntryStats, FieldRow, GeneratorOptions, GeneratorState,
     NEW_ITEM_KINDS, TotpVm,
