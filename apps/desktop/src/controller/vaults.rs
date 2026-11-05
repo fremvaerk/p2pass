@@ -274,9 +274,20 @@ pub(super) struct SlowTimers {
     timers: HashMap<VaultId, SlowTimer>,
 }
 
+/// A look at a slow-sync timer task, for tests (R46).
+pub struct SlowTimerProbe(tokio::task::AbortHandle);
+
+impl SlowTimerProbe {
+    /// The task has ended: it fired, or it was aborted.
+    pub fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
 struct SlowTimer {
     token: u64,
-    /// Set when the timer task starts (`slow_sync_timer`).
+    /// Set while the timer task runs (`slow_sync_timer`); `None` before it starts and after it
+    /// fired.
     abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -304,6 +315,11 @@ impl SlowTimers {
 
     fn current(&self, vault: VaultId, token: u64) -> bool {
         self.timers.get(&vault).is_some_and(|t| t.token == token)
+    }
+
+    /// `vault` has a timer: armed, or fired in this `Syncing` (then it does not fire again).
+    fn has(&self, vault: VaultId) -> bool {
+        self.timers.contains_key(&vault)
     }
 
     /// Ends the timers of every vault not in `keep`.
@@ -402,7 +418,9 @@ impl Loads {
     }
 }
 
-/// `entry().list`, counted in `calls`.
+/// `entry().list`, counted in `calls` (`Reads::entry_list_calls`). Every `entry().list` call of
+/// the desktop goes through here (R45; `scripts/check.sh` fails on any other), so the counter
+/// sees them all.
 fn list_entries(
     core: &Core,
     vault: VaultId,
@@ -410,7 +428,7 @@ fn list_entries(
     calls: &AtomicU64,
 ) -> Result<Vec<EntrySummary>> {
     calls.fetch_add(1, Ordering::SeqCst);
-    core.entry().list(vault, filter)
+    core.entry().list(vault, filter) // R45: the one entry().list call of the desktop.
 }
 
 /// R34: the small text under the status line, from the status, the start of a `Syncing`, the
@@ -966,6 +984,15 @@ impl<T: Transport> AppController<T> {
         self.loads.reads()
     }
 
+    /// Tests only (R46): the slow-sync timer task of `vault`, if one is armed and started.
+    pub fn slow_timer_probe(&self, vault: VaultId) -> Option<SlowTimerProbe> {
+        self.slow_timers
+            .timers
+            .get(&vault)
+            .and_then(|t| t.abort.clone())
+            .map(SlowTimerProbe)
+    }
+
     /// A click on the toast.
     pub fn dismiss_toast(&mut self) {
         self.ui.toast = None;
@@ -1038,27 +1065,30 @@ impl<T: Transport> AppController<T> {
         self.ui.lan_blocked = blocked;
     }
 
-    /// R34, R38: a new status ends the vault's slow-sync timer; a new `Syncing` starts one.
+    /// R34, R38, R44: a new status ends the vault's slow-sync timer. A `Syncing` vault with no
+    /// timer gets one, for the time left until `syncing_since + slow_sync_after`: on the change to
+    /// `Syncing`, and on any later status apply that still says `Syncing` after a new session
+    /// aborted the timer (`syncing_since` stays: the line keeps its original deadline).
     fn set_status(&mut self, vault: VaultId, status: SyncStatus, now: Instant) -> Vec<Followup> {
         let sync = self.ui.sync.entry(vault).or_insert(VaultSync {
             status: SyncStatus::NoPeers,
             syncing_since: None,
             event: 0,
         });
-        let was_syncing = sync.status == SyncStatus::Syncing && sync.syncing_since.is_some();
-        let changed = sync.status != status;
+        if sync.status != status {
+            self.slow_timers.end(vault);
+        }
         sync.status = status;
         if sync.status != SyncStatus::Syncing {
             sync.syncing_since = None;
-        } else if !was_syncing {
-            sync.syncing_since = Some(now);
-            let token = self.slow_timers.begin(vault);
-            return vec![Followup::SlowSyncCheck { vault, token }];
+            return Vec::new();
         }
-        if changed {
-            self.slow_timers.end(vault);
+        sync.syncing_since.get_or_insert(now);
+        if self.slow_timers.has(vault) {
+            return Vec::new();
         }
-        Vec::new()
+        let token = self.slow_timers.begin(vault);
+        vec![Followup::SlowSyncCheck { vault, token }]
     }
 
     /// The result of a status read asked for when `status_events` was `asked`. A vault with an
@@ -1306,11 +1336,13 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// R34, R38: the timer of the `Syncing` of `vault` that has `token`. When it ends, the
-    /// window renders again, and the status line shows the slow-sync text. A newer status, a
-    /// leave or a new session aborts it; a `done` that was posted before the abort sees a stale
-    /// token and does not render. The sleep is built inside the async block, on a runtime worker
-    /// (a sleep built outside the runtime panics).
+    /// R34, R38, R44: the timer of the `Syncing` of `vault` that has `token`. It waits for the
+    /// time left until `syncing_since + slow_sync_after` (none when that has passed), then the
+    /// window renders again and the status line shows the slow-sync text; the fired timer stays
+    /// recorded, so no new one starts until the status changes. A newer status, a leave or a new
+    /// session aborts it; a `done` that was posted before the abort sees a stale token and does
+    /// not render. The sleep is built inside the async block, on a runtime worker (a sleep built
+    /// outside the runtime panics).
     pub(super) fn slow_sync_timer(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
@@ -1322,7 +1354,12 @@ impl<T: Transport> AppController<T> {
         if !c.slow_timers.current(vault, token) {
             return;
         }
-        let after = c.timing.slow_sync_after;
+        let after = match c.ui.sync.get(&vault).and_then(|s| s.syncing_since) {
+            Some(since) => {
+                (since + c.timing.slow_sync_after).saturating_duration_since(Instant::now())
+            }
+            None => c.timing.slow_sync_after,
+        };
         let ctl = Arc::downgrade(this);
         let abort =
             rt.spawn_ui_abortable(async move { tokio::time::sleep(after).await }, move |()| {
@@ -1334,7 +1371,10 @@ impl<T: Transport> AppController<T> {
                     if !c.slow_timers.current(vault, token) {
                         return;
                     }
-                    c.slow_timers.timers.remove(&vault);
+                    // Fired: kept with no task, so the same `Syncing` arms no second timer.
+                    if let Some(timer) = c.slow_timers.timers.get_mut(&vault) {
+                        timer.abort = None;
+                    }
                     c.on_change.clone()
                 };
                 if let Some(hook) = hook {

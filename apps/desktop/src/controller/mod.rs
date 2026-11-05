@@ -47,8 +47,8 @@ mod vaults;
 
 pub use vaults::{
     Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Reads,
-    RowKey, SidebarRow, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView, device_label,
-    status_detail, vault_status_vm,
+    RowKey, SidebarRow, SlowTimerProbe, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView,
+    device_label, status_detail, vault_status_vm,
 };
 
 /// How the controller asks "is the home relay connected?" (`IrohTransport::online`; tests:

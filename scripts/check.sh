@@ -39,3 +39,13 @@ grep -vxE "pub use p2pass_core::($core_api_allowed);" <<<"$core_api_lines" | gre
 # (c) The desktop never reads or writes key store items itself.
 grep -rnE 'KeyStore::(get|put|delete)|\.(get|put|delete)\("(device-identity|topic-key|biometric-local-key)' apps/desktop/src \
     && { echo "check: apps/desktop/src calls the key store directly" >&2; exit 1; } || true
+# (d) Every `entry().list` call of the desktop goes through `list_entries`
+# (apps/desktop/src/controller/vaults.rs), so the list-call counter of the tests sees all of them
+# (R45). The one allowed line carries the marker below. A call split over two lines (`.entry()`
+# at a line end, `.list(` at the start of the next) counts too.
+desktop_list_calls=$({
+    grep -rnE '\.entry\(\)[[:space:]]*\.list\(' apps/desktop/src || true
+    grep -rn -B1 -E '^[[:space:]]*\.list\(' apps/desktop/src | grep -E 'entry\(\)[[:space:]]*$' || true
+})
+grep -v 'R45: the one entry().list call of the desktop' <<<"$desktop_list_calls" | grep . \
+    && { echo "check: call entry().list only through list_entries in apps/desktop/src/controller/vaults.rs" >&2; exit 1; } || true

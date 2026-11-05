@@ -30,7 +30,7 @@ use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, ConfirmAction, EditForm, EntryRow, Epoch, Followup,
     KindForm, LOCAL_NETWORK_SETTINGS_URL, MainVm, Modal, OnlineCheck, Page, RowKey, SidebarRow,
-    Timing, VaultStatusVm, VaultView,
+    SlowTimerProbe, Timing, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
@@ -2357,4 +2357,133 @@ fn vault_reload_keeps_a_newer_status_of_an_unlisted_vault() {
         c.ui.sync.contains_key(&new),
         "a status newer than the read stays"
     );
+}
+
+/// R44: a new session aborts the slow-sync timers (R38) but keeps the status and its start. The
+/// next status apply that still says `Syncing` arms the timer again for the time left, so the
+/// slow-sync line renders at the original deadline, with no other render. The device has no event
+/// pump; the test plays the status apply (in the app, the status read after the unlock).
+#[test]
+fn slow_sync_timer_rearms_after_a_new_session() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let after = Duration::from_millis(800);
+    rig.guard(d).set_timing(Timing {
+        slow_sync_after: after,
+        ..Timing::DEFAULT
+    });
+    load_main(&rig, d);
+    let syncing = || CoreEvent::SyncStatus {
+        vault: work,
+        status: SyncStatus::Syncing,
+    };
+
+    let since = Instant::now();
+    let followups = rig.guard(d).handle_event(syncing());
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    thread::sleep(Duration::from_millis(300));
+
+    // Lock (a new session), then unlock; the vault list loads again.
+    rig.guard(d).lock();
+    rig.core(d).unlock(PASSWORD).expect("unlock");
+    rig.guard(d).ui.page = Page::Main;
+    let before = rig.guard(d).reads();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::ReloadVaults]);
+    rig.settle(
+        |c| c.reads().vaults > before.vaults && c.reads().idle && c.ui.selected_vault.is_some(),
+        WAIT,
+    );
+
+    // From here, only a timer renders.
+    let renders = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    {
+        let renders = Arc::clone(&renders);
+        rig.guard(d)
+            .set_on_change(move || renders.lock().unwrap().push(Instant::now()));
+    }
+    // The status apply after the unlock still says `Syncing`.
+    let followups = rig.guard(d).handle_event(syncing());
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    rig.settle(|_| !renders.lock().unwrap().is_empty(), WAIT);
+
+    let first = renders.lock().unwrap()[0];
+    assert!(
+        first >= since + after,
+        "rendered {:?} after the start, before the deadline {after:?}",
+        first.duration_since(since)
+    );
+    assert!(
+        first < since + after + Duration::from_millis(200),
+        "rendered {:?} after the start: a new full timer, not the original deadline",
+        first.duration_since(since)
+    );
+    assert_eq!(
+        vm(&rig.guard(d)).status.and_then(|s| s.detail).as_deref(),
+        Some(SLOW_SYNC_DETAIL)
+    );
+}
+
+/// Waits until the timer task behind `probe` has ended; the test fails after 2 s, long before the
+/// 60 s deadline of the timers of `earlier_slow_sync_timers_are_aborted`.
+fn assert_ends_soon(probe: &SlowTimerProbe, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !probe.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the timer task still runs"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// R46: an earlier slow-sync timer is aborted, not only ignored: with a 60 s deadline its task
+/// ends right after a new status of its vault, a vault reload that no longer lists the vault, and
+/// a new session. After the new session no timer runs until a status apply says `Syncing` (R44).
+#[test]
+fn earlier_slow_sync_timers_are_aborted() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.guard(d).set_timing(Timing {
+        slow_sync_after: Duration::from_secs(60),
+        ..Timing::DEFAULT
+    });
+    load_main(&rig, d);
+    let play = |vault: VaultId, status: SyncStatus| {
+        let followups = rig
+            .guard(d)
+            .handle_event(CoreEvent::SyncStatus { vault, status });
+        AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    };
+    let probe = |vault: VaultId| rig.guard(d).slow_timer_probe(vault);
+
+    // A new status of the vault.
+    play(work, SyncStatus::Syncing);
+    let first = probe(work).expect("a timer runs");
+    assert!(!first.is_finished());
+    play(work, SyncStatus::InSync);
+    assert_ends_soon(&first, "after a new status");
+    assert!(probe(work).is_none());
+
+    // A vault that the vault list no longer shows (left).
+    let gone = VaultId([9; 32]);
+    play(gone, SyncStatus::Syncing);
+    let second = probe(gone).expect("a timer runs");
+    let before = rig.guard(d).reads();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::ReloadVaults]);
+    rig.settle(|c| c.reads().vaults > before.vaults && c.reads().idle, WAIT);
+    assert_ends_soon(&second, "after the vault left the list");
+    assert!(probe(gone).is_none());
+
+    // A new session.
+    play(work, SyncStatus::Syncing);
+    let third = probe(work).expect("a timer runs");
+    rig.guard(d).lock();
+    assert_ends_soon(&third, "after a new session");
+    assert!(probe(work).is_none(), "no timer until a status apply");
+    rig.core(d).unlock(PASSWORD).expect("unlock");
+    play(work, SyncStatus::Syncing);
+    let fourth = probe(work).expect("the status apply arms a timer again");
+    assert!(!fourth.is_finished());
 }
