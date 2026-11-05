@@ -53,6 +53,7 @@ impl ScanCamera for AppCamera {
         &self,
         scan: u64,
         on_code: Box<dyn FnOnce(Zeroizing<String>) + Send>,
+        on_end: Box<dyn FnOnce() + Send>,
     ) -> Result<ScanHandle, StartError> {
         let poster = FramePoster::new(self.rt.clone());
         let (app, ctl) = (self.app.clone(), Weak::clone(&self.ctl));
@@ -64,7 +65,7 @@ impl ScanCamera for AppCamera {
                 }
             });
         };
-        let scanner = Scanner::start(on_frame, on_code)?;
+        let scanner = Scanner::start(on_frame, on_code, on_end)?;
         Ok(ScanHandle::new(move || stop_elsewhere(scanner)))
     }
 }

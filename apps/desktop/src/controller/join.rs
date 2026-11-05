@@ -22,6 +22,8 @@
 //! the field (the same field and the same `Zeroizing` code as a paste, R97) and starts the join,
 //! once. R109: the camera stops on that code, on "Paste code", on Cancel and every other close of
 //! the sheet, on a new session (with the sheet) and at quit; the window's preview goes with it.
+//! R115: a capture that ends without a stop (an error, an interruption, a stall) shows "The camera
+//! could not start. Paste the code." and the scan stops.
 //! R111: the scanned code is in no log, `Debug`, toast or error text.
 
 use std::sync::{Arc, Mutex, Weak};
@@ -59,13 +61,15 @@ pub trait ScanCamera: Send + Sync {
     fn access(&self) -> CameraAccess;
     /// Shows the macOS camera prompt; `done(granted)` runs once, on any thread.
     fn request_access(&self, done: Box<dyn FnOnce(bool) + Send>);
-    /// Starts scan number `scan`: returns once the camera runs, or why it could not. It waits for
-    /// the camera, so the controller calls it on the blocking pool. `on_code` gets the first
-    /// invite code that the camera sees, on another thread.
+    /// Starts scan number `scan`: returns once the camera runs (its first frame came), or why it
+    /// could not. It waits for the camera, so the controller calls it on the blocking pool.
+    /// `on_code` gets the first invite code that the camera sees, and `on_end` the end of a capture
+    /// that stopped without a stop (R115), each once, on another thread.
     fn start(
         &self,
         scan: u64,
         on_code: Box<dyn FnOnce(Zeroizing<String>) + Send>,
+        on_end: Box<dyn FnOnce() + Send>,
     ) -> std::result::Result<ScanHandle, StartError>;
 }
 
@@ -535,6 +539,10 @@ impl<T: Transport> AppController<T> {
         let epoch = Self::guard(this).epoch;
         let ctl = Arc::downgrade(this);
         let post = rt.clone();
+        let on_end: Box<dyn FnOnce() + Send> = {
+            let (ctl, post) = (Weak::clone(&ctl), post.clone());
+            Box::new(move || post.post(move || Self::capture_ended(&ctl, epoch, serial)))
+        };
         let on_code: Box<dyn FnOnce(Zeroizing<String>) + Send> = Box::new(move |code| {
             let rt = post.clone();
             post.post(move || Self::code_scanned(&ctl, &rt, epoch, serial, code));
@@ -542,7 +550,7 @@ impl<T: Transport> AppController<T> {
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || camera.start(serial, on_code),
+            move || camera.start(serial, on_code, on_end),
             move |c| c.scan_start_ended(serial),
             move |c, started| c.scan_started(serial, started),
         );
@@ -579,6 +587,33 @@ impl<T: Transport> AppController<T> {
             Err(e) => sheet.scan_failed(start_text(e)),
         }
         Vec::new()
+    }
+
+    /// R115: the capture of scan `serial` ended without a stop (posted by its camera): in the
+    /// session it started in, and while that scan shows, "The camera could not start. Paste the
+    /// code." and the scan stops (its camera, its later frames, the preview at the render).
+    fn capture_ended(ctl: &Weak<Mutex<Self>>, epoch: Epoch, serial: u64) {
+        let Some(this) = ctl.upgrade() else {
+            return;
+        };
+        let hook = {
+            let mut c = Self::guard(&this);
+            if c.epoch != epoch {
+                return;
+            }
+            let hook = c.on_change.clone();
+            let Some(sheet) = c.ui.join.as_mut().filter(|s| {
+                s.scan_serial == serial
+                    && matches!(s.scan, ScanState::Starting | ScanState::Running(_))
+            }) else {
+                return;
+            };
+            sheet.scan_failed(CAMERA_FAILED);
+            hook
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// The first code of scan `serial`, posted by its camera thread: in the session it started

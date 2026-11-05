@@ -17,17 +17,25 @@
 //! The delegate body runs in an autorelease pool, and a panic in it is caught there: no unwind
 //! crosses into Objective-C.
 //!
+//! Start and end (R115). `start` reports success only when the first frame has come, within
+//! [`TIMING`]'s start wait; else the camera did not start. After that, `on_end` runs once, through
+//! the gate, when the capture ends without a stop: a runtime error or an interruption of the
+//! session (its notifications), a panic caught in the delegate, or no frame for the stall time.
+//! No callback runs after it.
+//!
 //! Stop (R109). `stop()` and `Drop` signal the owner thread and wait for it: it calls `stopRunning`,
 //! then runs an empty block synchronously on the delegate queue (every frame already queued has
 //! been handled then), and closes the gate that every callback passes. When either returns, no
-//! callback runs any more. They wait for the camera: call them off the UI thread (the bridge
-//! does).
+//! callback runs any more, and a stop fires no `on_end`. They wait for the camera: call them off
+//! the UI thread (the bridge does).
 //!
 //! The code is a secret (R111): it goes to `on_code` in a `Zeroizing` string, and nothing here
 //! logs it or puts it in an error. The frames show the QR code: their buffers are not wiped (Slint
 //! and CoreVideo own them).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,8 +48,9 @@ use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput,
-    AVCaptureOutput, AVCaptureSession, AVCaptureSessionPreset1280x720, AVCaptureVideoDataOutput,
-    AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
+    AVCaptureOutput, AVCaptureSession, AVCaptureSessionPreset1280x720,
+    AVCaptureSessionRuntimeErrorNotification, AVCaptureSessionWasInterruptedNotification,
+    AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
 };
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
@@ -51,7 +60,9 @@ use objc2_core_video::{
     CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
     kCVReturnSuccess,
 };
-use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSString};
+use objc2_foundation::{
+    NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSString,
+};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use zeroize::Zeroizing;
 
@@ -61,6 +72,23 @@ const DECODE_EVERY: Duration = Duration::from_millis(100);
 const PREVIEW_WIDTH: usize = 640;
 /// The label of the delegate's serial queue.
 const QUEUE_LABEL: &str = "dk.fremvaerk.p2pass.camera";
+
+/// The waits of a scanner (R115).
+#[derive(Clone, Copy)]
+struct Timing {
+    /// How long `start` waits for the first frame.
+    start_wait: Duration,
+    /// After the first frame, no frame for this long ends the capture.
+    stall: Duration,
+    /// How often the owner thread looks at the time of the last frame.
+    tick: Duration,
+}
+
+const TIMING: Timing = Timing {
+    start_wait: Duration::from_secs(10),
+    stall: Duration::from_secs(3),
+    tick: Duration::from_millis(100),
+};
 
 /// The camera permission of the app (`AVCaptureDevice authorizationStatusForMediaType:`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,21 +156,26 @@ pub struct Scanner {
 }
 
 impl Scanner {
-    /// Opens the default camera and starts it; returns once it runs, or why it could not (it waits
-    /// for the camera: call it off the UI thread). From then on, on the delegate's queue: each
-    /// frame's preview to `on_frame`, and the first invite code to `on_code`.
+    /// Opens the default camera and starts it; returns once its first frame came, or why it
+    /// could not start (it waits for the camera: call it off the UI thread). From then on, on the
+    /// delegate's queue: each frame's preview to `on_frame`, and the first invite code to
+    /// `on_code`; `on_end` once if the capture ends without a stop (R115).
     pub fn start(
         on_frame: impl Fn(SharedPixelBuffer<Rgb8Pixel>) + Send + 'static,
         on_code: impl FnOnce(Zeroizing<String>) + Send + 'static,
+        on_end: impl FnOnce() + Send + 'static,
     ) -> Result<Scanner, StartError> {
-        Self::start_with(AvSession::open, on_frame, on_code)
+        Self::start_with(AvSession::open, on_frame, on_code, on_end, TIMING)
     }
 
-    /// `start` with the session that `open` builds on the owner thread (the tests give a fake).
+    /// `start` with the session that `open` builds on the owner thread (the tests give a fake),
+    /// and `timing`.
     fn start_with<S: Session>(
         open: impl FnOnce(&Arc<Shared>) -> Result<S, StartError> + Send + 'static,
         on_frame: impl Fn(SharedPixelBuffer<Rgb8Pixel>) + Send + 'static,
         on_code: impl FnOnce(Zeroizing<String>) + Send + 'static,
+        on_end: impl FnOnce() + Send + 'static,
+        timing: Timing,
     ) -> Result<Scanner, StartError> {
         let shared = Arc::new(Shared {
             gate: Gate::default(),
@@ -151,6 +184,9 @@ impl Scanner {
                 Box::new(on_code),
                 DECODE_EVERY,
             )),
+            on_end: Mutex::new(Some(Box::new(on_end))),
+            last_frame: Mutex::new(None),
+            stopping: AtomicBool::new(false),
         });
         let (stop, stopped) = mpsc::channel();
         let (opened_tx, opened) = mpsc::sync_channel(1);
@@ -158,7 +194,7 @@ impl Scanner {
             .name("p2pass-camera".into())
             .spawn({
                 let shared = Arc::clone(&shared);
-                move || own(open, &shared, &stopped, &opened_tx)
+                move || own(open, &shared, &stopped, &opened_tx, timing)
             })
             .map_err(|_| StartError::Failed)?;
         let scanner = Scanner {
@@ -182,6 +218,8 @@ impl Scanner {
     }
 
     fn end(&mut self) {
+        // A stop is no end of the capture: `on_end` does not run from here on.
+        self.shared.stopping.store(true, Ordering::SeqCst);
         drop(self.stop.take());
         if let Some(owner) = self.owner.take() {
             let _ = owner.join();
@@ -196,13 +234,15 @@ impl Drop for Scanner {
     }
 }
 
-/// The owner thread: opens the session and starts it, says whether it runs (`opened`), waits
-/// for the stop (a message, or the scanner's drop) and stops the session; then the gate closes.
+/// The owner thread: opens the session and starts it, says whether its first frame came in time
+/// (`opened`, R115), then until the stop (a message, or the scanner's drop) ends the capture when
+/// no frame comes for the stall time; at the stop it stops the session, and the gate closes.
 fn own<S: Session>(
     open: impl FnOnce(&Arc<Shared>) -> Result<S, StartError>,
     shared: &Arc<Shared>,
     stopped: &mpsc::Receiver<()>,
     opened: &mpsc::SyncSender<Result<(), StartError>>,
+    timing: Timing,
 ) {
     let mut session = match open(shared) {
         Ok(session) => session,
@@ -212,16 +252,45 @@ fn own<S: Session>(
             return;
         }
     };
-    if session.start() {
-        let _ = opened.send(Ok(()));
-        // Until a stop, or the scanner's drop.
-        let _ = stopped.recv();
-        session.stop();
-        shared.gate.close();
-    } else {
+    if !(session.start() && first_frame(shared, stopped, timing)) {
+        shared.stopping.store(true, Ordering::SeqCst);
         session.stop();
         shared.gate.close();
         let _ = opened.send(Err(StartError::Failed));
+        return;
+    }
+    let _ = opened.send(Ok(()));
+    // Until a stop, or the scanner's drop.
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(timing.tick) {
+        if shared.stalled(timing.stall) {
+            shared.end();
+        }
+    }
+    shared.stopping.store(true, Ordering::SeqCst);
+    session.stop();
+    shared.gate.close();
+}
+
+/// Waits at most the start wait for the first frame; false when none came, or the capture ended.
+fn first_frame(shared: &Shared, stopped: &mpsc::Receiver<()>, timing: Timing) -> bool {
+    let deadline = Instant::now() + timing.start_wait;
+    loop {
+        if shared.ended() {
+            return false;
+        }
+        if lock(&shared.last_frame).is_some() {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        if !matches!(
+            stopped.recv_timeout(left.min(timing.tick)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return false;
+        }
     }
 }
 
@@ -233,13 +302,14 @@ trait Session {
     fn stop(&mut self);
 }
 
-/// The capture session of the default camera, its output and the delegate's queue. It lives on
-/// the owner thread.
+/// The capture session of the default camera, its output, the delegate's queue and the observers
+/// of the session's runtime errors and interruptions. It lives on the owner thread.
 struct AvSession {
     session: Retained<AVCaptureSession>,
     output: Retained<AVCaptureVideoDataOutput>,
     queue: DispatchRetained<DispatchQueue>,
     _delegate: Retained<FrameDelegate>,
+    observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
 impl AvSession {
@@ -286,11 +356,33 @@ impl AvSession {
                 if !added {
                     return Err(StartError::Failed);
                 }
+                // R115: a runtime error or an interruption ends the capture. The block runs on the
+                // thread that posts the notification.
+                let center = NSNotificationCenter::defaultCenter();
+                let observers = [
+                    AVCaptureSessionRuntimeErrorNotification,
+                    AVCaptureSessionWasInterruptedNotification,
+                ]
+                .into_iter()
+                .map(|name| {
+                    let shared = Arc::clone(shared);
+                    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                        shared.guarded(|| shared.end());
+                    });
+                    center.addObserverForName_object_queue_usingBlock(
+                        Some(name),
+                        Some(&session),
+                        None,
+                        &block,
+                    )
+                })
+                .collect();
                 Ok(AvSession {
                     session,
                     output,
                     queue,
                     _delegate: delegate,
+                    observers,
                 })
             }
         })
@@ -314,8 +406,14 @@ impl Session for AvSession {
             unsafe { self.session.stopRunning() };
             // Every frame queued before it is handled when this empty block has run.
             self.queue.exec_sync(|| {});
-            // SAFETY: no delegate and no queue, as the method allows.
-            unsafe { self.output.setSampleBufferDelegate_queue(None, None) };
+            // SAFETY: no delegate and no queue, as the method allows; the observers of `open`.
+            unsafe {
+                self.output.setSampleBufferDelegate_queue(None, None);
+                let center = NSNotificationCenter::defaultCenter();
+                for observer in self.observers.drain(..) {
+                    center.removeObserver(observer.as_ref());
+                }
+            }
         });
     }
 }
@@ -359,26 +457,60 @@ impl FrameDelegate {
     }
 }
 
-/// What the delegate, the owner thread and the scanner share: the gate and the frame handling.
+/// What the delegate, the observers, the owner thread and the scanner share: the gate, the frame
+/// handling, the end of the capture and the time of the last frame.
 struct Shared {
     gate: Gate,
     frames: Mutex<Frames<OnFrame, OnCode>>,
+    /// Taken by the end of the capture (`None` once it ran).
+    on_end: Mutex<Option<OnEnd>>,
+    last_frame: Mutex<Option<Instant>>,
+    /// A stop runs: the capture's end is no end (no `on_end`).
+    stopping: AtomicBool,
 }
 
 type OnFrame = Box<dyn Fn(SharedPixelBuffer<Rgb8Pixel>) + Send>;
 type OnCode = Box<dyn FnOnce(Zeroizing<String>) + Send>;
+type OnEnd = Box<dyn FnOnce() + Send>;
 
 impl Shared {
-    /// A frame of the camera (`None`: one that could not be read).
+    /// A frame of the camera (`None`: one that could not be read; it still counts as a frame). Its
+    /// time is noted after it was handled: `start` returns once the first frame went out.
     fn sample(&self, frame: Option<&Bgra<'_>>) {
         if let Some(frame) = frame {
             lock(&self.frames).frame(&self.gate, frame);
         }
+        *lock(&self.last_frame) = Some(Instant::now());
     }
 
-    /// Runs `f` and catches a panic in it: no unwind leaves the delegate into Objective-C.
+    /// Frames came, and none in the last `after`.
+    fn stalled(&self, after: Duration) -> bool {
+        lock(&self.last_frame).is_some_and(|last| last.elapsed() >= after)
+    }
+
+    /// R115: the capture ended without a stop: `on_end` runs once, through the gate, which closes
+    /// after it (no callback runs after the end). Nothing during a stop.
+    fn end(&self) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(on_end) = lock(&self.on_end).take() else {
+            return;
+        };
+        self.gate.pass_then_close(on_end);
+    }
+
+    /// The capture ended (`on_end` was taken).
+    fn ended(&self) -> bool {
+        lock(&self.on_end).is_none()
+    }
+
+    /// Runs `f` and catches a panic in it: no unwind leaves the delegate or an observer into
+    /// Objective-C, and a panic ends the capture (R115).
     fn guarded(&self, f: impl FnOnce()) {
-        let _ = catch_unwind(AssertUnwindSafe(f));
+        if catch_unwind(AssertUnwindSafe(f)).is_err() {
+            let _ = catch_unwind(AssertUnwindSafe(|| self.end()));
+        }
     }
 }
 
@@ -489,6 +621,15 @@ impl Gate {
 
     fn close(&self) {
         *lock(&self.0) = true;
+    }
+
+    /// Runs `f` unless the gate is closed, then closes it: `f` is the last callback.
+    fn pass_then_close(&self, f: impl FnOnce()) {
+        let mut closed = lock(&self.0);
+        if !*closed {
+            f();
+            *closed = true;
+        }
     }
 }
 
@@ -745,9 +886,33 @@ mod tests {
         mpsc::Receiver<Arc<Shared>>,
     );
 
+    /// What a test waits for an event at most.
+    const EVENT: Duration = Duration::from_secs(5);
+    /// The waits of a fake scanner whose test is not about them: a first frame may take the
+    /// event wait, and a stall never comes.
+    const STEADY: Timing = Timing {
+        start_wait: EVENT,
+        stall: Duration::from_secs(3600),
+        tick: Duration::from_millis(5),
+    };
+    /// A short wait: what a test of the start wait or the stall waits for (50 times shorter than
+    /// the event wait).
+    const SHORT: Duration = Duration::from_millis(100);
+
     /// A scanner on a fake session that `runs` or not; its frames are counted, and the session's
-    /// shared state comes back for the test to send frames.
+    /// shared state comes back for the test to send frames. Its first frame comes from a helper
+    /// thread as soon as the session exists (`start` waits for a first frame, R115), unless
+    /// `first_frame` is false; its ends go to `ends`.
     fn fake_scanner(runs: bool) -> FakeScanner {
+        fake_scanner_with(runs, true, mpsc::channel().0, STEADY)
+    }
+
+    fn fake_scanner_with(
+        runs: bool,
+        first_frame: bool,
+        ends: mpsc::Sender<()>,
+        timing: Timing,
+    ) -> FakeScanner {
         let events = Events::default();
         let frames = Arc::new(Mutex::new(0));
         let (shared_tx, shared) = mpsc::channel();
@@ -756,6 +921,14 @@ mod tests {
                 let events = Arc::clone(&events);
                 move |shared: &Arc<Shared>| {
                     let _ = shared_tx.send(Arc::clone(shared));
+                    if first_frame {
+                        // The camera's first frame, while `start` waits for it.
+                        let shared = Arc::clone(shared);
+                        thread::spawn(move || {
+                            let data = code_frame(None);
+                            shared.sample(Some(&frame_of(&data)));
+                        });
+                    }
                     Ok(FakeSession {
                         events,
                         shared: Arc::clone(shared),
@@ -768,6 +941,10 @@ mod tests {
                 move |_| *lock(&frames) += 1
             },
             |_| {},
+            move || {
+                let _ = ends.send(());
+            },
+            timing,
         );
         (scanner, events, frames, shared)
     }
@@ -781,9 +958,11 @@ mod tests {
             let (scanner, events, frames, shared) = fake_scanner(true);
             let scanner = scanner.expect("the scanner starts");
             let shared = shared.recv().expect("the session's state");
+            // The first frame came before `start` returned.
+            assert_eq!(*lock(&frames), 1);
             let data = code_frame(None);
             shared.sample(Some(&frame_of(&data)));
-            assert_eq!(*lock(&frames), 1);
+            assert_eq!(*lock(&frames), 2);
             if by_drop {
                 drop(scanner);
             } else {
@@ -792,18 +971,19 @@ mod tests {
             assert_eq!(*lock(&events), ["start", "stop"], "drop: {by_drop}");
             assert_eq!(
                 *lock(&frames),
-                2,
+                3,
                 "the queued frame came before the stop returned"
             );
             shared.sample(Some(&frame_of(&data)));
-            assert_eq!(*lock(&frames), 2, "no callback after the stop returned");
+            assert_eq!(*lock(&frames), 3, "no callback after the stop returned");
         }
     }
 
     /// A session that does not run is a start failure; the session is stopped and nothing runs.
     #[test]
     fn a_session_that_does_not_run_fails() {
-        let (scanner, events, frames, shared) = fake_scanner(false);
+        let (scanner, events, frames, shared) =
+            fake_scanner_with(false, false, mpsc::channel().0, STEADY);
         assert_eq!(scanner.err(), Some(StartError::Failed));
         assert_eq!(*lock(&events), ["start", "stop"]);
         let shared = shared.recv().expect("the session's state");
@@ -823,7 +1003,79 @@ mod tests {
             |_: &Arc<Shared>| -> Result<FakeSession, StartError> { Err(StartError::NoCamera) },
             |_| {},
             |_| {},
+            || {},
+            STEADY,
         );
         assert_eq!(scanner.err(), Some(StartError::NoCamera));
+    }
+
+    /// R115: a camera that runs but sends no frame within the start wait did not start: the start
+    /// fails, and the session is stopped.
+    #[test]
+    fn no_first_frame_is_a_start_failure() {
+        let timing = Timing {
+            start_wait: SHORT,
+            ..STEADY
+        };
+        let (scanner, events, frames, _) =
+            fake_scanner_with(true, false, mpsc::channel().0, timing);
+        assert_eq!(scanner.err(), Some(StartError::Failed));
+        assert_eq!(*lock(&events), ["start", "stop"]);
+        assert_eq!(*lock(&frames), 1, "only the frame of the drain");
+    }
+
+    /// R115: once frames came, a camera that sends none for the stall time has ended: `on_end`
+    /// runs once, and no callback runs after it. A stop then fires no second end.
+    #[test]
+    fn a_stall_ends_the_scan_once() {
+        let (ends_tx, ends) = mpsc::channel();
+        let timing = Timing {
+            stall: SHORT,
+            ..STEADY
+        };
+        let (scanner, _, frames, shared) = fake_scanner_with(true, true, ends_tx, timing);
+        let scanner = scanner.expect("the scanner starts");
+        let shared = shared.recv().expect("the session's state");
+        ends.recv_timeout(EVENT).expect("the stall ends the scan");
+        let seen = *lock(&frames);
+        let data = code_frame(None);
+        shared.sample(Some(&frame_of(&data)));
+        assert_eq!(*lock(&frames), seen, "no frame after the end");
+        scanner.stop();
+        assert!(ends.try_recv().is_err(), "one end");
+    }
+
+    /// R115: a panic in the delegate is caught there and ends the scan. A stop is no end.
+    #[test]
+    fn a_panic_ends_the_scan_and_a_stop_does_not() {
+        let (ends_tx, ends) = mpsc::channel();
+        let (scanner, _, _, shared) = fake_scanner_with(true, true, ends_tx, STEADY);
+        let scanner = scanner.expect("the scanner starts");
+        let shared = shared.recv().expect("the session's state");
+        shared.guarded(|| panic!("a frame that cannot be read"));
+        ends.recv_timeout(EVENT).expect("the panic ends the scan");
+        drop(scanner);
+
+        // No stall in the test's time: only the stop could end it, and it does not.
+        let (ends_tx, ends) = mpsc::channel();
+        let scanner = Scanner::start_with(
+            |shared: &Arc<Shared>| {
+                let data = code_frame(None);
+                shared.sample(Some(&frame_of(&data)));
+                Ok(FakeSession {
+                    events: Events::default(),
+                    shared: Arc::clone(shared),
+                    runs: true,
+                })
+            },
+            |_| {},
+            |_| {},
+            move || {
+                let _ = ends_tx.send(());
+            },
+            STEADY,
+        );
+        scanner.expect("the scanner starts").stop();
+        assert!(ends.try_recv().is_err(), "a stop is no end");
     }
 }

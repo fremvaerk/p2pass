@@ -7560,6 +7560,8 @@ const CAMERA_RUNNING: &str = "Hold the invite QR code in front of the camera.";
 type OnCode = Box<dyn FnOnce(Zeroizing<String>) + Send>;
 /// The answer of a macOS camera prompt.
 type OnAnswer = Box<dyn FnOnce(bool) + Send>;
+/// The end of a capture that stopped without a stop (R115).
+type OnEnd = Box<dyn FnOnce() + Send>;
 
 /// R107: the camera of the tests; it never opens a real camera. `start` records the scan and its
 /// `on_code` (a test sends a code with it); each handle counts its stop.
@@ -7574,6 +7576,7 @@ struct FakeCamera {
     /// completion).
     code_at_start: Mutex<Option<String>>,
     starts: Mutex<Vec<(u64, Option<OnCode>)>>,
+    ends: Mutex<Vec<(u64, OnEnd)>>,
     asks: Mutex<Vec<OnAnswer>>,
     stops: Arc<AtomicUsize>,
 }
@@ -7610,6 +7613,18 @@ impl FakeCamera {
         on_code(secret(code));
     }
 
+    /// The capture of scan `scan` ends without a stop (R115: an error, an interruption, a stall).
+    fn end(&self, scan: u64) {
+        let mut ends = self.ends.lock().unwrap();
+        let at = ends
+            .iter()
+            .position(|(n, _)| *n == scan)
+            .expect("a started scan");
+        let (_, on_end) = ends.remove(at);
+        drop(ends);
+        on_end();
+    }
+
     /// The answer of the user to the oldest macOS camera prompt.
     fn answer(&self, granted: bool) {
         let done = self.asks.lock().unwrap().remove(0);
@@ -7629,7 +7644,8 @@ impl ScanCamera for FakeCamera {
         self.asks.lock().unwrap().push(done);
     }
 
-    fn start(&self, scan: u64, on_code: OnCode) -> Result<ScanHandle, StartError> {
+    fn start(&self, scan: u64, on_code: OnCode, on_end: OnEnd) -> Result<ScanHandle, StartError> {
+        self.ends.lock().unwrap().push((scan, on_end));
         assert!(
             !self.panics.load(Ordering::SeqCst),
             "the fake camera panics"
@@ -7961,5 +7977,42 @@ fn a_panicking_camera_start_shows_the_failure() {
     let c = rig.guard(d);
     assert_eq!(c.ui.toast.as_deref(), Some(PANIC_TOAST));
     let vm = c.join_vm().expect("the join sheet");
+    assert_eq!((vm.scanning, vm.scan_text.as_str()), (false, CAMERA_FAILED));
+}
+
+/// R115: a capture that ends without a stop (a runtime error, an interruption, a stall, a panic in
+/// the delegate) shows "The camera could not start. Paste the code.", stops the camera and drops
+/// the scan's later frames; an end of a scan that already stopped does nothing. A camera that sends
+/// no first frame is a start failure (the platform scanner's `Failed`), with the same text.
+#[test]
+fn a_capture_end_shows_the_failure_text() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    let camera = fake_camera(&rig, d);
+    let scan = start_scan(&rig, d);
+    camera.end(scan);
+    rig.drain();
+    {
+        let c = rig.guard(d);
+        let vm = c.join_vm().expect("the join sheet");
+        assert_eq!((vm.scanning, vm.scan_text.as_str()), (false, CAMERA_FAILED));
+        assert!(!c.scan_shows(scan), "the scan's later frames are dropped");
+    }
+    assert_eq!(camera.stops(), 1, "the camera stops");
+
+    // An end after "Paste code" changes nothing.
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| scan_state(c) == "running", WAIT);
+    let second = scan_serial(&rig.guard(d));
+    rig.guard(d).stop_scan();
+    camera.end(second);
+    rig.drain();
+    assert_eq!(scan_state(&rig.guard(d)), "off");
+
+    // No first frame: the platform scanner's start fails.
+    *camera.start_error.lock().unwrap() = Some(StartError::Failed);
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| scan_state(c) == "off, with a text", WAIT);
+    let vm = rig.guard(d).join_vm().expect("the join sheet");
     assert_eq!((vm.scanning, vm.scan_text.as_str()), (false, CAMERA_FAILED));
 }

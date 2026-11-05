@@ -4641,7 +4641,12 @@ impl ScanCamera for FakeCamera {
         self.asks.lock().unwrap().push(done);
     }
 
-    fn start(&self, scan: u64, on_code: OnCode) -> Result<ScanHandle, StartError> {
+    fn start(
+        &self,
+        scan: u64,
+        on_code: OnCode,
+        _on_end: Box<dyn FnOnce() + Send>,
+    ) -> Result<ScanHandle, StartError> {
         self.starts.lock().unwrap().push((scan, Some(on_code)));
         let stops = Arc::clone(&self.stops);
         Ok(ScanHandle::new(move || {
