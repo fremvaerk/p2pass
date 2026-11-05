@@ -3593,3 +3593,73 @@ fn open_form_drops_the_detail_and_cancel_reloads_it() {
         WAIT,
     );
 }
+
+/// R53: a result of Show, Copy or Edit applies only while the action generation it started with
+/// is current. Hide, a selection change (A → B → A) and a form bump it, so a late result reveals
+/// nothing, writes no clipboard and opens no form. Tested at the apply level (no real reorder).
+#[test]
+fn late_show_copy_and_edit_results_are_dropped() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    let visa = card("Visa");
+    for e in [&bank, &visa] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    let stored = rig.core(d).entry().get(work, bank.entry_id).expect("get");
+    let read = || Ok(stored.clone());
+    let clip = rig.clipboard(d).clone();
+    open_entry(&rig, d, work, bank.entry_id);
+    let generation = |rig: &TestRig| rig.guard(d).ui.action_generation;
+
+    // Show → Hide → the late Show result.
+    let before = generation(&rig);
+    rig.guard(d).hide();
+    rig.guard(d)
+        .apply_reveal(before, work, bank.entry_id, "password", read());
+    assert!(revealed(&rig.guard(d)).is_none(), "a late Show after Hide");
+    let now = generation(&rig);
+    rig.guard(d)
+        .apply_reveal(now, work, bank.entry_id, "password", read());
+    assert_eq!(
+        revealed(&rig.guard(d)),
+        Some((bank.entry_id, "password".into(), "hunter2".into()))
+    );
+
+    // A → B → A: a result started before the two selections.
+    let before = generation(&rig);
+    open_entry(&rig, d, work, visa.entry_id);
+    open_entry(&rig, d, work, bank.entry_id);
+    rig.guard(d)
+        .apply_reveal(before, work, bank.entry_id, "password", read());
+    assert!(
+        revealed(&rig.guard(d)).is_none(),
+        "an A result after A → B → A"
+    );
+    let followups = rig
+        .guard(d)
+        .apply_copy(before, work, bank.entry_id, "password", read());
+    assert_eq!(followups, []);
+    assert_eq!(
+        (clip.text(), copies(&rig.guard(d))),
+        (None, 0),
+        "no clipboard write"
+    );
+    rig.guard(d).apply_edit(before, work, bank.entry_id, read());
+    assert!(rig.guard(d).ui.edit.is_none(), "no form");
+
+    // The current generation applies.
+    let now = generation(&rig);
+    rig.guard(d)
+        .apply_copy(now, work, bank.entry_id, "password", read());
+    assert_eq!(clip.text().as_deref(), Some("hunter2"));
+    rig.guard(d).apply_edit(now, work, bank.entry_id, read());
+    assert!(
+        rig.guard(d)
+            .ui
+            .edit
+            .as_ref()
+            .is_some_and(|f| f.entry == Some(bank.entry_id)),
+        "the edit form opens"
+    );
+}

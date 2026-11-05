@@ -173,6 +173,11 @@ pub struct UiState {
     pub revealed: Option<(EntryId, String, Zeroizing<String>)>,
     /// The item of the detail pane (Task 6): the one `selected_entry` names.
     pub detail: Option<EntryDetail>,
+    /// R53: Show, Copy and Edit carry this number when they start, and their result applies only
+    /// while it is still current. It goes up on Hide, on any change of the selected item, when a
+    /// form opens or closes, and on every new session, so a late result cannot reveal a hidden
+    /// value, write the clipboard for an old selection, or replace a newer form.
+    pub action_generation: u64,
     pub edit: Option<EditForm>,
     /// The front modal shows; the others wait behind it.
     pub modals: VecDeque<Modal>,
@@ -217,6 +222,7 @@ impl UiState {
             query: String::new(),
             revealed: None,
             detail: None,
+            action_generation: 0,
             edit: None,
             modals: VecDeque::new(),
             toast: None,
@@ -238,6 +244,7 @@ impl UiState {
     /// The selection goes (a list change, a deleted item): with it the detail, the revealed value
     /// (§7) and the open edit form.
     pub fn deselect_entry(&mut self) {
+        self.action_generation += 1;
         self.selected_entry = None;
         self.detail = None;
         // `Zeroizing`: the value is wiped on drop.
@@ -584,6 +591,8 @@ impl<T: Transport> AppController<T> {
         ui.revealed = None;
         // Task 6: the detail holds the one-time code secret.
         ui.detail = None;
+        // R53: no Show, Copy or Edit of the old session applies.
+        ui.action_generation += 1;
         ui.edit = None;
         ui.modals.clear();
         ui.toast = None;

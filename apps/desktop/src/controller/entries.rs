@@ -1006,50 +1006,86 @@ impl<T: Transport> AppController<T> {
     /// "Show" on a concealed row (§8): the item is read again and the value goes to
     /// `UiState.revealed`, the one revealed value (it replaces another).
     pub fn reveal(this: &Arc<Mutex<Self>>, rt: &RtHandle, field: &str) {
-        let Some((vault, entry)) = Self::guard(this).row_target(field, |r| r.concealed) else {
+        let (target, generation) = {
+            let c = Self::guard(this);
+            (c.row_target(field, |r| r.concealed), c.ui.action_generation)
+        };
+        let Some((vault, entry)) = target else {
             return;
         };
         let field = field.to_owned();
         Self::read_entry(this, rt, vault, entry, move |c, result| {
-            if !c.is_current(vault, entry) {
-                return Vec::new();
-            }
-            match result {
-                Ok(read) => {
-                    if let Some(value) = field_value(&read.body, &field, unix_now()) {
-                        c.ui.revealed = Some((entry, field, value));
-                    }
-                    Vec::new()
-                }
-                Err(e) => c.read_failed(e),
-            }
+            c.apply_reveal(generation, vault, entry, &field, result)
         });
+    }
+
+    /// The result of a Show's read, started with action generation `generation` (R53). Public so
+    /// that a test can give it a late result.
+    pub fn apply_reveal(
+        &mut self,
+        generation: u64,
+        vault: VaultId,
+        entry: EntryId,
+        field: &str,
+        result: Result<Entry>,
+    ) -> Vec<Followup> {
+        if generation != self.ui.action_generation || !self.is_current(vault, entry) {
+            return Vec::new();
+        }
+        match result {
+            Ok(read) => {
+                if let Some(value) = field_value(&read.body, field, unix_now()) {
+                    self.ui.revealed = Some((entry, field.to_owned(), value));
+                }
+                Vec::new()
+            }
+            Err(e) => self.read_failed(e),
+        }
     }
 
     /// "Hide": the revealed value goes (wiped on drop).
     pub fn hide(&mut self) {
+        self.ui.action_generation += 1;
         self.ui.revealed = None;
     }
 
     /// "Copy" on a row: the item is read again; in the completion the value goes to the
     /// clipboard, and its clear timer starts (SQ15, R17).
     pub fn copy(this: &Arc<Mutex<Self>>, rt: &RtHandle, field: &str) {
-        let Some((vault, entry)) = Self::guard(this).row_target(field, |r| r.copyable) else {
+        let (target, generation) = {
+            let c = Self::guard(this);
+            (c.row_target(field, |r| r.copyable), c.ui.action_generation)
+        };
+        let Some((vault, entry)) = target else {
             return;
         };
         let field = field.to_owned();
         Self::read_entry(this, rt, vault, entry, move |c, result| {
-            if !c.is_current(vault, entry) {
-                return Vec::new();
-            }
-            match result {
-                Ok(read) => match field_value(&read.body, &field, unix_now()) {
-                    Some(value) => c.write_clipboard(&value),
-                    None => Vec::new(),
-                },
-                Err(e) => c.read_failed(e),
-            }
+            c.apply_copy(generation, vault, entry, &field, result)
         });
+    }
+
+    /// The result of a Copy's read, started with action generation `generation` (R53): the
+    /// clipboard write only for a current result. Public so that a test can give it a late
+    /// result.
+    pub fn apply_copy(
+        &mut self,
+        generation: u64,
+        vault: VaultId,
+        entry: EntryId,
+        field: &str,
+        result: Result<Entry>,
+    ) -> Vec<Followup> {
+        if generation != self.ui.action_generation || !self.is_current(vault, entry) {
+            return Vec::new();
+        }
+        match result {
+            Ok(read) => match field_value(&read.body, field, unix_now()) {
+                Some(value) => self.write_clipboard(&value),
+                None => Vec::new(),
+            },
+            Err(e) => self.read_failed(e),
+        }
     }
 
     /// On the UI thread: the clipboard write, its number, and the followup of its timer.
@@ -1135,6 +1171,7 @@ impl<T: Transport> AppController<T> {
         let mut form = EditForm::new(vault, entry, folder, kind);
         form.generation = self.form_generation;
         form.shown_before = self.shown_detail().map(|d| (d.vault, d.entry));
+        self.ui.action_generation += 1;
         self.ui.revealed = None;
         self.ui.detail = None;
         self.detail_token += 1;
@@ -1143,33 +1180,47 @@ impl<T: Transport> AppController<T> {
 
     /// "Edit": the item is read again and its form opens with the stored fields.
     pub fn edit_entry(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let target = {
+        let (target, generation) = {
             let c = Self::guard(this);
-            c.shown_detail()
+            let target = c
+                .shown_detail()
                 .filter(|d| d.view.as_ref().is_some_and(|v| can_edit(v.kind)))
-                .map(|d| (d.vault, d.entry))
+                .map(|d| (d.vault, d.entry));
+            (target, c.ui.action_generation)
         };
         let Some((vault, entry)) = target else {
             return;
         };
         Self::read_entry(this, rt, vault, entry, move |c, result| {
-            if !c.is_current(vault, entry) {
-                return Vec::new();
-            }
-            match result {
-                Ok(read) => {
-                    if let Some(form) = KindForm::of(&read.body) {
-                        let site = match &read.body {
-                            EntryBody::Passkey(p) => Some(p.rp_id.clone()),
-                            _ => None,
-                        };
-                        c.open_form(vault, Some(entry), read.folder, form).site = site;
-                    }
-                    Vec::new()
-                }
-                Err(e) => c.read_failed(e),
-            }
+            c.apply_edit(generation, vault, entry, result)
         });
+    }
+
+    /// The result of an Edit's read, started with action generation `generation` (R53): the form
+    /// opens only for a current result. Public so that a test can give it a late result.
+    pub fn apply_edit(
+        &mut self,
+        generation: u64,
+        vault: VaultId,
+        entry: EntryId,
+        result: Result<Entry>,
+    ) -> Vec<Followup> {
+        if generation != self.ui.action_generation || !self.is_current(vault, entry) {
+            return Vec::new();
+        }
+        match result {
+            Ok(read) => {
+                if let Some(form) = KindForm::of(&read.body) {
+                    let site = match &read.body {
+                        EntryBody::Passkey(p) => Some(p.rp_id.clone()),
+                        _ => None,
+                    };
+                    self.open_form(vault, Some(entry), read.folder, form).site = site;
+                }
+                Vec::new()
+            }
+            Err(e) => self.read_failed(e),
+        }
     }
 
     /// "Save" with the fields the window holds. A title over 512 bytes is refused with its
@@ -1250,6 +1301,7 @@ impl<T: Transport> AppController<T> {
         let Some(form) = self.ui.edit.take() else {
             return Vec::new();
         };
+        self.ui.action_generation += 1;
         match form.shown_before {
             Some((vault, entry)) if self.ui.selected_entry == Some(entry) => {
                 self.ui.detail = Some(EntryDetail::loading(vault, entry));
