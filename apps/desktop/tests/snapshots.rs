@@ -171,6 +171,7 @@ fn main() {
         password_field_clears_on_new_session,
     );
     check("command_k_focuses_search", command_k_focuses_search);
+    check("search_edit_survives_render", search_edit_survives_render);
     finish();
 }
 
@@ -548,6 +549,42 @@ fn command_k_focuses_search() -> Result<String, String> {
     }
     app.hide().map_err(|e| e.to_string())?;
     Ok(" (no edit before ⌘K; after it each key edits the search)".into())
+}
+
+/// The bridge renders the controller's query back into `MainState.query` inside the field's own
+/// `edited` call (`Link::call` renders after the controller method). That set must not move the
+/// cursor or lose a key: typing in the middle of the text still lands there.
+fn search_edit_survives_render() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &two_vaults_vm());
+    settle();
+    let main = app.global::<MainState>();
+    let edits = Rc::new(RefCell::new(Vec::<String>::new()));
+    main.on_search_edited({
+        let edits = Rc::clone(&edits);
+        let app = app.as_weak();
+        move |query| {
+            edits.borrow_mut().push(query.to_string());
+            // What `render` does after `set_query`: the same text, set from Rust.
+            if let Some(app) = app.upgrade() {
+                app.global::<MainState>().set_query(query);
+            }
+        }
+    });
+    command(&app, "k");
+    type_text(&app, "bnk");
+    press(&app, Key::LeftArrow);
+    press(&app, Key::LeftArrow);
+    type_text(&app, "a");
+    let query = main.get_query();
+    if query != "bank" || edits.borrow().last().map(String::as_str) != Some("bank") {
+        return Err(format!(
+            "typing after the cursor moved gave {query:?} (edits {:?})",
+            edits.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (each edit set back from Rust; a key typed mid-text lands at the cursor)".into())
 }
 
 // ------------------------------------------------------------------------ PasswordField
