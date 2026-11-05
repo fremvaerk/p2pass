@@ -177,17 +177,11 @@ impl Scanner {
         on_end: impl FnOnce() + Send + 'static,
         timing: Timing,
     ) -> Result<Scanner, StartError> {
-        let shared = Arc::new(Shared {
-            gate: Gate::default(),
-            frames: Mutex::new(Frames::new(
-                Box::new(on_frame),
-                Box::new(on_code),
-                DECODE_EVERY,
-            )),
-            on_end: Mutex::new(Some(Box::new(on_end))),
-            last_frame: Mutex::new(None),
-            stopping: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new(
+            Box::new(on_frame),
+            Box::new(on_code),
+            Box::new(on_end),
+        ));
         let (stop, stopped) = mpsc::channel();
         let (opened_tx, opened) = mpsc::sync_channel(1);
         let owner = thread::Builder::new()
@@ -336,19 +330,7 @@ impl AvSession {
                 if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
                     session.setSessionPreset(AVCaptureSessionPreset1280x720);
                 }
-                let output = AVCaptureVideoDataOutput::new();
-                let format = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
-                let key: &NSString = kCVPixelBufferPixelFormatTypeKey.as_ref();
-                let settings =
-                    NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[format.as_ref()]);
-                output.setVideoSettings(Some(&settings));
-                output.setAlwaysDiscardsLateVideoFrames(true);
-                let queue = DispatchQueue::new(QUEUE_LABEL, DispatchQueueAttr::SERIAL);
-                let delegate = FrameDelegate::new(Arc::clone(shared));
-                output.setSampleBufferDelegate_queue(
-                    Some(ProtocolObject::from_ref(&*delegate)),
-                    Some(&queue),
-                );
+                let (output, queue, delegate) = video_output(shared);
                 let added = session.canAddInput(&input) && session.canAddOutput(&output);
                 if added {
                     session.addInput(&input);
@@ -389,6 +371,34 @@ impl AvSession {
                 })
             }
         })
+    }
+}
+
+/// The video output: BGRA frames, late ones dropped, to a [`FrameDelegate`] of `shared` on a
+/// serial queue. It needs no camera.
+fn video_output(
+    shared: &Arc<Shared>,
+) -> (
+    Retained<AVCaptureVideoDataOutput>,
+    DispatchRetained<DispatchQueue>,
+    Retained<FrameDelegate>,
+) {
+    // SAFETY: a new output, configured with a pixel format that it supports, and a serial queue
+    // for its delegate, as the method requires.
+    unsafe {
+        let output = AVCaptureVideoDataOutput::new();
+        let format = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
+        let key: &NSString = kCVPixelBufferPixelFormatTypeKey.as_ref();
+        let settings = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[format.as_ref()]);
+        output.setVideoSettings(Some(&settings));
+        output.setAlwaysDiscardsLateVideoFrames(true);
+        let queue = DispatchQueue::new(QUEUE_LABEL, DispatchQueueAttr::SERIAL);
+        let delegate = FrameDelegate::new(Arc::clone(shared));
+        output.setSampleBufferDelegate_queue(
+            Some(ProtocolObject::from_ref(&*delegate)),
+            Some(&queue),
+        );
+        (output, queue, delegate)
     }
 }
 
@@ -486,6 +496,16 @@ type OnCode = Box<dyn FnOnce(Zeroizing<String>) + Send>;
 type OnEnd = Box<dyn FnOnce() + Send>;
 
 impl Shared {
+    fn new(on_frame: OnFrame, on_code: OnCode, on_end: OnEnd) -> Shared {
+        Shared {
+            gate: Gate::default(),
+            frames: Mutex::new(Frames::new(on_frame, on_code, DECODE_EVERY)),
+            on_end: Mutex::new(Some(on_end)),
+            last_frame: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
     /// A frame of the camera (`None`: one that could not be read; it still counts as a frame). Its
     /// time is noted after it was handled: `start` returns once the first frame went out.
     fn sample(&self, frame: Option<&Bgra<'_>>) {
@@ -767,6 +787,42 @@ mod tests {
         assert!(Bgra::new(&data, 0, 3, 16).is_none());
         assert!(Bgra::new(&data, 2, 0, 16).is_none());
         assert!(Bgra::new(&data, usize::MAX, 3, 16).is_none());
+    }
+
+    /// R114: the capture plumbing that needs no camera (no device, no input: nothing opens a
+    /// camera). The delegate class registers (objc2 checks its protocol and method types then)
+    /// and conforms to the sample-buffer delegate protocol; the video output takes the BGRA
+    /// setting, drops late frames and has that delegate on a queue; a session takes the output.
+    #[test]
+    fn the_video_output_builds_without_a_camera() {
+        use objc2::{ClassType, ProtocolType};
+        let shared = Arc::new(Shared::new(
+            Box::new(|_| {}),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+        ));
+        autoreleasepool(|_| {
+            let (output, _queue, delegate) = video_output(&shared);
+            let protocol =
+                <dyn AVCaptureVideoDataOutputSampleBufferDelegate as ProtocolType>::protocol()
+                    .expect("AVFoundation's delegate protocol");
+            assert!(FrameDelegate::class().conforms_to(protocol));
+            // SAFETY: getters of a configured output, and a new session with no input.
+            unsafe {
+                assert!(output.alwaysDiscardsLateVideoFrames());
+                let set = output.sampleBufferDelegate().expect("a delegate");
+                assert!(std::ptr::addr_eq(
+                    Retained::as_ptr(&set),
+                    Retained::as_ptr(&delegate)
+                ));
+                assert!(output.sampleBufferCallbackQueue().is_some());
+                let session = AVCaptureSession::new();
+                assert!(session.canAddOutput(&output));
+                session.addOutput(&output);
+                // The BGRA setting raised no exception; macOS gives it back only with a camera
+                // connected (`videoSettings` is nil before), so D3 checks the colours.
+            }
+        });
     }
 
     /// R118: the preview is at most 640 pixels wide (a whole factor, rounded up): 960 → 480,
