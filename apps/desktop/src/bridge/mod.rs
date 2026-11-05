@@ -95,6 +95,7 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     });
     install_main_callbacks(app, &link);
     install_folder_callbacks(app, &link);
+    install_move_callbacks(app, ctl, rt);
     install_drop_callbacks(app, ctl, rt);
     install_detail_callbacks(app, &link);
     install_edit_callbacks(app, &link);
@@ -140,6 +141,33 @@ fn install_folder_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).cancel_folder_sheet())
     });
+}
+
+/// The callbacks of "Move to vault…" (Task 8, R72): the detail's button (the picker of the item
+/// that the detail shows), a target of the picker, and its Cancel or Escape. Generic over the
+/// transport, so the snapshot harness installs these same handlers on its controller (R86).
+pub fn install_move_callbacks<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+) {
+    let link = Link {
+        app: app.as_weak(),
+        ctl: Arc::downgrade(ctl),
+        rt: rt.clone(),
+    };
+    app.global::<DetailState>().on_move_to_vault({
+        let link = link.clone();
+        move || {
+            link.call(|ctl, _| {
+                let mut c = AppController::guard(ctl);
+                if let Some((vault, entry)) = c.ui.detail.as_ref().map(|d| (d.vault, d.entry)) {
+                    c.move_to_vault_prompt(vault, entry);
+                }
+            });
+        }
+    });
+    let main = app.global::<MainState>();
     main.on_move_target_chosen({
         let link = link.clone();
         move |key| {
@@ -148,10 +176,7 @@ fn install_folder_callbacks(app: &AppWindow, link: &Link) {
             }
         }
     });
-    main.on_cancel_move({
-        let link = link.clone();
-        move || link.call(|ctl, _| AppController::guard(ctl).cancel_move())
-    });
+    main.on_cancel_move(move || link.call(|ctl, _| AppController::guard(ctl).cancel_move()));
 }
 
 /// R71: the drag and drop of list rows onto the sidebar: the payload of a row (`entry-drag-data`,
@@ -317,18 +342,6 @@ fn install_detail_callbacks(app: &AppWindow, link: &Link) {
     detail.on_delete({
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).delete_entry())
-    });
-    // Task 8: the picker of the item that the detail shows.
-    detail.on_move_to_vault({
-        let link = link.clone();
-        move || {
-            link.call(|ctl, _| {
-                let mut c = AppController::guard(ctl);
-                if let Some((vault, entry)) = c.ui.detail.as_ref().map(|d| (d.vault, d.entry)) {
-                    c.move_to_vault_prompt(vault, entry);
-                }
-            });
-        }
     });
     detail.on_dismiss_lost_version({
         let link = link.clone();
@@ -542,17 +555,27 @@ fn parse_entry_key(key: &str) -> Option<(VaultId, EntryId)> {
 /// The `action-id` of the "Open System Settings" button of the LAN banner.
 const ACTION_LOCAL_NETWORK: &str = "local-network-settings";
 
-/// What a Slint callback holds: weak references to the window and the controller.
-#[derive(Clone)]
-struct Link {
+/// What a Slint callback holds: weak references to the window and the controller. Generic over
+/// the transport for the handlers that the snapshot harness installs too (`install_move_callbacks`).
+struct Link<T: Transport = IrohTransport> {
     app: slint::Weak<AppWindow>,
-    ctl: Weak<Mutex<Ctl>>,
+    ctl: Weak<Mutex<AppController<T>>>,
     rt: RtHandle,
 }
 
-impl Link {
+impl<T: Transport> Clone for Link<T> {
+    fn clone(&self) -> Self {
+        Link {
+            app: self.app.clone(),
+            ctl: Weak::clone(&self.ctl),
+            rt: self.rt.clone(),
+        }
+    }
+}
+
+impl<T: Transport> Link<T> {
     /// Runs `f` on the controller, then renders. Does nothing once the controller is gone.
-    fn call(&self, f: impl FnOnce(&Arc<Mutex<Ctl>>, &RtHandle)) {
+    fn call(&self, f: impl FnOnce(&Arc<Mutex<AppController<T>>>, &RtHandle)) {
         let Some(ctl) = self.ctl.upgrade() else {
             return;
         };
@@ -564,7 +587,7 @@ impl Link {
 
     /// A `&mut self` change of the controller and its followups (the guard dropped), then a
     /// render.
-    fn change(&self, f: impl FnOnce(&mut Ctl) -> Vec<Followup>) {
+    fn change(&self, f: impl FnOnce(&mut AppController<T>) -> Vec<Followup>) {
         self.call(|ctl, rt| {
             let followups = f(&mut AppController::guard(ctl));
             AppController::run_followups(ctl, rt, followups);
@@ -573,7 +596,7 @@ impl Link {
 
     /// `change` for the typing in a Secret form: only the form renders (`render_form`). A key
     /// changes nothing else, and a full render compares every list row (R51).
-    fn change_form(&self, f: impl FnOnce(&mut Ctl) -> Vec<Followup>) {
+    fn change_form(&self, f: impl FnOnce(&mut AppController<T>) -> Vec<Followup>) {
         let Some(ctl) = self.ctl.upgrade() else {
             return;
         };
@@ -588,8 +611,8 @@ impl Link {
     /// chosen, the load (R62); with none, `cancelled`. Nothing without a target.
     fn load_file(
         &self,
-        target: impl FnOnce(&mut Ctl) -> Option<FileTarget>,
-        cancelled: impl FnOnce(&mut Ctl, FileTarget) -> Vec<Followup>,
+        target: impl FnOnce(&mut AppController<T>) -> Option<FileTarget>,
+        cancelled: impl FnOnce(&mut AppController<T>, FileTarget) -> Vec<Followup>,
     ) {
         let Some(ctl) = self.ctl.upgrade() else {
             return;

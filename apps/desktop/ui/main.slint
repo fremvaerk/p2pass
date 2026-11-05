@@ -8,7 +8,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { MainState } from "main_model.slint";
-import { DetailPane } from "detail.slint";
+import { DetailPane, DetailState } from "detail.slint";
 import { FolderSheet, MoveToVaultSheet } from "dialogs.slint";
 import { EditPane, EditState } from "edit.slint";
 import { BannerView } from "widgets/banner.slint";
@@ -70,8 +70,11 @@ export component MainPage inherits Rectangle {
             keys.focus();
         }
     }
+    // R86: the move picker gives the keyboard back to its opener, the detail's "Move to vault…"
+    // button; the page takes it only when that button is gone. A chosen target opens the
+    // confirmation, which takes it.
     changed moving => {
-        if !self.moving {
+        if !self.moving && !MainState.confirm-open && !(DetailState.shown && DetailState.can-move) {
             keys.focus();
         }
     }

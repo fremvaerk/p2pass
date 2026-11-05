@@ -353,6 +353,10 @@ fn main() {
         "long_names_keep_sheet_buttons_in_the_window",
         long_names_keep_sheet_buttons_in_the_window,
     );
+    check(
+        "move_picker_gives_the_focus_back",
+        move_picker_gives_the_focus_back,
+    );
     finish();
 }
 
@@ -3591,6 +3595,79 @@ fn long_names_keep_sheet_buttons_in_the_window() -> Result<String, String> {
     Ok(
         " (860x520, a name of 256 lines: the buttons stay in the window and take a click; the \
         text scrolls to its end; the move picker keeps Cancel)"
+            .into(),
+    )
+}
+
+/// R86 (amends R82): Escape or Cancel on the move picker closes it through the bridge's own
+/// handlers (`bridge::install_move_callbacks`) and the real `cancel_move`, and the keyboard is
+/// back on the detail's "Move to vault…" button, its opener: Space there opens the picker again.
+fn move_picker_gives_the_focus_back() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, core) = real_controller(dir.path())?;
+    let e = |e: p2pass_desktop::core_api::Error| e.to_string();
+    let work = core.vault().create("Work").map_err(e)?;
+    let home = core.vault().create("Home").map_err(e)?;
+    let bank = bank_login();
+    core.entry().save(work, &bank).map_err(e)?;
+    let view = |id: VaultId, name: &str| VaultView {
+        summary: VaultSummary {
+            id,
+            name: name.into(),
+            entry_count: 1,
+            quarantined: 0,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders: Vec::new(),
+        no_folder: 1,
+        others: false,
+    };
+    c.ui.vaults = vec![view(home, "Home"), view(work, "Work")];
+    c.ui.selected_vault = Some(work);
+    c.ui.rows = vec![summary_of(work, &bank)];
+    c.ui.selected_entry = Some(bank.entry_id);
+    c.ui.detail = Some(EntryDetail::of(work, &bank));
+    let ctl = Arc::new(Mutex::new(c));
+    let app = shown_window(Page::Main);
+    bridge::install_move_callbacks(&app, &ctl, &rt.handle());
+    bridge::render(&app, &lock(&ctl));
+    settle();
+
+    let open = |app: &AppWindow| one_button(app, "Move to Home").is_ok();
+    let closed = |app: &AppWindow| !open(app) && lock(&ctl).ui.move_sheet.is_none();
+    let result = (|| {
+        click(&app, &one_button(&app, "Move to vault…")?);
+        if !open(&app) {
+            return Err("the click on Move to vault… did not open the picker".to_owned());
+        }
+        press(&app, Key::Escape);
+        if !closed(&app) {
+            return Err("Escape did not close the picker".into());
+        }
+        key(&app, " ");
+        settle();
+        if !open(&app) {
+            return Err("after Escape, Space did not reach the Move to vault… button".into());
+        }
+        click(&app, &one_button(&app, "Cancel")?);
+        if !closed(&app) {
+            return Err("Cancel did not close the picker".into());
+        }
+        key(&app, " ");
+        settle();
+        if !open(&app) {
+            return Err("after Cancel, Space did not reach the Move to vault… button".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(
+        " (Escape, then Cancel: the picker closes through cancel_move, and Space on the opener \
+        opens it again)"
             .into(),
     )
 }

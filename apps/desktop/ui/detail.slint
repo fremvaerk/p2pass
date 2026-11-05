@@ -9,6 +9,7 @@
 // its size and "Save to file…", never its content (R65): the bridge opens the save panel.
 
 import { Theme } from "theme.slint";
+import { MainState } from "main_model.slint";
 import { PrimaryButton, RowButton } from "widgets/buttons.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { KindTile } from "widgets/rows.slint";
@@ -260,6 +261,15 @@ export component DetailPane inherits Rectangle {
                         text: "Move to vault…";
                         secondary: true;
                         enabled: !DetailState.moving;
+                        // R86: the picker that this button opened closed with Cancel or Escape:
+                        // the keyboard comes back here (Slint only, no Rust callback). A chosen
+                        // target opens the confirmation instead, which takes the keyboard.
+                        property <bool> picker-open: MainState.move-open;
+                        changed picker-open => {
+                            if !self.picker-open && !MainState.confirm-open {
+                                self.focus();
+                            }
+                        }
                         clicked => {
                             DetailState.move-to-vault();
                         }
