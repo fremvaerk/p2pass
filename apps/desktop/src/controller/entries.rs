@@ -57,6 +57,9 @@ const LOST_VERSION: &str = "Another version of this item was saved on another de
 const OWN_FORK: &str =
     "Changes saved on this Mac do not sync while its device identity is in use on two computers.";
 const BEHIND: &str = "Catching up with your other devices — try again in a moment.";
+/// R57: the item of an edit form changed, or was deleted, after the form was filled.
+const CHANGED: &str = "This item changed on another device. Cancel, then edit it again.";
+const DELETED: &str = "This item was deleted on another device.";
 
 /// One row of the detail. `field` names it for reveal and copy; `value` is what shows: "••••••"
 /// for a concealed value. The `Debug` output leaves the value out.
@@ -518,17 +521,33 @@ fn title_error(title: &str) -> Option<String> {
     })
 }
 
-/// The message over the buttons of a form whose save failed ("Core and net-iroh API as built").
-fn save_error(e: &Error) -> String {
-    match e {
-        Error::TooLarge { size, limit } => format!(
+/// Why a save wrote nothing.
+enum SaveFailure {
+    Core(Error),
+    /// R57: the item is gone (deleted, maybe on another device).
+    Deleted,
+    /// R57: the stored item is newer than the one that filled the form.
+    Changed,
+}
+
+impl From<Error> for SaveFailure {
+    fn from(e: Error) -> Self {
+        SaveFailure::Core(e)
+    }
+}
+
+/// The message of a form whose save failed ("Core and net-iroh API as built", R57).
+fn save_error(failure: &SaveFailure) -> String {
+    match failure {
+        SaveFailure::Core(Error::TooLarge { size, limit }) => format!(
             "This item is too large ({} of {} bytes).",
             grouped(*size),
             grouped(*limit)
         ),
-        Error::OwnHistoryBehind => BEHIND.into(),
-        Error::NotFound => UNREADABLE.into(),
-        e => format!("Could not save the item: {e}"),
+        SaveFailure::Core(Error::OwnHistoryBehind) => BEHIND.into(),
+        SaveFailure::Core(Error::NotFound) | SaveFailure::Deleted => DELETED.into(),
+        SaveFailure::Changed => CHANGED.into(),
+        SaveFailure::Core(e) => format!("Could not save the item: {e}"),
     }
 }
 
@@ -725,37 +744,47 @@ impl KindForm {
 }
 
 /// The save of a form, on the blocking pool: a new item, or the stored item read again with
-/// the form's fields.
+/// the form's fields. R57: an edit refuses when the item is gone, or when it is not the version
+/// that filled the form (`filled_from`): a replace would silently revert a newer edit. No
+/// field-level merge.
 fn write(
     core: &Core,
     vault: VaultId,
     target: Option<EntryId>,
     folder: Option<EntryId>,
+    filled_from: Option<u64>,
     change: Change,
-) -> Result<EntryId> {
+) -> std::result::Result<EntryId, SaveFailure> {
     let entry = match (target, change) {
         (None, Change::Body(body)) => Entry {
             folder,
             ..Entry::new(*body)
         },
         (None, Change::Passkey { .. }) => {
-            return Err(Error::Schema("a passkey cannot be made here".into()));
+            return Err(Error::Schema("a passkey cannot be made here".into()).into());
         }
         // The id, the folder (Task 8: unless the picker changed it) and `created_at` stay.
         (Some(id), change) => {
-            let mut entry = core.entry().get(vault, id)?;
+            let mut entry = match core.entry().get(vault, id) {
+                Ok(entry) if !entry.deleted => entry,
+                Ok(_) | Err(Error::NotFound) => return Err(SaveFailure::Deleted),
+                Err(e) => return Err(e.into()),
+            };
+            if filled_from.is_some_and(|at| at != entry.updated_at) {
+                return Err(SaveFailure::Changed);
+            }
             match (change, &mut entry.body) {
                 (Change::Passkey { rp_name, user_name }, EntryBody::Passkey(p)) => {
                     p.rp_name = rp_name;
                     p.user_name = user_name;
                 }
                 (Change::Body(body), stored) if body.kind() == stored.kind() => *stored = *body,
-                _ => return Err(Error::Schema("the item has another kind now".into())),
+                _ => return Err(SaveFailure::Changed),
             }
             entry
         }
     };
-    core.entry().save(vault, &entry)
+    Ok(core.entry().save(vault, &entry)?)
 }
 
 impl<T: Transport> AppController<T> {
@@ -1254,7 +1283,9 @@ impl<T: Transport> AppController<T> {
                         EntryBody::Passkey(p) => Some(p.rp_id.clone()),
                         _ => None,
                     };
-                    self.open_form(vault, Some(entry), read.folder, form).site = site;
+                    let form = self.open_form(vault, Some(entry), read.folder, form);
+                    form.site = site;
+                    form.filled_from = Some(read.updated_at);
                 }
                 Vec::new()
             }
@@ -1266,7 +1297,7 @@ impl<T: Transport> AppController<T> {
     /// message and no core call (§4.3); otherwise the write runs with the form busy. On success
     /// the form closes and the item shows; on an error the form shows why.
     pub fn save_edit(this: &Arc<Mutex<Self>>, rt: &RtHandle, kind: KindForm) {
-        let (core, vault, target, folder, generation, change) = {
+        let (core, vault, target, folder, filled_from, generation, change) = {
             let mut c = Self::guard(this);
             let core = c.node.core().clone();
             let Some(form) = c.ui.edit.as_mut() else {
@@ -1290,6 +1321,7 @@ impl<T: Transport> AppController<T> {
                 form.vault,
                 form.entry,
                 form.folder,
+                form.filled_from,
                 form.generation,
                 change,
             )
@@ -1297,7 +1329,7 @@ impl<T: Transport> AppController<T> {
         Self::dispatch_blocking(
             this,
             rt,
-            move || write(&core, vault, target, folder, change),
+            move || write(&core, vault, target, folder, filled_from, change),
             move |c, result| c.apply_save(vault, generation, result),
         );
     }
@@ -1306,7 +1338,7 @@ impl<T: Transport> AppController<T> {
         &mut self,
         vault: VaultId,
         generation: u64,
-        result: Result<EntryId>,
+        result: std::result::Result<EntryId, SaveFailure>,
     ) -> Vec<Followup> {
         let form = self.ui.edit.as_mut().filter(|f| f.generation == generation);
         match result {
@@ -1317,7 +1349,7 @@ impl<T: Transport> AppController<T> {
                 self.show_entry(vault, entry);
                 vec![Followup::LoadDetail]
             }
-            Err(Error::Locked) => Vec::new(),
+            Err(SaveFailure::Core(Error::Locked)) => Vec::new(),
             Err(e) => {
                 if let Some(form) = form {
                     form.busy = false;

@@ -3779,3 +3779,91 @@ fn prepare_quit_clears_our_copy_only() {
         "another app's content stays"
     );
 }
+
+const CHANGED_TEXT: &str = "This item changed on another device. Cancel, then edit it again.";
+const DELETED_TEXT: &str = "This item was deleted on another device.";
+
+/// Waits until the save of the open form on device `d` has ended (the form closed, or not busy).
+fn settle_save(rig: &TestRig, d: usize) {
+    rig.settle_on(d, |c| c.ui.edit.as_ref().is_none_or(|f| !f.busy), WAIT);
+}
+
+/// R57: an edit form remembers the version it was filled from. A save after another device
+/// changed the item is refused (no silent revert of the newer version); a save after a delete
+/// says so; the form stays open with the typed values. An unchanged item saves.
+#[test]
+fn stale_form_is_refused_and_keeps_the_newer_item() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    let visa = card("Visa");
+    for e in [&bank, &visa] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    let open_form = |rig: &TestRig, id: EntryId| {
+        open_entry(rig, d, work, id);
+        AppController::edit_entry(rig.ctl(d), &rig.handle());
+        rig.settle(|c| c.ui.edit.is_some(), WAIT);
+        let mut form = rig.guard(d).ui.edit.as_ref().expect("form").kind.clone();
+        set_form_title(&mut form, "Mine");
+        form
+    };
+    let form_state = |rig: &TestRig| {
+        let c = rig.guard(d);
+        let form = c.ui.edit.as_ref().expect("the form stays open");
+        let title = match &form.kind {
+            KindForm::Login(f) => f.title.clone(),
+            KindForm::Card(f) => f.title.clone(),
+            _ => String::new(),
+        };
+        (form.error.clone(), title)
+    };
+
+    // Another device saved a newer version after the fill.
+    let form = open_form(&rig, bank.entry_id);
+    let mut newer = rig.core(d).entry().get(work, bank.entry_id).expect("get");
+    if let EntryBody::Login(l) = &mut newer.body {
+        l.password = "newer".into();
+    }
+    rig.core(d).entry().save(work, &newer).expect("save");
+    AppController::save_edit(rig.ctl(d), &rig.handle(), form);
+    settle_save(&rig, d);
+    assert_eq!(form_state(&rig), (Some(CHANGED_TEXT.into()), "Mine".into()));
+    let EntryBody::Login(kept) = rig
+        .core(d)
+        .entry()
+        .get(work, bank.entry_id)
+        .expect("get")
+        .body
+    else {
+        panic!("not a login");
+    };
+    assert_eq!(
+        (kept.title.as_str(), kept.password.as_str()),
+        ("Bank", "newer")
+    );
+
+    // Deleted after the fill.
+    AppController::cancel_edit(rig.ctl(d), &rig.handle());
+    let form = open_form(&rig, bank.entry_id);
+    rig.core(d)
+        .entry()
+        .delete(work, bank.entry_id)
+        .expect("delete");
+    AppController::save_edit(rig.ctl(d), &rig.handle(), form);
+    settle_save(&rig, d);
+    assert_eq!(form_state(&rig), (Some(DELETED_TEXT.into()), "Mine".into()));
+    assert!(matches!(
+        rig.core(d).entry().get(work, bank.entry_id),
+        Err(Error::NotFound)
+    ));
+
+    // Unchanged since the fill: saved.
+    AppController::cancel_edit(rig.ctl(d), &rig.handle());
+    let form = open_form(&rig, visa.entry_id);
+    AppController::save_edit(rig.ctl(d), &rig.handle(), form);
+    settle_save(&rig, d);
+    assert!(rig.guard(d).ui.edit.is_none(), "saved");
+    let saved = rig.core(d).entry().get(work, visa.entry_id).expect("get");
+    assert_eq!(saved.body.title(), "Mine");
+}

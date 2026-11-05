@@ -277,6 +277,9 @@ pub struct EditForm {
     /// The item whose detail showed when the form opened (R54: a form drops the detail, §7);
     /// Cancel shows it again.
     pub shown_before: Option<(VaultId, EntryId)>,
+    /// R57: the `updated_at` of the stored item that filled an edit form; a save refuses when
+    /// the item changed since. `None` for a new item.
+    pub filled_from: Option<u64>,
 }
 
 impl EditForm {
@@ -299,6 +302,7 @@ impl EditForm {
             generator: None,
             site: None,
             shown_before: None,
+            filled_from: None,
         }
     }
 }
