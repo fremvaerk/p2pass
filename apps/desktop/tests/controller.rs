@@ -6074,3 +6074,66 @@ fn folder_delete_that_core_refuses_shows_the_text() {
     drop(c);
     assert_eq!(folder_names(&rig, d, work), ["Dev"], "still listed");
 }
+
+/// R85 (Claude m2): Save of the folder sheet goes through `save_folder`: a new folder from "New
+/// folder…", the new name from "Rename folder…"; with no sheet open it does nothing.
+#[test]
+fn save_folder_creates_and_renames_by_its_sheet() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).open_new_folder(work);
+    AppController::save_folder(rig.ctl(d), &rig.handle(), "Dev".into());
+    rig.settle(|c| c.ui.folder_sheet.is_none(), WAIT);
+    assert_eq!(folder_names(&rig, d, work), ["Dev"]);
+    settle_folders(&rig, d, work, 1);
+    let dev = rig.core(d).entry().folders(work).expect("folders")[0].id;
+
+    rig.guard(d).open_rename_folder(work, dev);
+    AppController::save_folder(rig.ctl(d), &rig.handle(), "Development".into());
+    rig.settle(|c| c.ui.folder_sheet.is_none(), WAIT);
+    assert_eq!(folder_names(&rig, d, work), ["Development"]);
+
+    let saves = rig.guard(d).entry_stats().saves;
+    AppController::save_folder(rig.ctl(d), &rig.handle(), "Ops".into());
+    rig.drain();
+    assert_eq!(rig.guard(d).entry_stats().saves, saves, "no sheet, no save");
+    assert_eq!(folder_names(&rig, d, work), ["Development"]);
+}
+
+/// R85 (Claude m4): a move that core refuses shows a text with no core reason in it: the item
+/// deleted elsewhere, the global texts of `OwnHistoryBehind` and `TooLarge`, else "Could not move
+/// the item. Try again."; `Locked` shows nothing. Tested at the apply level.
+#[test]
+fn move_errors_name_no_core_reason() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let home = rig.core(d).vault().create("Home").expect("create vault");
+    let bank = login("Bank", "me");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    open_entry(&rig, d, work, bank.entry_id);
+    let toast = |result: Result<EntryId, Error>| {
+        let mut c = rig.guard(d);
+        let generation = c.ui.action_generation;
+        c.ui.toast = None;
+        c.apply_move(generation, bank.entry_id, home, result);
+        c.ui.toast.take()
+    };
+    assert_eq!(toast(Err(Error::NotFound)).as_deref(), Some(DELETED_TEXT));
+    assert_eq!(
+        toast(Err(Error::OwnHistoryBehind)).as_deref(),
+        Some("Catching up with your other devices — try again in a moment.")
+    );
+    assert_eq!(
+        toast(Err(Error::TooLarge {
+            size: 70_000,
+            limit: 65_536
+        }))
+        .as_deref(),
+        Some("This item is too large (70,000 of 65,536 bytes).")
+    );
+    assert_eq!(
+        toast(Err(Error::Schema("a core reason".into()))).as_deref(),
+        Some("Could not move the item. Try again.")
+    );
+    assert_eq!(toast(Err(Error::Locked)), None);
+}

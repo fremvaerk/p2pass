@@ -885,6 +885,14 @@ impl<T: Transport> AppController<T> {
         vec![Followup::LoadList]
     }
 
+    /// The selected vault's "All items" instead of its selected folder, which is gone (a reload,
+    /// R73): the list loads again.
+    pub(super) fn show_all_items(&mut self) -> Vec<Followup> {
+        self.ui.selected_folder = FolderFilter::All;
+        self.ui.rows.clear();
+        vec![Followup::LoadList]
+    }
+
     /// An edit of the search field. A non-empty query searches every vault and folder
     /// (`core.search`); the open item goes. An empty one shows the list of the selection again.
     pub fn set_query(this: &Arc<Mutex<Self>>, rt: &RtHandle, query: String) {
@@ -1216,9 +1224,7 @@ impl<T: Transport> AppController<T> {
                     _ => false,
                 };
                 if folder_gone {
-                    self.ui.selected_folder = FolderFilter::All;
-                    self.ui.rows.clear();
-                    return vec![Followup::LoadList];
+                    return self.show_all_items();
                 }
                 Vec::new()
             }

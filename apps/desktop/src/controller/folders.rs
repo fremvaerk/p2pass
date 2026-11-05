@@ -28,7 +28,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::entries::{BEHIND, DELETED, too_large};
+use super::entries::{DELETED, write_error};
 use super::vaults::{NO_FOLDER, vault_label};
 use super::{AppController, ConfirmAction, Followup, Modal, RowKey};
 use crate::core_api::{
@@ -132,21 +132,12 @@ fn name_error(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The text of a failed write ("Core and net-iroh API as built"): the global texts of
-/// `TooLarge` and `OwnHistoryBehind`, else `what` and core's reason.
-fn write_error(e: &Error, what: &str) -> String {
-    match e {
-        Error::TooLarge { size, limit } => too_large(*size, *limit),
-        Error::OwnHistoryBehind => BEHIND.into(),
-        e => format!("{what}: {e}"),
-    }
-}
-
 /// The message of a folder save that failed. `Schema`: core refused the name, which is the
-/// sheet's own message.
+/// sheet's own message. Only the read of a rename says that the folder is gone (`Deleted`); a
+/// `NotFound` of the save has the sheet's generic text (R85).
 fn folder_error(failure: &FolderFailure) -> String {
     match failure {
-        FolderFailure::Deleted | FolderFailure::Core(Error::NotFound) => FOLDER_DELETED.into(),
+        FolderFailure::Deleted => FOLDER_DELETED.into(),
         FolderFailure::Core(Error::Schema(_)) => NAME_LONG.into(),
         FolderFailure::Refused => DELETE_REFUSED.into(),
         FolderFailure::Core(e) => write_error(e, "Could not save the folder"),
@@ -447,9 +438,7 @@ impl<T: Transport> AppController<T> {
                 if self.ui.selected_vault == Some(vault)
                     && self.ui.selected_folder == FolderFilter::Folder(folder)
                 {
-                    self.ui.selected_folder = FolderFilter::All;
-                    self.ui.rows.clear();
-                    return vec![Followup::LoadList];
+                    return self.show_all_items();
                 }
             }
             // R84: the folder and the selection stay.
@@ -685,7 +674,11 @@ impl<T: Transport> AppController<T> {
             }
             Err(Error::Locked) => Vec::new(),
             Err(e) => {
-                self.ui.toast = Some(write_error(&e, "Could not move the item"));
+                self.ui.toast = Some(match e {
+                    // The item, or the vault it goes to, is gone (deleted, or left, elsewhere).
+                    Error::NotFound => DELETED.into(),
+                    e => write_error(&e, "Could not move the item"),
+                });
                 Vec::new()
             }
         }
@@ -781,6 +774,23 @@ mod tests {
         assert_eq!(name_error(" a "), None);
         assert_eq!(name_error(&"é".repeat(256)), None);
         assert_eq!(name_error(&"x".repeat(513)), Some(NAME_LONG));
+    }
+
+    /// R85: no core reason in a folder text; a save's `NotFound` is not "deleted on another
+    /// device" (only the read of a rename says that).
+    #[test]
+    fn folder_texts_name_no_core_reason() {
+        let text = |f: FolderFailure| folder_error(&f);
+        assert_eq!(text(FolderFailure::Deleted), FOLDER_DELETED);
+        assert_eq!(
+            text(FolderFailure::Core(Error::NotFound)),
+            "Could not save the folder. Try again."
+        );
+        assert_eq!(
+            text(FolderFailure::Core(Error::Schema("a core reason".into()))),
+            NAME_LONG
+        );
+        assert_eq!(text(FolderFailure::Refused), DELETE_REFUSED);
     }
 
     #[test]

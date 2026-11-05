@@ -572,11 +572,23 @@ impl From<Error> for SaveFailure {
 /// The message of a form whose save failed ("Core and net-iroh API as built", R57).
 fn save_error(failure: &SaveFailure) -> String {
     match failure {
-        SaveFailure::Core(Error::TooLarge { size, limit }) => too_large(*size, *limit),
-        SaveFailure::Core(Error::OwnHistoryBehind) => BEHIND.into(),
         SaveFailure::Core(Error::NotFound) | SaveFailure::Deleted => DELETED.into(),
         SaveFailure::Changed => CHANGED.into(),
-        SaveFailure::Core(e) => format!("Could not save the item: {e}"),
+        SaveFailure::Core(e) => write_error(e, "Could not save the item"),
+    }
+}
+
+/// The one mapping of a write that core refused to a text ("Core and net-iroh API as built",
+/// R85): the global texts of `TooLarge` and `OwnHistoryBehind`, else `what` and "Try again.".
+/// No core reason reaches the window (its text is for diagnosis: it goes to stderr).
+pub(super) fn write_error(e: &Error, what: &str) -> String {
+    match e {
+        Error::TooLarge { size, limit } => too_large(*size, *limit),
+        Error::OwnHistoryBehind => BEHIND.into(),
+        e => {
+            eprintln!("p2pass-desktop: {what}: {e}");
+            format!("{what}. Try again.")
+        }
     }
 }
 
@@ -1812,6 +1824,11 @@ mod tests {
         assert_eq!(text(SaveFailure::Core(Error::NotFound)), DELETED);
         assert_eq!(text(SaveFailure::Deleted), DELETED);
         assert_eq!(text(SaveFailure::Changed), CHANGED);
+        // R85: no core reason in the text.
+        assert_eq!(
+            text(SaveFailure::Core(Error::Schema("a core reason".into()))),
+            "Could not save the item. Try again."
+        );
     }
 
     #[test]

@@ -3050,7 +3050,10 @@ fn drop_on_folder_through_callbacks() -> Result<String, String> {
     for (data, row, _) in refused {
         main.invoke_drop_entry(data, row.into());
     }
-    run_until(&jobs, &ctl, |_| false);
+    // A refused drop dispatches nothing: one drain of what was posted, then the counts.
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
     let stored = |entry: &Entry| {
         core.entry()
             .get(work, entry.entry_id)
