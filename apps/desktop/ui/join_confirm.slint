@@ -14,7 +14,7 @@
 
 import { Theme } from "theme.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
-import { Sheet } from "widgets/sheet.slint";
+import { Sheet, SheetFocus } from "widgets/sheet.slint";
 
 export global JoinConfirmState {
     in property <bool> open;
@@ -39,6 +39,18 @@ export global JoinConfirmState {
     callback decline(string);
     callback dismiss-notice();
     callback refresh();
+}
+
+// R113 (amends R101): while a join request or the no-ack message shows, no opener takes the
+// keyboard back (the move picker's opener, a popup menu's opener: Slint gives the focus back to the
+// opener when a popup closes). An opener that gets the focus then hands it to the dialog
+// (`take-keyboard`), and an open popup menu closes when the dialog comes.
+export global FrontDialog {
+    out property <bool> shown: JoinConfirmState.open || JoinConfirmState.notice-open;
+
+    public function take-keyboard() {
+        SheetFocus.front-restore += 1;
+    }
 }
 
 // A fixed part of a sentence: it never elides.

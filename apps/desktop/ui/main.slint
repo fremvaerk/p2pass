@@ -15,7 +15,7 @@ import { FolderSheet, MoveToVaultSheet } from "dialogs.slint";
 import { EditPane, EditState } from "edit.slint";
 import { InviteSheet, InviteState } from "invite.slint";
 import { JoinSheet, JoinState } from "join.slint";
-import { JoinConfirmDialog, JoinConfirmState, NoAckDialog } from "join_confirm.slint";
+import { FrontDialog, JoinConfirmDialog, JoinConfirmState, NoAckDialog } from "join_confirm.slint";
 import { SettingsSheet, SettingsState } from "settings.slint";
 import { BannerView } from "widgets/banner.slint";
 import { ChoiceList } from "widgets/choice_list.slint";
@@ -100,7 +100,8 @@ export component MainPage inherits Rectangle {
     // button; the page takes it only when that button is gone. A chosen target opens the
     // confirmation, which takes it.
     changed moving => {
-        if !self.moving && !MainState.confirm-open && !(DetailState.shown && DetailState.can-move) {
+        // R113: a dialog in front keeps the keyboard, also from the picker's opener.
+        if !self.moving && (root.front-dialog || (!MainState.confirm-open && !(DetailState.shown && DetailState.can-move))) {
             root.give-focus();
         }
     }
@@ -120,8 +121,12 @@ export component MainPage inherits Rectangle {
         }
     }
     // A join request or the no-ack message closed: the sheet under it takes the keyboard back
-    // (`SheetFocus`), else the page.
+    // (`SheetFocus`), else the page. R113: when one comes, the popup menus of the page close.
     changed front-dialog => {
+        if self.front-dialog {
+            add-menu.close();
+            new-menu.close();
+        }
         if !self.front-dialog {
             if self.sheet-open {
                 SheetFocus.restore += 1;
@@ -240,6 +245,13 @@ export component MainPage inherits Rectangle {
                                     add-button := IconButton {
                                         text: "+";
                                         label: "Add a vault";
+                                        // R113: the focus that its menu gives back goes to a
+                                        // dialog in front.
+                                        changed has-focus => {
+                                            if self.has-focus && FrontDialog.shown {
+                                                FrontDialog.take-keyboard();
+                                            }
+                                        }
                                         clicked => {
                                             add-menu.show();
                                         }
@@ -426,6 +438,12 @@ export component MainPage inherits Rectangle {
                                             IconButton {
                                                 text: "+";
                                                 label: "New item";
+                                                // R113, as the "+" of the sidebar.
+                                                changed has-focus => {
+                                                    if self.has-focus && FrontDialog.shown {
+                                                        FrontDialog.take-keyboard();
+                                                    }
+                                                }
                                                 clicked => {
                                                     new-menu.show();
                                                 }

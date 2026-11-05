@@ -48,7 +48,7 @@ use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm, DeviceRowVm,
     EditForm, EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice, FolderSheetVm,
     Followup, GeneratorOptions, GeneratorState, InviteSheet, InviteState as Invite, InviteVm,
-    JoinConfirmVm, JoinVm, KindForm, LoginForm, MainVm, MoveSheet, MoveSheetVm, MoveTarget,
+    JoinConfirmVm, JoinVm, KindForm, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget,
     NoticeVm, OnlineCheck, Page as CtlPage, RowKey, SecretFieldForm, SecretForm, SettingsSection,
     SettingsSheet, SettingsVm, SidebarRow, TotpVm, VaultMembers, VaultStatusVm, VaultView,
 };
@@ -387,6 +387,10 @@ fn main() {
     check(
         "join_requests_keep_the_keyboard",
         join_requests_keep_the_keyboard,
+    );
+    check(
+        "openers_yield_to_a_join_request",
+        openers_yield_to_a_join_request,
     );
     check(
         "pairing_actions_reach_their_callbacks",
@@ -4152,6 +4156,126 @@ fn join_requests_keep_the_keyboard() -> Result<String, String> {
     drop(rt);
     result?;
     Ok(" (two requests over the invite sheet: Escape, Escape declines both)".into())
+}
+
+/// R113 (amends R101): while a join request shows, no opener takes the keyboard back, through the
+/// bridge's own handlers on a real controller and real keys. A request comes while the move
+/// picker is open; the picker closes through its accessible Cancel (and, the second time,
+/// through the controller, as a close with no click would): Escape declines the request, so the
+/// detail's "Move to vault…" button did not take the keyboard. Third, a request comes while a
+/// vault row's "…" menu is open; a click beside the menu, on the dialog: Escape declines it, so the
+/// menu's opener did not take the keyboard when the menu closed.
+fn openers_yield_to_a_join_request() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (mut c, rt, core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let e = |e: p2pass_desktop::core_api::Error| e.to_string();
+    let work = core.vault().create("Work").map_err(e)?;
+    let home = core.vault().create("Home").map_err(e)?;
+    let bank = bank_login();
+    core.entry().save(work, &bank).map_err(e)?;
+    let view = |id: VaultId, name: &str| VaultView {
+        summary: VaultSummary {
+            id,
+            name: name.into(),
+            entry_count: 1,
+            quarantined: 0,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders: Vec::new(),
+        no_folder: 1,
+        others: false,
+    };
+    c.ui.vaults = vec![view(home, "Home"), view(work, "Work")];
+    c.ui.selected_vault = Some(work);
+    c.ui.rows = vec![summary_of(work, &bank)];
+    c.ui.selected_entry = Some(bank.entry_id);
+    c.ui.detail = Some(EntryDetail::of(work, &bank));
+    let ctl = Arc::new(Mutex::new(c));
+    let app = shown_window(Page::Main);
+    bridge::install_move_callbacks(&app, &ctl, &rt.handle());
+    bridge::install_join_confirm_callbacks(&app, &ctl, &rt.handle());
+    bridge::render(&app, &lock(&ctl));
+    settle();
+
+    let request = |n: u64| {
+        let followups = lock(&ctl).handle_event(CoreEvent::JoinConfirm {
+            request: JoinRequestId(n),
+            device_name: format!("Mac {n}"),
+            vault_name: "Home".into(),
+            sas: Sas(123_456),
+        });
+        drop(followups);
+        bridge::render(&app, &lock(&ctl));
+        settle();
+    };
+    let shows = |n: u64| {
+        lock(&ctl).ui.modals.iter().any(
+            |m| matches!(m, Modal::JoinConfirm { request, .. } if *request == JoinRequestId(n)),
+        )
+    };
+    let result = (|| {
+        // 1. The picker's Cancel, as an accessible action.
+        click(&app, &one_button(&app, "Move to vault…")?);
+        request(1);
+        one_button(&app, "Cancel")?.invoke_accessible_default_action();
+        settle();
+        if lock(&ctl).ui.move_sheet.is_some() {
+            return Err("Cancel did not close the picker".into());
+        }
+        press(&app, Key::Escape);
+        if shows(1) {
+            return Err("after the picker's Cancel, Escape did not reach the request".into());
+        }
+        // 2. The controller closes the picker.
+        click(&app, &one_button(&app, "Move to vault…")?);
+        request(2);
+        lock(&ctl).cancel_move();
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        press(&app, Key::Escape);
+        if shows(2) {
+            return Err(
+                "after the controller closed the picker, Escape did not reach the request".into(),
+            );
+        }
+        // 3. A popup menu open when the request comes; a click on the dialog, beside the menu.
+        click(&app, &one_button(&app, "Actions for Home")?);
+        if one_button(&app, "New folder…").is_err() {
+            return Err("the vault menu did not open".into());
+        }
+        request(3);
+        let dialog: Vec<_> = ElementHandle::find_by_accessible_label(
+            &app,
+            &lock(&ctl)
+                .join_confirm_vm()
+                .map(|vm| vm.label)
+                .unwrap_or_default(),
+        )
+        .collect();
+        let [dialog] = dialog.as_slice() else {
+            return Err(format!("{} dialogs show the request", dialog.len()));
+        };
+        click(&app, dialog);
+        press(&app, Key::Escape);
+        if shows(3) {
+            return Err("after the menu closed, Escape did not reach the request".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(
+        " (a request over the move picker: its Cancel, then a close by the controller; over an open \
+        vault menu: a click on the dialog; Escape declines each time)"
+            .into(),
+    )
 }
 
 /// The controls of Task 9 call their callbacks with the right argument: the "+" menu (New vault…,

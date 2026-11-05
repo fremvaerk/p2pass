@@ -1,4 +1,5 @@
 import { Theme } from "../theme.slint";
+import { FrontDialog } from "../join_confirm.slint";
 import { EntryItem, SidebarItem } from "../main_model.slint";
 import { IconButton } from "buttons.slint";
 import { ChoiceItem, ChoiceList } from "choice_list.slint";
@@ -140,11 +141,23 @@ export component SidebarRowView inherits Rectangle {
                 opacity: root.action-shown ? 1 : 0;
                 changed has-focus => {
                     root.action-focused = self.has-focus;
+                    // R113: the focus that its menu gives back goes to a dialog in front.
+                    if self.has-focus && FrontDialog.shown {
+                        FrontDialog.take-keyboard();
+                    }
                 }
                 clicked => {
                     menu.show();
                 }
             }
+        }
+    }
+
+    // R113: a join request or the no-ack message comes: the menu closes.
+    property <bool> front: FrontDialog.shown;
+    changed front => {
+        if self.front {
+            menu.close();
         }
     }
 

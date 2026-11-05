@@ -14,6 +14,7 @@
 
 import { Theme } from "theme.slint";
 import { GeneratorItem, GeneratorPanel } from "generator.slint";
+import { FrontDialog } from "join_confirm.slint";
 import { SecretConfirm, SecretEditState, SecretFields, SecretMeter } from "secret_edit.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
@@ -138,6 +139,21 @@ component FolderPicker inherits Rectangle {
         }
     }
     forward-focus: keys;
+
+    // R113: a join request or the no-ack message comes: the menu closes, and the focus that it
+    // gives back here goes to the dialog.
+    property <bool> front: FrontDialog.shown;
+    changed front => {
+        if self.front {
+            menu.close();
+        }
+    }
+    property <bool> focused: keys.has-focus;
+    changed focused => {
+        if self.focused && FrontDialog.shown {
+            FrontDialog.take-keyboard();
+        }
+    }
 
     keys := FocusScope {
         enabled: !EditState.busy;
