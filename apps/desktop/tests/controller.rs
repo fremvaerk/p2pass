@@ -298,18 +298,26 @@ impl TestRig {
 
     /// Runs posted closures until `cond` holds for the controller of device `d`; the test fails
     /// after `wait`.
-    fn settle_on(&self, d: usize, mut cond: impl FnMut(&Ctl) -> bool, wait: Duration) {
+    fn settle_on(&self, d: usize, cond: impl FnMut(&Ctl) -> bool, wait: Duration) {
+        assert!(
+            self.try_settle_on(d, cond, wait),
+            "the condition did not hold within {wait:?}"
+        );
+    }
+
+    /// `settle_on` that returns `false` after `wait` instead of failing the test (a test then
+    /// cleans up before it fails).
+    fn try_settle_on(&self, d: usize, mut cond: impl FnMut(&Ctl) -> bool, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         loop {
             self.drain();
             if cond(&self.guard(d)) {
-                return;
+                return true;
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !left.is_zero(),
-                "the condition did not hold within {wait:?}"
-            );
+            if left.is_zero() {
+                return false;
+            }
             if let Ok(job) = self.jobs.recv_timeout(left.min(Duration::from_millis(50))) {
                 job();
             }
@@ -5050,4 +5058,41 @@ fn save_to_file_replaces_a_link_and_keeps_the_old_file_on_failure() {
     assert!(toast.starts_with("Could not save “old.p12”"), "{toast}");
     assert_eq!(kept, "old content", "the old file is unchanged");
     assert_eq!(left, ["old.p12"], "no temporary file stays");
+}
+
+/// R76: a load of a FIFO (no writer) ends at once with "This file cannot be loaded: it is not a
+/// regular file.": the path is checked before the open, and the open cannot block. If it hangs,
+/// the test opens the FIFO for writing, so that the blocked open ends and the runtime can stop.
+#[test]
+fn loading_a_fifo_is_refused_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut rig = TestRig::new();
+    let (d, _work) = add_with_vault(&mut rig);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fifo = dir.path().join("pipe");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("a C path");
+    // SAFETY: `name` is a valid, NUL-terminated path for the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    change(&rig, d, |c| c.secret_add_field(true));
+    let files = rig.guard(d).entry_stats().files;
+    let target = rig.guard(d).file_target(0).expect("field 0");
+    AppController::secret_load_file(rig.ctl(d), &rig.handle(), target, fifo.clone());
+    if !rig.try_settle_on(d, |c| c.entry_stats().files > files, WAIT) {
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        panic!("the load of a FIFO did not end within {WAIT:?}");
+    }
+    assert_eq!(
+        rig.guard(d)
+            .ui
+            .edit
+            .as_ref()
+            .and_then(|f| f.error.clone())
+            .as_deref(),
+        Some("This file cannot be loaded: it is not a regular file.")
+    );
 }

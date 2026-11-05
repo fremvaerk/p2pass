@@ -54,6 +54,7 @@ const EMPTY_NAME: &str = "Each field needs a name.";
 const DUPLICATE_NAME: &str = "Two fields have the same name.";
 const LONG_NAME: &str = "A field name can have at most 128 bytes.";
 const FILE_TOO_LARGE: &str = "This file is too large for one item (at most 65,536 bytes).";
+const NOT_REGULAR: &str = "This file cannot be loaded: it is not a regular file.";
 /// R64: the detail line of the flag (the form's toggle has the same label, `secret_edit.slint`).
 pub const CONFIRM_LINE: &str = "Ask before a connected app uses this item";
 /// The detail row of a field is `field:<name>` (names are unique, ADR 0023), apart from the
@@ -341,17 +342,30 @@ fn file_label(path: &Path) -> String {
     )
 }
 
-/// The bytes of the file of a load (R62): a regular file of at most 65,536 bytes. Its length
-/// comes first, so a larger file is refused unread; then at most one byte more than the limit is
-/// read (a file that grew is refused too), into a buffer of fixed size, so no smaller copy is
-/// left behind by a growing buffer.
+/// The bytes of the file of a load (R62, R76): a regular file of at most 65,536 bytes.
+///
+/// A FIFO or a device can block an open (a FIFO waits for a writer) and a pool thread with it,
+/// so the path must name a regular file before the open; the open is non-blocking, in case the
+/// path changed to such a file since; and the opened file is checked again. Its length comes
+/// first, so a larger file is refused unread; then at most one byte more than the limit is read
+/// (a file that grew is refused too), into a buffer of fixed size, so no smaller copy is left
+/// behind by a growing buffer.
 fn read_file(path: &Path) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
     let failed = |e: io::Error| format!("Could not read “{}”: {e}", file_label(path));
-    let mut file = File::open(path).map_err(failed)?;
+    if !fs::metadata(path).map_err(failed)?.is_file() {
+        return Err(NOT_REGULAR.into());
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(failed)?;
     let meta = file.metadata().map_err(failed)?;
     if !meta.is_file() {
-        return Err(failed(io::Error::other("it is not a file")));
+        return Err(NOT_REGULAR.into());
     }
+    // The bounded read below is the second guard (a file that grew since); this check stays
+    // because it refuses a large file without reading any of it.
     if meta.len() > RECORD_LIMIT as u64 {
         return Err(FILE_TOO_LARGE.into());
     }
