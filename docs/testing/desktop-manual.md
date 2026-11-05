@@ -47,4 +47,4 @@ Pass: steps 5, 6 and 8 show no part of `hunter2`, and step 8 shows `AXSecureText
 
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
-|      |       |       |        |
+| 2026-11-05 | 27.2 | `282b25c`, release bundle, ad-hoc signed | Pass: concealed before Show and after Hide, the field is `AXSecureTextField` with value `●●●●●●●`; its only child is the Show/Hide button (no value); no part of `hunter2` in the tree. Shown, the value can be `hunter2` (by design). Note: in the shown state the Inspector showed type and value out of step once (`text field` with dots, then `secure text field` with `hunter2`); the concealed state was consistent each time. Task 13 (D8) repeats on the signed app. |
