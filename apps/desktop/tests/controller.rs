@@ -5228,3 +5228,103 @@ fn a_cancelled_add_file_field_removes_its_field() {
         Some("1 byte")
     );
 }
+
+/// R63, R80: one measure timer at most. A newer change aborts the pending timer (with a 60 s
+/// deadline its task ends at once, so it was aborted, not fired); a lock aborts the last one;
+/// no measure starts, and a result for the form that the lock closed applies nothing.
+#[test]
+fn a_newer_change_replaces_the_measure_timer() {
+    let mut rig = TestRig::new();
+    let (d, _work) = add_with_vault(&mut rig);
+    rig.guard(d).set_timing(Timing {
+        measure_debounce: Duration::from_secs(60),
+        ..Timing::DEFAULT
+    });
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    let first = rig
+        .guard(d)
+        .measure_timer_probe()
+        .expect("the timer of the new form");
+    change(&rig, d, |c| c.secret_set_title("a".into()));
+    let last = rig
+        .guard(d)
+        .measure_timer_probe()
+        .expect("the timer of the change");
+    assert_ends_soon(&first, "the timer of the first change");
+    assert!(!last.is_finished(), "the timer of the last change waits");
+    rig.drain();
+    assert_eq!(
+        rig.guard(d).entry_stats().measures,
+        0,
+        "no measure before a deadline"
+    );
+
+    let target = rig.guard(d).measure_target().expect("a Secret form");
+    rig.guard(d).lock();
+    assert_ends_soon(&last, "the timer at the lock");
+    assert!(rig.guard(d).measure_timer_probe().is_none());
+    rig.drain();
+    let mut c = rig.guard(d);
+    c.apply_measure(target, Ok(1_234));
+    assert!(c.ui.edit.is_none(), "the lock closed the form");
+    assert_eq!(c.entry_stats().measures, 0, "no measure started");
+}
+
+/// R63, R80: the measure of a burst of changes starts only after the debounce of the last
+/// change (300 ms here, as in the app), once.
+#[test]
+fn no_measure_starts_before_the_last_deadline() {
+    let mut rig = TestRig::new();
+    let (d, _work) = add_with_vault(&mut rig);
+    let debounce = Timing::DEFAULT.measure_debounce;
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    change(&rig, d, |c| c.secret_set_title("a".into()));
+    change(&rig, d, |c| c.secret_set_title("ab".into()));
+    let last_change = Instant::now();
+    rig.settle(|c| c.entry_stats().measures == 1, WAIT);
+    let waited = last_change.elapsed();
+    assert!(
+        waited >= debounce,
+        "a measure started {waited:?} after the last change, before its {debounce:?}"
+    );
+    rig.settle(|c| secret_form(c).size > 0, WAIT);
+    assert_eq!(rig.guard(d).entry_stats().measures, 1, "one measure");
+    assert!(rig.guard(d).measure_timer_probe().is_none());
+}
+
+/// R53, R80: the result of a "Save to file" applies only while its item shows with the same
+/// action generation: a failure after Hide, or after another item was selected, shows no toast;
+/// a current one does.
+#[test]
+fn a_stale_save_to_file_result_is_dropped() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let item = secret_entry("Blob", vec![bytes_field("blob", b"abc")], "", false);
+    let other = login("Bank", "me");
+    for e in [&item, &other] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    rig.settle(|c| vm(c).rows.len() == 2, WAIT);
+    let nowhere = dir.path().join("missing").join("out.bin");
+    let save_failing = |rig: &TestRig, between: &dyn Fn(&TestRig)| {
+        let files = rig.guard(d).entry_stats().files;
+        AppController::secret_save_file(rig.ctl(d), &rig.handle(), "field:blob", nowhere.clone());
+        // On the UI thread before the completion runs.
+        between(rig);
+        rig.settle(|c| c.entry_stats().files > files, WAIT);
+        rig.guard(d).ui.toast.take()
+    };
+
+    open_entry(&rig, d, work, item.entry_id);
+    let toast = save_failing(&rig, &|rig| rig.guard(d).hide());
+    assert_eq!(toast, None, "after Hide: dropped");
+    let toast = save_failing(&rig, &|rig| {
+        AppController::select_entry(rig.ctl(d), &rig.handle(), work, other.entry_id);
+    });
+    assert_eq!(toast, None, "after another item was selected: dropped");
+
+    open_entry(&rig, d, work, item.entry_id);
+    let toast = save_failing(&rig, &|_| {}).expect("a current failure shows");
+    assert!(toast.starts_with("Could not save “out.bin”"), "{toast}");
+}

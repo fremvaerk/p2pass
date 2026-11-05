@@ -293,8 +293,9 @@ pub(super) struct SlowTimers {
     timers: HashMap<VaultId, SlowTimer>,
 }
 
-/// A look at a slow-sync timer task, for tests (R46).
-pub struct SlowTimerProbe(tokio::task::AbortHandle);
+/// A look at a timer task, for tests: a slow-sync timer (R46), the measure timer of a Secret
+/// form (R80).
+pub struct SlowTimerProbe(pub(super) tokio::task::AbortHandle);
 
 impl SlowTimerProbe {
     /// The task has ended: it fired, or it was aborted.

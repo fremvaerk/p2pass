@@ -44,7 +44,7 @@ use std::time::SystemTime;
 use zeroize::Zeroizing;
 
 use super::entries::{FieldRow, MASK, grouped, too_large};
-use super::{AppController, Followup, KindForm};
+use super::{AppController, Followup, KindForm, SlowTimerProbe};
 use crate::core_api::{
     Core, Entry, EntryBody, EntryId, Error, FIELD_NAME_LIMIT, RECORD_LIMIT, Result, Secret,
     SecretField, SecretValue, Transport, VaultId,
@@ -804,6 +804,11 @@ impl<T: Transport> AppController<T> {
             form,
             change: self.secret.changes,
         })
+    }
+
+    /// Tests only (R80): the pending measure timer, if one waits.
+    pub fn measure_timer_probe(&self) -> Option<SlowTimerProbe> {
+        self.secret.timer.clone().map(SlowTimerProbe)
     }
 
     /// `Followup::MeasureSecret`: the measure of the open Secret form, `Timing::measure_debounce`
