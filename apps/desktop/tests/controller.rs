@@ -4088,3 +4088,39 @@ fn unknown_folder_id_names_no_folder() {
     assert_eq!(folder_of(&rig, &stray), None, "an unknown folder id");
     assert_eq!(folder_of(&rig, &loose), None, "no folder");
 }
+
+/// R67: a form that replaces another form keeps the item that showed before the first form, so
+/// Cancel shows it again: Select A → New Card → New Login → Cancel, and Edit A → New Card →
+/// Cancel.
+#[test]
+fn cancel_after_a_form_replaced_a_form_shows_the_detail_again() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    open_entry(&rig, d, work, bank.entry_id);
+    let back = |rig: &TestRig, how: &str| {
+        AppController::cancel_edit(rig.ctl(d), &rig.handle());
+        assert!(
+            rig.guard(d)
+                .ui
+                .detail
+                .as_ref()
+                .is_some_and(|x| x.vault == work && x.entry == bank.entry_id),
+            "{how}: Cancel shows A's detail again"
+        );
+        rig.settle(
+            |c| c.ui.edit.is_none() && detail_title(c).as_deref() == Some("Bank"),
+            WAIT,
+        );
+    };
+
+    rig.guard(d).new_entry(Kind::Card);
+    rig.guard(d).new_entry(Kind::Login);
+    back(&rig, "New Card, then New Login");
+
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    rig.guard(d).new_entry(Kind::Card);
+    back(&rig, "Edit, then New Card");
+}

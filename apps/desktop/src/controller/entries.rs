@@ -1240,7 +1240,11 @@ impl<T: Transport> AppController<T> {
         self.form_generation += 1;
         let mut form = EditForm::new(vault, entry, folder, kind);
         form.generation = self.form_generation;
-        form.shown_before = self.shown_detail().map(|d| (d.vault, d.entry));
+        // R67: a form that replaces a form keeps that form's item (no detail shows behind a form).
+        form.shown_before = match &self.ui.edit {
+            Some(open) => open.shown_before,
+            None => self.shown_detail().map(|d| (d.vault, d.entry)),
+        };
         self.ui.action_generation += 1;
         self.ui.revealed = None;
         self.ui.detail = None;
