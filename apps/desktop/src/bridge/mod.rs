@@ -10,6 +10,7 @@
 //! thread, so UI calls show `busy` and never block the UI thread.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -791,6 +792,15 @@ fn shows(item: &EntryItem, row: &EntryRow) -> bool {
         && item.key.as_bytes() == key_bytes(&row.vault, &row.id)
 }
 
+/// The writes into the entries models so far (R60a): a new model or a `set_vec` counts 1, each
+/// `set_row_data`, `insert` and `remove` 1. For the tests ([`entries_model_writes`]).
+static ENTRY_MODEL_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Tests only (R60a): the writes into the entries models so far, in this process.
+pub fn entries_model_writes() -> u64 {
+    ENTRY_MODEL_WRITES.load(Ordering::Relaxed)
+}
+
 /// The most rows that a list update replaces one by one; a larger change replaces the content at
 /// once (a `VecModel` insert or remove moves every row after it).
 const ROW_UPDATES: usize = 64;
@@ -802,10 +812,12 @@ const ROW_UPDATES: usize = 64;
 /// and the equal tail, so the list keeps its scroll position. A larger change (another vault, a
 /// first sync) replaces the content at once.
 fn update_entries(main: &MainState<'_>, rows: &[EntryRow]) {
+    let wrote = |n: usize| ENTRY_MODEL_WRITES.fetch_add(n as u64, Ordering::Relaxed);
     let current = main.get_entries();
     let Some(model) = current.as_any().downcast_ref::<VecModel<EntryItem>>() else {
         let items: Vec<EntryItem> = rows.iter().map(entry_item).collect();
         main.set_entries(ModelRc::from(Rc::new(VecModel::from(items))));
+        wrote(1);
         return;
     };
     let old = model.row_count();
@@ -822,9 +834,11 @@ fn update_entries(main: &MainState<'_>, rows: &[EntryRow]) {
     let (old_middle, new_middle) = (old - head - tail, rows.len() - head - tail);
     if old_middle.max(new_middle) > ROW_UPDATES {
         model.set_vec(rows.iter().map(entry_item).collect::<Vec<_>>());
+        wrote(1);
         return;
     }
     let both = old_middle.min(new_middle);
+    wrote(old_middle.max(new_middle));
     for k in 0..both {
         model.set_row_data(head + k, entry_item(&rows[head + k]));
     }

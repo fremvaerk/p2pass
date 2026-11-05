@@ -1374,13 +1374,17 @@ fn select_keeps_entries_model() -> Result<String, String> {
         return Err(format!("{} rows rendered", model.row_count()));
     }
 
-    // Selects: the shortest of 5, each to another row.
+    // Selects: the shortest of 5, each to another row. A select, a reveal, a hide and a tick of
+    // the one-time code write nothing into the entries model (R60a); only `selected-entry` and
+    // the detail change.
+    let writes = bridge::entries_model_writes;
     let mut select = Duration::MAX;
     for i in 0..5 {
         let mut pick = bank_login();
         pick.entry_id = c.ui.rows[1_000 * (i + 1)].id;
         c.ui.selected_entry = Some(pick.entry_id);
         c.ui.detail = Some(EntryDetail::of(vault, &pick));
+        let before = writes();
         select = select.min(render(&c));
         let key = format!("{}:{}", vault.to_hex(), pick.entry_id.to_hex());
         if main.get_selected_entry() != key.as_str() {
@@ -1392,6 +1396,22 @@ fn select_keeps_entries_model() -> Result<String, String> {
         if !app.global::<DetailState>().get_shown() {
             return Err("a select showed no detail".into());
         }
+        c.ui.revealed = Some((
+            pick.entry_id,
+            "password".into(),
+            Zeroizing::new(SECRET.into()),
+        ));
+        render(&c);
+        bridge::render_totp(&app, c.totp_vm(1_700_000_000).as_ref());
+        c.ui.revealed = None;
+        render(&c);
+        let written = writes() - before;
+        if written != 0 {
+            return Err(format!(
+                "a select, a reveal, a code tick and a hide wrote {written} times into the \
+                 entries model"
+            ));
+        }
     }
 
     // An entry change (`EntriesChanged`, then the list read): the rows change in place. Each
@@ -1400,7 +1420,11 @@ fn select_keeps_entries_model() -> Result<String, String> {
     let mut one_changed = Duration::MAX;
     for n in 0..3 {
         c.ui.rows[4_000].title = format!("Item renamed {n}");
+        let before = writes();
         one_changed = one_changed.min(render(&c));
+        if writes() - before != 1 {
+            return Err(format!("one changed row: {} writes", writes() - before));
+        }
         if title(4_000) != Some(format!("Item renamed {n}"))
             || title(4_001).as_deref() != Some("Item 04001")
         {
