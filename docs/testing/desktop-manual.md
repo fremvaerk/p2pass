@@ -95,9 +95,10 @@ data directory, as in D8a; use throwaway vaults.
    p2pass on again.
 9. To see the first-time prompt again (step 3), reset the decision in Terminal:
    `tccutil reset Camera dk.fremvaerk.p2pass.desktop`.
-10. Cover the camera or close another app's hold on it during a scan, if you can: the sheet shows
-    "The camera could not start. Paste the code." within about 3 s (R115: a camera that stops
-    sending frames, or an interrupted capture, ends the scan).
+10. During a scan, unplug a USB camera that the scan uses, or close the lid of a MacBook that
+    uses its built-in camera (covering the camera is no test: a covered camera still sends dark
+    frames). The sheet shows "The camera could not start. Paste the code." within about 3 s (R115:
+    a camera that stops sending frames, or an interrupted capture, ends the scan).
 
 Pass: steps 3 to 8 as described.
 

@@ -70,9 +70,10 @@ impl ScanCamera for AppCamera {
     }
 }
 
-/// R109: `Scanner::stop` waits for the camera, so it runs on a thread of its own. (Should the
-/// system have no thread left, the scanner drops with the failed spawn, and its drop stops it
-/// here, within `camera::STOP_WAIT`.)
+/// R109: `Scanner::stop` waits for the camera (its owner thread stops the session and drains the
+/// delegate queue), so it runs on a thread of its own. (Should the system have no thread left, the
+/// scanner drops with the failed spawn, and its drop stops it here, on the calling thread, with no
+/// bound; it waits on no UI-thread work, so it cannot deadlock.)
 fn stop_elsewhere(scanner: Scanner) {
     let _ = thread::Builder::new()
         .name("p2pass-camera-stop".into())

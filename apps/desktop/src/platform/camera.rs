@@ -327,14 +327,16 @@ impl AvSession {
                     .map_err(|_| StartError::Failed)?;
                 let session = AVCaptureSession::new();
                 session.beginConfiguration();
-                if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
-                    session.setSessionPreset(AVCaptureSessionPreset1280x720);
-                }
                 let (output, queue, delegate) = video_output(shared);
                 let added = session.canAddInput(&input) && session.canAddOutput(&output);
                 if added {
                     session.addInput(&input);
                     session.addOutput(&output);
+                    // R120 (N1): the session decides on its inputs and outputs: after they are
+                    // added, in the same configuration; else the session's default stays.
+                    if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
+                        session.setSessionPreset(AVCaptureSessionPreset1280x720);
+                    }
                 }
                 session.commitConfiguration();
                 if !added {
@@ -444,6 +446,8 @@ define_class!(
     // SAFETY: `NSObject` has no subclassing requirements, and `FrameDelegate` does not implement
     // `Drop`.
     #[unsafe(super(NSObject))]
+    // R120 (N4): a prefixed name, unique in the process (a clash would fail every start).
+    #[name = "P2passFrameDelegate"]
     #[ivars = Arc<Shared>]
     /// The video output's delegate: each sample buffer to [`Shared::sample`], on the serial queue.
     struct FrameDelegate;
@@ -506,12 +510,16 @@ impl Shared {
         }
     }
 
-    /// A frame of the camera (`None`: one that could not be read; it still counts as a frame). Its
-    /// time is noted after it was handled: `start` returns once the first frame went out.
+    /// A frame of the camera; `None` for one that could not be read (wrong format, no lock, no
+    /// base address, a short buffer). R120 (N3): only a readable frame counts as the first frame and
+    /// for the stall watchdog, so a camera that sends only unreadable frames did not start, or
+    /// ends. The time is noted after the frame was handled: `start` returns once the first frame
+    /// went out.
     fn sample(&self, frame: Option<&Bgra<'_>>) {
-        if let Some(frame) = frame {
-            lock(&self.frames).frame(&self.gate, frame);
-        }
+        let Some(frame) = frame else {
+            return;
+        };
+        lock(&self.frames).frame(&self.gate, frame);
         *lock(&self.last_frame) = Some(Instant::now());
     }
 
@@ -567,17 +575,22 @@ impl<'a> LockedPixels<'a> {
         if base.is_null() {
             return None;
         }
-        // SAFETY: while the base address is locked, the buffer's `CVPixelBufferGetDataSize` bytes
-        // from it are readable; the slice lives no longer than the lock (`&self`).
-        let data = unsafe {
-            std::slice::from_raw_parts(base.cast::<u8>(), CVPixelBufferGetDataSize(buffer))
-        };
-        Bgra::new(
-            data,
+        let (width, height) = (
             CVPixelBufferGetWidth(buffer),
             CVPixelBufferGetHeight(buffer),
-            CVPixelBufferGetBytesPerRow(buffer),
-        )
+        );
+        let stride = CVPixelBufferGetBytesPerRow(buffer);
+        // R120 (N2): only the bytes of the frame, from pixel (0, 0) to the end of its last row, and
+        // only when the buffer holds them.
+        let needed = Bgra::needed(width, height, stride)?;
+        if needed > CVPixelBufferGetDataSize(buffer) {
+            return None;
+        }
+        // SAFETY: while the base address is locked, the `needed` bytes from it are the frame's
+        // rows within the buffer (`needed` ≤ its data size); the slice lives no longer than the
+        // lock (`&self`).
+        let data = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), needed) };
+        Bgra::new(data, width, height, stride)
     }
 }
 
@@ -680,16 +693,23 @@ struct Bgra<'a> {
 impl<'a> Bgra<'a> {
     /// `None` for a size that the data does not hold (a short buffer cannot be read past its end).
     fn new(data: &'a [u8], width: usize, height: usize, stride: usize) -> Option<Self> {
-        let row = width.checked_mul(4)?;
-        let needed = (height.checked_sub(1)?)
-            .checked_mul(stride)?
-            .checked_add(row)?;
-        (width > 0 && stride >= row && data.len() >= needed).then_some(Bgra {
+        let needed = Self::needed(width, height, stride)?;
+        (data.len() >= needed).then_some(Bgra {
             data,
             width,
             height,
             stride,
         })
+    }
+
+    /// The bytes that a frame of this size takes, `(height − 1) × stride + 4 × width`; `None` for
+    /// a zero size, a stride under the row, or an overflow.
+    fn needed(width: usize, height: usize, stride: usize) -> Option<usize> {
+        let row = width.checked_mul(4)?;
+        if width == 0 || stride < row {
+            return None;
+        }
+        height.checked_sub(1)?.checked_mul(stride)?.checked_add(row)
     }
 
     /// The offset of pixel (`x`, `y`).
@@ -1128,6 +1148,78 @@ mod tests {
         assert_eq!(*lock(&frames), seen, "no frame after the end");
         scanner.stop();
         assert!(ends.try_recv().is_err(), "one end");
+    }
+
+    /// R120 (N3): only a readable frame counts. A camera whose frames are all unreadable (wrong
+    /// format, no lock, no base address) did not start; one whose frames turn unreadable after a
+    /// readable first frame ends after the stall time.
+    #[test]
+    fn unreadable_frames_do_not_count() {
+        // A session whose helper thread sends unreadable frames until the test ends, after a
+        // readable first one when `readable_first`.
+        let start = |readable_first: bool, timing: Timing, ends: mpsc::Sender<()>| {
+            let running = Arc::new(AtomicBool::new(true));
+            let scanner = Scanner::start_with(
+                {
+                    let running = Arc::clone(&running);
+                    move |shared: &Arc<Shared>| {
+                        let shared_frames = Arc::clone(shared);
+                        thread::spawn(move || {
+                            if readable_first {
+                                let data = code_frame(None);
+                                shared_frames.sample(Some(&frame_of(&data)));
+                            }
+                            while running.load(Ordering::SeqCst) {
+                                shared_frames.sample(None);
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                        });
+                        Ok(FakeSession {
+                            events: Events::default(),
+                            shared: Arc::clone(shared),
+                            runs: true,
+                        })
+                    }
+                },
+                |_| {},
+                |_| {},
+                move || {
+                    let _ = ends.send(());
+                },
+                timing,
+            );
+            (scanner, running)
+        };
+
+        let (scanner, running) = start(
+            false,
+            Timing {
+                start_wait: SHORT,
+                ..STEADY
+            },
+            mpsc::channel().0,
+        );
+        running.store(false, Ordering::SeqCst);
+        assert_eq!(
+            scanner.err(),
+            Some(StartError::Failed),
+            "only unreadable frames"
+        );
+
+        let (ends_tx, ends) = mpsc::channel();
+        let (scanner, running) = start(
+            true,
+            Timing {
+                stall: SHORT,
+                ..STEADY
+            },
+            ends_tx,
+        );
+        let scanner = scanner.expect("the readable first frame starts it");
+        let ended = ends.recv_timeout(EVENT);
+        running.store(false, Ordering::SeqCst);
+        drop(scanner);
+        ended.expect("unreadable frames after the first one end the scan");
     }
 
     /// R115: a panic in the delegate is caught there and ends the scan. A stop is no end.
