@@ -1,0 +1,110 @@
+// The Settings sheet (Task 9; §8 "Settings → Devices: per-vault read-only list of member
+// devices"). Layout, styling and bindings only: the bridge maps the controller's `SettingsVm`
+// into `SettingsState` (`bridge::render_settings`), and no `changed` handler here calls back into
+// Rust (Task 3 m7).
+//
+// R94: a list of sections on the left (Task 9: "Devices"; Task 11 adds "General" and ⌘,), the
+// shown section on the right. Devices: per vault, in sidebar order, its name, then its member
+// devices; this Mac has the label "This Mac". Names come from other devices: plain text that
+// elides. Read only.
+
+import { Theme } from "theme.slint";
+import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
+import { Sheet } from "widgets/sheet.slint";
+
+// One row of Settings → Devices (`controller::DeviceRowVm`): a vault's heading, or a member.
+export struct SettingsRow {
+    text: string,
+    detail: string,
+    heading: bool,
+}
+
+export global SettingsState {
+    in property <bool> open;
+    in property <[ChoiceItem]> sections;
+    // The shown section: an index into `sections`.
+    in property <int> section;
+    in property <[SettingsRow]> rows;
+    // While loading, with no vault, or after a failed read; else empty.
+    in property <string> message;
+
+    callback close();
+}
+
+export component SettingsSheet inherits Sheet {
+    title: "Settings";
+    card-width: 620px;
+    confirm-text: "Done";
+    init => {
+        self.focus();
+    }
+    dismissed => {
+        SettingsState.close();
+    }
+    confirm => {
+        SettingsState.close();
+    }
+
+    HorizontalLayout {
+        spacing: 16px;
+
+        Rectangle {
+            width: 150px;
+            border-radius: 8px;
+            background: Theme.sidebar;
+
+            VerticalLayout {
+                alignment: start;
+
+                ChoiceList {
+                    items: SettingsState.sections;
+                    radio: true;
+                    checked: SettingsState.section;
+                    cancelled => {
+                        SettingsState.close();
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            spacing: 2px;
+
+            if SettingsState.message != "": Text {
+                text: SettingsState.message;
+                color: Theme.secondary;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+
+            for row in SettingsState.rows: Rectangle {
+                height: row.heading ? 30px : 26px;
+
+                HorizontalLayout {
+                    padding-left: row.heading ? 0px : 12px;
+                    spacing: 8px;
+
+                    ClippedText {
+                        horizontal-stretch: 1;
+                        min-width: 24px;
+                        text: row.text;
+                        text-color: row.heading ? Theme.secondary : Theme.text;
+                        font-size: row.heading ? 12px : 13px;
+                        font-weight: row.heading ? 600 : 400;
+                    }
+
+                    if row.detail != "": Text {
+                        text: row.detail;
+                        color: Theme.secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        min-width: self.preferred-width;
+                    }
+                }
+            }
+        }
+    }
+}

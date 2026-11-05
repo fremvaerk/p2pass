@@ -163,6 +163,15 @@ impl RtHandle {
         self.tokio.spawn(fut);
     }
 
+    /// Runs `fut` as its own task on a `p2pass-rt` worker: its handle awaits it, and aborts it
+    /// (`JoinHandle::abort_handle`). Dropping the handle does not stop the task.
+    pub fn spawn_task<R: Send + 'static>(
+        &self,
+        fut: impl Future<Output = R> + Send + 'static,
+    ) -> tokio::task::JoinHandle<R> {
+        self.tokio.spawn(fut)
+    }
+
     /// Puts `f` on the UI thread now. Closures posted from one task run in the order of the
     /// posts.
     pub fn post(&self, f: impl FnOnce() + Send + 'static) {

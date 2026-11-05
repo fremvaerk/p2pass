@@ -169,13 +169,15 @@ impl RowKey {
     }
 }
 
-/// One row of the sidebar. `depth` 1: a folder or "No folder" under its vault.
+/// One row of the sidebar. `depth` 1: a folder or "No folder" under its vault. `leaving`: a vault
+/// row whose leave runs (R93: its "Invite a device…" and "Leave vault…" are disabled).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SidebarRow {
     pub key: RowKey,
     pub label: String,
     pub count: usize,
     pub depth: u8,
+    pub leaving: bool,
 }
 
 /// One row of the entry list. `subtitle`: the username of a Login, the `rp_id` of a Passkey,
@@ -332,7 +334,7 @@ impl SlowTimers {
     }
 
     /// Ends the timer of `vault`, if any.
-    fn end(&mut self, vault: VaultId) {
+    pub(super) fn end(&mut self, vault: VaultId) {
         if let Some(abort) = self.timers.remove(&vault).and_then(|t| t.abort) {
             abort.abort();
         }
@@ -742,18 +744,21 @@ impl<T: Transport> AppController<T> {
                 label: vault_label(&view.summary.name),
                 count: view.summary.entry_count,
                 depth: 0,
+                leaving: self.leaving.contains(&vault),
             });
             rows.extend(view.folders.iter().map(|f| SidebarRow {
                 key: RowKey::Folder(vault, f.id),
                 label: folder_label(&f.name),
                 count: f.entry_count,
                 depth: 1,
+                leaving: false,
             }));
             rows.push(SidebarRow {
                 key: RowKey::NoFolder(vault),
                 label: NO_FOLDER.into(),
                 count: view.no_folder,
                 depth: 1,
+                leaving: false,
             });
         }
         // The counts of the list that the kind filter applies to.
@@ -762,6 +767,7 @@ impl<T: Transport> AppController<T> {
             label: label.into(),
             count: self.ui.rows.iter().filter(|r| r.kind == kind).count(),
             depth: 0,
+            leaving: false,
         }));
         rows
     }
@@ -976,7 +982,8 @@ impl<T: Transport> AppController<T> {
         Vec::new()
     }
 
-    fn select_new_vault(&mut self) -> Vec<Followup> {
+    /// The vault this session created or joined, once the vault list shows it.
+    pub(super) fn select_new_vault(&mut self) -> Vec<Followup> {
         match self.new_vault.take() {
             Some(vault) => self.select(RowKey::Vault(vault)),
             None => Vec::new(),

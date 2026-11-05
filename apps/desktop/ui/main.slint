@@ -3,7 +3,9 @@
 // pane or the edit form (Task 6). Banners and the status line of the selected vault sit over the
 // list and the detail. Layout, styling and bindings only: `MainState` comes from the controller.
 // Task 8: a list row drags onto a folder row of the sidebar (R71), and the sheets of the folders
-// and of "Move to vault…" (`dialogs.slint`).
+// and of "Move to vault…" (`dialogs.slint`). Task 9 (R87): the "+" menu of the sidebar (New vault…,
+// Join a vault…), the vault rows' Invite and Leave, the gear button (Settings), and their sheets;
+// a join request and the no-ack message go in front of everything.
 
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
@@ -11,12 +13,16 @@ import { MainState } from "main_model.slint";
 import { DetailPane, DetailState } from "detail.slint";
 import { FolderSheet, MoveToVaultSheet } from "dialogs.slint";
 import { EditPane, EditState } from "edit.slint";
+import { InviteSheet, InviteState } from "invite.slint";
+import { JoinSheet, JoinState } from "join.slint";
+import { JoinConfirmDialog, JoinConfirmState, NoAckDialog } from "join_confirm.slint";
+import { SettingsSheet, SettingsState } from "settings.slint";
 import { BannerView } from "widgets/banner.slint";
 import { ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { IconButton, PrimaryButton } from "widgets/buttons.slint";
 import { EntryRowView, SidebarRowView } from "widgets/rows.slint";
-import { Sheet } from "widgets/sheet.slint";
+import { Sheet, SheetFocus } from "widgets/sheet.slint";
 import { StatusLine } from "widgets/status_line.slint";
 import { TextField } from "widgets/text_field.slint";
 
@@ -41,6 +47,13 @@ export component MainPage inherits Rectangle {
     property <bool> confirming: MainState.confirm-open;
     property <bool> folder-naming: MainState.folder-sheet-open;
     property <bool> moving: MainState.move-open;
+    // Task 9: the sheets, and the dialogs in front of everything.
+    property <bool> inviting: InviteState.open;
+    property <bool> joining: JoinState.open;
+    property <bool> setting: SettingsState.open;
+    property <bool> front-dialog: JoinConfirmState.open || JoinConfirmState.notice-open;
+    // A sheet is open (its keys are its own: no ⌘K, R42).
+    property <bool> sheet-open: MainState.create-vault-open || root.about-open || MainState.confirm-open || MainState.folder-sheet-open || MainState.move-open || InviteState.open || JoinState.open || SettingsState.open;
 
     background: Theme.bg;
 
@@ -78,12 +91,38 @@ export component MainPage inherits Rectangle {
             keys.focus();
         }
     }
+    changed inviting => {
+        if !self.inviting {
+            keys.focus();
+        }
+    }
+    changed joining => {
+        if !self.joining {
+            keys.focus();
+        }
+    }
+    changed setting => {
+        if !self.setting {
+            keys.focus();
+        }
+    }
+    // A join request or the no-ack message closed: the sheet under it takes the keyboard back
+    // (`SheetFocus`), else the page.
+    changed front-dialog => {
+        if !self.front-dialog {
+            if self.sheet-open {
+                SheetFocus.restore += 1;
+            } else {
+                keys.focus();
+            }
+        }
+    }
 
     // ⌘K (Slint's `control` is ⌘ on macOS) focuses the search, also from inside a field.
     keys := FocusScope {
         capture-key-pressed(event) => {
-            // R42: not while a sheet is open (its keys are its own).
-            if MainState.create-vault-open || root.about-open || MainState.confirm-open || MainState.folder-sheet-open || MainState.move-open {
+            // R42: not while a sheet or a dialog is open (its keys are its own).
+            if root.sheet-open || root.front-dialog {
                 return reject;
             }
             if event.modifiers.control && (event.text == "k" || event.text == "K") {
@@ -159,78 +198,144 @@ export component MainPage inherits Rectangle {
             }
 
             HorizontalLayout {
-                // The sidebar.
+                // The sidebar: the vaults and the kinds, the gear button at its foot.
                 sidebar := Rectangle {
                     width: 232px;
                     background: Theme.sidebar;
 
-                    Flickable {
-                        content-height: max(self.height, sidebar-column.preferred-height);
+                    VerticalLayout {
+                        Flickable {
+                            vertical-stretch: 1;
+                            content-height: max(self.height, sidebar-column.preferred-height);
 
-                        sidebar-column := VerticalLayout {
-                            width: sidebar.width;
-                            alignment: start;
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            padding-top: 14px;
-                            padding-bottom: 14px;
-                            spacing: 2px;
+                            sidebar-column := VerticalLayout {
+                                width: sidebar.width;
+                                alignment: start;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                spacing: 2px;
 
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-bottom: 4px;
-                                SectionTitle {
-                                    horizontal-stretch: 1;
-                                    text: "VAULTS";
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-bottom: 4px;
+                                    SectionTitle {
+                                        horizontal-stretch: 1;
+                                        text: "VAULTS";
+                                    }
+                                    add-button := IconButton {
+                                        text: "+";
+                                        label: "Add a vault";
+                                        clicked => {
+                                            add-menu.show();
+                                        }
+                                    }
                                 }
-                                IconButton {
-                                    text: "+";
-                                    label: "New vault";
+
+                                // R87, R82: the keyboard works in it (`ChoiceList`).
+                                add-menu := PopupWindow {
+                                    x: sidebar.width - 10px - 170px;
+                                    y: 40px;
+                                    width: 170px;
+                                    height: add-choices.preferred-height;
+                                    forward-focus: add-choices;
+
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Theme.border-strong;
+                                        background: Theme.card;
+
+                                        add-choices := ChoiceList {
+                                            items: [
+                                                { key: "new", label: "New vault…", disabled: false },
+                                                { key: "join", label: "Join a vault…", disabled: false },
+                                            ];
+                                            chosen(i) => {
+                                                add-menu.close();
+                                                if i == 0 {
+                                                    MainState.open-create-vault();
+                                                } else {
+                                                    MainState.open-join();
+                                                }
+                                            }
+                                            cancelled => {
+                                                add-menu.close();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                for item in MainState.vault-rows: SidebarRowView {
+                                    item: item;
                                     clicked => {
-                                        MainState.open-create-vault();
+                                        MainState.select-row(item.key);
+                                    }
+                                    new-folder => {
+                                        MainState.new-folder(item.key);
+                                    }
+                                    invite-device => {
+                                        MainState.invite-device(item.key);
+                                    }
+                                    leave-vault => {
+                                        MainState.leave-vault(item.key);
+                                    }
+                                    rename-folder => {
+                                        MainState.rename-folder(item.key);
+                                    }
+                                    delete-folder => {
+                                        MainState.delete-folder(item.key);
+                                    }
+                                    can-drop(data) => {
+                                        MainState.can-drop-entry(data, item.key)
+                                    }
+                                    dropped(data) => {
+                                        MainState.drop-entry(data, item.key);
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 18px;
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-bottom: 4px;
+                                    height: 26px;
+                                    SectionTitle {
+                                        text: "KINDS";
+                                    }
+                                }
+
+                                for item in MainState.kind-rows: SidebarRowView {
+                                    item: item;
+                                    clicked => {
+                                        MainState.select-row(item.key);
                                     }
                                 }
                             }
+                        }
 
-                            for item in MainState.vault-rows: SidebarRowView {
-                                item: item;
-                                clicked => {
-                                    MainState.select-row(item.key);
-                                }
-                                new-folder => {
-                                    MainState.new-folder(item.key);
-                                }
-                                rename-folder => {
-                                    MainState.rename-folder(item.key);
-                                }
-                                delete-folder => {
-                                    MainState.delete-folder(item.key);
-                                }
-                                can-drop(data) => {
-                                    MainState.can-drop-entry(data, item.key)
-                                }
-                                dropped(data) => {
-                                    MainState.drop-entry(data, item.key);
-                                }
-                            }
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
 
-                            Rectangle {
-                                height: 18px;
-                            }
+                        HorizontalLayout {
+                            height: 40px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            alignment: start;
 
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-bottom: 4px;
-                                height: 26px;
-                                SectionTitle {
-                                    text: "KINDS";
-                                }
-                            }
-
-                            for item in MainState.kind-rows: SidebarRowView {
-                                item: item;
-                                clicked => {
-                                    MainState.select-row(item.key);
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    gear: true;
+                                    label: "Settings";
+                                    clicked => {
+                                        MainState.open-settings();
+                                    }
                                 }
                             }
                         }
@@ -397,11 +502,20 @@ export component MainPage inherits Rectangle {
 
                                     if !MainState.has-vaults && !MainState.searching: HorizontalLayout {
                                         alignment: center;
+                                        spacing: 8px;
                                         PrimaryButton {
-                                            width: 140px;
+                                            width: 124px;
                                             text: "New vault";
                                             clicked => {
                                                 MainState.open-create-vault();
+                                            }
+                                        }
+                                        PrimaryButton {
+                                            width: 124px;
+                                            text: "Join a vault";
+                                            secondary: true;
+                                            clicked => {
+                                                MainState.open-join();
                                             }
                                         }
                                     }
@@ -500,6 +614,13 @@ export component MainPage inherits Rectangle {
 
     if MainState.move-open: MoveToVaultSheet { }
 
+    // Task 9: the invite, the join, Settings.
+    if InviteState.open: InviteSheet { }
+
+    if JoinState.open: JoinSheet { }
+
+    if SettingsState.open: SettingsSheet { }
+
     // Task 6: the confirmation of an action (R12: the delete of an item; Task 8: the delete of a
     // folder, the move of an item to another vault).
     // R83: a long name in the text scrolls; the buttons stay in view.
@@ -555,6 +676,11 @@ export component MainPage inherits Rectangle {
             wrap: word-wrap;
         }
     }
+
+    // Task 9 (R90, R95): in front of any form or sheet, which stay underneath.
+    if JoinConfirmState.notice-open && !JoinConfirmState.open: NoAckDialog { }
+
+    if JoinConfirmState.open: JoinConfirmDialog { }
 
     if root.toast != "": Rectangle {
         x: (parent.width - self.width) / 2;

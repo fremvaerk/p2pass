@@ -27,7 +27,7 @@
 //! reentrant). An `apply` closure is `&mut self` too: it returns its followups, and the
 //! completion runs them after it drops the guard.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::hash::RandomState;
 use std::pin::Pin;
@@ -46,20 +46,27 @@ use crate::runtime::RtHandle;
 
 mod copy;
 mod detail;
+mod devices;
 mod entries;
 mod folders;
 mod forms;
+mod invite;
 mod lock;
 mod secret;
 mod vaults;
 
 pub use detail::{DetailVm, EntryDetail, FieldRow, TotpVm};
-pub(crate) use entries::unix_now;
+pub use devices::{DeviceRowVm, SettingsSection, SettingsSheet, SettingsVm, VaultMembers};
 pub use entries::{ConfirmVm, EntryStats};
+pub(crate) use entries::{unix_now, unix_now_ms};
 pub use folders::{
     FolderChoice, FolderSheet, FolderSheetVm, MoveSheet, MoveSheetVm, MoveTarget, PendingMove,
 };
 pub use forms::{GeneratorOptions, GeneratorState, NEW_ITEM_KINDS};
+pub use invite::{
+    InviteSheet, InviteState, InviteVm, JoinConfirmVm, JoinEnd, JoinSheet, JoinStage, JoinVm,
+    NoAckNotice, NoticeVm, join_text,
+};
 pub use secret::{
     CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
 };
@@ -133,6 +140,24 @@ pub struct AppController<T: Transport> {
     /// The number of the last move to another vault started (R86): never reset, also not by a
     /// new session.
     move_serial: u64,
+    /// Task 9 (R91): called on the UI thread for each new join request; the bridge brings the
+    /// app forward. Tests set their own (no AppKit call).
+    on_attention: Option<ChangeHook>,
+    /// Task 9: the number of the last invite sheet opened, and of the last join started (R88,
+    /// R89). Never reset, also not by a new session: a late result never matches a newer one.
+    invite_serial: u64,
+    join_serial: u64,
+    /// R88: the codes of invites to cancel (a ticket that came for a sheet that has closed), with
+    /// their `expires_at`; `Followup::CancelInvites` takes them.
+    late_invites: Vec<(Zeroizing<String>, u64)>,
+    /// Task 9: the cancels of invites that have ended (tests settle on them).
+    invite_cancels: u64,
+    /// R93: the vaults whose leave runs. Not session state: a leave ends in any session, and only
+    /// its own completion takes its vault out.
+    leaving: HashSet<VaultId>,
+    /// R94: the newest read of Settings → Devices, and the reads that have ended.
+    devices_token: u64,
+    devices_reads: u64,
     pub ui: UiState,
 }
 
@@ -172,6 +197,17 @@ pub enum Followup {
     /// The size meter of the open Secret form (Task 7, R63): a measure after
     /// `Timing::measure_debounce`, replacing a pending one.
     MeasureSecret,
+    /// Task 9 (R88): `invite().create` for the invite sheet number `serial`, after its online
+    /// wait.
+    CreateInvite { serial: u64 },
+    /// R88: `invite().cancel` of every late invite (`AppController::late_invites`).
+    CancelInvites,
+    /// R89: the name of `vault` that join number `serial` joined (`vault().list()`).
+    JoinedName { serial: u64, vault: VaultId },
+    /// R94: the member lists of Settings → Devices, while the sheet is open.
+    Devices,
+    /// R91: a new join request: the attention hook (the bridge brings the app forward).
+    Attention,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -224,6 +260,15 @@ pub struct UiState {
     /// R81: the item whose move to another vault runs. Its actions are refused until the move
     /// ends, and a reload that no longer finds it does not drop its selection.
     pub moving: Option<PendingMove>,
+    /// Task 9 (R88): the open invite sheet; its code is a secret.
+    pub invite: Option<InviteSheet>,
+    /// Task 9 (R89): the open join sheet.
+    pub join: Option<JoinSheet>,
+    /// Task 9 (R94): the open Settings sheet.
+    pub settings: Option<SettingsSheet>,
+    /// R95: the "may not have received the key" messages (`JoinAdmittedNoAck`). Not session state:
+    /// a new session keeps them, and they show on the main window only, after the next unlock.
+    pub notices: VecDeque<NoAckNotice>,
     /// The sync status of each vault. Not session state: sync runs while locked.
     pub sync: SyncMap,
     /// The macOS Local Network permission is denied (SQ32). Not session state.
@@ -265,6 +310,10 @@ impl UiState {
             folder_sheet: None,
             move_sheet: None,
             moving: None,
+            invite: None,
+            join: None,
+            settings: None,
+            notices: VecDeque::new(),
             sync: SyncMap::new(),
             lan_blocked: false,
             setup_error: None,
@@ -410,17 +459,17 @@ pub struct PasskeyForm {
     pub user_name: String,
 }
 
+/// A dialog of the main window. Task 9's no-ack message is not one: it waits in its own queue,
+/// `UiState::notices` (R95).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Modal {
-    /// Task 9.
+    /// Task 9: a join request (§6 step 3), in front of every other modal (R90).
     JoinConfirm {
         request: JoinRequestId,
         device_name: String,
         vault_name: String,
         sas: Sas,
     },
-    /// Task 9.
-    Info(String),
     Confirm {
         text: String,
         action: ConfirmAction,
@@ -453,7 +502,7 @@ enum Delivery {
 enum Outcome<R> {
     Done(R),
     Panicked,
-    /// The runtime shuts down (the app quits).
+    /// The runtime shuts down (the app quits), or the call was aborted (a cancelled join).
     Cancelled,
 }
 
@@ -502,6 +551,14 @@ impl<T: Transport> AppController<T> {
             secret: secret::SecretTrack::default(),
             folder_sheets: 0,
             move_serial: 0,
+            on_attention: None,
+            invite_serial: 0,
+            join_serial: 0,
+            late_invites: Vec::new(),
+            invite_cancels: 0,
+            leaving: HashSet::new(),
+            devices_token: 0,
+            devices_reads: 0,
             ui: UiState::new(page),
         }
     }
@@ -509,6 +566,12 @@ impl<T: Transport> AppController<T> {
     /// The bridge's re-render, called after each applied completion and each core event.
     pub fn set_on_change(&mut self, hook: impl Fn() + Send + Sync + 'static) {
         self.on_change = Some(Arc::new(hook));
+    }
+
+    /// R91: the hook of a new join request (`Followup::Attention`), on the UI thread. The bridge
+    /// brings the app forward in it (`platform::attention`); a test counts the calls.
+    pub fn set_on_attention(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.on_attention = Some(Arc::new(hook));
     }
 
     /// The rules of "Core and net-iroh API as built" (event order): a `Locked` ends the
@@ -545,10 +608,16 @@ impl<T: Transport> AppController<T> {
                     Vec::new()
                 }
             }
-            // The vault list drops the status of a vault that is no longer listed; Task 9
-            // reloads Settings → Devices. R7: a vault came or went, so the diagnostics too
-            // (while locked both answer `Err(Locked)`, a no-op, R35).
-            CoreEvent::VaultsChanged => vec![Followup::ReloadVaults, Followup::Diagnostics],
+            // The vault list drops the status of a vault that is no longer listed. R7: a vault
+            // came or went, so the diagnostics too (while locked both answer `Err(Locked)`, a
+            // no-op, R35). R94: Settings → Devices, while it is open (also a member change).
+            CoreEvent::VaultsChanged => {
+                let mut followups = vec![Followup::ReloadVaults, Followup::Diagnostics];
+                if self.ui.settings.is_some() {
+                    followups.push(Followup::Devices);
+                }
+                followups
+            }
             CoreEvent::ForkDetected { vault, .. } => {
                 // Core sends no `VaultsChanged` with it. The summary refreshes the fork banner
                 // (Task 5) and the own-identity warning near the edit controls (Task 6). While
@@ -565,46 +634,24 @@ impl<T: Transport> AppController<T> {
                 self.on_lan_blocked(blocked);
                 Vec::new()
             }
+            // Task 9 (`invite.rs`): after the last queued request, in front of every other
+            // modal, and a request for attention (R91).
             CoreEvent::JoinConfirm {
                 request,
                 device_name,
                 vault_name,
                 sas,
-            } => {
-                // After the last queued request, in front of every other modal.
-                let at = self
-                    .ui
-                    .modals
-                    .iter()
-                    .rposition(|m| matches!(m, Modal::JoinConfirm { .. }))
-                    .map_or(0, |i| i + 1);
-                self.ui.modals.insert(
-                    at,
-                    Modal::JoinConfirm {
-                        request,
-                        device_name,
-                        vault_name,
-                        sas,
-                    },
-                );
-                Vec::new()
-            }
-            CoreEvent::JoinConfirmClosed { request } => {
-                self.ui.modals.retain(
-                    |m| !matches!(m, Modal::JoinConfirm { request: r, .. } if *r == request),
-                );
-                Vec::new()
-            }
+            } => self.on_join_confirm(Modal::JoinConfirm {
+                request,
+                device_name,
+                vault_name,
+                sas,
+            }),
+            CoreEvent::JoinConfirmClosed { request } => self.on_join_confirm_closed(request),
             CoreEvent::JoinAdmittedNoAck {
                 device_name,
                 vault_name,
-            } => {
-                self.ui.modals.push_back(Modal::Info(format!(
-                    "{device_name} was added to {vault_name} but may not have received the \
-                     key. If it doesn't appear in sync, create a new invite."
-                )));
-                Vec::new()
-            }
+            } => self.on_no_ack(device_name, vault_name),
         }
     }
 
@@ -612,9 +659,19 @@ impl<T: Transport> AppController<T> {
     /// state must not stay on screen), then the page from `core.lock_state()`, then reloads of
     /// only what that state allows.
     pub fn on_events_lagged(&mut self) -> Vec<Followup> {
+        // R88: when core is still unlocked, the invite of the sheet that the new session takes
+        // stays valid: it is cancelled. (A lock burns every invite in core.)
+        let invite = self
+            .take_invite()
+            .filter(|_| self.node.core().lock_state() == LockState::Unlocked);
         self.new_session();
         self.ui.page = page_for(self.node.core().lock_state());
-        self.page_followups()
+        let mut followups = self.page_followups();
+        if let Some(code) = invite {
+            self.late_invites.push(code);
+            followups.push(Followup::CancelInvites);
+        }
+        followups
     }
 
     /// Selection (vault, folder, kind, entry), query, revealed value, edit form, list models
@@ -646,6 +703,13 @@ impl<T: Transport> AppController<T> {
         ui.folder_sheet = None;
         ui.move_sheet = None;
         ui.moving = None;
+        // Task 9 (R50): the invite code (core burns the invite on a lock), the join field (its
+        // join stops), the member lists. The no-ack messages stay (R95).
+        ui.invite = None;
+        if let Some(join) = ui.join.take() {
+            join.stop();
+        }
+        ui.settings = None;
     }
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,
@@ -752,13 +816,41 @@ impl<T: Transport> AppController<T> {
         fut: impl Future<Output = R> + Send + 'static,
         apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
     ) {
+        Self::spawn_async_call(this, rt, fut, None::<Finish<Self>>, apply);
+    }
+
+    /// `dispatch`, plus `finish` (as in `dispatch_blocking_finally`): it runs in every completion
+    /// of the call, also a stale one and after a panic, before the epoch check (Task 9: the end
+    /// of a leave, R93; of a join, R89).
+    pub(crate) fn dispatch_finally<R: Send + 'static>(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        fut: impl Future<Output = R> + Send + 'static,
+        finish: impl FnOnce(&mut Self) -> Vec<Followup> + Send + 'static,
+        apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
+    ) -> tokio::task::AbortHandle {
+        Self::spawn_async_call(this, rt, fut, Some(finish), apply)
+    }
+
+    /// `fut` as its own task, so that the returned handle aborts the call itself (R89: Cancel of
+    /// a join drops its `JoinSession`); an aborted call completes with nothing (no `finish`, no
+    /// `apply`), as at the runtime shutdown.
+    fn spawn_async_call<R: Send + 'static>(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        fut: impl Future<Output = R> + Send + 'static,
+        finish: Option<impl FnOnce(&mut Self) -> Vec<Followup> + Send + 'static>,
+        apply: impl FnOnce(&mut Self, R) -> Vec<Followup> + Send + 'static,
+    ) -> tokio::task::AbortHandle {
         let epoch = Self::guard(this).epoch;
         let ctl = Arc::clone(this);
         let then = rt.clone();
-        rt.spawn_ui(
-            async move { Outcome::of(tokio::spawn(fut).await) },
-            move |outcome| Self::complete(&ctl, &then, epoch, outcome, None::<Finish<Self>>, apply),
-        );
+        let call = rt.spawn_task(fut);
+        let abort = call.abort_handle();
+        rt.spawn_ui(async move { Outcome::of(call.await) }, move |outcome| {
+            Self::complete(&ctl, &then, epoch, outcome, finish, apply);
+        });
+        abort
     }
 
     /// The UI-thread half of `dispatch`, `dispatch_blocking` and `dispatch_blocking_finally`.
@@ -773,7 +865,7 @@ impl<T: Transport> AppController<T> {
         let result = match outcome {
             Outcome::Done(result) => Some(result),
             Outcome::Panicked => None,
-            // The runtime shuts down (the app quits): nothing runs.
+            // The runtime shuts down (the app quits), or the call was aborted: nothing runs.
             Outcome::Cancelled => return,
         };
         let mut c = Self::guard(ctl);
@@ -832,6 +924,18 @@ impl<T: Transport> AppController<T> {
                 Followup::LoadDetail => Self::load_detail(this, rt),
                 Followup::ClipboardTimer { copy } => Self::clipboard_timer(this, rt, copy),
                 Followup::MeasureSecret => Self::measure_later(this, rt),
+                Followup::CreateInvite { serial } => Self::create_invite(this, rt, serial),
+                Followup::CancelInvites => Self::cancel_late_invites(this, rt),
+                Followup::JoinedName { serial, vault } => {
+                    Self::load_joined_name(this, rt, serial, vault);
+                }
+                Followup::Devices => Self::load_devices(this, rt),
+                Followup::Attention => {
+                    let hook = Self::guard(this).on_attention.clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
             }
         }
     }

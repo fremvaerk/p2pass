@@ -1,0 +1,81 @@
+// The join sheet (Task 9, §6, §8: "join (… paste string)"). Layout, styling and bindings only:
+// the bridge maps the controller's `JoinVm` into `JoinState` (`bridge::render_join`), and no
+// `changed` handler here calls back into Rust (Task 3 m7).
+//
+// R89: the "Invite code" field takes a paste of several lines (core drops the white space around
+// the code); each edit goes to the controller, which holds the code and decides whether "Join"
+// is enabled. While the join runs the field and "Join" are disabled and Cancel aborts it; the
+// sheet shows the code of the session ("Code: 123 456 — check that the other Mac shows the same
+// code") and "Waiting for the other Mac…", then the result. A new session empties the field
+// (R50, `TextArea`).
+
+import { Theme } from "theme.slint";
+import { Sheet } from "widgets/sheet.slint";
+import { TextArea } from "widgets/text_area.slint";
+
+export global JoinState {
+    in property <bool> open;
+    // While the join waits for the other Mac: the code line; else empty.
+    in property <string> code-line;
+    // "Waiting for the other Mac…", the text of a failed join (`error`), or "Joined <vault>".
+    in property <string> status;
+    in property <bool> error;
+    // A join runs: the field and "Join" are disabled.
+    in property <bool> busy;
+    in property <bool> can-join;
+    // The join succeeded: only "Done".
+    in property <bool> done;
+
+    callback code-edited(string);
+    callback join(string);
+    callback cancel();
+}
+
+export component JoinSheet inherits Sheet {
+    title: "Join a vault";
+    card-width: 460px;
+    cancel-text: JoinState.done ? "" : "Cancel";
+    confirm-text: JoinState.done ? "Done" : (JoinState.busy ? "Joining…" : "Join");
+    confirm-enabled: JoinState.done || JoinState.can-join;
+    dismissed => {
+        JoinState.cancel();
+    }
+    cancel => {
+        JoinState.cancel();
+    }
+    confirm => {
+        if JoinState.done {
+            JoinState.cancel();
+        } else {
+            JoinState.join(field.text);
+        }
+    }
+
+    field := TextArea {
+        visible: !JoinState.done;
+        height: JoinState.done ? 0px : 96px;
+        label: "Invite code";
+        enabled: !JoinState.busy;
+        init => {
+            self.focus();
+        }
+        edited(text) => {
+            JoinState.code-edited(text);
+        }
+    }
+
+    if JoinState.code-line != "": Text {
+        text: JoinState.code-line;
+        color: Theme.text;
+        font-size: 15px;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+
+    if JoinState.status != "": Text {
+        text: JoinState.status;
+        color: JoinState.error ? Theme.danger : Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+}

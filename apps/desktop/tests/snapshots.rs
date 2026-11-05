@@ -45,21 +45,23 @@ use p2pass_core::transport::mem::MemNetwork;
 use p2pass_core::transport::mem::MemTransport;
 use p2pass_desktop::bridge;
 use p2pass_desktop::controller::{
-    AppController, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm, EditForm,
-    EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice, FolderSheetVm, Followup,
-    GeneratorOptions, GeneratorState, KindForm, LoginForm, MainVm, MoveSheet, MoveSheetVm,
-    MoveTarget, OnlineCheck, Page as CtlPage, RowKey, SecretFieldForm, SecretForm, SidebarRow,
-    TotpVm, VaultStatusVm, VaultView,
+    AppController, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm, DeviceRowVm,
+    EditForm, EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice, FolderSheetVm,
+    Followup, GeneratorOptions, GeneratorState, InviteSheet, InviteState as Invite, InviteVm,
+    JoinConfirmVm, JoinVm, KindForm, LoginForm, MainVm, MoveSheet, MoveSheetVm, MoveTarget,
+    NoticeVm, OnlineCheck, Page as CtlPage, RowKey, SecretFieldForm, SecretForm, SettingsSection,
+    SettingsSheet, SettingsVm, SidebarRow, TotpVm, VaultMembers, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
-    Card, Clock, Core, CoreConfig, Diagnostics, Entry, EntryBody, EntryId, EntrySummary, Folder,
-    FolderSummary, KdfParams, KeyStore, Kind, Login, Node, Secret, SecretField, SecretValue,
-    VaultId, VaultSummary, code,
+    Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
+    Folder, FolderSummary, JoinRequestId, KdfParams, KeyStore, Kind, Login, MemberInfo, Node,
+    PeerId, Secret, SecretField, SecretValue, VaultId, VaultSummary, code,
 };
 use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{
-    AppWindow, DetailState, EditState, MainState, Page, SecretEditState, Session,
+    AppWindow, DetailState, EditState, InviteState, JoinConfirmState, JoinState, MainState, Page,
+    SecretEditState, Session, SettingsState,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
@@ -291,6 +293,28 @@ fn main() {
         )
     });
 
+    // Task 9: the invite sheet (a fixed code at a fixed time: the QR code and the countdown are
+    // the same on every run), a join request over an open edit form, a join that waits for the
+    // other Mac, and Settings → Devices.
+    snapshot("invite-sheet", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_invite(app, Some(&invite_vm()));
+    });
+    snapshot("join-confirm", |app| {
+        show_main(app, &with_detail(4, login_detail()));
+        bridge::render_edit(app, Some(&login_form_with_generator()), None, None);
+        bridge::render_folder_picker(app, &personal_folders(), 1);
+        bridge::render_join_confirm(app, Some(&join_confirm_vm()), None);
+    });
+    snapshot("join-waiting", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_join(app, Some(&join_waiting_vm()));
+    });
+    snapshot("settings-devices", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_settings(app, Some(&settings_vm()));
+    });
+
     check("comparison_self_test", comparison_self_test);
     check(
         "password_field_hides_text_from_accessibility",
@@ -356,6 +380,11 @@ fn main() {
     check(
         "move_picker_gives_the_focus_back",
         move_picker_gives_the_focus_back,
+    );
+    check("pairing_sheets_clear_on_lock", pairing_sheets_clear_on_lock);
+    check(
+        "pairing_actions_reach_their_callbacks",
+        pairing_actions_reach_their_callbacks,
     );
     finish();
 }
@@ -445,6 +474,7 @@ fn row(key: RowKey, label: &str, count: usize, depth: u8) -> SidebarRow {
         label: label.into(),
         count,
         depth,
+        leaving: false,
     }
 }
 
@@ -3230,9 +3260,9 @@ fn folder_sheets_clear_on_lock() -> Result<String, String> {
 }
 
 /// Each new control of Task 8 calls its callback with the right argument: the hidden row actions
-/// (in the accessibility tree), a real click on a row's "+" (its action, not the row's select),
-/// "Move to vault…", a target of the picker, Save and Cancel of the folder sheet, and a choice of
-/// the Folder picker.
+/// (in the accessibility tree), a real click on a vault row's "…" and Return on its "New folder…"
+/// (its action, not the row's select; Task 9 moved it into the menu), "Move to vault…", a target
+/// of the picker, Save and Cancel of the folder sheet, and a choice of the Folder picker.
 fn folder_actions_reach_their_callbacks() -> Result<String, String> {
     let app = shown_window(Page::Main);
     let shown = MainVm {
@@ -3266,16 +3296,22 @@ fn folder_actions_reach_their_callbacks() -> Result<String, String> {
         .on_move_to_vault(mark("move-to-vault"));
     app.global::<EditState>().on_pick_folder(log("pick"));
 
-    one_button(&app, "New folder in Personal")?.invoke_accessible_default_action();
+    // Task 9 (R87): "New folder…" is the first choice of the vault row's menu.
+    one_button(&app, "Actions for Personal")?.invoke_accessible_default_action();
+    settle();
+    one_button(&app, "New folder…")?.invoke_accessible_default_action();
+    settle();
     for item in ["Rename folder…", "Delete folder…"] {
         one_button(&app, "Actions for Dev")?.invoke_accessible_default_action();
         settle();
         one_button(&app, item)?.invoke_accessible_default_action();
         settle();
     }
-    // A real click on the "+" of "Work": the new folder only, no select of the row.
+    // A real click on the "…" of "Work", then Return on its first choice, "New folder…": the new
+    // folder only, no select of the row.
     hover(&app, &sidebar_row_element(&app, "Work")?);
-    click(&app, &one_button(&app, "New folder in Work")?);
+    click(&app, &one_button(&app, "Actions for Work")?);
+    press(&app, Key::Return);
     one_button(&app, "Move to vault…")?.invoke_accessible_default_action();
 
     bridge::render_main(
@@ -3353,8 +3389,8 @@ fn folder_actions_reach_their_callbacks() -> Result<String, String> {
         return Err(format!("calls {:?}, expected {expected:?}", calls.borrow()));
     }
     Ok(
-        " (New folder ×2, Rename, Delete, a click on \"+\" without a select, Move to vault…, a \
-        target, Save, Cancel, a Folder choice)"
+        " (New folder ×2, Rename, Delete, a click on \"…\" and Return on \"New folder…\" without a \
+        select, Move to vault…, a target, Save, Cancel, a Folder choice)"
             .into(),
     )
 }
@@ -3362,8 +3398,9 @@ fn folder_actions_reach_their_callbacks() -> Result<String, String> {
 /// R82: each popup works with the keyboard alone, through real key events: a click on its button
 /// opens it with the keyboard in it; Escape closes it with no choice and gives the keyboard back
 /// to the button; Space on the button opens it again; Down moves to the next choice and Return
-/// chooses it. The folder menu of a sidebar row, the Folder picker of a form and the new-item
-/// menu; and the target list of "Move to vault…", which has the keyboard when its sheet opens.
+/// chooses it. The folder menu of a sidebar row, the vault menu of a vault row and the "+" menu of
+/// the sidebar (Task 9), the Folder picker of a form and the new-item menu; and the target list
+/// of "Move to vault…", which has the keyboard when its sheet opens.
 fn popups_work_with_the_keyboard() -> Result<String, String> {
     let app = shown_window(Page::Main);
     let shown = MainVm {
@@ -3385,6 +3422,11 @@ fn popups_work_with_the_keyboard() -> Result<String, String> {
     main.on_new_entry({
         let calls = Rc::clone(&calls);
         move |kind| calls.borrow_mut().push(format!("new {kind}"))
+    });
+    main.on_invite_device(log("invite"));
+    main.on_open_join({
+        let calls = Rc::clone(&calls);
+        move || calls.borrow_mut().push("open-join".into())
     });
     main.on_move_target_chosen(log("target"));
     main.on_cancel_move({
@@ -3424,6 +3466,17 @@ fn popups_work_with_the_keyboard() -> Result<String, String> {
         "the folder menu",
         &one_button(&app, "Actions for Dev")?,
         ("Rename folder…", AccessibleRole::Button),
+    )?;
+    // Task 9 (R87): the vault row's menu and the "+" menu of the sidebar.
+    operate(
+        "the vault menu",
+        &one_button(&app, "Actions for Personal")?,
+        ("New folder…", AccessibleRole::Button),
+    )?;
+    operate(
+        "the add menu",
+        &one_button(&app, "Add a vault")?,
+        ("New vault…", AccessibleRole::Button),
     )?;
     operate(
         "the new-item menu",
@@ -3476,6 +3529,8 @@ fn popups_work_with_the_keyboard() -> Result<String, String> {
             "delete {}",
             RowKey::Folder(vault_id(1), entry_id(10)).token()
         ),
+        format!("invite {}", RowKey::Vault(vault_id(1)).token()),
+        "open-join".to_owned(),
         "new 4".to_owned(),
         format!("pick {}", entry_id(11).to_hex()),
         "cancel-move".into(),
@@ -3485,8 +3540,8 @@ fn popups_work_with_the_keyboard() -> Result<String, String> {
         return Err(format!("calls {:?}, expected {expected:?}", calls.borrow()));
     }
     Ok(
-        " (folder menu, new-item menu, Folder picker: click, Escape, Space, Down, Return; the \
-        move targets: Escape, Down, Return)"
+        " (folder menu, vault menu, add menu, new-item menu, Folder picker: click, Escape, Space, \
+        Down, Return; the move targets: Escape, Down, Return)"
             .into(),
     )
 }
@@ -3670,6 +3725,387 @@ fn move_picker_gives_the_focus_back() -> Result<String, String> {
         opens it again)"
             .into(),
     )
+}
+
+// ---------------------------------------------------------- Task 9: invite, join, devices
+
+/// A fixed invite code of the length a real one has (its QR code is version 15 or so).
+fn fixed_code() -> String {
+    const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let body: String = (0..560u32)
+        .map(|i| char::from(BASE32[(i * 11 + i / 3) as usize % 32]))
+        .collect();
+    format!("P2PASS1:{body}")
+}
+
+static FIXED_CODE: OnceLock<String> = OnceLock::new();
+
+/// The invite sheet of "Personal" with the fixed code, 9:41 before it expires.
+fn invite_vm() -> InviteVm<'static> {
+    InviteVm {
+        serial: 1,
+        vault: "Personal".into(),
+        code: Some(FIXED_CODE.get_or_init(fixed_code).as_str()),
+        countdown: "Expires in 9:41".into(),
+        message: String::new(),
+        counting: true,
+    }
+}
+
+const JOIN_TEXT: &str = "Mac B wants to join Personal. Code: 123 456 — does the joining device \
+                         show the same code? Allow?";
+
+fn join_confirm_vm() -> JoinConfirmVm {
+    JoinConfirmVm {
+        request: JoinRequestId(7),
+        device: "Mac B".into(),
+        vault: "Personal".into(),
+        code: "123 456".into(),
+        label: JOIN_TEXT.into(),
+    }
+}
+
+fn join_waiting_vm() -> JoinVm {
+    JoinVm {
+        code_line: "Code: 123 456 — check that the other Mac shows the same code".into(),
+        status: "Waiting for the other Mac…".into(),
+        error: false,
+        busy: true,
+        can_join: false,
+        done: false,
+    }
+}
+
+/// "Personal" with this Mac, a named Mac and one with no name (its id's first 8 hex
+/// characters); "Work" with this Mac alone.
+fn settings_vm() -> SettingsVm {
+    let row = |text: &str, detail: &str, heading: bool| DeviceRowVm {
+        text: text.into(),
+        detail: detail.into(),
+        heading,
+    };
+    SettingsVm {
+        sections: vec!["Devices".into()],
+        section: 0,
+        rows: vec![
+            row("Personal", "", true),
+            row("Mac A", "This Mac", false),
+            row("Mac B", "", false),
+            row("3f2a9c1e", "", false),
+            row("Work", "", true),
+            row("Mac A", "This Mac", false),
+        ],
+        message: String::new(),
+    }
+}
+
+/// R50 (R36 extended) for Task 9: the invite sheet (its code and QR code), the join sheet (a
+/// typed code in its field) and Settings → Devices (member names) live in globals that outlive
+/// the page. After a lock, `render` leaves their strings blank, the QR image empty, every model
+/// empty and the field gone, and no element of the window exposes the code or a name. The no-ack
+/// message waits (R95), but not on the lock screen.
+fn pairing_sheets_clear_on_lock() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, _core) = real_controller(dir.path())?;
+    let vault = vault_id(1);
+    let code = fixed_code();
+    c.ui.invite = Some(InviteSheet {
+        vault,
+        serial: 3,
+        state: Invite::Ready {
+            code: Zeroizing::new(code.clone()),
+            expires_at: u64::MAX,
+        },
+    });
+    c.ui.settings = Some(SettingsSheet {
+        section: SettingsSection::Devices,
+        devices: Some(vec![VaultMembers {
+            vault,
+            name: "Work".into(),
+            members: vec![MemberInfo {
+                peer: PeerId([0x3f; 32]),
+                name: Some("Mac Zed".into()),
+                is_self: false,
+            }],
+        }]),
+        error: None,
+    });
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let (invite, settings) = (app.global::<InviteState>(), app.global::<SettingsState>());
+    if invite.get_code() != code.as_str() || invite.get_qr().size().width == 0 {
+        return Err("the invite sheet does not show its code and QR code".into());
+    }
+    if settings.get_rows().row_count() != 2 {
+        return Err("Settings → Devices does not list the member".into());
+    }
+    // The join sheet over it, typed into (its own render, as each edit does).
+    c.ui.invite = None;
+    c.ui.settings = None;
+    c.open_join();
+    bridge::render(&app, &c);
+    settle();
+    click(&app, &one_field(&app, "Invite code")?);
+    type_text(&app, "P2PASS1:TYPEDSECRET");
+    c.set_join_code(Zeroizing::new("P2PASS1:TYPEDSECRET".into()));
+    if one_field(&app, "Invite code")?
+        .accessible_value()
+        .as_deref()
+        != Some("P2PASS1:TYPEDSECRET")
+    {
+        return Err("the join field does not hold the typed code".into());
+    }
+    // Every sheet at once, then the lock.
+    c.ui.invite = Some(InviteSheet {
+        vault,
+        serial: 4,
+        state: Invite::Ready {
+            code: Zeroizing::new(code.clone()),
+            expires_at: u64::MAX,
+        },
+    });
+    let followups = c.handle_event(CoreEvent::JoinAdmittedNoAck {
+        device_name: "Mac Yod".into(),
+        vault_name: "Work".into(),
+    });
+    drop(followups);
+    bridge::render(&app, &c);
+    settle();
+
+    c.lock();
+    bridge::render(&app, &c);
+    settle();
+    let (join, confirm) = (app.global::<JoinState>(), app.global::<JoinConfirmState>());
+    let mut left: Vec<String> = [
+        ("invite code", invite.get_code()),
+        ("invite vault", invite.get_vault()),
+        ("countdown", invite.get_countdown()),
+        ("invite message", invite.get_message()),
+        ("join code line", join.get_code_line()),
+        ("join status", join.get_status()),
+        ("request device", confirm.get_device()),
+        ("no-ack device", confirm.get_notice_device()),
+        ("no-ack label", confirm.get_notice_label()),
+        ("settings message", settings.get_message()),
+    ]
+    .into_iter()
+    .filter(|(_, text)| !text.is_empty())
+    .map(|(what, text)| format!("{what} {text:?}"))
+    .collect();
+    for (what, on) in [
+        ("an open invite sheet", invite.get_open()),
+        ("a running countdown", invite.get_counting()),
+        ("an open join sheet", join.get_open()),
+        ("an open join request", confirm.get_open()),
+        ("an open no-ack message", confirm.get_notice_open()),
+        ("an open Settings sheet", settings.get_open()),
+    ] {
+        if on {
+            left.push(what.into());
+        }
+    }
+    let qr = invite.get_qr().size();
+    if qr.width > 0 || invite.get_qr_serial() != 0 {
+        left.push(format!("a QR image of {}x{}", qr.width, qr.height));
+    }
+    let rows = settings.get_rows().row_count();
+    if rows > 0 {
+        left.push(format!("{rows} device rows"));
+    }
+    let exposed = exposing(&app, &["P2PASS1", "TYPEDSECRET", "Mac Zed", "Mac Yod"]);
+    if exposed > 0 {
+        left.push(format!("{exposed} elements that expose the code or a name"));
+    }
+    let waits = c.ui.notices.len();
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    if !left.is_empty() {
+        return Err(format!(
+            "after the lock the window still holds: {}",
+            left.join(", ")
+        ));
+    }
+    if waits != 1 {
+        return Err(format!("R95: {waits} no-ack messages wait after the lock"));
+    }
+    Ok(
+        " (invite code and QR, a typed join field, member names, a no-ack message; then a lock: \
+        all empty, the message waits in the controller)"
+            .into(),
+    )
+}
+
+/// The controls of Task 9 call their callbacks with the right argument: the "+" menu (New vault…,
+/// Join a vault…), the vault menu (Invite a device…, Leave vault…; both refused while the vault
+/// leaves), the gear button, the invite sheet (Copy, ⌘C on the code, its 1 s tick, Close,
+/// Escape), the join sheet (each edit, Join with the field's text, Cancel), the join request
+/// (its accessible label is the whole sentence; Allow, Decline and Escape answer its request) and
+/// the no-ack message (OK).
+fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = |prefix: &'static str| {
+        let calls = Rc::clone(&calls);
+        move |arg: SharedString| calls.borrow_mut().push(format!("{prefix} {arg}"))
+    };
+    let mark = |what: &'static str| {
+        let calls = Rc::clone(&calls);
+        move || calls.borrow_mut().push(what.to_owned())
+    };
+    let main = app.global::<MainState>();
+    main.on_open_create_vault(mark("new-vault"));
+    main.on_open_join(mark("open-join"));
+    main.on_invite_device(log("invite"));
+    main.on_leave_vault(log("leave"));
+    main.on_open_settings(mark("settings"));
+    let invite = app.global::<InviteState>();
+    invite.on_copy(mark("copy"));
+    invite.on_close(mark("close-invite"));
+    invite.on_tick(mark("tick"));
+    let join = app.global::<JoinState>();
+    join.on_code_edited(log("edit"));
+    join.on_join(log("join"));
+    join.on_cancel(mark("cancel-join"));
+    let confirm = app.global::<JoinConfirmState>();
+    confirm.on_allow(log("allow"));
+    confirm.on_decline(log("decline"));
+    confirm.on_dismiss_notice(mark("dismiss-notice"));
+
+    let result = (|| {
+        let personal = RowKey::Vault(vault_id(1));
+        bridge::render_main(&app, &folders_vm());
+        settle();
+        for item in ["New vault…", "Join a vault…"] {
+            one_button(&app, "Add a vault")?.invoke_accessible_default_action();
+            settle();
+            one_button(&app, item)?.invoke_accessible_default_action();
+            settle();
+        }
+        for item in ["Invite a device…", "Leave vault…"] {
+            one_button(&app, "Actions for Personal")?.invoke_accessible_default_action();
+            settle();
+            one_button(&app, item)?.invoke_accessible_default_action();
+            settle();
+        }
+        one_button(&app, "Settings")?.invoke_accessible_default_action();
+        // While "Personal" leaves, its Invite and Leave are disabled.
+        let mut leaving = folders_vm();
+        if let Some(row) = leaving.sidebar.iter_mut().find(|r| r.key == personal) {
+            row.leaving = true;
+        }
+        bridge::render_main(&app, &leaving);
+        settle();
+        one_button(&app, "Actions for Personal")?.invoke_accessible_default_action();
+        settle();
+        for item in ["Invite a device…", "Leave vault…"] {
+            one_button(&app, item)?.invoke_accessible_default_action();
+            settle();
+        }
+        press(&app, Key::Escape);
+
+        // The invite sheet: Copy, ⌘C in the code, the tick (the clock moves 60 s per settle),
+        // Close, Escape.
+        bridge::render_main(&app, &folders_vm());
+        bridge::render_invite(&app, Some(&invite_vm()));
+        settle();
+        one_button(&app, "Copy invite code")?.invoke_accessible_default_action();
+        click(&app, &one_field(&app, "Invite code")?);
+        command(&app, "c");
+        one_button(&app, "Close")?.invoke_accessible_default_action();
+        // From the code field (it has the keyboard): Escape reaches the sheet.
+        press(&app, Key::Escape);
+        bridge::render_invite(&app, None);
+        settle();
+
+        // The join sheet: typing, Join, Cancel.
+        bridge::render_join(
+            &app,
+            Some(&JoinVm {
+                code_line: String::new(),
+                status: String::new(),
+                error: false,
+                busy: false,
+                can_join: true,
+                done: false,
+            }),
+        );
+        settle();
+        click(&app, &one_field(&app, "Invite code")?);
+        type_text(&app, "P2");
+        one_button(&app, "Join")?.invoke_accessible_default_action();
+        one_button(&app, "Cancel")?.invoke_accessible_default_action();
+        bridge::render_join(&app, None);
+        settle();
+
+        // The join request: its label, Allow, Decline, Escape; then the no-ack message.
+        bridge::render_join_confirm(&app, Some(&join_confirm_vm()), None);
+        settle();
+        let dialogs: Vec<_> = ElementHandle::find_by_accessible_label(&app, JOIN_TEXT)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+            .collect();
+        if dialogs.len() != 1 {
+            return Err(format!(
+                "{} dialogs are labelled with the sentence",
+                dialogs.len()
+            ));
+        }
+        one_button(&app, "Allow")?.invoke_accessible_default_action();
+        one_button(&app, "Decline")?.invoke_accessible_default_action();
+        press(&app, Key::Escape);
+        bridge::render_join_confirm(
+            &app,
+            None,
+            Some(&NoticeVm {
+                device: "Mac B".into(),
+                vault: "Personal".into(),
+                label: "Mac B was added to Personal but may not have received the key. If it \
+                        doesn't appear in sync, create a new invite."
+                    .into(),
+            }),
+        );
+        settle();
+        one_button(&app, "OK")?.invoke_accessible_default_action();
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+
+    let personal = RowKey::Vault(vault_id(1)).token();
+    let calls = calls.borrow();
+    let ticks = calls.iter().filter(|c| *c == "tick").count();
+    let rest: Vec<&String> = calls.iter().filter(|c| *c != "tick").collect();
+    let expected = [
+        "new-vault".to_owned(),
+        "open-join".into(),
+        format!("invite {personal}"),
+        format!("leave {personal}"),
+        "settings".into(),
+        "copy".into(),
+        "copy".into(),
+        "close-invite".into(),
+        "close-invite".into(),
+        "edit P".into(),
+        "edit P2".into(),
+        "join P2".into(),
+        "cancel-join".into(),
+        "allow 7".into(),
+        "decline 7".into(),
+        "decline 7".into(),
+        "dismiss-notice".into(),
+    ];
+    if rest != expected.iter().collect::<Vec<_>>() {
+        return Err(format!("calls {rest:?}, expected {expected:?}"));
+    }
+    if ticks == 0 {
+        return Err("the countdown never ticked".into());
+    }
+    Ok(format!(
+        " (add menu, vault menu, disabled while leaving, Settings, invite Copy/⌘C/tick ×{ticks}/\
+        Close/Escape, join edits/Join/Cancel, the request's sentence label, Allow/Decline/Escape, \
+        the no-ack OK)"
+    ))
 }
 
 // ---------------------------------------------------------------------------------- harness

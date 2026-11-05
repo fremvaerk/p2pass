@@ -15,6 +15,9 @@ p2pass-net-iroh = { path = "../../crates/net-iroh" }
 slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "accessibility"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
 zeroize = "1.9.1"
+# The QR code of an invite (Task 9, `qr.rs`). No default features: they add the `image` crate,
+# SVG and PIC output; the module matrix is enough.
+qrcode = { version = "0.14.1", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The clipboard of the Copy action (Task 6). No default features: they add image support.
@@ -26,7 +29,7 @@ rfd = "0.17.2"
 libc = "0.2.191"
 block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSRunningApplication", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSHost", "NSNotification", "NSOperation", "NSString", "NSURL"] }
 
 [dev-dependencies]
@@ -43,6 +46,9 @@ p2pass-core = { path = "../../crates/core", features = ["mem-transport", "testut
 # debug builds.
 i-slint-backend-testing = "=1.18.1"
 png = "0.18"
+# Reads the QR code of `qr::encode` back in its test (Task 9). No default features: they add the
+# `image` crate.
+rqrr = { version = "0.11.0", default-features = false }
 tempfile = "3.27.0"
 
 [build-dependencies]

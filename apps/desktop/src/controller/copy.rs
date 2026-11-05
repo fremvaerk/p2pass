@@ -66,8 +66,9 @@ impl<T: Transport> AppController<T> {
         }
     }
 
-    /// On the UI thread: the clipboard write, its number, and the followup of its timer.
-    fn write_clipboard(&mut self, value: &str) -> Vec<Followup> {
+    /// On the UI thread: the clipboard write, its number, and the followup of its timer. Task 9's
+    /// invite code goes through here too.
+    pub(super) fn write_clipboard(&mut self, value: &str) -> Vec<Followup> {
         if let Err(e) = self.clipboard.set_text(value) {
             self.ui.toast = Some(format!("Could not copy: {e}"));
             return Vec::new();

@@ -29,18 +29,19 @@ use p2pass_core::testutil::{
 use p2pass_core::transport::mem::{MemNetwork, MemTransport};
 use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
-    AppController, Banner, BannerAction, CardForm, ConfirmAction, DetailVm, EditForm, EntryDetail,
-    EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget, FolderChoice, FolderSheet,
-    FolderSheetVm, Followup, GeneratorOptions, IdentityForm, KindForm, LOCAL_NETWORK_SETTINGS_URL,
-    LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, OnlineCheck,
-    Page, PasskeyForm, RowKey, SecretFieldForm, SecretForm, SidebarRow, SlowTimerProbe, SshKeyForm,
-    Timing, VaultStatusVm, VaultView,
+    AppController, Banner, BannerAction, CardForm, ConfirmAction, ConfirmVm, DetailVm, DeviceRowVm,
+    EditForm, EntryDetail, EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget, FolderChoice,
+    FolderSheet, FolderSheetVm, Followup, GeneratorOptions, IdentityForm, InviteSheet, InviteState,
+    JoinEnd, JoinStage, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet,
+    MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PasskeyForm, RowKey,
+    SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SidebarRow, SlowTimerProbe,
+    SshKeyForm, Timing, VaultMembers, VaultStatusVm, VaultView, join_text,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
     Error, Folder, FolderFilter, Identity, JoinRequestId, KdfParams, KeyStore, Kind, LockState,
     Login, MemberInfo, Mode, Node, Passkey, PeerId, Sas, Secret, SecretField, SecretValue, SshKey,
-    SyncStatus, VaultId, VaultSummary, code,
+    SyncStatus, TransportError, VaultId, VaultSummary, code,
 };
 use p2pass_desktop::platform::clipboard::{Clipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
@@ -420,6 +421,26 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
         entry,
         title: "bank".into(),
     });
+    // Task 9: an invite with its code, a join field with a typed code, the member lists.
+    c.ui.invite = Some(InviteSheet {
+        vault,
+        serial: 1,
+        state: InviteState::Ready {
+            code: Zeroizing::new("P2PASS1:SECRETCODE".into()),
+            expires_at: u64::MAX,
+        },
+    });
+    c.open_join();
+    c.set_join_code(secret("P2PASS1:TYPEDCODE"));
+    c.ui.settings = Some(SettingsSheet {
+        section: SettingsSection::Devices,
+        devices: Some(vec![VaultMembers {
+            vault,
+            name: "Work".into(),
+            members: Vec::new(),
+        }]),
+        error: None,
+    });
 }
 
 fn assert_entry_state_cleared(c: &Ctl) {
@@ -443,6 +464,13 @@ fn assert_entry_state_cleared(c: &Ctl) {
     // Task 8.
     assert!(c.ui.folder_sheet.is_none(), "the folder sheet is gone");
     assert!(c.ui.move_sheet.is_none(), "the move sheet is gone");
+    // Task 9 (R50).
+    assert!(
+        c.ui.invite.is_none(),
+        "the invite sheet and its code are gone"
+    );
+    assert!(c.ui.join.is_none(), "the join sheet and its field are gone");
+    assert!(c.ui.settings.is_none(), "the member lists are gone");
 }
 
 #[test]
@@ -647,7 +675,7 @@ fn lagged_events_recover_lock_state() {
     assert_entry_state_cleared(&rig.guard(d));
 
     // While unlocked, a lag clears the entry state too, keeps the main window and reloads
-    // everything.
+    // everything; the invite of the sheet it took is cancelled (R88, Task 9).
     rig.core(d).unlock(PASSWORD).expect("unlock");
     rig.settle(|c| c.ui.page == Page::Main, WAIT);
     let before = {
@@ -667,7 +695,8 @@ fn lagged_events_recover_lock_state() {
         [
             Followup::ReloadStatus,
             Followup::ReloadAll,
-            Followup::Diagnostics
+            Followup::Diagnostics,
+            Followup::CancelInvites
         ]
     );
 
@@ -846,15 +875,22 @@ fn handle_event_rules() {
     );
 
     // A join request goes in front of every other modal, behind the requests before it.
-    c.ui.modals.push_back(Modal::Info("earlier".into()));
+    c.ui.modals.push_back(Modal::Confirm {
+        text: "earlier".into(),
+        action: ConfirmAction::DeleteEntry {
+            vault,
+            entry: EntryId::random(),
+        },
+    });
     let join = |n: u64| CoreEvent::JoinConfirm {
         request: JoinRequestId(n),
         device_name: format!("Mac {n}"),
         vault_name: "Work".into(),
         sas: Sas(111_222),
     };
-    assert_eq!(c.handle_event(join(1)), []);
-    assert_eq!(c.handle_event(join(2)), []);
+    // R91: each new request asks for attention.
+    assert_eq!(c.handle_event(join(1)), [Followup::Attention]);
+    assert_eq!(c.handle_event(join(2)), [Followup::Attention]);
     let requests: Vec<_> =
         c.ui.modals
             .iter()
@@ -880,6 +916,7 @@ fn handle_event_rules() {
     ));
     assert_eq!(c.ui.modals.len(), 2);
 
+    // R95: the no-ack message waits in its own queue, not among the modals.
     assert_eq!(
         c.handle_event(CoreEvent::JoinAdmittedNoAck {
             device_name: "Mac C".into(),
@@ -887,13 +924,13 @@ fn handle_event_rules() {
         }),
         []
     );
+    assert_eq!(c.ui.modals.len(), 2);
     assert_eq!(
-        c.ui.modals.back(),
-        Some(&Modal::Info(
-            "Mac C was added to Work but may not have received the key. If it doesn't appear \
-             in sync, create a new invite."
-                .into()
-        ))
+        c.ui.notices.back(),
+        Some(&NoAckNotice {
+            device_name: "Mac C".into(),
+            vault_name: "Work".into(),
+        })
     );
 
     let epoch = c.epoch();
@@ -901,6 +938,11 @@ fn handle_event_rules() {
     assert_eq!(c.ui.page, Page::Lock);
     assert_ne!(c.epoch(), epoch);
     assert!(c.ui.modals.is_empty());
+    assert_eq!(
+        c.ui.notices.len(),
+        1,
+        "R95: a new session keeps the message"
+    );
 }
 
 // ------------------------------------------------------------------ Task 4: onboarding, lock
@@ -1345,6 +1387,7 @@ fn sidebar_row(key: RowKey, label: &str, count: usize, depth: u8) -> SidebarRow 
         label: label.into(),
         count,
         depth,
+        leaving: false,
     }
 }
 
@@ -6294,4 +6337,892 @@ fn an_old_move_completion_keeps_a_newer_move() {
     new();
     rig.settle_on(d, |c| c.ui.moving.is_none(), WAIT);
     assert!(core.entry().get(work, bank.entry_id).is_ok(), "not moved");
+}
+
+// ---------------------------------------------------- Task 9: invite, join, leave, devices
+
+const PREPARING: &str = "Preparing the invite…";
+const NOT_SHAREABLE: &str = "This vault cannot be shared from this Mac.";
+const EXPIRED: &str = "This invite expired. Close this window and create a new invite.";
+const NOT_INVITE: &str = "This is not a p2pass invite code.";
+const REJECTED: &str = "Join was rejected";
+const RELAY_ONLY: &str =
+    "The other Mac is reachable only via relay — joining needs a direct connection";
+const UNREACHABLE: &str = "Could not reach the other Mac. Keep its invite open and try again.";
+const LOST: &str = "The connection to the other Mac was lost. Create a new invite and try again.";
+const JOIN_FAILED: &str = "Join failed. Try again with a new invite.";
+const WAITING: &str = "Waiting for the other Mac…";
+const NO_ACK_TEXT: &str = "Mac B was added to Work but may not have received the key. If it \
+                           doesn't appear in sync, create a new invite.";
+
+/// The time now in unix milliseconds (an invite's `expires_at`).
+fn now_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// The code of the invite sheet of `c`, once it shows one.
+fn shown_code(c: &Ctl) -> Option<String> {
+    c.invite_vm(now_ms())
+        .and_then(|vm| vm.code.map(str::to_owned))
+}
+
+/// The message of the invite sheet of `c` (empty while it shows a code).
+fn invite_message(c: &Ctl) -> Option<String> {
+    c.invite_vm(now_ms()).map(|vm| vm.message)
+}
+
+/// Opens the invite sheet of `vault` on device `d` and waits for its code.
+fn ready_invite(rig: &TestRig, d: usize, vault: VaultId) -> String {
+    AppController::open_invite(rig.ctl(d), &rig.handle(), vault);
+    rig.settle_on(d, |c| shown_code(c).is_some(), WAIT);
+    shown_code(&rig.guard(d)).expect("the invite code")
+}
+
+fn stage(c: &Ctl) -> Option<JoinStage> {
+    c.ui.join.as_ref().map(|j| j.stage.clone())
+}
+
+/// Device `d` opens the join sheet and joins with `code`.
+fn start_join(rig: &TestRig, d: usize, code: &str) {
+    rig.guard(d).open_join();
+    AppController::join_with_code(rig.ctl(d), &rig.handle(), secret(code));
+}
+
+/// The code that the joiner `d` shows, once it waits for the other Mac.
+fn waiting_code(rig: &TestRig, d: usize) -> Sas {
+    rig.settle_on(d, |c| matches!(stage(c), Some(JoinStage::Waiting(_))), WAIT);
+    match stage(&rig.guard(d)) {
+        Some(JoinStage::Waiting(sas)) => sas,
+        other => panic!("the join waits: {other:?}"),
+    }
+}
+
+/// The error text of the join sheet of `c`, once a join has ended with one.
+fn join_error(c: &Ctl) -> Option<&'static str> {
+    match c.ui.join.as_ref().map(|j| &j.stage) {
+        Some(JoinStage::Edit { error }) => *error,
+        _ => None,
+    }
+}
+
+/// The join requests that device `d` shows, front first.
+fn requests(c: &Ctl) -> Vec<(JoinRequestId, String, String)> {
+    c.ui.modals
+        .iter()
+        .filter_map(|m| match m {
+            Modal::JoinConfirm {
+                request,
+                device_name,
+                vault_name,
+                ..
+            } => Some((*request, device_name.clone(), vault_name.clone())),
+            Modal::Confirm { .. } => None,
+        })
+        .collect()
+}
+
+/// Counts the attention hook calls of device `d` (R91; no AppKit call in tests).
+fn count_attention(rig: &TestRig, d: usize) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    rig.guard(d).set_on_attention(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    calls
+}
+
+fn vault_ids(c: &Ctl) -> Vec<VaultId> {
+    c.ui.vaults.iter().map(|v| v.summary.id).collect()
+}
+
+/// §6, R88, R89, R90: Mac A invites, Mac B joins with the code (outer white space and a line
+/// break around it, as a paste gives it): both show one code, A allows, B lists the vault and
+/// says so, A's invite sheet closes, and A's Settings → Devices shows Mac B.
+#[test]
+fn invite_and_join_by_string_end_to_end() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let attention = count_attention(&rig, a);
+    let code = ready_invite(&rig, a, work);
+    assert!(code.starts_with("P2PASS1:"), "an invite code");
+    {
+        let c = rig.guard(a);
+        let vm = c.invite_vm(now_ms()).expect("the invite sheet");
+        assert_eq!(vm.vault, "Work");
+        assert!(vm.countdown.starts_with("Expires in "), "{}", vm.countdown);
+        assert_eq!(vm.message, "");
+    }
+    AppController::open_settings(rig.ctl(a), &rig.handle());
+
+    start_join(&rig, b, &format!("  {code}\n"));
+    let sas = waiting_code(&rig, b);
+    let shown = rig.guard(b).join_vm().expect("the join sheet");
+    assert_eq!(
+        shown.code_line,
+        format!("Code: {sas} — check that the other Mac shows the same code")
+    );
+    assert_eq!(shown.status, WAITING);
+    assert!(shown.busy && !shown.can_join && !shown.done);
+
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    let confirm = rig.guard(a).join_confirm_vm().expect("the join request");
+    assert_eq!(confirm.code, sas.to_string(), "both Macs show one code");
+    assert_eq!(
+        (confirm.device.as_str(), confirm.vault.as_str()),
+        ("Mac B", "Work")
+    );
+    assert_eq!(
+        confirm.label,
+        format!(
+            "Mac B wants to join Work. Code: {sas} — does the joining device show the same \
+             code? Allow?"
+        )
+    );
+    assert_eq!(
+        attention.load(Ordering::SeqCst),
+        1,
+        "one request, one signal"
+    );
+
+    AppController::allow_join(rig.ctl(a), &rig.handle(), confirm.request);
+    {
+        let c = rig.guard(a);
+        assert!(requests(&c).is_empty(), "the dialog leaves at once");
+        assert!(
+            c.ui.invite.is_none(),
+            "R88: the claimed invite's sheet closes"
+        );
+    }
+    rig.settle_on(
+        b,
+        |c| stage(c) == Some(JoinStage::Joined("Joined Work".into())),
+        WAIT,
+    );
+    let done = rig.guard(b).join_vm().expect("the join sheet");
+    assert_eq!(done.status, "Joined Work");
+    assert!(done.done && !done.busy);
+    rig.settle_on(
+        b,
+        |c| vault_ids(c) == [work] && c.ui.selected_vault == Some(work),
+        WAIT,
+    );
+    // A's Settings → Devices shows the new member (its `VaultsChanged`).
+    let member = |text: &str, detail: &str| DeviceRowVm {
+        text: text.into(),
+        detail: detail.into(),
+        heading: false,
+    };
+    rig.settle_on(
+        a,
+        |c| {
+            c.settings_vm()
+                .is_some_and(|vm| vm.rows.contains(&member("Mac B", "")))
+        },
+        WAIT,
+    );
+    let rows = rig.guard(a).settings_vm().expect("Settings").rows;
+    assert!(rows.contains(&member("Mac A", "This Mac")), "{rows:?}");
+}
+
+/// Review Focus 4: while Mac A edits an item, two join requests come (Mac B for Work, Mac C for
+/// Home): both go in front of the queued confirmation, in their order, the form stays as it was,
+/// and each asks for attention once. Declining the first shows the second.
+#[test]
+fn join_confirm_preempts_and_queues() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let home = rig.core(a).vault().create("Home").expect("create vault");
+    rig.settle_on(a, |c| c.ui.vaults.len() == 2, WAIT);
+    let (b, c3) = (rig.add_unlocked("Mac B"), rig.add_unlocked("Mac C"));
+    let attention = count_attention(&rig, a);
+
+    // A edits a new item, and a delete confirmation waits.
+    let followups = rig.guard(a).new_entry(Kind::Login);
+    AppController::run_followups(rig.ctl(a), &rig.handle(), followups);
+    let form = rig.guard(a).ui.edit.as_ref().map(|f| f.generation);
+    assert!(form.is_some(), "a form is open");
+    rig.guard(a).ui.modals.push_back(Modal::Confirm {
+        text: "Delete?".into(),
+        action: ConfirmAction::DeleteEntry {
+            vault: work,
+            entry: EntryId::random(),
+        },
+    });
+    let code_work = ready_invite(&rig, a, work);
+    // The sheet is one at a time: Home's invite comes from the node.
+    let code_home = rig.node(a).invite().create(home).expect("an invite").code;
+
+    start_join(&rig, b, &code_work);
+    rig.settle_on(a, |c| requests(c).len() == 1, WAIT);
+    start_join(&rig, c3, &code_home);
+    rig.settle_on(a, |c| requests(c).len() == 2, WAIT);
+    {
+        let c = rig.guard(a);
+        let shown: Vec<(String, String)> = requests(&c)
+            .into_iter()
+            .map(|(_, device, vault)| (device, vault))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Mac B".to_owned(), "Work".to_owned()),
+                ("Mac C".to_owned(), "Home".to_owned())
+            ]
+        );
+        assert_eq!(c.ui.modals.len(), 3);
+        assert!(matches!(c.ui.modals.back(), Some(Modal::Confirm { .. })));
+        assert_eq!(
+            c.ui.edit.as_ref().map(|f| f.generation),
+            form,
+            "the form stays"
+        );
+        assert_eq!(
+            c.join_confirm_vm().map(|vm| vm.device),
+            Some("Mac B".into())
+        );
+    }
+    assert_eq!(attention.load(Ordering::SeqCst), 2);
+
+    let first = requests(&rig.guard(a))[0].0;
+    AppController::decline_join(rig.ctl(a), &rig.handle(), first);
+    {
+        let c = rig.guard(a);
+        let vm = c.join_confirm_vm().expect("the second request");
+        assert_eq!((vm.device.as_str(), vm.vault.as_str()), ("Mac C", "Home"));
+        assert_eq!(c.ui.edit.as_ref().map(|f| f.generation), form);
+    }
+    rig.settle_on(b, |c| join_error(c) == Some(REJECTED), WAIT);
+    let second = requests(&rig.guard(a))[0].0;
+    AppController::allow_join(rig.ctl(a), &rig.handle(), second);
+    rig.settle_on(c3, |c| vault_ids(c) == [home], WAIT);
+    assert_eq!(
+        attention.load(Ordering::SeqCst),
+        2,
+        "no signal without a new request"
+    );
+}
+
+/// §6: Decline → the joiner says "Join was rejected" and holds no vault; the inviter's sheet
+/// closes (the invite was claimed and is burned).
+#[test]
+fn decline_shows_rejected_on_joiner() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let code = ready_invite(&rig, a, work);
+    start_join(&rig, b, &code);
+    waiting_code(&rig, b);
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    let request = rig.guard(a).join_confirm_vm().expect("the request").request;
+    AppController::decline_join(rig.ctl(a), &rig.handle(), request);
+    assert!(rig.guard(a).ui.invite.is_none(), "R88: the sheet closes");
+    rig.settle_on(b, |c| join_error(c) == Some(REJECTED), WAIT);
+    let c = rig.guard(b);
+    assert!(rig.core(b).vault().list().expect("list").is_empty());
+    let vm = c.join_vm().expect("the join sheet");
+    assert!(vm.error && vm.can_join && !vm.busy, "the field is back");
+    assert_eq!(vm.status, REJECTED);
+}
+
+/// R88: Close cancels the invite: a join with its code is rejected, and no request shows.
+#[test]
+fn closing_invite_sheet_cancels_invite() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let code = ready_invite(&rig, a, work);
+    AppController::close_invite(rig.ctl(a), &rig.handle());
+    assert!(rig.guard(a).ui.invite.is_none());
+    rig.settle_on(a, |c| c.invite_cancels() == 1, WAIT);
+    start_join(&rig, b, &code);
+    rig.settle_on(b, |c| join_error(c) == Some(REJECTED), WAIT);
+    assert!(
+        requests(&rig.guard(a)).is_empty(),
+        "no request reached the dialog"
+    );
+}
+
+/// §6 step 6, R95: the join stream breaks after Allow, inside `JoinAccepted` (a byte cut of the
+/// in-memory network): Mac A shows the spec's message, Mac B the lost-connection text.
+#[test]
+fn no_ack_shows_spec_message() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let code = ready_invite(&rig, a, work);
+    // The next stream between A and B is the join's (they share no vault). Its `JoinRequest` is
+    // about 160 bytes; `JoinAccepted` (two member records, the vault meta record and the sealed
+    // keys) is several hundred: the cut falls inside `JoinAccepted`.
+    rig.net
+        .cut_after_bytes(rig.core(a).peer_id(), rig.core(b).peer_id(), 400);
+    start_join(&rig, b, &code);
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    let request = rig.guard(a).join_confirm_vm().expect("the request").request;
+    assert!(rig.guard(a).notice_vm().is_none());
+    AppController::allow_join(rig.ctl(a), &rig.handle(), request);
+    rig.settle_on(a, |c| c.notice_vm().is_some(), WAIT);
+    let notice = rig.guard(a).notice_vm().expect("the message");
+    assert_eq!(
+        (notice.device.as_str(), notice.vault.as_str()),
+        ("Mac B", "Work")
+    );
+    assert_eq!(notice.label, NO_ACK_TEXT);
+    rig.settle_on(b, |c| join_error(c) == Some(LOST), WAIT);
+    rig.guard(a).dismiss_notice();
+    assert!(rig.guard(a).notice_vm().is_none());
+}
+
+/// R93: "Leave vault…" asks first (the brief's text); its confirm runs `node.leave`, the vault's
+/// actions are refused while it runs, and then the vault and its open form are gone and the
+/// first remaining vault's "All items" shows.
+#[test]
+fn leave_vault_removes_it_from_sidebar() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let home = rig.core(a).vault().create("Home").expect("create vault");
+    rig.settle_on(a, |c| c.ui.vaults.len() == 2, WAIT);
+    assert_eq!(rig.guard(a).ui.selected_vault, Some(work));
+    // A form of the vault is open.
+    let followups = rig.guard(a).new_entry(Kind::Login);
+    AppController::run_followups(rig.ctl(a), &rig.handle(), followups);
+    assert!(rig.guard(a).ui.edit.is_some());
+
+    rig.guard(a).leave_vault_prompt(work);
+    assert_eq!(
+        rig.guard(a).confirm_vm(),
+        Some(ConfirmVm {
+            title: "Leave vault".into(),
+            text: "Leave Work? This Mac deletes its copy. Other devices keep the vault.".into(),
+            confirm: "Leave".into(),
+        })
+    );
+    AppController::confirm_modal(rig.ctl(a), &rig.handle());
+    {
+        let mut c = rig.guard(a);
+        assert!(c.is_leaving(work));
+        assert!(
+            vault_rows(&vm(&c))
+                .iter()
+                .any(|r| r.key == RowKey::Vault(work) && r.leaving),
+            "the row shows the leave"
+        );
+        // A second leave and an invite are refused while it runs.
+        c.leave_vault_prompt(work);
+        assert!(c.ui.modals.is_empty(), "no second confirmation");
+    }
+    AppController::open_invite(rig.ctl(a), &rig.handle(), work);
+    assert!(
+        rig.guard(a).ui.invite.is_none(),
+        "no invite of a vault that leaves"
+    );
+
+    rig.settle_on(
+        a,
+        |c| !c.is_leaving(work) && vault_ids(c) == [home] && c.reads().idle,
+        WAIT,
+    );
+    let c = rig.guard(a);
+    assert_eq!(c.ui.selected_vault, Some(home));
+    assert_eq!(c.ui.selected_folder, FolderFilter::All);
+    assert!(c.ui.edit.is_none(), "the form of the left vault closed");
+    assert_eq!(
+        vault_rows(&vm(&c)),
+        [
+            sidebar_row(RowKey::Vault(home), "Home", 0, 0),
+            sidebar_row(RowKey::NoFolder(home), "No folder", 0, 1),
+        ]
+    );
+    let left: Vec<VaultId> = rig
+        .core(a)
+        .vault()
+        .list()
+        .expect("list")
+        .iter()
+        .map(|v| v.id)
+        .collect();
+    assert_eq!(left, [home]);
+}
+
+/// R93: the leave results that a real store cannot make on demand.
+#[test]
+fn leave_errors_have_their_texts() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let mut c = rig.guard(a);
+    let toast = |c: &mut Ctl, result: Result<(), Error>| {
+        c.ui.toast = None;
+        let followups = c.apply_leave(work, "Work", result);
+        (followups, c.ui.toast.clone())
+    };
+    assert_eq!(
+        toast(&mut c, Err(Error::Transport(TransportError::Timeout))),
+        (
+            Vec::new(),
+            Some("Could not leave Work now. Try again in a moment.".into())
+        )
+    );
+    assert_eq!(
+        toast(&mut c, Err(Error::NotFound)),
+        (vec![Followup::ReloadVaults], None)
+    );
+    assert_eq!(toast(&mut c, Err(Error::Locked)), (Vec::new(), None));
+    assert_eq!(
+        toast(&mut c, Err(Error::Storage("a core reason".into()))),
+        (Vec::new(), Some("Could not leave Work. Try again.".into()))
+    );
+    assert_eq!(vault_ids(&c), [work], "no error removes the vault");
+}
+
+/// R88: `create` errors: `NotFound` says so in the sheet; `Locked` closes it.
+#[test]
+fn invite_create_errors() {
+    let mut rig = TestRig::new();
+    let (a, _work) = add_with_vault(&mut rig);
+    AppController::open_invite(rig.ctl(a), &rig.handle(), VaultId::random());
+    rig.settle_on(
+        a,
+        |c| invite_message(c).as_deref() == Some(NOT_SHAREABLE),
+        WAIT,
+    );
+    assert!(shown_code(&rig.guard(a)).is_none());
+    AppController::close_invite(rig.ctl(a), &rig.handle());
+
+    // A lock between the online wait and `create` (no event pump: the session stays).
+    let (online, calls) = recording_check(Duration::from_millis(200));
+    let d = rig.add_device_with("Mac D", KdfParams::TEST, online, false);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.guard(d).ui.page = Page::Main;
+    let vault = rig.core(d).vault().create("Work").expect("create vault");
+    AppController::open_invite(rig.ctl(d), &rig.handle(), vault);
+    calls.recv_timeout(WAIT).expect("the online wait");
+    rig.core(d).lock();
+    rig.settle_on(d, |c| c.ui.invite.is_none(), WAIT);
+}
+
+/// R88: the online wait comes first, once, with 2 s; `create` follows its end (the result of the
+/// check does not matter: this one answers false).
+#[test]
+fn invite_waits_for_online_once_with_2s() {
+    let mut rig = TestRig::new();
+    let delay = Duration::from_millis(300);
+    let (online, calls) = recording_check(delay);
+    let d = rig.add_device_with("Mac A", KdfParams::TEST, online, true);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    let vault = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle_on(d, |c| c.ui.vaults.len() == 1, WAIT);
+
+    AppController::open_invite(rig.ctl(d), &rig.handle(), vault);
+    assert_eq!(invite_message(&rig.guard(d)).as_deref(), Some(PREPARING));
+    let (timeout, asked) = calls.recv_timeout(WAIT).expect("the online wait");
+    assert_eq!(timeout, Duration::from_secs(2));
+    rig.settle_on(d, |c| shown_code(c).is_some(), WAIT);
+    assert!(asked.elapsed() >= delay, "create came after the wait");
+    assert!(calls.try_recv().is_err(), "one wait");
+}
+
+/// R88: a ticket that comes for a sheet that is no longer open (a closed one, an older one) is
+/// cancelled at once: a join with its code is rejected.
+#[test]
+fn late_ticket_is_cancelled() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let ticket = rig.node(a).invite().create(work).expect("an invite");
+    let code = ticket.code.clone();
+    // An open sheet with another number keeps its state.
+    AppController::open_invite(rig.ctl(a), &rig.handle(), work);
+    let open = rig
+        .guard(a)
+        .ui
+        .invite
+        .as_ref()
+        .map(|s| s.serial)
+        .expect("a sheet");
+    let followups = rig.guard(a).invite_created(open + 100, Ok(ticket));
+    assert_eq!(followups, [Followup::CancelInvites]);
+    AppController::run_followups(rig.ctl(a), &rig.handle(), followups);
+    rig.settle_on(a, |c| c.invite_cancels() == 1, WAIT);
+    assert_eq!(
+        rig.guard(a).ui.invite.as_ref().map(|s| s.serial),
+        Some(open),
+        "the open sheet stays"
+    );
+    start_join(&rig, b, &code);
+    rig.settle_on(b, |c| join_error(c) == Some(REJECTED), WAIT);
+}
+
+/// R88: "Expires in m:ss" from `expires_at` against the clock; at 0:00 the code goes, the sheet
+/// says so, and the invite is cancelled (a join with its code is rejected). Copy goes through the
+/// copy path (its clear timer).
+#[test]
+fn invite_countdown_expiry_and_copy() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let code = ready_invite(&rig, a, work);
+    let expires_at = match rig.guard(a).ui.invite.as_ref().map(|s| &s.state) {
+        Some(InviteState::Ready { expires_at, .. }) => *expires_at,
+        _ => panic!("a ready invite"),
+    };
+    {
+        let mut c = rig.guard(a);
+        let at = |c: &Ctl, ms_left: u64| {
+            let vm = c.invite_vm(expires_at - ms_left).expect("the sheet");
+            (vm.countdown, vm.code.is_some())
+        };
+        assert_eq!(at(&c, 600_000), ("Expires in 10:00".into(), true));
+        assert_eq!(at(&c, 599_001), ("Expires in 10:00".into(), true));
+        assert_eq!(at(&c, 599_000), ("Expires in 9:59".into(), true));
+        assert_eq!(at(&c, 61_000), ("Expires in 1:01".into(), true));
+        assert_eq!(at(&c, 1), ("Expires in 0:01".into(), true));
+        let gone = c.invite_vm(expires_at + 5).expect("the sheet");
+        assert!(
+            gone.counting,
+            "the timer runs on until its tick drops the code"
+        );
+        assert_eq!(
+            (gone.code, gone.countdown, gone.message),
+            (None, String::new(), EXPIRED.into())
+        );
+
+        assert_eq!(
+            c.copy_invite(),
+            [Followup::ClipboardTimer { copy: 1 }],
+            "the copy path"
+        );
+        assert_eq!(rig.clipboard(a).text().as_deref(), Some(code.as_str()));
+    }
+    AppController::invite_tick(rig.ctl(a), &rig.handle(), expires_at - 2_000);
+    assert!(shown_code(&rig.guard(a)).is_some(), "not yet");
+    AppController::invite_tick(rig.ctl(a), &rig.handle(), expires_at);
+    {
+        let c = rig.guard(a);
+        assert!(matches!(
+            c.ui.invite.as_ref().map(|s| &s.state),
+            Some(InviteState::Expired)
+        ));
+        assert_eq!(invite_message(&c).as_deref(), Some(EXPIRED));
+        assert!(
+            !c.invite_vm(expires_at).expect("the sheet").counting,
+            "the timer stops"
+        );
+    }
+    rig.settle_on(a, |c| c.invite_cancels() == 1, WAIT);
+    start_join(&rig, b, &code);
+    rig.settle_on(b, |c| join_error(c) == Some(REJECTED), WAIT);
+}
+
+/// R89: each core result of a join to exactly one text of the brief (`join_text`, and the sheet
+/// through `apply_join`); `Locked` none. A success names the vault as the sidebar does.
+#[test]
+fn join_outcome_table() {
+    use TransportError::{Closed, Other, RelayOnly, Timeout, Unreachable};
+    let accept = |e: Error| JoinEnd::Accept(e);
+    let finish = |e: Error| JoinEnd::Finish(Err(e));
+    let t = |e: TransportError| Error::Transport(e);
+    let rows: Vec<(JoinEnd, Option<&str>)> = vec![
+        (
+            accept(Error::Schema("not a p2pass invite".into())),
+            Some(NOT_INVITE),
+        ),
+        (accept(Error::JoinRejected), Some(REJECTED)),
+        (finish(Error::JoinRejected), Some(REJECTED)),
+        (accept(t(RelayOnly)), Some(RELAY_ONLY)),
+        (finish(t(RelayOnly)), Some(RELAY_ONLY)),
+        (accept(t(Unreachable)), Some(UNREACHABLE)),
+        (accept(t(Timeout)), Some(UNREACHABLE)),
+        (accept(t(Closed)), Some(UNREACHABLE)),
+        (accept(t(Other("x".into()))), Some(UNREACHABLE)),
+        (finish(t(Unreachable)), Some(LOST)),
+        (finish(t(Timeout)), Some(LOST)),
+        (finish(t(Closed)), Some(LOST)),
+        (finish(t(Other("x".into()))), Some(LOST)),
+        (accept(Error::Locked), None),
+        (finish(Error::Locked), None),
+        (accept(Error::NotFound), Some(JOIN_FAILED)),
+        (accept(Error::Storage("x".into())), Some(JOIN_FAILED)),
+        (finish(Error::Protocol("x".into())), Some(JOIN_FAILED)),
+        (finish(Error::Storage("x".into())), Some(JOIN_FAILED)),
+    ];
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    let mut c = rig.guard(d);
+    for (end, text) in rows {
+        assert_eq!(join_text(&end), text, "{end:?}");
+        c.cancel_join();
+        c.open_join();
+        let serial = {
+            let sheet = c.ui.join.as_mut().expect("the sheet");
+            sheet.stage = JoinStage::Waiting(Sas(123_456));
+            sheet.serial
+        };
+        let followups = c.apply_join(serial, end);
+        assert_eq!(followups, []);
+        let expected = match text {
+            Some(text) => JoinStage::Edit { error: Some(text) },
+            // A lock: the sheet goes with its `Locked` event, so the result changes nothing.
+            None => JoinStage::Waiting(Sas(123_456)),
+        };
+        assert_eq!(stage(&c), Some(expected));
+    }
+
+    // A success: the vault's name from `vault().list()`, as the sidebar shows it.
+    let vault = VaultId::random();
+    let summary = |name: &str| VaultSummary {
+        id: vault,
+        name: name.into(),
+        entry_count: 0,
+        quarantined: 0,
+        allow_relay: false,
+        forked: Vec::new(),
+    };
+    for (name, text) in [("Work", "Joined Work"), ("", "Joined Unnamed vault")] {
+        c.cancel_join();
+        c.open_join();
+        let serial = c.ui.join.as_ref().expect("the sheet").serial;
+        assert_eq!(
+            c.apply_join(serial, JoinEnd::Finish(Ok(vault))),
+            [Followup::JoinedName { serial, vault }]
+        );
+        c.apply_joined_name(serial, vault, Ok(vec![summary(name)]));
+        assert_eq!(stage(&c), Some(JoinStage::Joined(text.into())));
+    }
+    // A result of an older join changes nothing.
+    c.cancel_join();
+    c.open_join();
+    let serial = c.ui.join.as_ref().expect("the sheet").serial;
+    c.apply_join(serial - 1, JoinEnd::Accept(Error::JoinRejected));
+    assert_eq!(stage(&c), Some(JoinStage::Edit { error: None }));
+}
+
+/// R89: "Join" needs a code; a blank one starts nothing.
+#[test]
+fn join_needs_a_code() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    rig.guard(d).open_join();
+    assert!(!rig.guard(d).join_vm().expect("the sheet").can_join);
+    rig.guard(d).set_join_code(secret(" \n "));
+    assert!(!rig.guard(d).join_vm().expect("the sheet").can_join);
+    AppController::join_with_code(rig.ctl(d), &rig.handle(), secret(" \n "));
+    assert_eq!(stage(&rig.guard(d)), Some(JoinStage::Edit { error: None }));
+    rig.guard(d).set_join_code(secret("P2PASS1:X"));
+    assert!(rig.guard(d).join_vm().expect("the sheet").can_join);
+}
+
+/// R89: Cancel while the join waits aborts it: the sheet closes with no text, and the inviter's
+/// dialog closes (the joiner's stream went with its `JoinSession`).
+#[test]
+fn cancel_aborts_a_waiting_join() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let code = ready_invite(&rig, a, work);
+    start_join(&rig, b, &code);
+    waiting_code(&rig, b);
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    rig.guard(b).cancel_join();
+    assert!(rig.guard(b).ui.join.is_none());
+    rig.settle_on(a, |c| c.join_confirm_vm().is_none(), WAIT);
+    assert!(
+        rig.guard(a).ui.invite.is_none(),
+        "R88: the claimed invite's sheet closes"
+    );
+    rig.drain();
+    let c = rig.guard(b);
+    assert!(c.ui.join.is_none() && c.ui.toast.is_none(), "no text");
+}
+
+/// R13, R89: the result of a join that a lock overtook (or an event lag: any new session) does
+/// not reach the sheet of the next session.
+#[test]
+fn join_result_after_a_lock_is_dropped() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    for lock in [true, false] {
+        if !lock {
+            rig.core(d).unlock(PASSWORD).expect("unlock");
+            rig.guard(d).ui.page = Page::Main;
+        }
+        start_join(&rig, d, "not an invite");
+        // The completion is posted (an undecodable code ends at once); the new session comes
+        // first.
+        let completion = rig.jobs.recv_timeout(WAIT).expect("the join's completion");
+        if lock {
+            rig.guard(d).lock();
+            assert_eq!(rig.guard(d).ui.page, Page::Lock);
+        } else {
+            let followups = rig.guard(d).on_events_lagged();
+            drop(followups);
+        }
+        assert!(
+            rig.guard(d).ui.join.is_none(),
+            "the sheet went with the session"
+        );
+        rig.guard(d).open_join();
+        completion();
+        let c = rig.guard(d);
+        assert_eq!(
+            stage(&c),
+            Some(JoinStage::Edit { error: None }),
+            "lock {lock}"
+        );
+        assert_eq!(c.ui.toast, None);
+        drop(c);
+        rig.guard(d).cancel_join();
+    }
+}
+
+/// R94: Settings → Devices lists each vault's members, loads when it opens, and reloads on
+/// `VaultsChanged` only while it is open.
+#[test]
+fn devices_reload_only_while_open() {
+    let mut rig = TestRig::new();
+    let (a, _work) = add_with_vault(&mut rig);
+    assert_eq!(
+        rig.guard(a).handle_event(CoreEvent::VaultsChanged),
+        [Followup::ReloadVaults, Followup::Diagnostics]
+    );
+    AppController::open_settings(rig.ctl(a), &rig.handle());
+    let row = |text: &str, detail: &str, heading: bool| DeviceRowVm {
+        text: text.into(),
+        detail: detail.into(),
+        heading,
+    };
+    rig.settle_on(
+        a,
+        |c| {
+            c.settings_vm().is_some_and(|vm| {
+                vm.rows == [row("Work", "", true), row("Mac A", "This Mac", false)]
+            })
+        },
+        WAIT,
+    );
+    let vm = rig.guard(a).settings_vm().expect("Settings");
+    assert_eq!((vm.sections, vm.section), (vec!["Devices".to_owned()], 0));
+    assert_eq!(
+        rig.guard(a).handle_event(CoreEvent::VaultsChanged),
+        [
+            Followup::ReloadVaults,
+            Followup::Diagnostics,
+            Followup::Devices
+        ]
+    );
+    rig.core(a).vault().create("Home").expect("create vault");
+    rig.settle_on(
+        a,
+        |c| {
+            c.settings_vm()
+                .is_some_and(|vm| vm.rows.first() == Some(&row("Home", "", true)))
+        },
+        WAIT,
+    );
+    rig.guard(a).close_settings();
+    let reads = rig.guard(a).devices_reads();
+    assert_eq!(
+        rig.guard(a).handle_event(CoreEvent::VaultsChanged),
+        [Followup::ReloadVaults, Followup::Diagnostics]
+    );
+    rig.core(a).vault().create("Lab").expect("create vault");
+    rig.settle_on(a, |c| c.ui.vaults.len() == 3 && c.reads().idle, WAIT);
+    assert_eq!(rig.guard(a).devices_reads(), reads, "no read while closed");
+}
+
+/// R95: the no-ack message that comes while locked waits; the lock screen does not show it, the
+/// main window does after the unlock.
+#[test]
+fn no_ack_message_waits_for_the_unlock() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    rig.guard(d).lock();
+    rig.settle_on(d, |c| c.ui.page == Page::Lock, WAIT);
+    let followups = rig.guard(d).handle_event(CoreEvent::JoinAdmittedNoAck {
+        device_name: "Mac B".into(),
+        vault_name: "Work".into(),
+    });
+    assert_eq!(followups, []);
+    assert!(rig.guard(d).notice_vm().is_none(), "not on the lock screen");
+    rig.core(d).unlock(PASSWORD).expect("unlock");
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    let notice = rig
+        .guard(d)
+        .notice_vm()
+        .expect("the message after the unlock");
+    assert_eq!(notice.label, NO_ACK_TEXT);
+}
+
+/// R92: the quit step drops every join request (no answer is sent) and keeps the rest.
+#[test]
+fn quit_drops_join_requests() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let mut c = rig.guard(d);
+    let join = |n: u64| CoreEvent::JoinConfirm {
+        request: JoinRequestId(n),
+        device_name: format!("Mac {n}"),
+        vault_name: "Work".into(),
+        sas: Sas(111_222),
+    };
+    let vault = VaultId::random();
+    c.ui.modals.push_back(Modal::Confirm {
+        text: "Delete?".into(),
+        action: ConfirmAction::DeleteEntry {
+            vault,
+            entry: EntryId::random(),
+        },
+    });
+    c.handle_event(join(1));
+    c.handle_event(join(2));
+    assert_eq!(c.ui.modals.len(), 3);
+    c.drop_join_confirms();
+    assert!(requests(&c).is_empty());
+    assert_eq!(c.ui.modals.len(), 1);
+    assert!(c.join_confirm_vm().is_none());
+}
+
+/// R91: one attention signal per new request, through the hook (no AppKit in tests); a closed
+/// request and other events give none.
+#[test]
+fn attention_once_per_new_request() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let attention = count_attention(&rig, d);
+    for (n, ev) in [
+        CoreEvent::JoinConfirm {
+            request: JoinRequestId(1),
+            device_name: "Mac B".into(),
+            vault_name: "Work".into(),
+            sas: Sas(1),
+        },
+        CoreEvent::JoinConfirmClosed {
+            request: JoinRequestId(1),
+        },
+        CoreEvent::JoinConfirm {
+            request: JoinRequestId(2),
+            device_name: "Mac C".into(),
+            vault_name: "Work".into(),
+            sas: Sas(2),
+        },
+        CoreEvent::VaultsChanged,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let followups = rig.guard(d).handle_event(ev);
+        AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+        let expected = if n < 2 { 1 } else { 2 };
+        assert_eq!(
+            attention.load(Ordering::SeqCst),
+            expected,
+            "after event {n}"
+        );
+    }
 }

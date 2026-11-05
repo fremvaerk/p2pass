@@ -723,7 +723,8 @@ impl<T: Transport> AppController<T> {
             .collect()
     }
 
-    fn vault_name(&self, vault: VaultId) -> Option<String> {
+    /// The name of `vault` as the sidebar shows it, if the vault list holds it.
+    pub(super) fn vault_name(&self, vault: VaultId) -> Option<String> {
         self.ui
             .vaults
             .iter()

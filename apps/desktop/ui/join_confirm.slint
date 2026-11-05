@@ -1,0 +1,183 @@
+// The join-confirm dialog and the no-ack message (Task 9, §6 steps 3 and 6, §8). Layout, styling
+// and bindings only: the bridge maps the controller's `JoinConfirmVm` and `NoticeVm` into
+// `JoinConfirmState` (`bridge::render_join_confirm`), and no `changed` handler here calls back
+// into Rust (Task 3 m7).
+//
+// R90: the sentence of §6, verbatim, in parts: the names (from another device: plain text that
+// elides, never styled text), the fixed words, and the code "123 456" in its own bold text. The
+// dialog's accessible label is the whole sentence. Allow and Decline answer the request the
+// dialog shows; Escape declines (a decline only burns the invite). It sits in front of any open
+// form or sheet, which stay underneath.
+//
+// R95: the no-ack message, the same way: its names apart, the sentence as the accessible label.
+
+import { Theme } from "theme.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
+import { Sheet } from "widgets/sheet.slint";
+
+export global JoinConfirmState {
+    in property <bool> open;
+    // The request the dialog answers (`JoinRequestId`, as text).
+    in property <string> request;
+    in property <string> device;
+    in property <string> vault;
+    // "123 456".
+    in property <string> code;
+    // The whole sentence.
+    in property <string> label;
+
+    in property <bool> notice-open;
+    in property <string> notice-device;
+    in property <string> notice-vault;
+    in property <string> notice-label;
+
+    callback allow(string);
+    callback decline(string);
+    callback dismiss-notice();
+}
+
+// A fixed part of a sentence: it never elides.
+component Words inherits Text {
+    color: Theme.text;
+    font-size: 13px;
+    vertical-alignment: center;
+    min-width: self.preferred-width;
+    accessible-role: none;
+}
+
+export component JoinConfirmDialog inherits Sheet {
+    accessible-text: JoinConfirmState.label;
+    cancel-text: "Decline";
+    confirm-text: "Allow";
+    init => {
+        self.focus();
+    }
+    dismissed => {
+        JoinConfirmState.decline(JoinConfirmState.request);
+    }
+    cancel => {
+        JoinConfirmState.decline(JoinConfirmState.request);
+    }
+    confirm => {
+        JoinConfirmState.allow(JoinConfirmState.request);
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+
+        ClippedText {
+            horizontal-stretch: 1;
+            max-width: self.preferred-width;
+            min-width: 24px;
+            text: JoinConfirmState.device;
+            text-color: Theme.text;
+            font-size: 13px;
+        }
+
+        Words {
+            text: "wants to join";
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 1;
+
+            ClippedText {
+                horizontal-stretch: 1;
+                max-width: self.preferred-width;
+                min-width: 24px;
+                text: JoinConfirmState.vault;
+                text-color: Theme.text;
+                font-size: 13px;
+            }
+
+            Words {
+                text: ".";
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+
+        Words {
+            text: "Code:";
+        }
+
+        Text {
+            text: JoinConfirmState.code;
+            color: Theme.text;
+            font-size: 22px;
+            font-weight: 700;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    Text {
+        text: "— does the joining device show the same code? Allow?";
+        color: Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}
+
+export component NoAckDialog inherits Sheet {
+    accessible-text: JoinConfirmState.notice-label;
+    confirm-text: "OK";
+    init => {
+        self.focus();
+    }
+    dismissed => {
+        JoinConfirmState.dismiss-notice();
+    }
+    confirm => {
+        JoinConfirmState.dismiss-notice();
+    }
+
+    HorizontalLayout {
+        spacing: 4px;
+
+        ClippedText {
+            horizontal-stretch: 1;
+            max-width: self.preferred-width;
+            min-width: 24px;
+            text: JoinConfirmState.notice-device;
+            text-color: Theme.text;
+            font-size: 13px;
+        }
+
+        Words {
+            text: "was added to";
+        }
+
+        ClippedText {
+            horizontal-stretch: 1;
+            max-width: self.preferred-width;
+            min-width: 24px;
+            text: JoinConfirmState.notice-vault;
+            text-color: Theme.text;
+            font-size: 13px;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    Text {
+        text: "but may not have received the key. If it doesn't appear in sync, create a new invite.";
+        color: Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}

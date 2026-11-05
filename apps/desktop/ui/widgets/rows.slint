@@ -1,7 +1,7 @@
 import { Theme } from "../theme.slint";
 import { EntryItem, SidebarItem } from "../main_model.slint";
 import { IconButton } from "buttons.slint";
-import { ChoiceList } from "choice_list.slint";
+import { ChoiceItem, ChoiceList } from "choice_list.slint";
 import { ClippedText } from "clipped_text.slint";
 
 // The colour of an item's tile by kind (`Kind::as_u8`). White text on each is at least 4.5:1.
@@ -52,16 +52,20 @@ export component KindTile inherits Rectangle {
 // One sidebar row: a vault, a folder, "No folder" or a kind, with its count. Labels can be 512
 // bytes, emoji or right-to-left text: they elide, and the row keeps its height.
 //
-// Task 8. A vault row has "New folder…" ("+") and a folder row a menu ("…": Rename, Delete).
-// The button covers the count while the pointer is over the row or the button has the keyboard
-// focus; else it is transparent, and it stays in the accessibility tree (opacity does not hide an
-// element there), so a keyboard or VoiceOver user reaches it. It is a sibling of the row's own
-// accessible button, not its child. A folder row and "No folder" take a list row dropped on them
-// (R71): `can-drop` asks the controller, and the row is highlighted while it would take it.
+// Task 8, Task 9 (R87). A vault row and a folder row have a menu ("…", "Actions for <name>"): a
+// vault "New folder…", "Invite a device…" and "Leave vault…" (the last two disabled while the
+// vault leaves, R93), a folder "Rename folder…" and "Delete folder…". The button covers the count
+// while the pointer is over the row or the button has the keyboard focus; else it is transparent,
+// and it stays in the accessibility tree (opacity does not hide an element there), so a keyboard
+// or VoiceOver user reaches it. It is a sibling of the row's own accessible button, not its
+// child. A folder row and "No folder" take a list row dropped on them (R71): `can-drop` asks the
+// controller, and the row is highlighted while it would take it.
 export component SidebarRowView inherits Rectangle {
     in property <SidebarItem> item;
     callback clicked();
     callback new-folder();
+    callback invite-device();
+    callback leave-vault();
     callback rename-folder();
     callback delete-folder();
     pure callback can-drop(data-transfer) -> bool;
@@ -131,22 +135,28 @@ export component SidebarRowView inherits Rectangle {
             if root.has-action: IconButton {
                 x: parent.width - self.width - 3px;
                 y: (parent.height - self.height) / 2;
-                text: root.item.vault-row ? "+" : "…";
-                label: root.item.vault-row ? "New folder in " + root.item.label : "Actions for " + root.item.label;
+                text: "…";
+                label: "Actions for " + root.item.label;
                 opacity: root.action-shown ? 1 : 0;
                 changed has-focus => {
                     root.action-focused = self.has-focus;
                 }
                 clicked => {
-                    if root.item.vault-row {
-                        root.new-folder();
-                    } else {
-                        menu.show();
-                    }
+                    menu.show();
                 }
             }
         }
     }
+
+    // The menu's choices: the keys tell them apart.
+    property <[ChoiceItem]> actions: root.item.vault-row ? [
+        { key: "new-folder", label: "New folder…", disabled: false },
+        { key: "invite", label: "Invite a device…", disabled: root.item.leaving },
+        { key: "leave", label: "Leave vault…", disabled: root.item.leaving },
+    ] : [
+        { key: "rename", label: "Rename folder…", disabled: false },
+        { key: "delete", label: "Delete folder…", disabled: false },
+    ];
 
     // R82: the keyboard works in it (`ChoiceList`).
     menu := PopupWindow {
@@ -163,13 +173,16 @@ export component SidebarRowView inherits Rectangle {
             background: Theme.card;
 
             menu-choices := ChoiceList {
-                items: [
-                    { key: "rename", label: "Rename folder…" },
-                    { key: "delete", label: "Delete folder…" },
-                ];
+                items: root.actions;
                 chosen(i) => {
                     menu.close();
-                    if i == 0 {
+                    if root.actions[i].key == "new-folder" {
+                        root.new-folder();
+                    } else if root.actions[i].key == "invite" {
+                        root.invite-device();
+                    } else if root.actions[i].key == "leave" {
+                        root.leave-vault();
+                    } else if root.actions[i].key == "rename" {
                         root.rename-folder();
                     } else {
                         root.delete-folder();

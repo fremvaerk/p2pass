@@ -1,6 +1,13 @@
 import { Theme } from "../theme.slint";
 import { PrimaryButton } from "buttons.slint";
 
+// Task 9: a dialog over a sheet (a join request) gives the keyboard back to the sheet under it
+// when it closes: the page adds one to `restore`, and each open sheet takes the focus (Slint-only
+// handlers, no Rust callback).
+export global SheetFocus {
+    in-out property <int> restore;
+}
+
 // A modal sheet: the window dims behind a centred card with a title, the children and an action
 // row. Clicks on the dimmed part do nothing; Escape, from anywhere in the sheet, asks to close it
 // (`dismissed`, R42). `focus()` puts the keyboard into the sheet (a sheet with a field focuses
@@ -11,7 +18,11 @@ import { PrimaryButton } from "buttons.slint";
 // of lines. The action row: `cancel-text` (outlined) and `confirm-text` (filled), each shown when
 // it is not empty.
 export component Sheet inherits Rectangle {
+    // Shown over the children; no title line when empty.
     in property <string> title;
+    // The card's accessible label when it is not the title (Task 9: the whole sentence of a
+    // join request).
+    in property <string> accessible-text;
     in property <length> card-width: 420px;
     in property <string> cancel-text;
     in property <bool> cancel-enabled: true;
@@ -23,6 +34,11 @@ export component Sheet inherits Rectangle {
 
     background: Theme.scrim;
     forward-focus: keys;
+
+    property <int> restore: SheetFocus.restore;
+    changed restore => {
+        keys.focus();
+    }
 
     // Takes the clicks meant for the window behind.
     TouchArea { }
@@ -46,13 +62,13 @@ export component Sheet inherits Rectangle {
             border-color: Theme.border-strong;
             background: Theme.card;
             accessible-role: groupbox;
-            accessible-label: root.title;
+            accessible-label: root.accessible-text != "" ? root.accessible-text : root.title;
 
             column := VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
 
-                Text {
+                if root.title != "": Text {
                     text: root.title;
                     color: Theme.text;
                     font-size: 15px;

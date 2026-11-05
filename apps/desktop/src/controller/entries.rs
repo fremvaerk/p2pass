@@ -50,6 +50,13 @@ pub(crate) fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The time now in unix milliseconds (Task 9: an invite's `expires_at`).
+pub(crate) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// The one mapping of a write that core refused to a text ("Core and net-iroh API as built",
 /// R85): the global texts of `TooLarge` and `OwnHistoryBehind`, else `what` and "Try again.".
 /// No core reason reaches the window (its text is for diagnosis: it goes to stderr).
@@ -196,7 +203,7 @@ impl<T: Transport> AppController<T> {
         });
     }
 
-    /// The front dialog, if it is a confirmation that this window shows (Task 9 adds its own).
+    /// The front dialog, if it is a confirmation.
     pub fn confirm_vm(&self) -> Option<ConfirmVm> {
         let Modal::Confirm { text, action } = self.ui.modals.front()? else {
             return None;
@@ -206,7 +213,8 @@ impl<T: Transport> AppController<T> {
             // Task 8.
             ConfirmAction::DeleteFolder { .. } => ("Delete folder", "Delete"),
             ConfirmAction::MoveToVault { .. } => ("Move to vault", "Move"),
-            ConfirmAction::LeaveVault(_) => return None,
+            // Task 9 (R93).
+            ConfirmAction::LeaveVault(_) => ("Leave vault", "Leave"),
         };
         Some(ConfirmVm {
             title: title.into(),
@@ -215,18 +223,14 @@ impl<T: Transport> AppController<T> {
         })
     }
 
-    /// The confirm button of the front confirmation: the delete of an item, and (Task 8,
-    /// `folders.rs`) the delete of a folder and the move of an item to another vault.
+    /// The confirm button of the front confirmation: the delete of an item, (Task 8,
+    /// `folders.rs`) the delete of a folder and the move of an item to another vault, and (Task
+    /// 9, `devices.rs`) the leave of a vault.
     pub fn confirm_modal(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let action = {
             let mut c = Self::guard(this);
             let action = match c.ui.modals.front() {
-                // Task 9 confirms its own.
-                Some(Modal::Confirm { action, .. })
-                    if !matches!(action, ConfirmAction::LeaveVault(_)) =>
-                {
-                    *action
-                }
+                Some(Modal::Confirm { action, .. }) => *action,
                 _ => return,
             };
             c.ui.modals.pop_front();
@@ -242,7 +246,7 @@ impl<T: Transport> AppController<T> {
             ConfirmAction::MoveToVault { from, entry, to } => {
                 Self::item_move(this, rt, from, entry, to);
             }
-            ConfirmAction::LeaveVault(_) => {}
+            ConfirmAction::LeaveVault(vault) => Self::leave_vault(this, rt, vault),
         }
     }
 

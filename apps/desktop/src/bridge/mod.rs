@@ -21,14 +21,16 @@ use zeroize::Zeroizing;
 use crate::controller::{
     AppController, Banner, BannerAction, CONFIRM_LINE, CardForm, DetailVm, EditForm, EntryRow,
     FieldRow, FieldValueForm, FileTarget, FolderChoice, Followup, GeneratorOptions, IdentityForm,
-    KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, Page, PasskeyForm,
-    RowKey, SecretFieldForm, SidebarRow, SshKeyForm, TotpVm, unix_now,
+    InviteVm, JoinConfirmVm, JoinVm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm,
+    NEW_ITEM_KINDS, NoticeVm, Page, PasskeyForm, RowKey, SecretFieldForm, SettingsVm, SidebarRow,
+    SshKeyForm, TotpVm, unix_now, unix_now_ms,
 };
-use crate::core_api::{EntryId, Kind, Transport, VaultId};
+use crate::core_api::{EntryId, JoinRequestId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
 use crate::{
     AppWindow, BannerItem, ChoiceItem, DetailState, EditState, EntryItem, FieldItem, GeneratorItem,
-    MainState, Page as UiPage, SecretEditState, SecretFieldItem, Session, SidebarItem, StatusItem,
+    InviteState, JoinConfirmState, JoinState, MainState, Page as UiPage, SecretEditState,
+    SecretFieldItem, Session, SettingsRow, SettingsState, SidebarItem, StatusItem,
 };
 
 type Ctl = AppController<IrohTransport>;
@@ -56,6 +58,9 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) {
             }
         });
     }
+    // R91: a join request while the app is not active brings it forward (AppKit, here in the
+    // platform layer; the controller only signals).
+    AppController::guard(&ctl).set_on_attention(crate::platform::attention::bring_forward);
     AppController::forward_events(&ctl, &rt);
     let followups = AppController::guard(&ctl).page_followups();
     AppController::run_followups(&ctl, &rt, followups);
@@ -100,6 +105,117 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     install_detail_callbacks(app, &link);
     install_edit_callbacks(app, &link);
     install_secret_callbacks(app, &link);
+    install_pairing_callbacks(app, &link);
+}
+
+/// The callbacks of Task 9: the entry points of the sidebar (R87), the invite and join sheets, the
+/// join-confirm dialog and the no-ack message, and Settings. A key or a request id that does not
+/// parse does nothing. The code typed into the join field goes into a `Zeroizing<String>` at
+/// once.
+fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
+    let main = app.global::<MainState>();
+    main.on_open_join({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).open_join())
+    });
+    main.on_invite_device({
+        let link = link.clone();
+        move |token| {
+            if let Some(RowKey::Vault(vault)) = RowKey::parse(&token) {
+                link.call(|ctl, rt| AppController::open_invite(ctl, rt, vault));
+            }
+        }
+    });
+    main.on_leave_vault({
+        let link = link.clone();
+        move |token| {
+            if let Some(RowKey::Vault(vault)) = RowKey::parse(&token) {
+                link.call(|ctl, _| AppController::guard(ctl).leave_vault_prompt(vault));
+            }
+        }
+    });
+    main.on_open_settings({
+        let link = link.clone();
+        move || link.call(AppController::open_settings)
+    });
+
+    let invite = app.global::<InviteState>();
+    invite.on_close({
+        let link = link.clone();
+        move || link.call(AppController::close_invite)
+    });
+    invite.on_copy({
+        let link = link.clone();
+        move || link.change(AppController::copy_invite)
+    });
+    // Every second while the countdown runs: only the sheet is written (R88).
+    invite.on_tick({
+        let link = link.clone();
+        move || {
+            let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) else {
+                return;
+            };
+            let now = unix_now_ms();
+            AppController::invite_tick(&ctl, &link.rt, now);
+            let c = AppController::guard(&ctl);
+            // With the guard held, as `render`: no property of `InviteState` has a `changed`
+            // handler that calls Rust (Task 3 m7).
+            let vm = c.invite_vm(now).filter(|_| c.ui.page == Page::Main);
+            render_invite(&app, vm.as_ref());
+        }
+    });
+
+    let join = app.global::<JoinState>();
+    // Each edit: the controller's copy of the field, then only the sheet renders.
+    join.on_code_edited({
+        let link = link.clone();
+        move |text| {
+            let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) else {
+                return;
+            };
+            let mut c = AppController::guard(&ctl);
+            c.set_join_code(secret(&text));
+            render_join(
+                &app,
+                c.join_vm().filter(|_| c.ui.page == Page::Main).as_ref(),
+            );
+        }
+    });
+    join.on_join({
+        let link = link.clone();
+        move |text| link.call(|ctl, rt| AppController::join_with_code(ctl, rt, secret(&text)))
+    });
+    join.on_cancel({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).cancel_join())
+    });
+
+    let confirm = app.global::<JoinConfirmState>();
+    confirm.on_allow({
+        let link = link.clone();
+        move |request| {
+            if let Ok(n) = request.parse::<u64>() {
+                link.call(|ctl, rt| AppController::allow_join(ctl, rt, JoinRequestId(n)));
+            }
+        }
+    });
+    confirm.on_decline({
+        let link = link.clone();
+        move |request| {
+            if let Ok(n) = request.parse::<u64>() {
+                link.call(|ctl, rt| AppController::decline_join(ctl, rt, JoinRequestId(n)));
+            }
+        }
+    });
+    confirm.on_dismiss_notice({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).dismiss_notice())
+    });
+
+    app.global::<SettingsState>().on_close({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).close_settings())
+    });
 }
 
 /// The callbacks of the folders and of "Move to vault…" (Task 8): the row actions of the sidebar
@@ -677,6 +793,112 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
         .map(|(_, field, value)| (field.as_str(), value.as_str()));
     render_revealed(app, revealed);
     render_form(app, c);
+    // Task 9: off the main window, every sheet and dialog of it empty (R50). The no-ack
+    // messages wait for the main window (R95).
+    let invite = c.invite_vm(unix_now_ms()).filter(|_| main_page);
+    render_invite(app, invite.as_ref());
+    render_join(app, c.join_vm().filter(|_| main_page).as_ref());
+    render_join_confirm(
+        app,
+        c.join_confirm_vm().filter(|_| main_page).as_ref(),
+        c.notice_vm().as_ref(),
+    );
+    render_settings(app, c.settings_vm().filter(|_| main_page).as_ref());
+}
+
+/// The invite sheet (R88); `None` empties it, its code and its QR code. The QR code is drawn
+/// only when the invite it shows changes (`qr-serial`), never per tick. Public for the snapshot
+/// tests, which draw a fixed code at a fixed time.
+pub fn render_invite(app: &AppWindow, vm: Option<&InviteVm>) {
+    let state = app.global::<InviteState>();
+    let code = vm.and_then(|v| v.code);
+    // Numbered from 1; 0 is no code.
+    let serial = match (vm, code) {
+        (Some(v), Some(_)) => (v.serial % 0x7FFF_FFFF) as i32 + 1,
+        _ => 0,
+    };
+    if state.get_qr_serial() != serial {
+        state.set_qr(code.map_or_else(slint::Image::default, crate::qr::encode));
+        state.set_qr_serial(serial);
+    }
+    state.set_open(vm.is_some());
+    state.set_vault(vm.map_or("", |v| v.vault.as_str()).into());
+    state.set_code(code.unwrap_or_default().into());
+    state.set_countdown(vm.map_or("", |v| v.countdown.as_str()).into());
+    state.set_message(vm.map_or("", |v| v.message.as_str()).into());
+    state.set_counting(vm.is_some_and(|v| v.counting));
+}
+
+/// The join sheet (R89); `None` empties it. The field itself is the user's: a new session empties
+/// it (`TextArea`, R50). Public for the snapshot tests.
+pub fn render_join(app: &AppWindow, vm: Option<&JoinVm>) {
+    let state = app.global::<JoinState>();
+    state.set_open(vm.is_some());
+    state.set_code_line(vm.map_or("", |v| v.code_line.as_str()).into());
+    state.set_status(vm.map_or("", |v| v.status.as_str()).into());
+    state.set_error(vm.is_some_and(|v| v.error));
+    state.set_busy(vm.is_some_and(|v| v.busy));
+    state.set_can_join(vm.is_some_and(|v| v.can_join));
+    state.set_done(vm.is_some_and(|v| v.done));
+}
+
+/// The join-confirm dialog (R90) and the no-ack message (R95); `None` empties each. Public for
+/// the snapshot tests.
+pub fn render_join_confirm(
+    app: &AppWindow,
+    confirm: Option<&JoinConfirmVm>,
+    notice: Option<&NoticeVm>,
+) {
+    let state = app.global::<JoinConfirmState>();
+    state.set_open(confirm.is_some());
+    state.set_request(
+        confirm
+            .map(|c| c.request.0.to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    state.set_device(confirm.map_or("", |c| c.device.as_str()).into());
+    state.set_vault(confirm.map_or("", |c| c.vault.as_str()).into());
+    state.set_code(confirm.map_or("", |c| c.code.as_str()).into());
+    state.set_label(confirm.map_or("", |c| c.label.as_str()).into());
+    state.set_notice_open(notice.is_some());
+    state.set_notice_device(notice.map_or("", |n| n.device.as_str()).into());
+    state.set_notice_vault(notice.map_or("", |n| n.vault.as_str()).into());
+    state.set_notice_label(notice.map_or("", |n| n.label.as_str()).into());
+}
+
+/// The Settings sheet (R94); `None` empties it. Public for the snapshot tests.
+pub fn render_settings(app: &AppWindow, vm: Option<&SettingsVm>) {
+    let state = app.global::<SettingsState>();
+    state.set_open(vm.is_some());
+    let sections = vm.map_or_else(Vec::new, |v| {
+        v.sections
+            .iter()
+            .map(|label| ChoiceItem {
+                key: label.as_str().into(),
+                label: label.as_str().into(),
+                disabled: false,
+            })
+            .collect()
+    });
+    if let Some(rows) = changed(&state.get_sections(), sections) {
+        state.set_sections(rows);
+    }
+    state.set_section(vm.map_or(0, |v| i32::try_from(v.section).unwrap_or(0)));
+    let rows = vm.map_or_else(Vec::new, |v| {
+        v.rows
+            .iter()
+            .map(|row| SettingsRow {
+                text: row.text.as_str().into(),
+                detail: row.detail.as_str().into(),
+                heading: row.heading,
+            })
+            .collect()
+    });
+    if let Some(rows) = changed(&state.get_rows(), rows) {
+        state.set_rows(rows);
+    }
+    state.set_message(vm.map_or("", |v| v.message.as_str()).into());
 }
 
 /// The edit form: `EditState`, and `SecretEditState` for a Secret. Off the main window, none
@@ -702,6 +924,7 @@ pub fn render_folder_picker(app: &AppWindow, choices: &[FolderChoice], current: 
         .map(|choice| ChoiceItem {
             key: choice.folder.map(|f| f.to_hex()).unwrap_or_default().into(),
             label: choice.label.as_str().into(),
+            disabled: false,
         })
         .collect();
     if let Some(rows) = changed(&edit.get_folders(), items) {
@@ -724,6 +947,8 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
         vault_row: matches!(row.key, RowKey::Vault(_)),
         folder_row: matches!(row.key, RowKey::Folder(..)),
         drop_target: matches!(row.key, RowKey::Folder(..) | RowKey::NoFolder(_)),
+        // Task 9 (R93).
+        leaving: row.leaving,
     };
     let (kinds, vaults): (Vec<&SidebarRow>, Vec<&SidebarRow>) = vm
         .sidebar
@@ -785,6 +1010,7 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
             .map(|&kind| ChoiceItem {
                 key: kind.as_u8().to_string().into(),
                 label: kind_name(kind).into(),
+                disabled: false,
             })
             .collect()
     } else {
@@ -819,6 +1045,7 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
             .map(|t| ChoiceItem {
                 key: t.vault.to_hex().into(),
                 label: t.label.as_str().into(),
+                disabled: false,
             })
             .collect()
     });

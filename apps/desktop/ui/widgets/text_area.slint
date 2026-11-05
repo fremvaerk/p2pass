@@ -10,6 +10,7 @@ import { Theme } from "../theme.slint";
 export component TextArea inherits Rectangle {
     // The accessible label, also the placeholder.
     in property <string> label;
+    in property <bool> enabled: true;
     in-out property <string> text <=> input.text;
     callback edited(string);
 
@@ -26,6 +27,7 @@ export component TextArea inherits Rectangle {
     border-width: input.has-focus ? 2px : 1px;
     border-color: input.has-focus ? Theme.accent : Theme.border-strong;
     background: Theme.card;
+    opacity: root.enabled ? 1 : 0.5;
 
     Text {
         x: 10px;
@@ -54,6 +56,7 @@ export component TextArea inherits Rectangle {
             color: Theme.text;
             selection-background-color: Theme.accent-soft;
             selection-foreground-color: Theme.text;
+            enabled: root.enabled;
             accessible-label: root.label;
 
             edited => {

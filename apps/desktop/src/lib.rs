@@ -15,6 +15,7 @@ pub mod core_api;
 pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod platform;
+pub mod qr;
 pub mod runtime;
 
 slint::include_modules!();

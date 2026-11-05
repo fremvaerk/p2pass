@@ -5,9 +5,9 @@ import { ChoiceItem } from "widgets/choice_list.slint";
 // controller. No `changed` handler on these properties calls back into Rust (Task 3 m7).
 
 // One sidebar row (`controller::SidebarRow`). `key` is `RowKey::token()`; `depth` 1 indents a
-// folder or "No folder" under its vault. Task 8: a vault row has "New folder…" (`vault-row`), a
-// folder row its actions (`folder-row`), and a folder or "No folder" row takes a dropped list row
-// (`drop-target`).
+// folder or "No folder" under its vault. Task 8: a vault row (`vault-row`) and a folder row
+// (`folder-row`) have their actions, and a folder or "No folder" row takes a dropped list row
+// (`drop-target`). Task 9: `leaving`, a vault row whose leave runs (R93).
 export struct SidebarItem {
     key: string,
     label: string,
@@ -17,6 +17,7 @@ export struct SidebarItem {
     vault-row: bool,
     folder-row: bool,
     drop-target: bool,
+    leaving: bool,
 }
 
 // One row of the entry list (`controller::EntryRow`). `kind` is `Kind::as_u8()` (it picks the
@@ -122,6 +123,13 @@ export global MainState {
     callback cancel-folder();
     callback move-target-chosen(string);
     callback cancel-move();
+    // Task 9 (R87): "Join a vault…" (the "+" menu of the sidebar, the no-vault window), the
+    // vault row's "Invite a device…" and "Leave vault…" (the key of the vault row), and the gear
+    // button (Settings).
+    callback open-join();
+    callback invite-device(string);
+    callback leave-vault(string);
+    callback open-settings();
     // Task 8 (R71): the drag payload of a list row (its key), and a drop of a payload on a
     // sidebar row (the row's key). `can-drop-entry` runs at each pointer move over a row: it
     // reads the controller and changes nothing.

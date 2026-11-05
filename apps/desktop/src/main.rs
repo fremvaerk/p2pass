@@ -132,7 +132,7 @@ struct Quit(Cell<Option<QuitParts>>);
 
 /// What the quit sequence stops.
 struct QuitParts {
-    /// R56: its copy leaves the clipboard first.
+    /// R92: its join requests go first; R56: then its copy leaves the clipboard.
     ctl: Arc<Mutex<AppController<IrohTransport>>>,
     rt: Rt,
     node: Node<IrohTransport>,
@@ -140,11 +140,13 @@ struct QuitParts {
 }
 
 impl Quit {
-    /// R56: first the clipboard (the copy p2pass put there, if it is still there: its 90 s timer
-    /// stops with the runtime). Then `node.shutdown()`, then `transport.close()` (a drop without
-    /// `close()` keeps the connections about 60 s and iroh logs an error, 1C), at most 5 s
-    /// together; then at most 1 s for the runtime (`Rt::quit`, R23). The main thread waits on a
-    /// std channel, so the bound holds also when synchronous work blocks both async workers.
+    /// R92: first every join request goes (no answer is sent: core sends no `JoinConfirmClosed`
+    /// at shutdown, and its shutdown rejects the joins). R56: then the clipboard (the copy p2pass
+    /// put there, if it is still there: its 90 s timer stops with the runtime). Then
+    /// `node.shutdown()`, then `transport.close()` (a drop without `close()` keeps the
+    /// connections about 60 s and iroh logs an error, 1C), at most 5 s together; then at most 1 s
+    /// for the runtime (`Rt::quit`, R23). The main thread waits on a std channel, so the bound
+    /// holds also when synchronous work blocks both async workers.
     fn run(&self) {
         let Some(QuitParts {
             ctl,
@@ -156,13 +158,18 @@ impl Quit {
             return;
         };
         // On the main thread. Only that thread takes the controller's guard; `try_lock` so that a
-        // quit that ever came while it is held skips the clear instead of waiting for itself.
+        // quit that ever came while it is held skips these steps instead of waiting for itself.
+        let first_steps = |c: &mut AppController<IrohTransport>| {
+            c.drop_join_confirms();
+            c.prepare_quit();
+        };
         match ctl.try_lock() {
-            Ok(mut c) => c.prepare_quit(),
-            Err(TryLockError::Poisoned(c)) => c.into_inner().prepare_quit(),
+            Ok(mut c) => first_steps(&mut c),
+            Err(TryLockError::Poisoned(c)) => first_steps(&mut c.into_inner()),
             Err(TryLockError::WouldBlock) => {
                 eprintln!(
-                    "p2pass-desktop: the clipboard was not cleared at quit (controller busy)"
+                    "p2pass-desktop: the join requests were not dropped and the clipboard was \
+                     not cleared at quit (controller busy)"
                 );
             }
         }
