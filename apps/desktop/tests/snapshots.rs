@@ -423,6 +423,14 @@ fn main() {
         "quit_stops_a_camera_that_starts_late",
         quit_stops_a_camera_that_starts_late,
     );
+    check(
+        "the_switch_action_keeps_escape_for_the_sheet",
+        the_switch_action_keeps_escape_for_the_sheet,
+    );
+    check(
+        "escape_cancels_a_scanned_join",
+        escape_cancels_a_scanned_join,
+    );
     finish();
 }
 
@@ -4446,6 +4454,26 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         // by its accessible action.
         click(&app, &one_button(&app, "Scan QR code")?);
         key(&app, " ");
+        // R118 (M1): while a join runs the switch is disabled: its Space and Return do nothing.
+        bridge::render_join(
+            &app,
+            Some(&JoinVm {
+                busy: true,
+                can_join: false,
+                ..join_scan_vm(false, "")
+            }),
+        );
+        settle();
+        key(&app, " ");
+        press(&app, Key::Return);
+        bridge::render_join(
+            &app,
+            Some(&JoinVm {
+                can_join: true,
+                ..join_scan_vm(false, "")
+            }),
+        );
+        settle();
         one_button(&app, "Paste code")?.invoke_accessible_default_action();
         one_button(&app, "Cancel")?.invoke_accessible_default_action();
         bridge::render_join(&app, None);
@@ -4532,8 +4560,8 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
     Ok(format!(
         " (add menu, vault menu, disabled while leaving (action, Return, Space, click; an enabled \
         choice by Return and by click), Settings, invite Copy/⌘C/tick ×{ticks}/\
-        Close/Escape, join edits/Join/Scan QR code (click, Space)/Paste code/Cancel, the request's \
-        sentence label, Allow/Decline/Escape, the no-ack OK)"
+        Close/Escape, join edits/Join/Scan QR code (click, Space; no keys while disabled)/Paste \
+        code/Cancel, the request's sentence label, Allow/Decline/Escape, the no-ack OK)"
     ))
 }
 
@@ -4928,6 +4956,105 @@ fn scan_changes_keep_the_keyboard_with_a_join_request() -> Result<String, String
         request: Escape declines it; then Escape closes the sheet)"
             .into(),
     )
+}
+
+/// R118 (M2): "Scan QR code" by its accessible action (VoiceOver) hides the field, which had the
+/// keyboard; the switch takes the keyboard as a click does, so Escape still closes the sheet.
+fn the_switch_action_keeps_escape_for_the_sheet() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &two_vaults_vm());
+    let cancels = Rc::new(RefCell::new(0));
+    let join = app.global::<JoinState>();
+    join.on_scan({
+        let app = app.as_weak();
+        move || {
+            if let Some(app) = app.upgrade() {
+                bridge::render_join(&app, Some(&join_scan_vm(true, CAMERA_RUNNING)));
+            }
+        }
+    });
+    join.on_cancel({
+        let cancels = Rc::clone(&cancels);
+        move || *cancels.borrow_mut() += 1
+    });
+    bridge::render_join(&app, Some(&join_scan_vm(false, "")));
+    settle();
+    let result = (|| -> Result<(), String> {
+        one_button(&app, "Scan QR code")?.invoke_accessible_default_action();
+        settle();
+        if !app.global::<JoinState>().get_scanning() {
+            return Err("the accessible action did not show the camera".into());
+        }
+        press(&app, Key::Escape);
+        if *cancels.borrow() != 1 {
+            return Err(
+                "Escape did not reach the sheet: the keyboard stayed in the hidden field".into(),
+            );
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+    Ok(" (the accessible action shows the camera; Escape then closes the sheet)".into())
+}
+
+/// R118 (concern 11, M1): with no dialog in front, a real controller and the bridge's switch
+/// handlers: a click on "Scan QR code", the camera's code, and the join runs (its completion is
+/// held back); the switch that had the keyboard is disabled now, and Escape still cancels the
+/// join.
+fn escape_cancels_a_scanned_join() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (c, rt, _core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let camera = Arc::new(FakeCamera::default());
+    let ctl = Arc::new(Mutex::new(c));
+    lock(&ctl).set_camera(Arc::clone(&camera) as Arc<dyn ScanCamera>);
+    let app = shown_window(Page::Main);
+    bridge::install_scan_callbacks(&app, &ctl, &rt.handle());
+    app.global::<JoinState>().on_cancel({
+        let ctl = Arc::downgrade(&ctl);
+        move || {
+            if let Some(ctl) = ctl.upgrade() {
+                lock(&ctl).cancel_join();
+            }
+        }
+    });
+    let result = (|| -> Result<(), String> {
+        lock(&ctl).open_join();
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        click(&app, &one_button(&app, "Scan QR code")?);
+        let scan = scan_serial(&lock(&ctl));
+        if !run_until(&jobs, &ctl, scan_running) {
+            return Err("the camera does not run".into());
+        }
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        camera.send_code(scan, "P2PASS1:SCANNEDCODE")?;
+        // Only the code's closure: the join starts, and its end stays queued.
+        let job = jobs
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "the code did not reach the UI thread")?;
+        job();
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        if !app.global::<JoinState>().get_busy() {
+            return Err("the scanned code's join does not run".into());
+        }
+        press(&app, Key::Escape);
+        if lock(&ctl).ui.join.is_some() {
+            return Err("Escape did not cancel the running join".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(" (Scan QR code by a click, the camera's code starts the join, Escape cancels it)".into())
 }
 
 /// R116: a camera whose start is slow. `start` says that it began (`began`), waits for

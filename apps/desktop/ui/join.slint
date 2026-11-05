@@ -56,7 +56,8 @@ export global JoinState {
 }
 
 // One half of the "Paste code | Scan QR code" switch (the generator's switch, with the keyboard:
-// a click or Tab gives it the focus; Space and Return choose).
+// a click, Tab or its accessible action gives it the focus; Space and Return choose, while it is
+// enabled).
 component ModeButton inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
@@ -75,8 +76,11 @@ component ModeButton inherits Rectangle {
     accessible-checkable: true;
     accessible-checked: root.selected;
     accessible-enabled: root.enabled;
+    // R118 (M2): as a click, the action gives the switch the keyboard (the field it hides may
+    // have had it).
     accessible-action-default => {
         if root.enabled {
+            keys.focus();
             root.clicked();
         }
     }
@@ -84,8 +88,9 @@ component ModeButton inherits Rectangle {
 
     keys := FocusScope {
         enabled: root.enabled;
+        // R118 (M1): a `FocusScope` gets keys while disabled; the switch takes none then.
         key-pressed(event) => {
-            if event.text == " " || event.text == "\n" {
+            if root.enabled && (event.text == " " || event.text == "\n") {
                 root.clicked();
                 return accept;
             }

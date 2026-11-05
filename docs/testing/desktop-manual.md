@@ -75,7 +75,8 @@ data directory, as in D8a; use throwaway vaults.
    the camera with the text "p2pass uses the camera to scan a vault invite QR code." Click
    **Allow**. Check that the preview shows the camera image mirrored (raise your right hand: it
    shows on the right) and in natural colours (blue and red swapped means a wrong channel order),
-   and that the line under it says "Hold the invite QR code in front of the camera."
+   that straight edges stay straight (a slanted, sheared image means a wrong row stride), and that
+   the line under it says "Hold the invite QR code in front of the camera."
 4. Hold Mac A's screen with the 220 pt QR code in front of Mac B's camera, 20 to 40 cm away. Pass:
    within a few seconds the camera view closes and the camera light goes off, the field shows the
    code, and the sheet shows "Code: … — check that the other Mac shows the same code". Mac A
@@ -94,8 +95,15 @@ data directory, as in D8a; use throwaway vaults.
    p2pass on again.
 9. To see the first-time prompt again (step 3), reset the decision in Terminal:
    `tccutil reset Camera dk.fremvaerk.p2pass.desktop`.
+10. Cover the camera or close another app's hold on it during a scan, if you can: the sheet shows
+    "The camera could not start. Paste the code." within about 3 s (R115: a camera that stops
+    sending frames, or an interrupted capture, ends the scan).
 
 Pass: steps 3 to 8 as described.
+
+macOS 13: the app's `LSMinimumSystemVersion` is 13.0, and the capture uses only APIs that macOS 13
+has, but nobody has run it there. If a Mac with macOS 13 exists, run steps 3, 4 and 7 on it once
+and record the result; if none exists, record that the scan is untested on macOS 13.
 
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|

@@ -678,10 +678,10 @@ impl<'a> Bgra<'a> {
         })
     }
 
-    /// The preview: RGB, scaled down by a whole factor to at most `PREVIEW_WIDTH` pixels wide, and
-    /// mirrored left to right.
+    /// The preview: RGB, scaled down by a whole factor (rounded up) to at most `PREVIEW_WIDTH`
+    /// pixels wide, and mirrored left to right.
     fn preview(&self) -> SharedPixelBuffer<Rgb8Pixel> {
-        let step = (self.width / PREVIEW_WIDTH).max(1);
+        let step = self.width.div_ceil(PREVIEW_WIDTH).max(1);
         let (width, height) = (self.width / step, self.height / step);
         let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(width as u32, height as u32);
         for (i, pixel) in buffer.make_mut_slice().iter_mut().enumerate() {
@@ -755,6 +755,23 @@ mod tests {
         assert!(Bgra::new(&data, 0, 3, 16).is_none());
         assert!(Bgra::new(&data, 2, 0, 16).is_none());
         assert!(Bgra::new(&data, usize::MAX, 3, 16).is_none());
+    }
+
+    /// R118: the preview is at most 640 pixels wide (a whole factor, rounded up): 960 → 480,
+    /// 1280 → 640, 1282 → 427, 640 → 640.
+    #[test]
+    fn previews_are_at_most_640_pixels_wide() {
+        for (width, preview_width) in [(960, 480), (1280, 640), (1282, 427), (640, 640)] {
+            let data = grey_frame(width, 3, 0, |_, _| 128);
+            let preview = Bgra::new(&data, width, 3, width * 4)
+                .expect("a frame")
+                .preview();
+            assert_eq!(
+                preview.width() as usize,
+                preview_width,
+                "a {width}-pixel frame"
+            );
+        }
     }
 
     /// A 1280-pixel-wide frame gives a 640-pixel preview; the pixels are taken, mirrored, at every
