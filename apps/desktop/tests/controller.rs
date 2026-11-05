@@ -30,9 +30,10 @@ use p2pass_core::transport::mem::{MemNetwork, MemTransport};
 use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, CardForm, ConfirmAction, DetailVm, EditForm, EntryDetail,
-    EntryRow, Epoch, FieldRow, Followup, GeneratorOptions, IdentityForm, KindForm,
+    EntryRow, Epoch, FieldRow, FieldValueForm, Followup, GeneratorOptions, IdentityForm, KindForm,
     LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, NEW_ITEM_KINDS, OnlineCheck, Page,
-    PasskeyForm, RowKey, SidebarRow, SlowTimerProbe, SshKeyForm, Timing, VaultStatusVm, VaultView,
+    PasskeyForm, RowKey, SecretFieldForm, SecretForm, SidebarRow, SlowTimerProbe, SshKeyForm,
+    Timing, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
@@ -2814,10 +2815,15 @@ fn crud_login_card_identity_sshkey() {
 fn passkey_edit_limited_and_no_new_passkey() {
     let mut rig = TestRig::new();
     let (d, work) = add_with_vault(&mut rig);
-    // Task 7 adds Secret.
     assert_eq!(
         NEW_ITEM_KINDS,
-        [Kind::Login, Kind::Card, Kind::Identity, Kind::SshKey]
+        [
+            Kind::Login,
+            Kind::Card,
+            Kind::Identity,
+            Kind::SshKey,
+            Kind::Secret
+        ]
     );
     rig.guard(d).new_entry(Kind::Passkey);
     assert!(rig.guard(d).ui.edit.is_none(), "no passkey form");
@@ -4209,4 +4215,769 @@ fn delete_that_core_refuses_shows_the_text() {
     rig.settle(|c| c.ui.toast.is_some(), WAIT);
     assert_eq!(rig.guard(d).ui.toast.as_deref(), Some(DELETE_REFUSED));
     assert!(rig.guard(d).ui.modals.is_empty());
+}
+
+// ------------------------------------------------------------------------- Task 7: Secret
+
+/// The texts of the Secret form and detail (R62, R64, verbatim).
+const EMPTY_NAME: &str = "Each field needs a name.";
+const DUPLICATE_NAME: &str = "Two fields have the same name.";
+const LONG_NAME: &str = "A field name can have at most 128 bytes.";
+const FILE_TOO_LARGE: &str = "This file is too large for one item (at most 65,536 bytes).";
+const CONFIRM_LINE: &str = "Ask before a connected app uses this item";
+/// A sops age identity: one line of a multiline text value.
+const AGE_KEY: &str =
+    "# created: 2026-10-31\nAGE-SECRET-KEY-1QYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQS";
+
+/// `65536` as "65,536".
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// A `&mut self` change of the controller on device `d`, then its followups, as the bridge runs
+/// them.
+fn change(rig: &TestRig, d: usize, f: impl FnOnce(&mut Ctl) -> Vec<Followup>) {
+    let followups = f(&mut rig.guard(d));
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+}
+
+/// The open Secret form.
+fn secret_form(c: &Ctl) -> SecretForm {
+    match c.ui.edit.as_ref().map(|f| &f.kind) {
+        Some(KindForm::Secret(form)) => form.clone(),
+        _ => panic!("no Secret form is open"),
+    }
+}
+
+fn field_names(form: &SecretForm) -> Vec<&str> {
+    form.fields.iter().map(|f| f.name.as_str()).collect()
+}
+
+/// The text of a text field; `None` for bytes.
+fn text_of(field: &SecretFieldForm) -> Option<&str> {
+    match &field.value {
+        FieldValueForm::Text(text) => Some(text.as_str()),
+        FieldValueForm::Bytes { .. } => None,
+    }
+}
+
+/// The measure of a Secret form waits `ms` after the last change (R63; 300 ms in the app).
+fn quick_measure(rig: &TestRig, d: usize, ms: u64) {
+    rig.guard(d).set_timing(Timing {
+        measure_debounce: Duration::from_millis(ms),
+        ..Timing::DEFAULT
+    });
+}
+
+fn text_field(name: &str, text: &str, concealed: bool) -> SecretField {
+    SecretField {
+        name: name.into(),
+        value: SecretValue::Text(text.into()),
+        concealed,
+    }
+}
+
+fn bytes_field(name: &str, data: &[u8]) -> SecretField {
+    SecretField {
+        name: name.into(),
+        value: SecretValue::Bytes(data.to_vec()),
+        concealed: false,
+    }
+}
+
+fn secret_entry(title: &str, fields: Vec<SecretField>, notes: &str, confirm: bool) -> Entry {
+    Entry::new(EntryBody::Secret(Secret {
+        title: title.into(),
+        fields,
+        notes: notes.into(),
+        confirm_on_use: confirm,
+    }))
+}
+
+/// The stored Secret of `entry`.
+fn stored_secret(rig: &TestRig, d: usize, vault: VaultId, entry: EntryId) -> Secret {
+    match rig.core(d).entry().get(vault, entry).expect("stored").body {
+        EntryBody::Secret(s) => s,
+        _ => panic!("not a Secret"),
+    }
+}
+
+/// 20 KiB that are not UTF-8: every byte value, in a pattern.
+fn binary_content() -> Vec<u8> {
+    (0..20_480u32).map(|i| (i * 7 + i / 256) as u8).collect()
+}
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// ADR 0023 (§8): a Secret with a concealed multiline text and a 20 KiB file field. The file goes
+/// into the form (`secret_load_file`), the save stores it, the detail shows its size with "Save
+/// to file", and the saved file (`secret_save_file`, mode 0600, also over an existing file) has
+/// the same bytes. A concealed text reveals and copies like a password; an edit that changes
+/// nothing keeps both values.
+#[test]
+fn secret_text_and_bytes_roundtrip_via_files() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    quick_measure(&rig, d, 10);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let content = binary_content();
+    let input = dir.path().join("keystore.p12");
+    std::fs::write(&input, &content).expect("write the input file");
+
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    change(&rig, d, |c| c.secret_set_title("Deploy".into()));
+    change(&rig, d, |c| c.secret_add_field(false));
+    change(&rig, d, |c| c.secret_rename_field(0, "AGE_KEY".into()));
+    change(&rig, d, |c| c.secret_set_text(0, secret(AGE_KEY)));
+    change(&rig, d, |c| c.secret_toggle_concealed(0));
+    change(&rig, d, |c| c.secret_add_field(true));
+    change(&rig, d, |c| c.secret_rename_field(1, "keystore.p12".into()));
+    change(&rig, d, |c| c.secret_set_notes("Rotate yearly.".into()));
+    let target = rig.guard(d).file_target(1).expect("field 1");
+    AppController::secret_load_file(rig.ctl(d), &rig.handle(), target, input.clone());
+    rig.settle(
+        |c| {
+            matches!(
+                &secret_form(c).fields[1].value,
+                FieldValueForm::Bytes { len: 20_480, .. }
+            )
+        },
+        WAIT,
+    );
+    let form = secret_form(&rig.guard(d));
+    match &form.fields[1].value {
+        FieldValueForm::Bytes { len, data } => {
+            assert_eq!(*len, content.len());
+            assert!(data.as_slice() == content.as_slice(), "the file's bytes");
+        }
+        FieldValueForm::Text(_) => panic!("field 1 holds text"),
+    }
+    assert!(form.errors.is_empty(), "{:?}", form.errors);
+    assert_eq!(
+        rig.guard(d).ui.edit.as_ref().and_then(|f| f.error.clone()),
+        None
+    );
+
+    // Save: the record holds both values as the form had them.
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    rig.settle(
+        |c| c.ui.edit.is_none() && detail_title(c).as_deref() == Some("Deploy"),
+        WAIT,
+    );
+    let id = rig
+        .guard(d)
+        .ui
+        .selected_entry
+        .expect("the new item is selected");
+    let saved = stored_secret(&rig, d, work, id);
+    assert!(
+        saved
+            == Secret {
+                title: "Deploy".into(),
+                fields: vec![
+                    text_field("AGE_KEY", AGE_KEY, true),
+                    bytes_field("keystore.p12", &content),
+                ],
+                notes: "Rotate yearly.".into(),
+                confirm_on_use: false,
+            },
+        "the saved Secret"
+    );
+
+    // The detail: the concealed text masked, the bytes as their size with "Save to file".
+    let shown = detail(&rig.guard(d)).expect("the detail");
+    assert!(shown.can_edit);
+    assert_eq!(shown.confirm_on_use, None, "the flag is off");
+    let age = field_row(&shown, "field:AGE_KEY");
+    assert_eq!((age.label.as_str(), age.value.as_str()), ("AGE_KEY", MASK));
+    assert!(age.concealed && age.copyable && age.multiline && !age.file);
+    let file = field_row(&shown, "field:keystore.p12");
+    assert_eq!(
+        (file.label.as_str(), file.value.as_str()),
+        ("keystore.p12", "20,480 bytes")
+    );
+    assert!(!file.concealed && !file.copyable && file.file);
+    assert_eq!(
+        rows_of(&shown).last().cloned(),
+        Some(("Notes".to_owned(), "Rotate yearly.".to_owned()))
+    );
+
+    // Show and Copy of the concealed text.
+    AppController::reveal(rig.ctl(d), &rig.handle(), "field:AGE_KEY");
+    rig.settle(|c| revealed(c).is_some(), WAIT);
+    assert_eq!(
+        revealed(&rig.guard(d)),
+        Some((id, "field:AGE_KEY".to_owned(), AGE_KEY.to_owned()))
+    );
+    AppController::copy(rig.ctl(d), &rig.handle(), "field:AGE_KEY");
+    rig.settle(|c| copies(c) == 1, WAIT);
+    assert_eq!(rig.clipboard(d).text().as_deref(), Some(AGE_KEY));
+
+    // Save to file: over an existing file of mode 0644, and to a new file.
+    let over = dir.path().join("over.p12");
+    std::fs::write(&over, vec![b'x'; 30_000]).expect("an older, larger file");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&over, std::fs::Permissions::from_mode(0o644)).expect("mode 0644");
+    }
+    let fresh = dir.path().join("fresh.p12");
+    for path in [&over, &fresh] {
+        let files = rig.guard(d).entry_stats().files;
+        AppController::secret_save_file(
+            rig.ctl(d),
+            &rig.handle(),
+            "field:keystore.p12",
+            path.clone(),
+        );
+        rig.settle(|c| c.entry_stats().files > files, WAIT);
+        assert_eq!(rig.guard(d).ui.toast, None);
+        assert!(
+            std::fs::read(path).expect("the saved file") == content,
+            "{path:?} holds the same bytes"
+        );
+        assert_eq!(
+            mode_of(path),
+            0o600,
+            "{path:?} is readable by its owner only"
+        );
+    }
+
+    // Edit: the form holds both stored values; a save that changes nothing keeps them.
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(
+        |c| c.ui.edit.as_ref().is_some_and(|f| f.entry == Some(id)),
+        WAIT,
+    );
+    let filled = secret_form(&rig.guard(d));
+    assert_eq!(filled.title, "Deploy");
+    assert_eq!(field_names(&filled), ["AGE_KEY", "keystore.p12"]);
+    assert_eq!(text_of(&filled.fields[0]), Some(AGE_KEY));
+    assert!(filled.fields[0].concealed);
+    assert!(matches!(
+        &filled.fields[1].value,
+        FieldValueForm::Bytes { len: 20_480, data } if data.as_slice() == content.as_slice()
+    ));
+    assert_eq!(filled.limit, 65_536);
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(filled));
+    rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
+    assert!(
+        stored_secret(&rig, d, work, id) == saved,
+        "the edit keeps both values"
+    );
+}
+
+/// R62: a file over the record limit is refused before it is read; an error names the file, not
+/// the folders above it; a failed save to a file says so in a toast.
+#[test]
+fn secret_file_errors_name_only_the_file() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let secret_dir = dir.path().join("private-folder");
+    std::fs::create_dir(&secret_dir).expect("a folder");
+    let big = secret_dir.join("big.bin");
+    std::fs::write(&big, vec![7u8; 65_537]).expect("a file one byte over");
+    let limit = secret_dir.join("limit.bin");
+    std::fs::write(&limit, vec![7u8; 65_536]).expect("a file at the limit");
+
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    change(&rig, d, |c| c.secret_add_field(true));
+    change(&rig, d, |c| c.secret_rename_field(0, "blob".into()));
+    let load = |path: std::path::PathBuf| {
+        let files = rig.guard(d).entry_stats().files;
+        let target = rig.guard(d).file_target(0).expect("field 0");
+        AppController::secret_load_file(rig.ctl(d), &rig.handle(), target, path);
+        rig.settle(|c| c.entry_stats().files > files, WAIT);
+    };
+    let form_error = |rig: &TestRig| rig.guard(d).ui.edit.as_ref().and_then(|f| f.error.clone());
+
+    load(big.clone());
+    assert_eq!(form_error(&rig).as_deref(), Some(FILE_TOO_LARGE));
+    assert!(matches!(
+        secret_form(&rig.guard(d)).fields[0].value,
+        FieldValueForm::Bytes { len: 0, .. }
+    ));
+
+    load(secret_dir.join("missing.bin"));
+    let missing = form_error(&rig).expect("a message");
+    assert!(missing.contains("“missing.bin”"), "{missing}");
+    assert!(!missing.contains("private-folder"), "{missing}");
+
+    // A file of exactly 65,536 bytes loads (the record is then too large: the meter says so).
+    load(limit);
+    assert_eq!(form_error(&rig), None);
+    assert!(matches!(
+        secret_form(&rig.guard(d)).fields[0].value,
+        FieldValueForm::Bytes { len: 65_536, .. }
+    ));
+
+    // Save to a folder that does not exist: a toast that names the file only.
+    let item = secret_entry("Blob", vec![bytes_field("blob", b"abc")], "", false);
+    rig.core(d).entry().save(work, &item).expect("save");
+    open_entry(&rig, d, work, item.entry_id);
+    let files = rig.guard(d).entry_stats().files;
+    AppController::secret_save_file(
+        rig.ctl(d),
+        &rig.handle(),
+        "field:blob",
+        secret_dir.join("gone").join("out.bin"),
+    );
+    rig.settle(|c| c.entry_stats().files > files, WAIT);
+    let toast = rig.guard(d).ui.toast.clone().expect("a toast");
+    assert!(toast.starts_with("Could not save “out.bin”"), "{toast}");
+    assert!(
+        !toast.contains("private-folder") && !toast.contains("gone"),
+        "{toast}"
+    );
+}
+
+/// ADR 0023, R64: an empty, a duplicate (exact strings) or a too long field name shows its
+/// message and blocks Save; the controller refuses such a form also when it comes from the
+/// window; a fixed form saves.
+#[test]
+fn duplicate_empty_and_long_field_names_block_save() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let errors = |rig: &TestRig| secret_form(&rig.guard(d)).errors;
+
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    change(&rig, d, |c| c.secret_set_title("Names".into()));
+    assert!(errors(&rig).is_empty(), "a Secret with no field is valid");
+    change(&rig, d, |c| c.secret_add_field(false));
+    assert_eq!(errors(&rig), [EMPTY_NAME]);
+    change(&rig, d, |c| c.secret_rename_field(0, "token".into()));
+    assert!(errors(&rig).is_empty());
+    change(&rig, d, |c| c.secret_add_field(true));
+    change(&rig, d, |c| c.secret_rename_field(1, "token".into()));
+    assert_eq!(errors(&rig), [DUPLICATE_NAME]);
+    change(&rig, d, |c| c.secret_rename_field(1, "Token".into()));
+    assert!(errors(&rig).is_empty(), "names compare as exact strings");
+    // 65 × "é" is 130 bytes; 128 ASCII letters are allowed.
+    change(&rig, d, |c| c.secret_rename_field(1, "é".repeat(65)));
+    assert_eq!(errors(&rig), [LONG_NAME]);
+    change(&rig, d, |c| c.secret_rename_field(1, "x".repeat(128)));
+    assert!(errors(&rig).is_empty());
+    // Two empty names: one message, not also a duplicate.
+    change(&rig, d, |c| c.secret_rename_field(0, String::new()));
+    change(&rig, d, |c| c.secret_rename_field(1, String::new()));
+    assert_eq!(errors(&rig), [EMPTY_NAME]);
+    change(&rig, d, |c| c.secret_add_field(false));
+    change(&rig, d, |c| c.secret_rename_field(2, "é".repeat(65)));
+    change(&rig, d, |c| c.secret_rename_field(1, "a".into()));
+    change(&rig, d, |c| c.secret_add_field(false));
+    change(&rig, d, |c| c.secret_rename_field(3, "a".into()));
+    assert_eq!(errors(&rig), [EMPTY_NAME, DUPLICATE_NAME, LONG_NAME]);
+
+    // Save is refused with no core call: the form is not busy, nothing is stored.
+    let saves = rig.guard(d).entry_stats().saves;
+    let form = secret_form(&rig.guard(d));
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    {
+        let c = rig.guard(d);
+        let open = c.ui.edit.as_ref().expect("the form stays");
+        assert!(!open.busy, "no save runs");
+        assert_eq!(open.error, None);
+    }
+    // A form handed over with a duplicate (as from the window) is checked again.
+    let mut handed = secret_form(&rig.guard(d));
+    handed.fields = vec![
+        SecretFieldForm {
+            name: "a".into(),
+            value: FieldValueForm::Text(secret("1")),
+            concealed: false,
+        },
+        SecretFieldForm {
+            name: "a".into(),
+            value: FieldValueForm::Text(secret("2")),
+            concealed: true,
+        },
+    ];
+    handed.errors.clear();
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(handed));
+    assert!(rig.guard(d).ui.edit.as_ref().is_some_and(|f| !f.busy));
+    assert_eq!(errors(&rig), [DUPLICATE_NAME]);
+    assert_eq!(rig.guard(d).entry_stats().saves, saves);
+    assert!(
+        rig.core(d)
+            .entry()
+            .list(work, FolderFilter::All)
+            .expect("list")
+            .is_empty(),
+        "nothing is stored"
+    );
+
+    // Fixed: it saves.
+    change(&rig, d, |c| c.secret_rename_field(1, "b".into()));
+    assert!(errors(&rig).is_empty());
+    let form = secret_form(&rig.guard(d));
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
+    let id = rig.guard(d).ui.selected_entry.expect("saved");
+    let names: Vec<String> = stored_secret(&rig, d, work, id)
+        .fields
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(names, ["a", "b"]);
+}
+
+/// R63: the form's size is core's `entry().measure()` of the item the save would write (an edit:
+/// the stored id, folder and creation time), measured once after a burst of changes; above
+/// 65,536 bytes it shows the global message and Save is refused; below again, it saves.
+#[test]
+fn size_meter_matches_core_measure_and_blocks_over_limit() {
+    assert_eq!(Timing::DEFAULT.measure_debounce, Duration::from_millis(300));
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    quick_measure(&rig, d, 40);
+
+    // A new form: an empty Secret.
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    rig.settle(|c| secret_form(c).size > 0, WAIT);
+    let empty = Entry::new(EntryBody::Secret(Secret {
+        title: String::new(),
+        fields: Vec::new(),
+        notes: String::new(),
+        confirm_on_use: false,
+    }));
+    let expected = rig.core(d).entry().measure(work, &empty).expect("measure");
+    assert_eq!(secret_form(&rig.guard(d)).size, expected);
+    rig.guard(d).ui.edit = None;
+
+    // An edit of a stored Secret.
+    let item = secret_entry(
+        "AWS",
+        vec![
+            text_field("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE", false),
+            text_field(
+                "AWS_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                true,
+            ),
+        ],
+        "",
+        false,
+    );
+    rig.core(d).entry().save(work, &item).expect("save");
+    open_entry(&rig, d, work, item.entry_id);
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some() && secret_form(c).size > 0, WAIT);
+    let stored = rig
+        .core(d)
+        .entry()
+        .get(work, item.entry_id)
+        .expect("stored");
+    let expected = rig.core(d).entry().measure(work, &stored).expect("measure");
+    let form = secret_form(&rig.guard(d));
+    assert_eq!(form.size, expected);
+    assert_eq!(
+        form.size_text(),
+        format!("{} of 65,536 bytes", grouped(expected))
+    );
+    assert!(form.errors.is_empty());
+
+    // A burst of three changes: one measure, of the last one.
+    let big = "x".repeat(70_000);
+    let measures = rig.guard(d).entry_stats().measures;
+    change(&rig, d, |c| c.secret_set_text(1, secret("a")));
+    change(&rig, d, |c| c.secret_set_text(1, secret("ab")));
+    change(&rig, d, |c| c.secret_set_text(1, secret(&big)));
+    rig.settle(|c| secret_form(c).size > 65_536, WAIT);
+    assert_eq!(rig.guard(d).entry_stats().measures, measures + 1);
+    let mut over = stored.clone();
+    if let EntryBody::Secret(s) = &mut over.body {
+        s.fields[1].value = SecretValue::Text(big.clone());
+    }
+    let expected = rig.core(d).entry().measure(work, &over).expect("measure");
+    let form = secret_form(&rig.guard(d));
+    assert_eq!(form.size, expected);
+    assert_eq!(
+        form.errors,
+        [format!(
+            "This item is too large ({} of 65,536 bytes).",
+            grouped(expected)
+        )]
+    );
+
+    // Save is refused: no core call.
+    let saves = rig.guard(d).entry_stats().saves;
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    assert!(rig.guard(d).ui.edit.as_ref().is_some_and(|f| !f.busy));
+    assert_eq!(rig.guard(d).entry_stats().saves, saves);
+
+    // Below the limit again: the message goes and the save runs.
+    change(&rig, d, |c| c.secret_set_text(1, secret("short")));
+    rig.settle(|c| secret_form(c).size < 65_536, WAIT);
+    assert!(secret_form(&rig.guard(d)).errors.is_empty());
+    let form = secret_form(&rig.guard(d));
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
+    let saved = stored_secret(&rig, d, work, item.entry_id);
+    assert!(saved.fields[1].value == SecretValue::Text("short".into()));
+}
+
+/// §8: the Up and Down buttons (`secret_move_field`) and Remove change the order the save keeps;
+/// an index out of range does nothing. The concealed and confirm toggles are saved too, and the
+/// detail shows the confirm line only while the flag is on (R64).
+#[test]
+fn reorder_and_remove_fields() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    change(&rig, d, |c| c.new_entry(Kind::Secret));
+    change(&rig, d, |c| c.secret_set_title("Order".into()));
+    for (i, (name, text)) in [("a", "1"), ("b", "2"), ("c", "3")].into_iter().enumerate() {
+        change(&rig, d, |c| c.secret_add_field(false));
+        change(&rig, d, |c| c.secret_rename_field(i, name.into()));
+        change(&rig, d, |c| c.secret_set_text(i, secret(text)));
+    }
+    let names = |rig: &TestRig| -> Vec<String> {
+        field_names(&secret_form(&rig.guard(d)))
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
+    let revision = |rig: &TestRig| rig.guard(d).file_target(0).expect("a field").revision;
+    let start = revision(&rig);
+
+    change(&rig, d, |c| c.secret_move_field(0, 2));
+    assert_eq!(names(&rig), ["b", "c", "a"]);
+    change(&rig, d, |c| c.secret_move_field(2, 1));
+    assert_eq!(names(&rig), ["b", "a", "c"]);
+    let form = secret_form(&rig.guard(d));
+    let texts: Vec<Option<&str>> = form.fields.iter().map(text_of).collect();
+    assert_eq!(
+        texts,
+        [Some("2"), Some("1"), Some("3")],
+        "values move with names"
+    );
+    change(&rig, d, |c| c.secret_move_field(0, 3));
+    change(&rig, d, |c| c.secret_move_field(5, 0));
+    assert_eq!(names(&rig), ["b", "a", "c"], "out of range: nothing");
+    change(&rig, d, |c| c.secret_remove_field(1));
+    assert_eq!(names(&rig), ["b", "c"]);
+    change(&rig, d, |c| c.secret_remove_field(9));
+    assert_eq!(names(&rig), ["b", "c"]);
+    assert_eq!(revision(&rig), start + 3, "two moves and a remove");
+
+    // A toggle is no reorder: the revision stays.
+    change(&rig, d, |c| c.secret_toggle_concealed(1));
+    change(&rig, d, |c| c.secret_toggle_confirm());
+    assert_eq!(revision(&rig), start + 3);
+    let form = secret_form(&rig.guard(d));
+    assert!(!form.fields[0].concealed && form.fields[1].concealed && form.confirm_on_use);
+
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    rig.settle(|c| c.ui.edit.is_none() && detail(c).is_some(), WAIT);
+    let id = rig.guard(d).ui.selected_entry.expect("saved");
+    let saved = stored_secret(&rig, d, work, id);
+    assert!(saved.fields == [text_field("b", "2", false), text_field("c", "3", true)]);
+    assert!(saved.confirm_on_use);
+    let shown = detail(&rig.guard(d)).expect("the detail");
+    assert_eq!(shown.confirm_on_use.as_deref(), Some(CONFIRM_LINE));
+    assert_eq!(
+        rows_of(&shown),
+        pairs(&[("b", "2"), ("c", MASK)]),
+        "the fields in their order"
+    );
+
+    // The flag off again: no line.
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    change(&rig, d, |c| c.secret_toggle_confirm());
+    let form = secret_form(&rig.guard(d));
+    AppController::save_edit(rig.ctl(d), &rig.handle(), KindForm::Secret(form));
+    rig.settle(
+        |c| c.ui.edit.is_none() && detail(c).is_some_and(|x| x.confirm_on_use.is_none()),
+        WAIT,
+    );
+    assert!(!stored_secret(&rig, d, work, id).confirm_on_use);
+}
+
+/// ADR 0023, R65: a bytes value shows only its size ("20,480 bytes"), never its content: not in
+/// the detail rows (nor their `Debug`), and Show and Copy do nothing for it. The edit form keeps
+/// the bytes and shows the same size.
+#[test]
+fn bytes_value_never_rendered_as_text() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let marker = b"QXZJ-MARKER-7781";
+    let content: Vec<u8> = marker.iter().copied().cycle().take(20_480).collect();
+    let item = secret_entry(
+        "Blob",
+        vec![
+            bytes_field("blob", &content),
+            text_field("label", "visible", false),
+        ],
+        "",
+        true,
+    );
+    rig.core(d).entry().save(work, &item).expect("save");
+    open_entry(&rig, d, work, item.entry_id);
+    let shown = detail(&rig.guard(d)).expect("the detail");
+    let blob = field_row(&shown, "field:blob");
+    assert_eq!(blob.value, "20,480 bytes");
+    assert_eq!(blob.label, "blob");
+    assert!(blob.file && !blob.concealed && !blob.copyable && !blob.multiline);
+    assert_eq!(shown.confirm_on_use.as_deref(), Some(CONFIRM_LINE));
+    let text = format!("{shown:?} {:?}", shown.rows);
+    for row in &shown.rows {
+        assert!(!row.value.contains("MARKER") && !row.label.contains("MARKER"));
+    }
+    assert!(!text.contains("MARKER"), "Debug leaves the content out");
+
+    // Show and Copy have no row to act on: no read, no reveal, no copy.
+    let gets = rig.guard(d).entry_stats().gets;
+    AppController::reveal(rig.ctl(d), &rig.handle(), "field:blob");
+    AppController::copy(rig.ctl(d), &rig.handle(), "field:blob");
+    rig.drain();
+    assert_eq!(rig.guard(d).entry_stats().gets, gets);
+    assert!(revealed(&rig.guard(d)).is_none());
+    assert_eq!(copies(&rig.guard(d)), 0);
+
+    // The edit form: the bytes, shown by their size.
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    let form = secret_form(&rig.guard(d));
+    let value = &form.fields[0].value;
+    assert!(
+        matches!(value, FieldValueForm::Bytes { len: 20_480, data } if data.as_slice() == content.as_slice())
+    );
+    assert_eq!(value.size_label().as_deref(), Some("20,480 bytes"));
+    assert_eq!(form.fields[1].value.size_label(), None);
+}
+
+/// R62 (apply level): a file's bytes land only in the field the user chose: a reorder, an added
+/// or removed field, or another form makes the result stale, and it is dropped; a toggle is not a
+/// reorder. A stale error shows nothing.
+#[test]
+fn file_load_lands_only_in_the_chosen_field() {
+    let mut rig = TestRig::new();
+    let (d, _work) = add_with_vault(&mut rig);
+    let data = |b: u8| Zeroizing::new(vec![b; 3]);
+    let bytes_of = |c: &Ctl, i: usize| match &secret_form(c).fields[i].value {
+        FieldValueForm::Bytes { data, .. } => data.to_vec(),
+        FieldValueForm::Text(_) => panic!("text"),
+    };
+    let mut c = rig.guard(d);
+    c.new_entry(Kind::Secret);
+    c.secret_add_field(true);
+    c.secret_rename_field(0, "a".into());
+    c.secret_add_field(true);
+    c.secret_rename_field(1, "b".into());
+
+    // Current: it lands, also after a toggle.
+    let target = c.file_target(1).expect("field 1");
+    c.secret_toggle_concealed(0);
+    c.secret_toggle_confirm();
+    c.apply_secret_load(target, Ok(data(1)));
+    assert_eq!(bytes_of(&c, 1), [1, 1, 1]);
+
+    // A reorder, an added field, a removed field: dropped.
+    let target = c.file_target(0).expect("field 0");
+    c.secret_move_field(1, 0);
+    c.apply_secret_load(target, Ok(data(2)));
+    let target = c.file_target(0).expect("field 0");
+    c.secret_add_field(false);
+    c.apply_secret_load(target, Ok(data(3)));
+    let target = c.file_target(2).expect("field 2");
+    c.secret_remove_field(2);
+    c.apply_secret_load(target, Ok(data(4)));
+    assert_eq!(field_names(&secret_form(&c)), ["b", "a"]);
+    assert_eq!(
+        (bytes_of(&c, 0), bytes_of(&c, 1)),
+        (vec![1, 1, 1], Vec::new())
+    );
+
+    // A stale error shows nothing; a current one shows in the form.
+    let target = c.file_target(1).expect("field 1");
+    c.secret_move_field(0, 1);
+    c.apply_secret_load(target, Err("Could not read “a.bin”: denied".into()));
+    assert_eq!(c.ui.edit.as_ref().and_then(|f| f.error.clone()), None);
+    let target = c.file_target(1).expect("field 1");
+    c.apply_secret_load(target, Err("Could not read “a.bin”: denied".into()));
+    assert_eq!(
+        c.ui.edit.as_ref().and_then(|f| f.error.as_deref()),
+        Some("Could not read “a.bin”: denied")
+    );
+
+    // Another form: the target of the old one is dropped.
+    let target = c.file_target(0).expect("field 0");
+    c.ui.edit = None;
+    c.new_entry(Kind::Secret);
+    c.secret_add_field(true);
+    c.apply_secret_load(target, Ok(data(5)));
+    assert_eq!(bytes_of(&c, 0), Vec::<u8>::new());
+    // An older action generation (R53): dropped.
+    let mut target = c.file_target(0).expect("field 0");
+    target.generation -= 1;
+    c.apply_secret_load(target, Ok(data(6)));
+    assert_eq!(bytes_of(&c, 0), Vec::<u8>::new());
+}
+
+/// R63 (apply level): a measure of an older state of the form (any change since: a text, a name,
+/// the title) or of another form is dropped; the current one sets the size and its message.
+#[test]
+fn stale_measure_result_is_dropped() {
+    let mut rig = TestRig::new();
+    let (d, _work) = add_with_vault(&mut rig);
+    let mut c = rig.guard(d);
+    c.new_entry(Kind::Secret);
+    let target = c.measure_target().expect("a Secret form");
+    c.apply_measure(target, Ok(1_234));
+    assert_eq!(secret_form(&c).size, 1_234);
+    assert_eq!(secret_form(&c).size_text(), "1,234 of 65,536 bytes");
+
+    for (what, step) in [
+        ("a title", 0),
+        ("a new field", 1),
+        ("a name", 2),
+        ("a text", 3),
+        ("the notes", 4),
+    ] {
+        let target = c.measure_target().expect("a Secret form");
+        match step {
+            0 => c.secret_set_title("t".into()),
+            1 => c.secret_add_field(false),
+            2 => c.secret_rename_field(0, "n".into()),
+            3 => c.secret_set_text(0, secret("v")),
+            _ => c.secret_set_notes("n".into()),
+        };
+        c.apply_measure(target, Ok(99_999));
+        let form = secret_form(&c);
+        assert_eq!(form.size, 1_234, "after {what}");
+        assert!(
+            !form.errors.iter().any(|e| e.contains("too large")),
+            "after {what}: {:?}",
+            form.errors
+        );
+    }
+    let target = c.measure_target().expect("a Secret form");
+    c.apply_measure(target, Ok(70_123));
+    assert_eq!(
+        secret_form(&c).errors,
+        ["This item is too large (70,123 of 65,536 bytes)."]
+    );
+
+    // Another form.
+    let target = c.measure_target().expect("a Secret form");
+    c.ui.edit = None;
+    c.new_entry(Kind::Secret);
+    c.apply_measure(target, Ok(2_000));
+    assert_eq!(secret_form(&c).size, 0, "not measured yet");
+    assert_eq!(secret_form(&c).size_text(), "");
 }

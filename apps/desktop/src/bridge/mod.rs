@@ -20,14 +20,16 @@ use zeroize::Zeroizing;
 
 use crate::controller::{
     AppController, Banner, BannerAction, CardForm, DetailVm, EditForm, EntryRow, FieldRow,
-    GeneratorOptions, IdentityForm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm,
-    NEW_ITEM_KINDS, Page, PasskeyForm, RowKey, SidebarRow, SshKeyForm, TotpVm, unix_now,
+    FieldValueForm, FileTarget, Followup, GeneratorOptions, IdentityForm, KindForm,
+    LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, Page, PasskeyForm, RowKey,
+    SecretFieldForm, SidebarRow, SshKeyForm, TotpVm, unix_now,
 };
 use crate::core_api::{EntryId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
 use crate::{
     AppWindow, BannerItem, DetailState, EditState, EntryItem, FieldItem, GeneratorItem, MainState,
-    NewKindItem, Page as UiPage, Session, SidebarItem, StatusItem,
+    NewKindItem, Page as UiPage, SecretEditState, SecretFieldItem, Session, SidebarItem,
+    StatusItem,
 };
 
 type Ctl = AppController<IrohTransport>;
@@ -95,6 +97,7 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     install_main_callbacks(app, &link);
     install_detail_callbacks(app, &link);
     install_edit_callbacks(app, &link);
+    install_secret_callbacks(app, &link);
 }
 
 /// The callbacks of the main window (`MainState`, Task 5).
@@ -157,7 +160,10 @@ fn install_main_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move |kind| {
             if let Some(kind) = u8::try_from(kind).ok().and_then(Kind::from_u8) {
-                link.call(|ctl, _| AppController::guard(ctl).new_entry(kind));
+                link.call(|ctl, rt| {
+                    let followups = AppController::guard(ctl).new_entry(kind);
+                    AppController::run_followups(ctl, rt, followups);
+                });
             }
         }
     });
@@ -198,6 +204,20 @@ fn install_detail_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move || link.call(AppController::dismiss_lost_version)
     });
+    // Task 7: the save panel first (modal, on the UI thread, with no guard held); the
+    // controller gets the path (R62). The field's name is the file name it proposes.
+    detail.on_save_file({
+        let link = link.clone();
+        move |field, label| {
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name(label.as_str())
+                .save_file()
+            else {
+                return;
+            };
+            link.call(|ctl, rt| AppController::secret_save_file(ctl, rt, &field, path));
+        }
+    });
     // Every second while a one-time code shows: only the code is written, not the window (a
     // full render compares every list row).
     detail.on_totp_tick({
@@ -228,12 +248,16 @@ fn install_edit_callbacks(app: &AppWindow, link: &Link) {
                 return;
             };
             link.call(|ctl, rt| {
-                let kind = AppController::guard(ctl)
-                    .ui
-                    .edit
-                    .as_ref()
-                    .map(|f| f.kind.kind());
-                if let Some(form) = kind.and_then(|k| read_form(&app.global::<EditState>(), k)) {
+                let form = {
+                    let c = AppController::guard(ctl);
+                    match c.ui.edit.as_ref().map(|f| &f.kind) {
+                        // Task 7: the controller holds a Secret form (the window holds no bytes).
+                        Some(KindForm::Secret(secret)) => Some(KindForm::Secret(secret.clone())),
+                        Some(kind) => read_form(&app.global::<EditState>(), kind.kind()),
+                        None => None,
+                    }
+                };
+                if let Some(form) = form {
                     AppController::save_edit(ctl, rt, form);
                 }
             });
@@ -255,6 +279,92 @@ fn install_edit_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move |item| {
             link.call(|ctl, _| AppController::guard(ctl).generate(generator_options(&item)));
+        }
+    });
+}
+
+/// The callbacks of the Secret form (`SecretEditState`, Task 7). The form lives in the controller
+/// (`controller/secret.rs`), so each edit goes there at once; the typing renders only the form
+/// (`Link::change_form`). The open panel (`rfd`, modal, on the UI thread) shows with no guard
+/// held, after the field's target is taken (R62): its bytes land only in that field.
+fn install_secret_callbacks(app: &AppWindow, link: &Link) {
+    let state = app.global::<SecretEditState>();
+    let index = |i: i32| usize::try_from(i).ok();
+    state.on_title_edited({
+        let link = link.clone();
+        move |title| link.change_form(|c| c.secret_set_title(title.as_str().to_owned()))
+    });
+    state.on_notes_edited({
+        let link = link.clone();
+        move |notes| link.change_form(|c| c.secret_set_notes(notes.as_str().to_owned()))
+    });
+    state.on_rename_field({
+        let link = link.clone();
+        move |i, name| {
+            if let Some(i) = index(i) {
+                link.change_form(|c| c.secret_rename_field(i, name.as_str().to_owned()));
+            }
+        }
+    });
+    state.on_set_text({
+        let link = link.clone();
+        // A concealed text goes into a `Zeroizing<String>` at once.
+        move |i, text| {
+            if let Some(i) = index(i) {
+                link.change_form(|c| c.secret_set_text(i, secret(&text)));
+            }
+        }
+    });
+    state.on_move_field({
+        let link = link.clone();
+        move |from, to| {
+            if let (Some(from), Some(to)) = (index(from), index(to)) {
+                link.change(|c| c.secret_move_field(from, to));
+            }
+        }
+    });
+    state.on_remove_field({
+        let link = link.clone();
+        move |i| {
+            if let Some(i) = index(i) {
+                link.change(|c| c.secret_remove_field(i));
+            }
+        }
+    });
+    state.on_toggle_concealed({
+        let link = link.clone();
+        move |i| {
+            if let Some(i) = index(i) {
+                link.change(|c| c.secret_toggle_concealed(i));
+            }
+        }
+    });
+    state.on_toggle_confirm({
+        let link = link.clone();
+        move || link.change(AppController::secret_toggle_confirm)
+    });
+    // "Add file field…": the field first, then the panel for it (the new field is the last).
+    state.on_add_field({
+        let link = link.clone();
+        move |bytes| {
+            link.change(|c| c.secret_add_field(bytes));
+            if bytes {
+                link.load_file(|c| {
+                    let count = match c.ui.edit.as_ref().map(|f| &f.kind) {
+                        Some(KindForm::Secret(form)) => form.fields.len(),
+                        _ => 0,
+                    };
+                    c.file_target(count.checked_sub(1)?)
+                });
+            }
+        }
+    });
+    state.on_load_file({
+        let link = link.clone();
+        move |i| {
+            if let Some(i) = index(i) {
+                link.load_file(|c| c.file_target(i));
+            }
         }
     });
 }
@@ -289,6 +399,43 @@ impl Link {
         if let Some(app) = self.app.upgrade() {
             render(&app, &AppController::guard(&ctl));
         }
+    }
+
+    /// A `&mut self` change of the controller and its followups (the guard dropped), then a
+    /// render.
+    fn change(&self, f: impl FnOnce(&mut Ctl) -> Vec<Followup>) {
+        self.call(|ctl, rt| {
+            let followups = f(&mut AppController::guard(ctl));
+            AppController::run_followups(ctl, rt, followups);
+        });
+    }
+
+    /// `change` for the typing in a Secret form: only the form renders (`render_form`). A key
+    /// changes nothing else, and a full render compares every list row (R51).
+    fn change_form(&self, f: impl FnOnce(&mut Ctl) -> Vec<Followup>) {
+        let Some(ctl) = self.ctl.upgrade() else {
+            return;
+        };
+        let followups = f(&mut AppController::guard(&ctl));
+        AppController::run_followups(&ctl, &self.rt, followups);
+        if let Some(app) = self.app.upgrade() {
+            render_form(&app, &AppController::guard(&ctl));
+        }
+    }
+
+    /// "Load from file…": the field's target now (`target`), then the open panel; with a file
+    /// chosen, the load (R62). Nothing without a target or a file.
+    fn load_file(&self, target: impl FnOnce(&Ctl) -> Option<FileTarget>) {
+        let Some(ctl) = self.ctl.upgrade() else {
+            return;
+        };
+        let Some(target) = target(&AppController::guard(&ctl)) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        self.call(|ctl, rt| AppController::secret_load_file(ctl, rt, target, path));
     }
 }
 
@@ -339,8 +486,15 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
         .filter(|(entry, _, _)| main_page && ui.selected_entry == Some(*entry))
         .map(|(_, field, value)| (field.as_str(), value.as_str()));
     render_revealed(app, revealed);
-    let form = ui.edit.as_ref().filter(|_| main_page);
+    render_form(app, c);
+}
+
+/// The edit form: `EditState`, and `SecretEditState` for a Secret. Off the main window, none
+/// (R50). It holds the guard, as `render`.
+fn render_form<T: Transport>(app: &AppWindow, c: &AppController<T>) {
+    let form = c.ui.edit.as_ref().filter(|_| c.ui.page == Page::Main);
     render_edit(app, form, c.own_fork_warning(), c.form_site().as_deref());
+    render_secret(app, form, c.secret_layout());
 }
 
 /// Maps the main window's view model into `MainState`. Public for the snapshot tests, which
@@ -461,6 +615,12 @@ fn render_detail(app: &AppWindow, detail: Option<&DetailVm>) {
             .into(),
     );
     state.set_can_edit(detail.is_some_and(|d| d.can_edit));
+    state.set_confirm_line(
+        detail
+            .and_then(|d| d.confirm_on_use.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
     render_totp(app, detail.and_then(|d| d.totp.as_ref()));
 }
 
@@ -472,6 +632,7 @@ fn field_item(row: &FieldRow) -> FieldItem {
         concealed: row.concealed,
         copyable: row.copyable,
         multiline: row.multiline,
+        file: row.file,
     }
 }
 
@@ -652,8 +813,12 @@ fn write_fields(edit: &EditState<'_>, kind: Option<&KindForm>) {
             edit.set_rp_name(s(&f.rp_name));
             edit.set_user_name(s(&f.user_name));
         }
-        // Task 7.
-        Some(KindForm::Secret(_)) | None => {}
+        // The fields are `SecretEditState` rows (`render_secret`).
+        Some(KindForm::Secret(f)) => {
+            edit.set_title(s(&f.title));
+            edit.set_notes(s(&f.notes));
+        }
+        None => {}
     }
 }
 
@@ -705,9 +870,60 @@ fn read_form(edit: &EditState<'_>, kind: Kind) -> Option<KindForm> {
             rp_name: text(edit.get_rp_name()),
             user_name: text(edit.get_user_name()),
         }),
-        // Task 7.
+        // A Secret form is the controller's own (the `save` callback hands it over).
         Kind::Secret | Kind::Folder | Kind::VaultMeta => return None,
     })
+}
+
+/// Maps an open Secret form into `SecretEditState`; `None`, or another kind, empties it (R50).
+/// The rows are written again only when the form or its layout number
+/// (`AppController::secret_layout`) changes, so the typing stays in the inputs; then as a new
+/// model, so that every row is made again with the controller's values (an input that the user
+/// typed into no longer follows its binding). A row holds a text value, or a bytes value's size,
+/// never its bytes (R65). Public for the snapshot tests.
+pub fn render_secret(app: &AppWindow, form: Option<&EditForm>, layout: u64) {
+    let state = app.global::<SecretEditState>();
+    let secret = form.and_then(|f| match &f.kind {
+        KindForm::Secret(s) => Some((f.generation, s)),
+        _ => None,
+    });
+    // Numbered from 1; 0 is no Secret form.
+    let number = |n: u64| (n % 0x7FFF_FFFF) as i32 + 1;
+    let (generation, layout) = secret.map_or((0, 0), |(g, _)| (number(g), number(layout)));
+    if state.get_generation() != generation || state.get_layout() != layout {
+        let rows: Vec<SecretFieldItem> = secret.map_or_else(Vec::new, |(_, s)| {
+            s.fields.iter().map(secret_field_item).collect()
+        });
+        state.set_fields(ModelRc::from(Rc::new(VecModel::from(rows))));
+        state.set_generation(generation);
+        state.set_layout(layout);
+    }
+    state.set_confirm_on_use(secret.is_some_and(|(_, s)| s.confirm_on_use));
+    state.set_size(
+        secret
+            .map_or_else(String::new, |(_, s)| s.size_text())
+            .into(),
+    );
+    state.set_errors(
+        secret
+            .map_or_else(String::new, |(_, s)| s.errors.join("\n"))
+            .into(),
+    );
+}
+
+/// One row of the Secret form: a text value, or the size of a bytes value (R65).
+fn secret_field_item(field: &SecretFieldForm) -> SecretFieldItem {
+    let (text, bytes) = match &field.value {
+        FieldValueForm::Text(text) => (text.as_str(), false),
+        FieldValueForm::Bytes { .. } => ("", true),
+    };
+    SecretFieldItem {
+        name: field.name.as_str().into(),
+        text: text.into(),
+        bytes,
+        size: field.value.size_label().unwrap_or_default().into(),
+        concealed: field.concealed,
+    }
 }
 
 fn generator_item(options: &GeneratorOptions) -> GeneratorItem {

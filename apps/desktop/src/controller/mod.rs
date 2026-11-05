@@ -46,6 +46,7 @@ use crate::runtime::RtHandle;
 
 mod entries;
 mod lock;
+mod secret;
 mod vaults;
 
 pub(crate) use entries::unix_now;
@@ -53,6 +54,7 @@ pub use entries::{
     ConfirmVm, DetailVm, EntryDetail, EntryStats, FieldRow, GeneratorOptions, GeneratorState,
     NEW_ITEM_KINDS, TotpVm,
 };
+pub use secret::{FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm};
 pub use vaults::{
     Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Reads,
     RowKey, SidebarRow, SlowTimerProbe, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView,
@@ -116,6 +118,8 @@ pub struct AppController<T: Transport> {
     /// The number of the last edit form opened; the bridge writes a form's fields into the window
     /// once per number.
     form_generation: u64,
+    /// The Secret form's counters and its measure timer (Task 7, `secret.rs`).
+    secret: secret::SecretTrack,
     pub ui: UiState,
 }
 
@@ -152,6 +156,9 @@ pub enum Followup {
     LoadDetail,
     /// The clear timer of clipboard write number `copy` (Task 6, SQ15, R17): not epoch-guarded.
     ClipboardTimer { copy: u64 },
+    /// The size meter of the open Secret form (Task 7, R63): a measure after
+    /// `Timing::measure_debounce`, replacing a pending one.
+    MeasureSecret,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -309,8 +316,8 @@ impl EditForm {
     }
 }
 
-/// One payload per kind. Task 6 adds the fields of the first five, Task 7 those of `SecretForm`.
-/// No `Debug`: the concealed values are secrets (`Zeroizing`, wiped on drop).
+/// One payload per kind: Task 6 the first five, Task 7 `SecretForm` (`secret.rs`). No `Debug`:
+/// the concealed values are secrets (`Zeroizing`, wiped on drop).
 #[derive(Clone, PartialEq)]
 pub enum KindForm {
     Login(LoginForm),
@@ -375,9 +382,6 @@ pub struct PasskeyForm {
     pub rp_name: String,
     pub user_name: String,
 }
-
-#[derive(Clone, Default, PartialEq)]
-pub struct SecretForm {}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Modal {
@@ -468,6 +472,7 @@ impl<T: Transport> AppController<T> {
             entry_saves: 0,
             detail_token: 0,
             form_generation: 0,
+            secret: secret::SecretTrack::default(),
             ui: UiState::new(page),
         }
     }
@@ -623,6 +628,8 @@ impl<T: Transport> AppController<T> {
         self.new_vault = None;
         // R38: no slow-sync render from an earlier session.
         self.slow_timers.abort_all();
+        // Task 7: the measure of a Secret form that is gone.
+        self.secret.abort_timer();
         // The field of the lock screen (and of onboarding) is enabled again: it is `!busy`.
         self.ui.busy = false;
         self.ui.lock_error = None;
@@ -791,6 +798,7 @@ impl<T: Transport> AppController<T> {
                 }
                 Followup::LoadDetail => Self::load_detail(this, rt),
                 Followup::ClipboardTimer { copy } => Self::clipboard_timer(this, rt, copy),
+                Followup::MeasureSecret => Self::measure_later(this, rt),
             }
         }
     }

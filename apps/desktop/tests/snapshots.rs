@@ -46,16 +46,20 @@ use p2pass_core::transport::mem::MemTransport;
 use p2pass_desktop::bridge;
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm, EditForm,
-    EntryDetail, EntryRow, FieldRow, GeneratorOptions, GeneratorState, KindForm, LoginForm, MainVm,
-    OnlineCheck, Page as CtlPage, RowKey, SidebarRow, TotpVm, VaultStatusVm, VaultView,
+    EntryDetail, EntryRow, FieldRow, FieldValueForm, GeneratorOptions, GeneratorState, KindForm,
+    LoginForm, MainVm, OnlineCheck, Page as CtlPage, RowKey, SecretFieldForm, SecretForm,
+    SidebarRow, TotpVm, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Clock, Core, CoreConfig, Diagnostics, Entry, EntryBody, EntryId, EntrySummary, FolderSummary,
-    KdfParams, KeyStore, Kind, Login, Node, VaultId, VaultSummary, code,
+    KdfParams, KeyStore, Kind, Login, Node, Secret, SecretField, SecretValue, VaultId,
+    VaultSummary, code,
 };
 use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, UiPost};
-use p2pass_desktop::{AppWindow, DetailState, EditState, MainState, Page, Session};
+use p2pass_desktop::{
+    AppWindow, DetailState, EditState, MainState, Page, SecretEditState, Session,
+};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
     Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
@@ -208,6 +212,34 @@ fn main() {
         )
     });
 
+    // Task 7: the Secret kind (ADR 0023): a concealed text, a plain text, a file, the notes and
+    // the confirm flag; the meter, and the global message over the limit (Save disabled).
+    snapshot("secret-detail", |app| {
+        show_main(app, &with_detail(3, secret_detail()))
+    });
+    snapshot("secret-edit", |app| {
+        show_main(app, &with_detail(3, secret_detail()));
+        show_secret_form(app, &secret_edit_form(1_234, Vec::new()));
+    });
+    // Scrolled to the end of the form: the notes and the confirm toggle over the message.
+    snapshot_with(
+        "secret-edit-over-limit",
+        |app| {
+            show_main(app, &with_detail(3, secret_detail()));
+            show_secret_form(
+                app,
+                &secret_edit_form(
+                    70_123,
+                    vec!["This item is too large (70,123 of 65,536 bytes).".into()],
+                ),
+            );
+        },
+        |app| {
+            scroll_form_down(app);
+            Ok(())
+        },
+    );
+
     check("comparison_self_test", comparison_self_test);
     check(
         "password_field_hides_text_from_accessibility",
@@ -243,6 +275,11 @@ fn main() {
     check(
         "form_hides_the_detail_secrets",
         form_hides_the_detail_secrets,
+    );
+    check("bytes_never_reach_the_window", bytes_never_reach_the_window);
+    check(
+        "secret_actions_reach_their_callbacks",
+        secret_actions_reach_their_callbacks,
     );
     finish();
 }
@@ -930,6 +967,7 @@ fn field(name: &str, label: &str, value: &str) -> FieldRow {
         concealed: false,
         copyable: true,
         multiline: false,
+        file: false,
     }
 }
 
@@ -976,6 +1014,7 @@ fn login_detail() -> DetailVm {
         }),
         error: None,
         can_edit: true,
+        confirm_on_use: None,
     }
 }
 
@@ -996,6 +1035,7 @@ fn card_detail() -> DetailVm {
         totp: None,
         error: None,
         can_edit: true,
+        confirm_on_use: None,
     }
 }
 
@@ -1032,6 +1072,7 @@ fn identity_vm() -> MainVm {
             totp: None,
             error: None,
             can_edit: true,
+            confirm_on_use: None,
         },
     );
     vm.rows
@@ -1056,6 +1097,349 @@ fn lost_version_vm() -> MainVm {
         row.lost_version = row.id == entry_id(4);
     }
     vm
+}
+
+/// The bytes of the file field of the Secret cases (R65): an ASCII marker, repeated to 20 KiB.
+const MARKER: &str = "QXZJ-MARKER-7781";
+/// A sops age identity.
+const AGE_KEY: &str = "AGE-SECRET-KEY-1QYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQS";
+
+fn marker_bytes() -> Vec<u8> {
+    MARKER.bytes().cycle().take(20_480).collect()
+}
+
+/// "Deploy secrets" of `two_vaults_vm` (item 3): a concealed age key, an AWS key id, a keystore
+/// file, notes, and the confirm flag on.
+fn secret_detail() -> DetailVm {
+    DetailVm {
+        title: "Deploy secrets".into(),
+        kind: Kind::Secret,
+        rows: vec![
+            FieldRow {
+                multiline: true,
+                ..concealed("field:SOPS_AGE_KEY", "SOPS_AGE_KEY")
+            },
+            multiline(
+                "field:AWS_ACCESS_KEY_ID",
+                "AWS_ACCESS_KEY_ID",
+                "AKIAIOSFODNN7EXAMPLE",
+            ),
+            FieldRow {
+                copyable: false,
+                file: true,
+                ..field("field:keystore.p12", "keystore.p12", "20,480 bytes")
+            },
+            multiline("notes", "Notes", "Rotate the AWS key every 90 days."),
+        ],
+        folder_name: None,
+        lost_version: None,
+        totp: None,
+        error: None,
+        can_edit: true,
+        confirm_on_use: Some("Ask before a connected app uses this item".into()),
+    }
+}
+
+/// The edit form of "Deploy secrets", measured at `size`, with `errors`.
+fn secret_edit_form(size: usize, errors: Vec<String>) -> EditForm {
+    let text = |name: &str, value: &str, concealed: bool| SecretFieldForm {
+        name: name.into(),
+        value: FieldValueForm::Text(Zeroizing::new(value.into())),
+        concealed,
+    };
+    EditForm::new(
+        vault_id(1),
+        Some(entry_id(3)),
+        None,
+        KindForm::Secret(SecretForm {
+            title: "Deploy secrets".into(),
+            fields: vec![
+                text("SOPS_AGE_KEY", AGE_KEY, true),
+                text("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE", false),
+                SecretFieldForm {
+                    name: "keystore.p12".into(),
+                    value: FieldValueForm::Bytes {
+                        len: 20_480,
+                        data: Zeroizing::new(marker_bytes()),
+                    },
+                    concealed: false,
+                },
+            ],
+            notes: "Rotate the AWS key every 90 days.".into(),
+            confirm_on_use: true,
+            size,
+            errors,
+            ..SecretForm::default()
+        }),
+    )
+}
+
+/// `form` in the edit pane, through the bridge's own mapping (`render_edit`, `render_secret`).
+fn show_secret_form(app: &AppWindow, form: &EditForm) {
+    bridge::render_edit(app, Some(form), None, None);
+    bridge::render_secret(app, Some(form), 1);
+}
+
+/// A stored Secret: a concealed text (`SECRET`) and a file of `marker_bytes()`.
+fn marker_secret() -> Entry {
+    Entry::new(EntryBody::Secret(Secret {
+        title: "Keys".into(),
+        fields: vec![
+            SecretField {
+                name: "SOPS_AGE_KEY".into(),
+                value: SecretValue::Text(SECRET.into()),
+                concealed: true,
+            },
+            SecretField {
+                name: "keystore.p12".into(),
+                value: SecretValue::Bytes(marker_bytes()),
+                concealed: false,
+            },
+        ],
+        notes: String::new(),
+        confirm_on_use: false,
+    }))
+}
+
+/// Every string of the detail and of the edit form that holds a part of the marker (any 6
+/// characters in a row of it, also across its repeat), and every element that exposes one: its
+/// accessible value, label, description or placeholder (R65).
+fn marker_hits(app: &AppWindow) -> Vec<String> {
+    let twice = format!("{MARKER}{MARKER}");
+    let parts: Vec<&str> = (0..MARKER.len()).map(|i| &twice[i..i + 6]).collect();
+    let holds = |text: &str| parts.iter().any(|p| text.contains(p));
+    let detail = app.global::<DetailState>();
+    let edit = app.global::<EditState>();
+    let secret = app.global::<SecretEditState>();
+    let mut strings: Vec<(String, String)> = Vec::new();
+    for (i, row) in detail.get_rows().iter().enumerate() {
+        for (what, text) in [
+            ("field", row.field),
+            ("label", row.label),
+            ("value", row.value),
+        ] {
+            strings.push((format!("detail row {i} {what}"), text.into()));
+        }
+    }
+    for (i, row) in secret.get_fields().iter().enumerate() {
+        for (what, text) in [("name", row.name), ("text", row.text), ("size", row.size)] {
+            strings.push((format!("form row {i} {what}"), text.into()));
+        }
+    }
+    for (what, text) in [
+        ("detail title", detail.get_title()),
+        ("detail subtitle", detail.get_subtitle()),
+        ("revealed value", detail.get_revealed_value()),
+        ("confirm line", detail.get_confirm_line()),
+        ("form title", edit.get_title()),
+        ("form notes", edit.get_notes()),
+        ("form heading", edit.get_heading()),
+        ("form error", edit.get_error()),
+        ("secret meter", secret.get_size()),
+        ("secret messages", secret.get_errors()),
+    ] {
+        strings.push((what.into(), text.into()));
+    }
+    let mut hits: Vec<String> = strings
+        .into_iter()
+        .filter(|(_, text)| holds(text))
+        .map(|(what, _)| what)
+        .collect();
+    for element in app.root_element().query_descendants().find_all() {
+        let exposed = [
+            element.accessible_value(),
+            element.accessible_label(),
+            element.accessible_description(),
+            element.accessible_placeholder_text(),
+        ];
+        if exposed.into_iter().flatten().any(|t| holds(&t)) {
+            hits.push(format!("element {:?}", element.type_name()));
+        }
+    }
+    hits
+}
+
+/// R65 (ADR 0023: "never the content"): a stored Secret with a file field whose bytes are an
+/// ASCII marker. Its detail and its edit form (filled by the controller's own path) show the
+/// size "20,480 bytes"; no string of `DetailState`, `EditState` or `SecretEditState`, no model
+/// row and no element of the window holds any part of the marker.
+fn bytes_never_reach_the_window() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, core) = real_controller(dir.path())?;
+    let vault = core.vault().create("Work").map_err(|e| e.to_string())?;
+    let item = marker_secret();
+    let id = item.entry_id;
+    core.entry().save(vault, &item).map_err(|e| e.to_string())?;
+    c.ui.selected_vault = Some(vault);
+    c.ui.rows = vec![summary_of(vault, &item)];
+    c.ui.selected_entry = Some(id);
+    c.ui.detail = Some(EntryDetail::of(vault, &item));
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let sizes: Vec<String> = app
+        .global::<DetailState>()
+        .get_rows()
+        .iter()
+        .filter(|r| r.file)
+        .map(|r| r.value.into())
+        .collect();
+    if sizes != ["20,480 bytes"] {
+        return Err(format!("the detail's file rows show {sizes:?}"));
+    }
+    let mut hits = marker_hits(&app);
+
+    let generation = c.ui.action_generation;
+    let read = core.entry().get(vault, id).map_err(|e| e.to_string())?;
+    let _ = c.apply_edit(generation, vault, id, Ok(read));
+    bridge::render(&app, &c);
+    settle();
+    let rows: Vec<(bool, String)> = app
+        .global::<SecretEditState>()
+        .get_fields()
+        .iter()
+        .map(|r| (r.bytes, r.size.into()))
+        .collect();
+    if rows != [(false, String::new()), (true, "20,480 bytes".to_owned())] {
+        return Err(format!("the form's rows show {rows:?}"));
+    }
+    hits.extend(marker_hits(&app).into_iter().map(|h| format!("form: {h}")));
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    if !hits.is_empty() {
+        return Err(format!(
+            "a part of the file's bytes is in: {}",
+            hits.join(", ")
+        ));
+    }
+    Ok(" (detail and form: the size only, no part of the bytes in any string or element)".into())
+}
+
+/// Each control of the Secret form and of its detail calls its callback with the right
+/// argument: the title, notes, name and value edits, Add, Up, Down, Remove, the two toggles,
+/// "Load from file…", and "Save to file" (field and label: the panel's file name).
+fn secret_actions_reach_their_callbacks() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &with_detail(3, secret_detail()));
+    settle();
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let detail = app.global::<DetailState>();
+    detail.on_save_file({
+        let calls = Rc::clone(&calls);
+        move |field, label| calls.borrow_mut().push(format!("save {field} {label}"))
+    });
+    one_button(&app, "Save keystore.p12 to file")?.invoke_accessible_default_action();
+
+    show_secret_form(&app, &secret_edit_form(1_234, Vec::new()));
+    settle();
+    let secret = app.global::<SecretEditState>();
+    let log2 = |prefix: &'static str| {
+        let calls = Rc::clone(&calls);
+        move |i: i32, text: SharedString| calls.borrow_mut().push(format!("{prefix} {i} {text}"))
+    };
+    let log1 = |prefix: &'static str| {
+        let calls = Rc::clone(&calls);
+        move |text: SharedString| calls.borrow_mut().push(format!("{prefix} {text}"))
+    };
+    let index = |prefix: &'static str| {
+        let calls = Rc::clone(&calls);
+        move |i: i32| calls.borrow_mut().push(format!("{prefix} {i}"))
+    };
+    secret.on_title_edited(log1("title"));
+    secret.on_notes_edited(log1("notes"));
+    secret.on_rename_field(log2("name"));
+    secret.on_set_text(log2("text"));
+    secret.on_remove_field(index("remove"));
+    secret.on_toggle_concealed(index("conceal"));
+    secret.on_load_file(index("load"));
+    secret.on_move_field({
+        let calls = Rc::clone(&calls);
+        move |from, to| calls.borrow_mut().push(format!("move {from} {to}"))
+    });
+    secret.on_add_field({
+        let calls = Rc::clone(&calls);
+        move |bytes| calls.borrow_mut().push(format!("add {bytes}"))
+    });
+    secret.on_toggle_confirm({
+        let calls = Rc::clone(&calls);
+        move || calls.borrow_mut().push("confirm".into())
+    });
+    // ⌘A, then one key: one edit each.
+    for (label, text) in [
+        ("Title", "T"),
+        ("Field 2 name", "N"),
+        ("Field 2 value", "V"),
+    ] {
+        click(&app, &one_field(&app, label)?);
+        command(&app, "a");
+        type_text(&app, text);
+    }
+    for label in [
+        "Move field 2 up",
+        "Move field 2 down",
+        "Remove field 3",
+        "Load a file into field 3",
+        "Add text field",
+        "Add file field…",
+    ] {
+        one_button(&app, label)?.invoke_accessible_default_action();
+    }
+    switch(&app, "Concealed (field 2)")?.invoke_accessible_default_action();
+    // The first field and the last cannot move further.
+    let up = one_button(&app, "Move field 1 up")?;
+    let down = one_button(&app, "Move field 3 down")?;
+    if up.accessible_enabled() != Some(false) || down.accessible_enabled() != Some(false) {
+        return Err("the first field can move up, or the last down".into());
+    }
+    // The notes and the confirm toggle are under the fold of the form: the search sees only
+    // what the `Flickable` shows.
+    scroll_form_down(&app);
+    click(&app, &one_field(&app, "Notes")?);
+    command(&app, "a");
+    type_text(&app, "Z");
+    switch(&app, "Ask before a connected app uses this item")?.invoke_accessible_default_action();
+    app.hide().map_err(|e| e.to_string())?;
+    let expected = [
+        "save field:keystore.p12 keystore.p12",
+        "title T",
+        "name 1 N",
+        "text 1 V",
+        "move 1 0",
+        "move 1 2",
+        "remove 2",
+        "load 2",
+        "add false",
+        "add true",
+        "conceal 1",
+        "notes Z",
+        "confirm",
+    ];
+    if *calls.borrow() != expected {
+        return Err(format!("calls {:?}, expected {expected:?}", calls.borrow()));
+    }
+    Ok(" (Save to file, four edits, Up, Down, Remove, Load, Add ×2, both toggles)".into())
+}
+
+/// The wheel over the edit form, down to its end.
+fn scroll_form_down(app: &AppWindow) {
+    app.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(750.0, 300.0),
+        delta_x: 0.0,
+        delta_y: -2000.0,
+    });
+    settle();
+}
+
+/// The one switch labelled `label` that the window shows now.
+fn switch(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, label)
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Switch))
+        .collect();
+    match found.as_slice() {
+        [switch] => Ok(switch.clone()),
+        _ => Err(format!("{} switches are labelled {label:?}", found.len())),
+    }
 }
 
 /// The edit form of "GitHub" with the generator open.
@@ -1148,6 +1532,7 @@ fn summary_of(vault: VaultId, entry: &Entry) -> EntrySummary {
 fn entry_data_left(app: &AppWindow) -> Vec<String> {
     let detail = app.global::<DetailState>();
     let edit = app.global::<EditState>();
+    let secret = app.global::<SecretEditState>();
     let mut left: Vec<String> = [
         ("detail title", detail.get_title()),
         ("detail subtitle", detail.get_subtitle()),
@@ -1192,6 +1577,9 @@ fn entry_data_left(app: &AppWindow) -> Vec<String> {
         ("user name", edit.get_user_name()),
         ("generated value", edit.get_generated()),
         ("generator message", edit.get_generator_error()),
+        ("confirm line", detail.get_confirm_line()),
+        ("secret meter", secret.get_size()),
+        ("secret messages", secret.get_errors()),
     ]
     .into_iter()
     .filter(|(_, text)| !text.is_empty())
@@ -1201,12 +1589,17 @@ fn entry_data_left(app: &AppWindow) -> Vec<String> {
     if rows > 0 {
         left.push(format!("{rows} detail rows"));
     }
+    let fields = secret.get_fields().row_count();
+    if fields > 0 {
+        left.push(format!("{fields} Secret field rows"));
+    }
     for (what, on) in [
         ("a shown detail", detail.get_shown()),
         ("a running code timer", detail.get_totp_running()),
         ("an open form", edit.get_open()),
         ("an open generator", edit.get_generator_open()),
         ("a checked confirm-on-use", edit.get_confirm_on_use()),
+        ("a checked Secret confirm", secret.get_confirm_on_use()),
     ] {
         if on {
             left.push(what.into());
@@ -1322,7 +1715,93 @@ fn detail_and_edit_clear_on_lock() -> Result<String, String> {
             left.join(", ")
         ));
     }
-    Ok(" (revealed detail and typed form, then a lock: every string blank, no model rows)".into())
+    let secret = secret_form_clears_on_lock()?;
+    Ok(format!(
+        " (revealed detail and typed form, then a lock: every string blank, no model rows;{secret})"
+    ))
+}
+
+/// The Secret part of `detail_and_edit_clear_on_lock` (R50, Task 7): a Secret with a concealed
+/// text (revealed in the detail) and a file field; its edit form filled by the controller's own
+/// path (`apply_edit`), typed into (a name and the concealed value); then a lock and `render`.
+/// No string, model row or element of the window keeps the value, the typing or the file's
+/// bytes.
+fn secret_form_clears_on_lock() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, core) = real_controller(dir.path())?;
+    let vault = core.vault().create("Work").map_err(|e| e.to_string())?;
+    let item = marker_secret();
+    let id = item.entry_id;
+    core.entry().save(vault, &item).map_err(|e| e.to_string())?;
+    c.ui.selected_vault = Some(vault);
+    c.ui.rows = vec![summary_of(vault, &item)];
+    c.ui.selected_entry = Some(id);
+    c.ui.detail = Some(EntryDetail::of(vault, &item));
+    c.ui.revealed = Some((
+        id,
+        "field:SOPS_AGE_KEY".into(),
+        Zeroizing::new(SECRET.into()),
+    ));
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    if app.global::<DetailState>().get_revealed_value() != SECRET {
+        return Err("the Secret detail does not show the revealed value".into());
+    }
+
+    let generation = c.ui.action_generation;
+    let read = core.entry().get(vault, id).map_err(|e| e.to_string())?;
+    let _ = c.apply_edit(generation, vault, id, Ok(read));
+    bridge::render(&app, &c);
+    settle();
+    let secret = app.global::<SecretEditState>();
+    if secret.get_fields().row_count() != 2 {
+        return Err(format!(
+            "the Secret form shows {} field rows",
+            secret.get_fields().row_count()
+        ));
+    }
+    click(&app, &one_field(&app, "Field 1 name")?);
+    command(&app, "a");
+    type_text(&app, "AGE typed");
+    click(&app, &one_field(&app, "Field 1 value")?);
+    command(&app, "a");
+    type_text(&app, "typed value");
+
+    c.lock();
+    bridge::render(&app, &c);
+    settle();
+    let mut left = entry_data_left(&app);
+    let exposed = exposing(&app, &[SECRET, "typed", "AGE"]);
+    if exposed > 0 {
+        left.push(format!("{exposed} elements that expose the Secret"));
+    }
+    left.extend(marker_hits(&app));
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    if !left.is_empty() {
+        return Err(format!(
+            "after the lock the window still holds the Secret: {}",
+            left.join(", ")
+        ));
+    }
+    Ok(" a Secret form with a concealed text and a file, typed, then a lock: all empty".into())
+}
+
+/// The elements of `app` whose accessible value or label holds one of `texts`.
+fn exposing(app: &AppWindow, texts: &[&str]) -> usize {
+    app.root_element()
+        .query_descendants()
+        .find_all()
+        .into_iter()
+        .filter(|e| {
+            [e.accessible_value(), e.accessible_label()]
+                .into_iter()
+                .flatten()
+                .any(|t| texts.iter().any(|x| t.contains(x)))
+        })
+        .count()
 }
 
 /// R51 (R43): a row select changes `selected-entry` and the detail, not the entries model (the
@@ -1668,7 +2147,55 @@ fn edit_fields_clear_on_new_session() -> Result<String, String> {
     if left.iter().any(|t| !t.is_empty()) {
         return Err(format!("after the new session the fields hold {left:?}"));
     }
-    Ok(" (Title, Number and Notes typed, then a new session: all three empty)".into())
+    let secret = secret_rows_clear_on_new_session()?;
+    Ok(format!(
+        " (Title, Number and Notes typed, then a new session: all three empty;{secret})"
+    ))
+}
+
+/// The Secret part of `edit_fields_clear_on_new_session` (R50, Task 7): the inputs of the field
+/// rows (a name `TextField`, a concealed value `PasswordField`, a plain value `TextArea`) are not
+/// bound to a global, so each clear shows in its `edited` callback: after the new session, one
+/// more key gives that key alone.
+fn secret_rows_clear_on_new_session() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &with_detail(3, secret_detail()));
+    show_secret_form(&app, &secret_edit_form(1_234, Vec::new()));
+    settle();
+    let edits = Rc::new(RefCell::new(Vec::<String>::new()));
+    let secret = app.global::<SecretEditState>();
+    secret.on_rename_field({
+        let edits = Rc::clone(&edits);
+        move |i, text| edits.borrow_mut().push(format!("name {i} {text}"))
+    });
+    secret.on_set_text({
+        let edits = Rc::clone(&edits);
+        move |i, text| edits.borrow_mut().push(format!("text {i} {text}"))
+    });
+    let fields = ["Field 1 name", "Field 1 value", "Field 2 value"];
+    for label in fields {
+        click(&app, &one_field(&app, label)?);
+        command(&app, "a");
+        type_text(&app, SECRET);
+    }
+    let typed = edits.borrow().last().cloned();
+    if typed.as_deref() != Some(&format!("text 1 {SECRET}")) {
+        return Err(format!("the typing gave {:?}", edits.borrow()));
+    }
+    let session = app.global::<Session>();
+    session.set_epoch(session.get_epoch() + 1);
+    settle();
+    edits.borrow_mut().clear();
+    for label in fields {
+        click(&app, &one_field(&app, label)?);
+        type_text(&app, "z");
+    }
+    let after = edits.borrow().clone();
+    app.hide().map_err(|e| e.to_string())?;
+    if after != ["name 0 z", "text 0 z", "text 1 z"] {
+        return Err(format!("after the new session one key gave {after:?}"));
+    }
+    Ok(" the name, concealed and plain inputs of the Secret rows too".into())
 }
 
 /// §7, R54: while a form shows (here New Card over a Login with a one-time code), the detail pane

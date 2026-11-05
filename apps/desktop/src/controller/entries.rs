@@ -1,5 +1,6 @@
 //! The detail pane and the edit forms (Task 6; spec §7, §8): Login, SshKey, Card, Identity and
-//! Passkey; the password generator; Copy and its clipboard clear; the one-time code.
+//! Passkey; the password generator; Copy and its clipboard clear; the one-time code. The Secret
+//! kind (Task 7) has its rows, its form and its files in `secret.rs`; this module calls into it.
 //!
 //! Reads (R13, R23, R49). Every read of an item is `entry().get` on the blocking pool
 //! (`dispatch_blocking_finally`), applied only in the session it started in and only while the
@@ -34,6 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
+use super::secret::{self, SecretForm};
 use super::{
     AppController, CardForm, ConfirmAction, EditForm, Followup, IdentityForm, KindForm, LoginForm,
     Modal, PasskeyForm, SshKeyForm,
@@ -45,12 +47,17 @@ use crate::core_api::{
 use crate::platform::clipboard::Clipboard;
 use crate::runtime::RtHandle;
 
-/// The kinds of the new-item menu. No passkey: a browser makes those (SQ12, phase 2). Task 7
-/// adds Secret.
-pub const NEW_ITEM_KINDS: [Kind; 4] = [Kind::Login, Kind::Card, Kind::Identity, Kind::SshKey];
+/// The kinds of the new-item menu. No passkey: a browser makes those (SQ12, phase 2).
+pub const NEW_ITEM_KINDS: [Kind; 5] = [
+    Kind::Login,
+    Kind::Card,
+    Kind::Identity,
+    Kind::SshKey,
+    Kind::Secret,
+];
 
 /// A concealed value in the detail: always six dots, so the length does not show.
-const MASK: &str = "••••••";
+pub(super) const MASK: &str = "••••••";
 const UNREADABLE: &str = "This item could not be read on this device.";
 const LOST_VERSION: &str = "Another version of this item was saved on another device at the same \
                             time. It is stored but not shown.";
@@ -64,7 +71,8 @@ const DELETED: &str = "This item was deleted on another device.";
 const DELETE_REFUSED: &str = "This item could not be deleted on this device.";
 
 /// One row of the detail. `field` names it for reveal and copy; `value` is what shows: "••••••"
-/// for a concealed value. The `Debug` output leaves the value out.
+/// for a concealed value. `file`: a Secret's bytes value, with "Save to file" (its `value` is the
+/// size, R65). The `Debug` output leaves the value out.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FieldRow {
     pub field: String,
@@ -73,6 +81,7 @@ pub struct FieldRow {
     pub concealed: bool,
     pub copyable: bool,
     pub multiline: bool,
+    pub file: bool,
 }
 
 impl fmt::Debug for FieldRow {
@@ -104,8 +113,8 @@ impl fmt::Debug for TotpVm {
 }
 
 /// The detail pane. `lost_version`: the notice of a lost parallel edit (§4.4, SQ27). `error`:
-/// the read failed (R11); the rows are empty then. `can_edit`: the kind has an edit form here
-/// (Task 7 adds Secret).
+/// the read failed (R11); the rows are empty then. `can_edit`: the kind has an edit form here.
+/// `confirm_on_use`: the line of a Secret whose flag is on (R64); none when it is off.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DetailVm {
     pub title: String,
@@ -116,6 +125,7 @@ pub struct DetailVm {
     pub totp: Option<TotpVm>,
     pub error: Option<String>,
     pub can_edit: bool,
+    pub confirm_on_use: Option<String>,
 }
 
 /// The front dialog when it asks to confirm an action: its title, its text and the button that
@@ -128,13 +138,16 @@ pub struct ConfirmVm {
 }
 
 /// What the item actions have done so far (tests settle on it, R41): clipboard writes, clear
-/// timers that have run, and reads and saves of an item that have ended (in any session).
+/// timers that have run, and reads and saves of an item that have ended (in any session). Task 7:
+/// the measures of a Secret form started, and its file loads and saves ended.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct EntryStats {
     pub copies: u64,
     pub clear_timers: u64,
     pub gets: u64,
     pub saves: u64,
+    pub measures: u64,
+    pub files: u64,
 }
 
 /// The choices of the generator panel (SQ14): characters (length 4 to 128, the four sets) or a
@@ -232,6 +245,8 @@ struct View {
     rows: Vec<FieldRow>,
     totp: Option<Zeroizing<String>>,
     updated_at: u64,
+    /// A Secret whose `confirm_on_use` is on.
+    confirm_on_use: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,6 +290,7 @@ impl EntryDetail {
                 rows: rows_of(&entry.body),
                 totp,
                 updated_at: entry.updated_at,
+                confirm_on_use: matches!(&entry.body, EntryBody::Secret(s) if s.confirm_on_use),
             }),
             failed: None,
             delete_refused: false,
@@ -328,7 +344,7 @@ const CLEAR_TRIES: u32 = 3;
 /// The one-time code row: its value is the current code (`DetailVm.totp`), not a stored text.
 const TOTP_CODE: &str = "totp_code";
 
-/// The rows of each kind, in order. Task 7 adds Secret.
+/// The rows of each kind, in order (a Secret's rows come from `secret::rows`).
 fn specs(body: &EntryBody) -> Vec<Spec> {
     match body {
         EntryBody::Login(l) => {
@@ -377,6 +393,9 @@ fn specs(body: &EntryBody) -> Vec<Spec> {
 
 /// The detail rows of `body`; a row with no value is left out.
 fn rows_of(body: &EntryBody) -> Vec<FieldRow> {
+    if let EntryBody::Secret(s) = body {
+        return secret::rows(s);
+    }
     specs(body)
         .into_iter()
         .filter_map(|s| {
@@ -403,6 +422,7 @@ fn rows_of(body: &EntryBody) -> Vec<FieldRow> {
                 concealed: s.concealed,
                 copyable,
                 multiline: s.multiline,
+                file: false,
             })
         })
         .collect()
@@ -457,6 +477,7 @@ fn field_value(body: &EntryBody, field: &str, unix_s: u64) -> Option<Zeroizing<S
         (EntryBody::Passkey(p), "user_name") => p.user_name.clone(),
         // Unknown (0): no row.
         (EntryBody::Passkey(p), "created") if p.created_at > 0 => date_of(p.created_at),
+        (EntryBody::Secret(s), f) => return secret::field_text(s, f),
         _ => return None,
     };
     Some(Zeroizing::new(text))
@@ -514,7 +535,7 @@ pub(crate) fn unix_now() -> u64 {
 fn can_edit(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Login | Kind::SshKey | Kind::Card | Kind::Identity | Kind::Passkey
+        Kind::Login | Kind::SshKey | Kind::Card | Kind::Identity | Kind::Passkey | Kind::Secret
     )
 }
 
@@ -546,11 +567,7 @@ impl From<Error> for SaveFailure {
 /// The message of a form whose save failed ("Core and net-iroh API as built", R57).
 fn save_error(failure: &SaveFailure) -> String {
     match failure {
-        SaveFailure::Core(Error::TooLarge { size, limit }) => format!(
-            "This item is too large ({} of {} bytes).",
-            grouped(*size),
-            grouped(*limit)
-        ),
+        SaveFailure::Core(Error::TooLarge { size, limit }) => too_large(*size, *limit),
         SaveFailure::Core(Error::OwnHistoryBehind) => BEHIND.into(),
         SaveFailure::Core(Error::NotFound) | SaveFailure::Deleted => DELETED.into(),
         SaveFailure::Changed => CHANGED.into(),
@@ -572,8 +589,18 @@ fn generator_error(e: &Error) -> String {
     }
 }
 
+/// The message of an item over the record limit: core's `TooLarge`, and the size meter of a
+/// Secret form (R64).
+pub(super) fn too_large(size: usize, limit: usize) -> String {
+    format!(
+        "This item is too large ({} of {} bytes).",
+        grouped(size),
+        grouped(limit)
+    )
+}
+
 /// `65536` as "65,536".
-fn grouped(n: usize) -> String {
+pub(super) fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -630,7 +657,8 @@ impl KindForm {
             KindForm::SshKey(f) => Some(&f.title),
             KindForm::Card(f) => Some(&f.title),
             KindForm::Identity(f) => Some(&f.title),
-            KindForm::Passkey(_) | KindForm::Secret(_) => None,
+            KindForm::Secret(f) => Some(&f.title),
+            KindForm::Passkey(_) => None,
         }
     }
 
@@ -641,11 +669,12 @@ impl KindForm {
             Kind::Card => KindForm::Card(CardForm::default()),
             Kind::Identity => KindForm::Identity(IdentityForm::default()),
             Kind::SshKey => KindForm::SshKey(SshKeyForm::default()),
+            Kind::Secret => KindForm::Secret(SecretForm::default()),
             _ => return None,
         })
     }
 
-    /// The edit form of a stored body. Task 7 adds Secret.
+    /// The edit form of a stored body.
     fn of(body: &EntryBody) -> Option<KindForm> {
         let secret = |s: &String| Zeroizing::new(s.clone());
         Some(match body {
@@ -692,7 +721,8 @@ impl KindForm {
                 rp_name: p.rp_name.clone(),
                 user_name: p.user_name.clone(),
             }),
-            EntryBody::Secret(_) | EntryBody::Folder(_) | EntryBody::VaultMeta(_) => return None,
+            EntryBody::Secret(s) => KindForm::Secret(SecretForm::of(s)),
+            EntryBody::Folder(_) | EntryBody::VaultMeta(_) => return None,
         })
     }
 
@@ -745,7 +775,7 @@ impl KindForm {
                     user_name: f.user_name.clone(),
                 });
             }
-            KindForm::Secret(_) => return None,
+            KindForm::Secret(f) => f.body(),
         })))
     }
 }
@@ -807,6 +837,8 @@ impl<T: Transport> AppController<T> {
             clear_timers: self.clear_timers,
             gets: self.entry_gets,
             saves: self.entry_saves,
+            measures: self.secret.measures,
+            files: self.secret.files,
         }
     }
 
@@ -820,7 +852,7 @@ impl<T: Transport> AppController<T> {
             .filter(|d| self.ui.selected_entry == Some(d.entry))
     }
 
-    fn is_current(&self, vault: VaultId, entry: EntryId) -> bool {
+    pub(super) fn is_current(&self, vault: VaultId, entry: EntryId) -> bool {
         self.shown_detail()
             .is_some_and(|d| d.vault == vault && d.entry == entry)
     }
@@ -859,6 +891,7 @@ impl<T: Transport> AppController<T> {
                 totp: None,
                 error: refused.or_else(|| Some(UNREADABLE.into())),
                 can_edit: false,
+                confirm_on_use: None,
             });
         }
         let view = detail.view.as_ref()?;
@@ -873,6 +906,7 @@ impl<T: Transport> AppController<T> {
             totp: view.totp.as_ref().map(|s| totp_at(s, unix_s)),
             error: refused,
             can_edit: can_edit(view.kind),
+            confirm_on_use: view.confirm_on_use.then(|| secret::CONFIRM_LINE.to_owned()),
         })
     }
 
@@ -1017,7 +1051,7 @@ impl<T: Transport> AppController<T> {
 
     /// A read for a reveal, a copy or an edit failed. `NotFound`: the detail's own read decides
     /// (R11). Another error: the toast.
-    fn read_failed(&mut self, e: Error) -> Vec<Followup> {
+    pub(super) fn read_failed(&mut self, e: Error) -> Vec<Followup> {
         match e {
             Error::Locked => Vec::new(),
             Error::NotFound => vec![Followup::LoadDetail],
@@ -1029,7 +1063,7 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The item and vault of the detail, if it has a row `field` that `fits`.
-    fn row_target(
+    pub(super) fn row_target(
         &self,
         field: &str,
         fits: impl Fn(&FieldRow) -> bool,
@@ -1218,19 +1252,28 @@ impl<T: Transport> AppController<T> {
     // ------------------------------------------------------------- new, edit, save
 
     /// "New item" → `kind`: an empty form for the selected vault, in the selected folder. No
-    /// passkey (SQ12); Task 7 adds Secret.
-    pub fn new_entry(&mut self, kind: Kind) {
+    /// passkey (SQ12). A Secret form gets its first measure (R63).
+    pub fn new_entry(&mut self, kind: Kind) -> Vec<Followup> {
         if !NEW_ITEM_KINDS.contains(&kind) {
-            return;
+            return Vec::new();
         }
         let (Some(vault), Some(form)) = (self.ui.selected_vault, KindForm::new_of(kind)) else {
-            return;
+            return Vec::new();
         };
         let folder = match self.ui.selected_folder {
             FolderFilter::Folder(f) if self.ui.query.is_empty() => Some(f),
             _ => None,
         };
         self.open_form(vault, None, folder, form);
+        self.measure_followup()
+    }
+
+    /// The first measure of a Secret form that has just opened (R63); nothing for another kind.
+    fn measure_followup(&self) -> Vec<Followup> {
+        match self.ui.edit.as_ref().map(|f| &f.kind) {
+            Some(KindForm::Secret(_)) => vec![Followup::MeasureSecret],
+            _ => Vec::new(),
+        }
     }
 
     /// The form shows instead of the detail: the revealed value goes (§7).
@@ -1300,16 +1343,20 @@ impl<T: Transport> AppController<T> {
                     form.site = site;
                     form.filled_from = Some(read.updated_at);
                 }
-                Vec::new()
+                self.measure_followup()
             }
             Err(e) => self.read_failed(e),
         }
     }
 
     /// "Save" with the fields the window holds. A title over 512 bytes is refused with its
-    /// message and no core call (§4.3); otherwise the write runs with the form busy. On success
-    /// the form closes and the item shows; on an error the form shows why.
+    /// message and no core call (§4.3); so is a Secret form with a message (R64: a field name;
+    /// the size over the limit, from the controller's last measure, R63). Otherwise the write
+    /// runs with the form busy. On success the form closes and the item shows; on an error the
+    /// form shows why.
     pub fn save_edit(this: &Arc<Mutex<Self>>, rt: &RtHandle, kind: KindForm) {
+        let followups = Self::guard(this).hand_over_secret(&kind);
+        Self::run_followups(this, rt, followups);
         let (core, vault, target, folder, filled_from, generation, change) = {
             let mut c = Self::guard(this);
             let core = c.node.core().clone();
@@ -1319,11 +1366,22 @@ impl<T: Transport> AppController<T> {
             if form.busy || form.kind.kind() != kind.kind() {
                 return;
             }
+            let size = match &form.kind {
+                KindForm::Secret(s) => s.size,
+                _ => 0,
+            };
             form.kind = kind;
             form.error = None;
             form.title_error = form.kind.title().and_then(title_error);
             if form.title_error.is_some() {
                 return;
+            }
+            if let KindForm::Secret(s) = &mut form.kind {
+                s.size = size;
+                s.check();
+                if !s.errors.is_empty() {
+                    return;
+                }
             }
             let Some(change) = form.kind.change() else {
                 return;

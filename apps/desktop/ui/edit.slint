@@ -1,14 +1,17 @@
 // The edit form of an item (§8, Task 6): Login (with the generator), SSH key, Card, Identity,
-// and the two names of a passkey (SQ12). Layout, styling and bindings only.
+// the two names of a passkey (SQ12), and Secret (Task 7, its parts in `secret_edit.slint`).
+// Layout, styling and bindings only.
 //
 // The fields are the `in-out` properties of `EditState`, two-way bound to the inputs. The bridge
 // writes them once per form (`generation`, `bridge::render_edit`); after that the typing stays
 // here, and Save hands every field to the controller (`save`). Concealed values are edited in
 // `PasswordField` (R8). A new session empties every field (R25, R50): the bridge writes an empty
-// form, and each input clears itself on the `Session` epoch.
+// form, and each input clears itself on the `Session` epoch. A Secret form is the exception: it
+// lives in the controller, and its title and notes edits go there too (`SecretEditState`).
 
 import { Theme } from "theme.slint";
 import { GeneratorItem, GeneratorPanel } from "generator.slint";
+import { SecretConfirm, SecretEditState, SecretFields, SecretMeter } from "secret_edit.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { TextArea } from "widgets/text_area.slint";
@@ -17,7 +20,7 @@ import { Toggle } from "widgets/toggle.slint";
 
 export global EditState {
     in property <bool> open;
-    // `Kind::as_u8()`: 2 Login, 3 SSH key, 4 Card, 5 Identity, 6 Passkey.
+    // `Kind::as_u8()`: 2 Login, 3 SSH key, 4 Card, 5 Identity, 6 Passkey, 7 Secret.
     in property <int> kind;
     // "New login", "Edit card", …
     in property <string> heading;
@@ -139,6 +142,11 @@ export component EditPane inherits Rectangle {
                         label: "Title";
                         has-error: EditState.title-error != "";
                         text <=> EditState.title;
+                        edited(text) => {
+                            if EditState.kind == 7 {
+                                SecretEditState.title-edited(text);
+                            }
+                        }
                     }
                 }
 
@@ -419,13 +427,23 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 2 || EditState.kind == 4 || EditState.kind == 5: Labelled {
+                // Secret (Task 7): the fields.
+                if EditState.kind == 7: SecretFields { }
+
+                if EditState.kind == 2 || EditState.kind == 4 || EditState.kind == 5 || EditState.kind == 7: Labelled {
                     caption: "Notes";
                     TextArea {
                         label: "Notes";
                         text <=> EditState.notes;
+                        edited(text) => {
+                            if EditState.kind == 7 {
+                                SecretEditState.notes-edited(text);
+                            }
+                        }
                     }
                 }
+
+                if EditState.kind == 7: SecretConfirm { }
             }
         }
 
@@ -436,6 +454,8 @@ export component EditPane inherits Rectangle {
             padding-top: 10px;
             padding-bottom: 16px;
             spacing: 8px;
+
+            if EditState.kind == 7: SecretMeter { }
 
             if EditState.fork-warning != "": Rectangle {
                 border-radius: 8px;
@@ -476,10 +496,11 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
+                // R64: a Secret form with a message does not save.
                 PrimaryButton {
                     width: 96px;
                     text: EditState.busy ? "Saving…" : "Save";
-                    enabled: !EditState.busy;
+                    enabled: !EditState.busy && (EditState.kind != 7 || SecretEditState.errors == "");
                     clicked => {
                         EditState.save();
                     }

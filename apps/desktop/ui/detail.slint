@@ -5,7 +5,8 @@
 //
 // A concealed value shows "••••••" until "Show": the controller then reads the item again and
 // the bridge puts the one value into `revealed-value` (§7: nowhere else). Copy goes through the
-// controller (R26), which clears the clipboard after 90 s.
+// controller (R26), which clears the clipboard after 90 s. A Secret's bytes value (Task 7) shows
+// its size and "Save to file…", never its content (R65): the bridge opens the save panel.
 
 import { Theme } from "theme.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
@@ -20,6 +21,8 @@ export struct FieldItem {
     concealed: bool,
     copyable: bool,
     multiline: bool,
+    // A Secret's bytes value: `value` is its size; the row has "Save to file…".
+    file: bool,
 }
 
 export global DetailState {
@@ -36,6 +39,8 @@ export global DetailState {
     in property <string> lost-version;
     // The message of a failed read (R11); empty for none.
     in property <string> error;
+    // A Secret's `confirm_on_use` line (R64); empty when the flag is off.
+    in property <string> confirm-line;
     in property <bool> can-edit;
     // The one revealed value and the field it belongs to; empty for none.
     in property <string> revealed-field;
@@ -52,6 +57,8 @@ export global DetailState {
     callback edit();
     callback delete();
     callback dismiss-lost-version();
+    // "Save to file…" on a bytes row: its field, and its label (the panel's file name).
+    callback save-file(string, string);
     // Every second while a one-time code shows: the bridge writes the new code.
     callback totp-tick();
 }
@@ -174,6 +181,17 @@ component FieldRowView inherits Rectangle {
                     label: "Copy " + root.item.label;
                     clicked => {
                         DetailState.copy(root.item.field);
+                    }
+                }
+            }
+
+            if root.item.file: VerticalLayout {
+                alignment: center;
+                RowButton {
+                    text: "Save to file…";
+                    label: "Save " + root.item.label + " to file";
+                    clicked => {
+                        DetailState.save-file(root.item.field, root.item.label);
                     }
                 }
             }
@@ -330,6 +348,13 @@ export component DetailPane inherits Rectangle {
                         last: i == DetailState.rows.length - 1;
                     }
                 }
+            }
+
+            if DetailState.confirm-line != "": Text {
+                text: DetailState.confirm-line;
+                color: Theme.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
             }
         }
     }

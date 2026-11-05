@@ -65,11 +65,14 @@ pub struct Timing {
     pub clipboard_clear_after: Duration,
     /// R55: the wait before the next try of a clear that failed (3 tries at most).
     pub clipboard_retry: Duration,
+    /// R63 (Task 7): the wait after the last change of a Secret form before its size is measured.
+    pub measure_debounce: Duration,
 }
 
 impl Timing {
     /// 2 minutes; the relay checked with 5 s once, then with 2 s every 60 s; a copy cleared
-    /// after 90 s, a failed clear tried again after 5 s.
+    /// after 90 s, a failed clear tried again after 5 s; a Secret form measured 300 ms after its
+    /// last change.
     pub const DEFAULT: Timing = Timing {
         slow_sync_after: Duration::from_secs(120),
         relay_first_check: Duration::from_secs(5),
@@ -77,6 +80,7 @@ impl Timing {
         relay_period: Duration::from_secs(60),
         clipboard_clear_after: Duration::from_secs(90),
         clipboard_retry: Duration::from_secs(5),
+        measure_debounce: Duration::from_millis(300),
     };
 }
 

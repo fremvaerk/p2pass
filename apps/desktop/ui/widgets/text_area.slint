@@ -5,11 +5,13 @@ import { Theme } from "../theme.slint";
 // Not for secrets: those use `PasswordField` (R8). The inner `TextInput` is the accessible node,
 // labelled `label`. The text scrolls inside the box (the wheel, and the cursor stays in view).
 // A new session (R25, R50) empties it, like `PasswordField` and `TextField`: a Slint-only
-// handler.
+// handler. `edited` comes only from the user's typing (Task 7: a Secret form sends each edit to
+// the controller); a property set from Rust does not call it.
 export component TextArea inherits Rectangle {
     // The accessible label, also the placeholder.
     in property <string> label;
     in-out property <string> text <=> input.text;
+    callback edited(string);
 
     property <int> session: Session.epoch;
 
@@ -53,6 +55,10 @@ export component TextArea inherits Rectangle {
             selection-background-color: Theme.accent-soft;
             selection-foreground-color: Theme.text;
             accessible-label: root.label;
+
+            edited => {
+                root.edited(self.text);
+            }
 
             // The line of the cursor stays in the box.
             cursor-position-changed(position) => {

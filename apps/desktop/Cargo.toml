@@ -19,6 +19,9 @@ zeroize = "1.9.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 # The clipboard of the Copy action (Task 6). No default features: they add image support.
 arboard = { version = "3.7.0", default-features = false }
+# The open and save panels of a Secret's files (Task 7). Its default features are for Linux only
+# (no GTK on macOS).
+rfd = "0.17.2"
 block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSRunningApplication", "NSWorkspace"] }
