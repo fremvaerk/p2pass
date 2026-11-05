@@ -664,14 +664,30 @@ impl<T: Transport> AppController<T> {
 
     /// R14: the event receiver fell behind, so a `Locked` may be lost. A new session (entry
     /// state must not stay on screen), then the page from `core.lock_state()`, then reloads of
-    /// only what that state allows.
+    /// only what that state allows. While core is unlocked, the join requests stay (R103).
     pub fn on_events_lagged(&mut self) -> Vec<Followup> {
+        let unlocked = self.node.core().lock_state() == LockState::Unlocked;
         // R88: when core is still unlocked, the invite of the sheet that the new session takes
         // stays valid: it is cancelled. (A lock burns every invite in core.)
-        let invite = self
-            .take_invite()
-            .filter(|_| self.node.core().lock_state() == LockState::Unlocked);
+        let invite = self.take_invite().filter(|_| unlocked);
+        // R103: and core still holds its join requests (it sends no new event for them): their
+        // dialogs stay, in their order, with the time the front one showed (R98). They hold no
+        // entry data; an answer to one that core closed meanwhile does nothing in core.
+        let requests: Vec<Modal> = if unlocked {
+            self.ui
+                .modals
+                .iter()
+                .filter(|m| matches!(m, Modal::JoinConfirm { .. }))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let front = self.front_request;
         self.new_session();
+        self.ui.modals.extend(requests);
+        self.front_request = front;
+        self.note_front(Instant::now());
         self.ui.page = page_for(self.node.core().lock_state());
         let mut followups = self.page_followups();
         if let Some(code) = invite {

@@ -411,7 +411,7 @@ impl<T: Transport> AppController<T> {
             "Delete folder “{}”? Its items move to No folder.",
             folder_label(&found.name)
         );
-        self.ui.modals.push_front(Modal::Confirm {
+        self.push_prompt(Modal::Confirm {
             text,
             action: ConfirmAction::DeleteFolder { vault, folder },
         });
@@ -612,7 +612,7 @@ impl<T: Transport> AppController<T> {
             to: target,
         };
         self.ui.move_sheet = None;
-        self.ui.modals.push_front(Modal::Confirm { text, action });
+        self.push_prompt(Modal::Confirm { text, action });
     }
 
     /// Cancel, or Escape, on the picker.

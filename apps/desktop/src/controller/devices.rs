@@ -110,7 +110,7 @@ impl<T: Transport> AppController<T> {
         let Some(label) = self.vault_name(vault) else {
             return;
         };
-        self.ui.modals.push_front(Modal::Confirm {
+        self.push_prompt(Modal::Confirm {
             text: format!(
                 "Leave {label}? This Mac deletes its copy. Other devices keep the vault."
             ),

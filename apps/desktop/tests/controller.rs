@@ -445,6 +445,28 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
 }
 
 fn assert_entry_state_cleared(c: &Ctl) {
+    assert!(c.ui.modals.is_empty(), "every modal is gone");
+    assert_cleared_but_modals(c);
+}
+
+/// R103: after an event lag while core is unlocked, the join request of `fill_entry_state` stays
+/// (core still holds it); everything else is cleared.
+fn assert_entry_state_cleared_but_requests(c: &Ctl) {
+    assert_eq!(
+        c.ui.modals.iter().collect::<Vec<_>>(),
+        [&Modal::JoinConfirm {
+            request: JoinRequestId(7),
+            device_name: "Mac B".into(),
+            vault_name: "Work".into(),
+            sas: Sas(123_456),
+            invite: None,
+        }],
+        "only the join request stays"
+    );
+    assert_cleared_but_modals(c);
+}
+
+fn assert_cleared_but_modals(c: &Ctl) {
     assert_eq!(c.ui.selected_vault, None);
     assert_eq!(c.ui.selected_folder, FolderFilter::All);
     assert_eq!(c.ui.selected_kind, None);
@@ -453,7 +475,6 @@ fn assert_entry_state_cleared(c: &Ctl) {
     assert!(c.ui.revealed.is_none(), "the revealed value is gone");
     assert!(c.ui.detail.is_none(), "the detail is gone");
     assert!(c.ui.edit.is_none(), "the edit form is gone");
-    assert!(c.ui.modals.is_empty(), "every modal is gone");
     assert_eq!(c.ui.toast, None);
     assert!(!c.ui.busy, "busy is off");
     // Task 5: the list models (Review Focus 1).
@@ -688,7 +709,8 @@ fn lagged_events_recover_lock_state() {
     {
         let c = rig.guard(d);
         assert_ne!(c.epoch(), before, "a lag starts a new session");
-        assert_entry_state_cleared(&c);
+        // R103: core still holds the join request: its dialog stays, the confirmation goes.
+        assert_entry_state_cleared_but_requests(&c);
         assert_eq!(c.ui.page, Page::Main);
     }
     assert_eq!(
@@ -748,7 +770,7 @@ fn event_pump_recovers_from_a_real_lag() {
     rig.settle(|c| c.epoch() != before, WAIT);
     let c = rig.guard(d);
     assert_eq!(c.epoch(), Epoch(before.0 + 1), "one lag, one new session");
-    assert_entry_state_cleared(&c);
+    assert_entry_state_cleared_but_requests(&c);
     assert_eq!(c.ui.page, Page::Main, "the core is still unlocked");
 }
 
@@ -7381,4 +7403,41 @@ fn a_request_closes_only_its_own_invite_sheet() {
         rig.guard(d).ui.invite.is_none(),
         "an answer to its request closes it"
     );
+}
+
+/// R104: a prompt (a leave, a delete, a folder delete, a move) goes in front of the other modals
+/// but behind the join requests: a request that shows stays in front.
+#[test]
+fn prompts_go_behind_join_requests() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let dev = folder("Dev");
+    rig.core(d).entry().save(work, &dev).expect("save");
+    load_main(&rig, d);
+    let mut c = rig.guard(d);
+    let followups = c.handle_event(CoreEvent::JoinConfirm {
+        request: JoinRequestId(1),
+        device_name: "Mac B".into(),
+        vault_name: "Work".into(),
+        sas: Sas(111_222),
+    });
+    drop(followups);
+    c.leave_vault_prompt(work);
+    c.delete_folder(work, dev.entry_id);
+    let kinds: Vec<&str> =
+        c.ui.modals
+            .iter()
+            .map(|m| match m {
+                Modal::JoinConfirm { .. } => "request",
+                Modal::Confirm {
+                    action: ConfirmAction::LeaveVault(_),
+                    ..
+                } => "leave",
+                Modal::Confirm { .. } => "delete folder",
+            })
+            .collect();
+    assert_eq!(kinds, ["request", "delete folder", "leave"]);
+    assert!(c.join_confirm_vm().is_some(), "the request shows");
+    assert_eq!(c.confirm_vm(), None);
 }

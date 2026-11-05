@@ -197,10 +197,22 @@ impl<T: Transport> AppController<T> {
                 .map(|s| s.title.clone())
                 .unwrap_or_default(),
         };
-        self.ui.modals.push_front(Modal::Confirm {
+        self.push_prompt(Modal::Confirm {
             text: delete_text(&title),
             action: ConfirmAction::DeleteEntry { vault, entry },
         });
+    }
+
+    /// R104: a prompt (a `Modal::Confirm`) goes in front of the other modals, but behind the join
+    /// requests, which stay in front of everything (R90).
+    pub(super) fn push_prompt(&mut self, prompt: Modal) {
+        let at = self
+            .ui
+            .modals
+            .iter()
+            .rposition(|m| matches!(m, Modal::JoinConfirm { .. }))
+            .map_or(0, |i| i + 1);
+        self.ui.modals.insert(at, prompt);
     }
 
     /// The front dialog, if it is a confirmation.
