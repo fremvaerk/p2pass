@@ -44,20 +44,22 @@ use crate::core_api::{
 use crate::platform::clipboard::Clipboard;
 use crate::runtime::RtHandle;
 
+mod copy;
+mod detail;
 mod entries;
 mod folders;
+mod forms;
 mod lock;
 mod secret;
 mod vaults;
 
+pub use detail::{DetailVm, EntryDetail, FieldRow, TotpVm};
 pub(crate) use entries::unix_now;
-pub use entries::{
-    ConfirmVm, DetailVm, EntryDetail, EntryStats, FieldRow, GeneratorOptions, GeneratorState,
-    NEW_ITEM_KINDS, TotpVm,
-};
+pub use entries::{ConfirmVm, EntryStats};
 pub use folders::{
     FolderChoice, FolderSheet, FolderSheetVm, MoveSheet, MoveSheetVm, MoveTarget, PendingMove,
 };
+pub use forms::{GeneratorOptions, GeneratorState, NEW_ITEM_KINDS};
 pub use secret::{
     CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
 };
