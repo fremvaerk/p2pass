@@ -70,6 +70,15 @@ pub struct FolderSheetVm {
     pub busy: bool,
 }
 
+/// R81, R86: the move to another vault that runs: the item, and the number of that move (unique
+/// for the app's run, so the end of an older move never ends a newer one).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PendingMove {
+    pub vault: VaultId,
+    pub entry: EntryId,
+    pub serial: u64,
+}
+
 /// The target picker of "Move to vault…": the item and its vault.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MoveSheet {
@@ -555,7 +564,9 @@ impl<T: Transport> AppController<T> {
 
     /// R81: the move of `entry` of `vault` to another vault runs.
     pub(super) fn is_moving(&self, vault: VaultId, entry: EntryId) -> bool {
-        self.ui.moving == Some((vault, entry))
+        self.ui
+            .moving
+            .is_some_and(|m| m.vault == vault && m.entry == entry)
     }
 
     /// R72: "Move to vault…" shows for an item of `vault` while another vault is open.
@@ -565,11 +576,12 @@ impl<T: Transport> AppController<T> {
 
     /// "Move to vault…" on the detail of `entry` of `vault`: the target picker (every other vault
     /// of this session). Nothing for an item that is not the one shown, or with no other vault.
+    /// R86: one move at a time: nothing while a move runs.
     pub fn move_to_vault_prompt(&mut self, vault: VaultId, entry: EntryId) {
         let Some((v, e, kind, title)) = self.shown_item() else {
             return;
         };
-        if (v, e) != (vault, entry) || !self.can_move(vault, kind) || self.is_moving(vault, entry) {
+        if (v, e) != (vault, entry) || !self.can_move(vault, kind) || self.ui.moving.is_some() {
             return;
         }
         let title = title.to_owned();
@@ -581,12 +593,13 @@ impl<T: Transport> AppController<T> {
     }
 
     /// A target of the picker: the picker closes and the confirmation of the move shows (R12:
-    /// only its confirm moves the item, `confirm_modal` → `item_move`).
+    /// only its confirm moves the item, `confirm_modal` → `item_move`). R86: nothing while a move
+    /// runs.
     pub fn move_to_vault_confirm(&mut self, target: VaultId) {
         let Some(sheet) = self.ui.move_sheet.as_ref() else {
             return;
         };
-        if target == sheet.from {
+        if target == sheet.from || self.ui.moving.is_some() {
             return;
         }
         let (Some(to), Some(from)) = (self.vault_name(target), self.vault_name(sheet.from)) else {
@@ -608,7 +621,8 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The confirmed move: `entry().move_to_vault` on the blocking pool, with the action
-    /// generation of now (R53).
+    /// generation of now (R53) and a new move number (R86). Nothing while another move runs (one
+    /// at a time, R86).
     pub(super) fn item_move(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
@@ -616,32 +630,44 @@ impl<T: Transport> AppController<T> {
         entry: EntryId,
         to: VaultId,
     ) {
-        let (core, generation) = {
+        let (core, generation, serial) = {
             let mut c = Self::guard(this);
-            c.ui.moving = Some((from, entry));
-            (c.node.core().clone(), c.ui.action_generation)
+            if c.ui.moving.is_some() {
+                return;
+            }
+            c.move_serial += 1;
+            let serial = c.move_serial;
+            c.ui.moving = Some(PendingMove {
+                vault: from,
+                entry,
+                serial,
+            });
+            (c.node.core().clone(), c.ui.action_generation, serial)
         };
         Self::dispatch_blocking_finally(
             this,
             rt,
             move || core.entry().move_to_vault(from, entry, to),
-            move |c| c.move_ended(from, entry),
+            move |c| c.move_ended(serial),
             move |c, result| c.apply_move(generation, entry, to, result),
         );
     }
 
-    /// R81: the move of `entry` ends, in every completion (also after a panic, R59 shape). When
-    /// its detail still shows (a stale or failed result, a panic), it is read again: a reload
-    /// that found it gone kept it while the move ran.
-    fn move_ended(&mut self, from: VaultId, entry: EntryId) -> Vec<Followup> {
-        if self.ui.moving == Some((from, entry)) {
-            self.ui.moving = None;
-        }
+    /// R81: move `serial` ends, in every completion (also after a panic, R59 shape, and in a
+    /// session that has ended). R86: only the pending move with that number ends: the completion
+    /// of an older move, maybe of an earlier session, changes nothing. When the item's detail
+    /// still shows (a stale or failed result, a panic), it is read again: a reload that found it
+    /// gone kept it while the move ran.
+    fn move_ended(&mut self, serial: u64) -> Vec<Followup> {
+        let Some(ended) = self.ui.moving.filter(|m| m.serial == serial) else {
+            return Vec::new();
+        };
+        self.ui.moving = None;
         let shown = self
             .ui
             .detail
             .as_ref()
-            .is_some_and(|d| d.vault == from && d.entry == entry);
+            .is_some_and(|d| d.vault == ended.vault && d.entry == ended.entry);
         if shown {
             vec![Followup::LoadDetail]
         } else {

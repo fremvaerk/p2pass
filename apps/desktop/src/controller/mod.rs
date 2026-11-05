@@ -55,7 +55,9 @@ pub use entries::{
     ConfirmVm, DetailVm, EntryDetail, EntryStats, FieldRow, GeneratorOptions, GeneratorState,
     NEW_ITEM_KINDS, TotpVm,
 };
-pub use folders::{FolderChoice, FolderSheet, FolderSheetVm, MoveSheet, MoveSheetVm, MoveTarget};
+pub use folders::{
+    FolderChoice, FolderSheet, FolderSheetVm, MoveSheet, MoveSheetVm, MoveTarget, PendingMove,
+};
 pub use secret::{
     CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
 };
@@ -126,6 +128,9 @@ pub struct AppController<T: Transport> {
     secret: secret::SecretTrack,
     /// The number of the last folder sheet opened (Task 8, `folders.rs`).
     folder_sheets: u64,
+    /// The number of the last move to another vault started (R86): never reset, also not by a
+    /// new session.
+    move_serial: u64,
     pub ui: UiState,
 }
 
@@ -216,7 +221,7 @@ pub struct UiState {
     pub move_sheet: Option<MoveSheet>,
     /// R81: the item whose move to another vault runs. Its actions are refused until the move
     /// ends, and a reload that no longer finds it does not drop its selection.
-    pub moving: Option<(VaultId, EntryId)>,
+    pub moving: Option<PendingMove>,
     /// The sync status of each vault. Not session state: sync runs while locked.
     pub sync: SyncMap,
     /// The macOS Local Network permission is denied (SQ32). Not session state.
@@ -494,6 +499,7 @@ impl<T: Transport> AppController<T> {
             form_generation: 0,
             secret: secret::SecretTrack::default(),
             folder_sheets: 0,
+            move_serial: 0,
             ui: UiState::new(page),
         }
     }

@@ -6137,3 +6137,161 @@ fn move_errors_name_no_core_reason() {
     );
     assert_eq!(toast(Err(Error::Locked)), None);
 }
+
+/// R86 (amends R81): one move at a time. While the move of A runs (its completion held), B has
+/// no "Move to vault…", its picker, its confirmation and a confirmed move of it are refused, and A
+/// stays protected (Delete, a drop and a folder change of A are refused). After A's result, B can
+/// move.
+#[test]
+fn one_move_runs_at_a_time() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let core = rig.core(d).clone();
+    let work = core.vault().create("Work").expect("create vault");
+    let home = core.vault().create("Home").expect("create vault");
+    let dev = folder("Dev");
+    let (a, b) = (login("A", "me"), card("B"));
+    for e in [&dev, &a, &b] {
+        core.entry().save(work, e).expect("save");
+    }
+    load_main(&rig, d);
+    select(&rig, d, RowKey::Vault(work));
+    rig.settle_on(d, |c| vm(c).rows.len() == 2 && c.reads().idle, WAIT);
+    open_entry(&rig, d, work, a.entry_id);
+    {
+        let mut c = rig.guard(d);
+        c.move_to_vault_prompt(work, a.entry_id);
+        c.move_to_vault_confirm(home);
+    }
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    let held = rig.jobs.recv_timeout(WAIT).expect("the move's completion");
+
+    open_entry(&rig, d, work, b.entry_id);
+    {
+        let mut c = rig.guard(d);
+        assert!(!detail(&c).expect("B").can_move, "no Move to vault… for B");
+        c.move_to_vault_prompt(work, b.entry_id);
+        assert!(c.ui.move_sheet.is_none(), "no picker for B");
+        c.ui.move_sheet = Some(MoveSheet {
+            from: work,
+            entry: b.entry_id,
+            title: "B".into(),
+        });
+        c.move_to_vault_confirm(home);
+        assert!(c.ui.modals.is_empty(), "no confirmation for B");
+        c.ui.move_sheet = None;
+        c.ui.modals.push_front(Modal::Confirm {
+            text: "Move B".into(),
+            action: ConfirmAction::MoveToVault {
+                from: work,
+                entry: b.entry_id,
+                to: home,
+            },
+        });
+    }
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.drain();
+    assert!(
+        core.entry().get(work, b.entry_id).is_ok(),
+        "no second move started"
+    );
+    assert_eq!(
+        rig.guard(d).ui.moving.map(|m| m.entry),
+        Some(a.entry_id),
+        "A's move is the pending one"
+    );
+
+    // A stays protected.
+    AppController::select_entry(rig.ctl(d), &rig.handle(), work, a.entry_id);
+    rig.drain();
+    let saves = {
+        let mut c = rig.guard(d);
+        c.delete_entry();
+        assert!(c.ui.modals.is_empty(), "no delete of A");
+        assert_eq!(
+            c.drop_folder(work, a.entry_id, RowKey::Folder(work, dev.entry_id)),
+            None,
+            "no drop of A"
+        );
+        c.entry_stats().saves
+    };
+    AppController::set_entry_folder(
+        rig.ctl(d),
+        &rig.handle(),
+        work,
+        a.entry_id,
+        Some(dev.entry_id),
+    );
+    rig.drain();
+    assert_eq!(rig.guard(d).entry_stats().saves, saves, "no write to A");
+
+    held();
+    rig.settle_on(d, |c| c.ui.moving.is_none(), WAIT);
+    open_entry(&rig, d, work, b.entry_id);
+    let mut c = rig.guard(d);
+    assert!(detail(&c).expect("B").can_move, "B can move now");
+    c.move_to_vault_prompt(work, b.entry_id);
+    assert!(c.ui.move_sheet.is_some());
+}
+
+/// R86 (amends R81): the end of a move clears only its own pending move. The completion of a
+/// session that has ended (held across a new session) finds a newer move of the same item
+/// pending: that move stays pending, and no detail read is asked for; the newer completion then
+/// clears it. Both moves fail in core (a target vault this session cannot read), so the item
+/// stays where it is.
+#[test]
+fn an_old_move_completion_keeps_a_newer_move() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let core = rig.core(d).clone();
+    let work = core.vault().create("Work").expect("create vault");
+    let bank = login("Bank", "me");
+    core.entry().save(work, &bank).expect("save");
+    load_main(&rig, d);
+    rig.settle_on(d, |c| vm(c).rows.len() == 1 && c.reads().idle, WAIT);
+    open_entry(&rig, d, work, bank.entry_id);
+    let nowhere = VaultId([0x77; 32]);
+    let start_move = |rig: &TestRig| {
+        rig.guard(d).ui.modals.push_front(Modal::Confirm {
+            text: "Move Bank".into(),
+            action: ConfirmAction::MoveToVault {
+                from: work,
+                entry: bank.entry_id,
+                to: nowhere,
+            },
+        });
+        AppController::confirm_modal(rig.ctl(d), &rig.handle());
+        rig.jobs.recv_timeout(WAIT).expect("the move's completion")
+    };
+    let old = start_move(&rig);
+
+    // A new session (an event lag, R14); the page stays the main window.
+    let followups = rig.guard(d).on_events_lagged();
+    assert!(rig.guard(d).ui.moving.is_none(), "a new session ends it");
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    rig.settle_on(d, |c| vm(c).rows.len() == 1 && c.reads().idle, WAIT);
+    open_entry(&rig, d, work, bank.entry_id);
+    let new = start_move(&rig);
+    let (serial, gets) = {
+        let c = rig.guard(d);
+        (
+            c.ui.moving.expect("the new move").serial,
+            c.entry_stats().gets,
+        )
+    };
+
+    old();
+    rig.drain();
+    {
+        let c = rig.guard(d);
+        assert_eq!(
+            c.ui.moving.map(|m| m.serial),
+            Some(serial),
+            "the new move stays pending"
+        );
+        assert_eq!(c.entry_stats().gets, gets, "no detail read");
+    }
+    new();
+    rig.settle_on(d, |c| c.ui.moving.is_none(), WAIT);
+    assert!(core.entry().get(work, bank.entry_id).is_ok(), "not moved");
+}

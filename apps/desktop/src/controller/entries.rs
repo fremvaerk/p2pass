@@ -933,7 +933,9 @@ impl<T: Transport> AppController<T> {
             error: refused,
             can_edit: can_edit(view.kind),
             confirm_on_use: view.confirm_on_use.then(|| secret::CONFIRM_LINE.to_owned()),
-            can_move: self.can_move(detail.vault, view.kind),
+            // R86: while a move runs, only its own item shows the button (disabled).
+            can_move: self.can_move(detail.vault, view.kind)
+                && (self.ui.moving.is_none() || self.is_moving(detail.vault, detail.entry)),
             moving: self.is_moving(detail.vault, detail.entry),
         })
     }
