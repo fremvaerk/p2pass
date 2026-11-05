@@ -60,6 +60,8 @@ const BEHIND: &str = "Catching up with your other devices — try again in a mom
 /// R57: the item of an edit form changed, or was deleted, after the form was filled.
 const CHANGED: &str = "This item changed on another device. Cancel, then edit it again.";
 const DELETED: &str = "This item was deleted on another device.";
+/// R68: core refused the delete of an item that the list still holds.
+const DELETE_REFUSED: &str = "This item could not be deleted on this device.";
 
 /// One row of the detail. `field` names it for reveal and copy; `value` is what shows: "••••••"
 /// for a concealed value. The `Debug` output leaves the value out.
@@ -219,6 +221,8 @@ pub struct EntryDetail {
     /// `None` until the first read ends, and after a failed read.
     view: Option<View>,
     failed: Option<Failure>,
+    /// R68: core refused to delete the item; the pane says so instead of its other message.
+    delete_refused: bool,
 }
 
 struct View {
@@ -246,6 +250,7 @@ impl EntryDetail {
             entry,
             view: None,
             failed: None,
+            delete_refused: false,
         }
     }
 
@@ -272,6 +277,7 @@ impl EntryDetail {
                 updated_at: entry.updated_at,
             }),
             failed: None,
+            delete_refused: false,
         }
     }
 }
@@ -842,6 +848,7 @@ impl<T: Transport> AppController<T> {
         }
         let detail = self.shown_detail()?;
         let summary = self.summary(detail.entry);
+        let refused = detail.delete_refused.then(|| DELETE_REFUSED.to_owned());
         if detail.failed.is_some() {
             return Some(DetailVm {
                 title: summary.map(|s| s.title.clone()).unwrap_or_default(),
@@ -850,7 +857,7 @@ impl<T: Transport> AppController<T> {
                 folder_name: None,
                 lost_version: None,
                 totp: None,
-                error: Some(UNREADABLE.into()),
+                error: refused.or_else(|| Some(UNREADABLE.into())),
                 can_edit: false,
             });
         }
@@ -864,7 +871,7 @@ impl<T: Transport> AppController<T> {
                 .is_some_and(|s| s.lost_version)
                 .then(|| LOST_VERSION.to_owned()),
             totp: view.totp.as_ref().map(|s| totp_at(s, unix_s)),
-            error: None,
+            error: refused,
             can_edit: can_edit(view.kind),
         })
     }
@@ -1521,6 +1528,12 @@ impl<T: Transport> AppController<T> {
             move || core.entry().delete(vault, entry),
             move |c, result| {
                 match result {
+                    // R68: core needs a readable current record to delete; for an item that the
+                    // list still holds, `NotFound` means it refused (no tombstone, the row
+                    // stays), not that the item is gone.
+                    Err(Error::NotFound) if c.in_list_state(vault, entry) => {
+                        c.delete_refused(vault, entry);
+                    }
                     // Gone (also when another device deleted it first); its `EntriesChanged`
                     // reloads the list.
                     Ok(()) | Err(Error::NotFound) => {
@@ -1534,6 +1547,30 @@ impl<T: Transport> AppController<T> {
                 Vec::new()
             },
         );
+    }
+
+    /// The list state that the controller holds (the list of the selection and the search
+    /// results) has `entry` of `vault`. No core call (R45: no extra `entry().list`).
+    fn in_list_state(&self, vault: VaultId, entry: EntryId) -> bool {
+        self.ui
+            .rows
+            .iter()
+            .chain(&self.ui.results)
+            .any(|s| s.vault == vault && s.id == entry)
+    }
+
+    /// R68: the text in the item's detail, which stays; a toast when that detail is gone.
+    fn delete_refused(&mut self, vault: VaultId, entry: EntryId) {
+        let shown = self.ui.selected_entry == Some(entry);
+        match self
+            .ui
+            .detail
+            .as_mut()
+            .filter(|d| shown && d.vault == vault && d.entry == entry)
+        {
+            Some(detail) => detail.delete_refused = true,
+            None => self.ui.toast = Some(DELETE_REFUSED.into()),
+        }
     }
 
     /// Cancel, or Escape, on the front confirmation.

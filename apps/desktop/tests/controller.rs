@@ -22,6 +22,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use p2pass_core::keystore::MemoryKeyStore;
+use p2pass_core::store::Store;
 use p2pass_core::testutil::{
     TEST_NOW_MS, foreign_record, insert_foreign_record, paired_cores, second_member, vault_key,
 };
@@ -256,6 +257,11 @@ impl TestRig {
 
     fn node(&self, d: usize) -> &Node<MemTransport> {
         &self.devices[d].node
+    }
+
+    /// The database file of a device of `add_device_with` (the temp dirs follow the devices).
+    fn db_path(&self, d: usize) -> std::path::PathBuf {
+        self.dirs[d].path().join("p2pass.sqlite3")
     }
 
     fn keystore(&self, d: usize) -> &MemoryKeyStore {
@@ -3961,9 +3967,11 @@ fn a_save_that_ends_without_a_result_frees_its_form() {
     );
 }
 
-/// R60 (m5): an item whose read fails can still be deleted; the confirmation names its list row.
+/// R60 (m5), R68: Delete shows on a detail whose read failed, and the confirmation names its list
+/// row. Here the failure is injected over an item that core can still read, so core's delete
+/// removes it (the refused case: `delete_that_core_refuses_shows_the_text`).
 #[test]
-fn an_unreadable_item_can_be_deleted() {
+fn delete_from_an_error_detail_removes_a_readable_item() {
     let mut rig = TestRig::new();
     let (d, work) = add_with_vault(&mut rig);
     let bank = login("Bank", "me");
@@ -4123,4 +4131,82 @@ fn cancel_after_a_form_replaced_a_form_shows_the_detail_again() {
     rig.settle(|c| c.ui.edit.is_some(), WAIT);
     rig.guard(d).new_entry(Kind::Card);
     back(&rig, "Edit, then New Card");
+}
+
+const DELETE_REFUSED: &str = "This item could not be deleted on this device.";
+
+/// Removes every record of `entry` through a second connection to the store of device `d`, as
+/// disk damage after ingest would: the index keeps the entry, so it is listed, but core can
+/// neither read it (`NotFound`, R11) nor delete it (`delete` needs a readable current record).
+fn damage_records(rig: &TestRig, d: usize, vault: VaultId, entry: EntryId) {
+    let mut store = Store::open(&rig.db_path(d)).expect("open the store");
+    let records = store.records_for_entry(vault, entry).expect("records");
+    assert!(!records.is_empty(), "the entry has records");
+    store
+        .tx(|tx| {
+            for r in &records {
+                Store::delete_record(tx, vault, r.header.author, r.header.seq)?;
+            }
+            Ok(())
+        })
+        .expect("delete the records");
+}
+
+/// R68: a delete that core refuses (`NotFound` for an entry that the list still holds) is not a
+/// success: "This item could not be deleted on this device." shows in the detail, which stays;
+/// when the detail is gone meanwhile, as a toast. The entry stays listed.
+#[test]
+fn delete_that_core_refuses_shows_the_text() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login("Bank", "me");
+    let visa = card("Visa");
+    for e in [&bank, &visa] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    rig.settle(|c| vm(c).rows.len() == 2, WAIT);
+    damage_records(&rig, d, work, bank.entry_id);
+    assert!(matches!(
+        rig.core(d).entry().get(work, bank.entry_id),
+        Err(Error::NotFound)
+    ));
+    let listed = |rig: &TestRig| {
+        rig.core(d)
+            .entry()
+            .list(work, FolderFilter::All)
+            .expect("list")
+            .iter()
+            .any(|s| s.id == bank.entry_id)
+    };
+    assert!(listed(&rig), "the index still lists it");
+
+    // The detail shows: the text goes there, and the detail stays.
+    open_entry(&rig, d, work, bank.entry_id);
+    assert_eq!(
+        detail(&rig.guard(d)).and_then(|x| x.error).as_deref(),
+        Some(UNREADABLE)
+    );
+    rig.guard(d).delete_entry();
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.settle(
+        |c| detail(c).and_then(|x| x.error).as_deref() != Some(UNREADABLE),
+        WAIT,
+    );
+    let c = rig.guard(d);
+    assert_eq!(c.ui.selected_entry, Some(bank.entry_id), "the detail stays");
+    assert_eq!(
+        detail(&c).and_then(|x| x.error).as_deref(),
+        Some(DELETE_REFUSED)
+    );
+    assert_eq!(c.ui.toast, None);
+    drop(c);
+    assert!(listed(&rig));
+
+    // The detail is gone when the refusal comes: a toast.
+    rig.guard(d).delete_entry();
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    AppController::select_entry(rig.ctl(d), &rig.handle(), work, visa.entry_id);
+    rig.settle(|c| c.ui.toast.is_some(), WAIT);
+    assert_eq!(rig.guard(d).ui.toast.as_deref(), Some(DELETE_REFUSED));
+    assert!(rig.guard(d).ui.modals.is_empty());
 }
