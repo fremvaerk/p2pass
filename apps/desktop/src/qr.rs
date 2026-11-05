@@ -8,6 +8,9 @@
 //!
 //! The code is a secret. The matrix and the pixels are not wiped when they drop (`qrcode` and
 //! Slint own them); the bridge builds the image once per ticket, and it goes with the sheet.
+//!
+//! Task 10: [`decode`] reads an invite code back out of a camera frame (rqrr), for the join
+//! sheet's "Scan QR".
 
 use qrcode::bits::Bits;
 use qrcode::{Color, EcLevel, QrCode, Version};
@@ -61,6 +64,28 @@ pub fn pixels(code: &str) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
         *pixel = if dark { DARK } else { LIGHT };
     }
     Some(buffer)
+}
+
+/// The start of every invite code (`Invite::encode`).
+const INVITE_PREFIX: &str = "P2PASS1:";
+
+/// Task 10: the invite code in a gray camera frame (the luma of a camera image): the text of the
+/// first QR code in it that starts with "P2PASS1:". A QR code with other text is ignored; `None`
+/// when the frame has no invite code. The code is a secret (R111): the caller puts it into a
+/// `Zeroizing` string at once. rqrr's own buffers of the decode are not wiped.
+///
+/// rqrr does not find every code in every frame: a code rotated by a few degrees decodes in
+/// about two of three frames (the module size and the pixel grid decide). The scanner decodes
+/// about 10 frames a second, so a code held in front of the camera is found within a second.
+pub fn decode(frame: &image::GrayImage) -> Option<String> {
+    let (width, height) = (frame.width() as usize, frame.height() as usize);
+    let luma = frame.as_raw();
+    let mut prepared =
+        rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| luma[y * width + x]);
+    prepared.detect_grids().into_iter().find_map(|grid| {
+        let (_, text) = grid.decode().ok()?;
+        text.starts_with(INVITE_PREFIX).then_some(text)
+    })
 }
 
 /// The characters of the QR alphanumeric mode.
@@ -133,6 +158,78 @@ mod tests {
         assert_eq!(at(edge - 1, edge - 1), 255);
         assert_eq!(at(edge, edge), 0);
         assert_eq!(at(edge + MODULE_PX - 1, edge + MODULE_PX - 1), 0);
+    }
+
+    /// `code`'s QR code (`encode`) as a camera sees it: in a 1280 × 720 gray frame, at about
+    /// `module_px` frame pixels a module, rotated by `degrees` around the frame's centre, dark
+    /// modules grey on a grey-white paper, over a background of grey shades, with noise. Inverse
+    /// mapping, nearest neighbour; the noise is a fixed LCG, so the frame is the same on each run.
+    fn photo_like_frame(code: &str, module_px: f32, degrees: f32) -> image::GrayImage {
+        let qr = encode(code).to_rgba8().expect("an RGBA image");
+        let side = qr.width() as usize;
+        let pixels = qr.as_slice();
+        // Frame pixels per pixel of the QR image.
+        let scale = module_px / MODULE_PX as f32;
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let mut seed: u32 = 0x2545_F491;
+        image::GrayImage::from_fn(1280, 720, |x, y| {
+            let (dx, dy) = (x as f32 - 640.0, y as f32 - 360.0);
+            let u = (cos * dx + sin * dy) / scale + side as f32 / 2.0;
+            let v = (-sin * dx + cos * dy) / scale + side as f32 / 2.0;
+            let inside = (0.0..side as f32).contains(&u) && (0.0..side as f32).contains(&v);
+            let base: i32 = if inside {
+                if pixels[v as usize * side + u as usize].r < 128 {
+                    70
+                } else {
+                    185
+                }
+            } else {
+                // A room behind the code: shades of grey from left to right.
+                90 + (x / 16) as i32
+            };
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 24) as i32 % 33 - 16;
+            image::Luma([(base + noise).clamp(0, 255) as u8])
+        })
+    }
+
+    /// Every text that rqrr reads in `frame`, invite or not: a `None` of `decode` then means a
+    /// refused payload, not a code that was not found.
+    fn every_text(frame: &image::GrayImage) -> Vec<String> {
+        let width = frame.width() as usize;
+        let luma = frame.as_raw();
+        rqrr::PreparedImage::prepare_from_greyscale(width, frame.height() as usize, |x, y| {
+            luma[y * width + x]
+        })
+        .detect_grids()
+        .into_iter()
+        .filter_map(|grid| grid.decode().ok().map(|(_, text)| text))
+        .collect()
+    }
+
+    /// Task 10 (Step 1 of the brief): an invite code in a photo-like frame, at 5 frame pixels a
+    /// module (the 8 px modules scaled by 5/8) and rotated 7°, decodes to the code; a QR code with
+    /// another payload in the same kind of frame gives nothing. (rqrr is sensitive to the exact
+    /// geometry: at 7° it misses some module sizes, 4.5 px among them; see `decode`.)
+    #[test]
+    fn decode_finds_code_in_photo_like_frame() {
+        let code = invite_like_code();
+        let frame = photo_like_frame(&code, 5.0, 7.0);
+        assert_eq!(decode(&frame).as_deref(), Some(code.as_str()));
+        let other = photo_like_frame("HTTPS://EXAMPLE.COM/JOIN", 5.0, 7.0);
+        assert_eq!(every_text(&other), ["HTTPS://EXAMPLE.COM/JOIN"]);
+        assert_eq!(decode(&other), None);
+    }
+
+    /// Only text that starts with "P2PASS1:" counts: not one that has it later, and not a frame
+    /// with no code at all.
+    #[test]
+    fn decode_needs_the_prefix_at_the_start() {
+        let late = photo_like_frame("HTTPS://EXAMPLE.COM/P2PASS1:ABC", 5.0, 7.0);
+        assert_eq!(every_text(&late), ["HTTPS://EXAMPLE.COM/P2PASS1:ABC"]);
+        assert_eq!(decode(&late), None);
+        let blank = image::GrayImage::from_pixel(1280, 720, image::Luma([128]));
+        assert_eq!(decode(&blank), None);
     }
 
     /// Text outside the alphanumeric set (lower case) gives no image instead of a byte-mode code.

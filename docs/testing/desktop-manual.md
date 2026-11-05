@@ -48,3 +48,53 @@ Pass: steps 5, 6 and 8 show no part of `hunter2`, and step 8 shows `AXSecureText
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
 | 2026-11-05 | 27.2 | `282b25c`, release bundle, ad-hoc signed | Pass: concealed before Show and after Hide, the field is `AXSecureTextField` with value `●●●●●●●`; its only child is the Show/Hide button (no value); no part of `hunter2` in the tree. Shown, the value can be `hunter2` (by design). Note: in the shown state the Inspector showed type and value out of step once (`text field` with dots, then `secure text field` with `hunter2`); the concealed state was consistent each time. Task 13 (D8) repeats on the signed app. |
+
+## D3 — scan the invite QR code with the camera (to run by hand)
+
+Added by plan 1D Task 10; Task 13 repeats it on the signed app (§12 D3). Not run yet: the
+implementer did not open a camera.
+
+What it checks: the automated tests use a fake camera (R107: no test opens a real camera), so they
+cannot see AVFoundation, the macOS camera prompt, the conversion of the camera's frames (colours,
+mirror) or a scan of a real screen. Task 9 also could not confirm that its invite QR code scans:
+the sheet shows it at 220 pt, about 4.9 screen pixels a module on a 2× display. rqrr, the decoder,
+misses some frames of a tilted code (Task 10 report); the scanner decodes about 10 frames a
+second, so a held code should be found within a few seconds.
+
+You need two Macs with p2pass (Mac A invites, Mac B has a camera and joins), or one Mac with a
+camera and a printed screenshot of Mac A's invite sheet.
+
+Caution: run the bundled app only. A `cargo run` binary has no `NSCameraUsageDescription`, and
+macOS asks for the camera in the name of the terminal app instead. Caution: the app uses its real
+data directory, as in D8a; use throwaway vaults.
+
+1. On Mac B, build and open the bundle: `apps/desktop/bundle/make-app.sh`, then `open <path>`.
+2. On Mac A, choose a vault's "…" menu → **Invite a device…**. The sheet shows the QR code.
+3. On Mac B, choose "+" → **Join a vault…** → **Scan QR code**. On the first scan, macOS asks for
+   the camera with the text "p2pass uses the camera to scan a vault invite QR code." Click
+   **Allow**. Check that the preview shows the camera image mirrored (raise your right hand: it
+   shows on the right) and in natural colours (a green or purple tint means a wrong byte order),
+   and that the line under it says "Hold the invite QR code in front of the camera."
+4. Hold Mac A's screen with the 220 pt QR code in front of Mac B's camera, 20 to 40 cm away. Pass:
+   within a few seconds the camera view closes and the camera light goes off, the field shows the
+   code, and the sheet shows "Code: … — check that the other Mac shows the same code". Mac A
+   shows the join request with the same code. Click **Allow** on Mac A: Mac B shows "Joined" and
+   the vault's name. Record the distance and about how long the scan took.
+5. Do step 4 again with a printed screenshot of Mac A's invite sheet (a new invite: each one is
+   single-use), or with a photo of it on a phone screen.
+6. Show the camera a QR code with other content (for example a website's QR code on a phone).
+   Pass: nothing happens, and the scan goes on.
+7. Start a scan, then stop it in each of these ways: **Paste code**; **Cancel**; Escape; **Lock**;
+   quit with ⌘Q. Pass: each time, the camera light (and the camera icon in the menu bar) goes off
+   within about a second. After **Lock** and an unlock, no preview and no code show.
+8. In System Settings → Privacy & Security → Camera, turn p2pass off. In the join sheet, choose
+   **Scan QR code**. Pass: the sheet shows "Camera access is off. Allow it in System Settings →
+   Privacy & Security → Camera, or paste the code.", and a paste into the field still works. Turn
+   p2pass on again.
+9. To see the first-time prompt again (step 3), reset the decision in Terminal:
+   `tccutil reset Camera dk.fremvaerk.p2pass.desktop`.
+
+Pass: steps 3 to 8 as described.
+
+| Date | macOS | Build | Result |
+|------|-------|-------|--------|

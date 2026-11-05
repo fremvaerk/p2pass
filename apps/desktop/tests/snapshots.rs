@@ -35,7 +35,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -49,14 +49,16 @@ use p2pass_desktop::controller::{
     EditForm, EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice, FolderSheetVm,
     Followup, GeneratorOptions, GeneratorState, InviteSheet, InviteState as Invite, InviteVm,
     JoinConfirmVm, JoinVm, KindForm, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget,
-    NoticeVm, OnlineCheck, Page as CtlPage, RowKey, SecretFieldForm, SecretForm, SettingsSection,
-    SettingsSheet, SettingsVm, SidebarRow, TotpVm, VaultMembers, VaultStatusVm, VaultView,
+    NoticeVm, OnlineCheck, Page as CtlPage, RowKey, ScanCamera, ScanHandle, ScanState,
+    SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow, TotpVm,
+    VaultMembers, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
     Folder, FolderSummary, JoinRequestId, KdfParams, KeyStore, Kind, Login, MemberInfo, Node,
     PeerId, Sas, Secret, SecretField, SecretValue, VaultId, VaultSummary, code,
 };
+use p2pass_desktop::platform::camera::{CameraAccess, StartError};
 use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{
@@ -68,8 +70,8 @@ use slint::platform::{
     Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
 };
 use slint::{
-    ComponentHandle, DataTransfer, LogicalPosition, Model, Rgba8Pixel, SharedPixelBuffer,
-    SharedString,
+    ComponentHandle, DataTransfer, LogicalPosition, Model, Rgb8Pixel, Rgba8Pixel,
+    SharedPixelBuffer, SharedString,
 };
 use zeroize::Zeroizing;
 
@@ -310,6 +312,17 @@ fn main() {
         show_main(app, &two_vaults_vm());
         bridge::render_join(app, Some(&join_waiting_vm()));
     });
+    // Task 10: the join sheet's "Scan QR code" with a fixed preview frame, and the paste view
+    // with the text of a camera that is off (R110).
+    snapshot("join-scan", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_join(app, Some(&join_scan_vm(true, CAMERA_RUNNING)));
+        bridge::render_preview(app, preview_frame());
+    });
+    snapshot("join-camera-off", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_join(app, Some(&join_scan_vm(false, CAMERA_OFF)));
+    });
     snapshot("settings-devices", |app| {
         show_main(app, &two_vaults_vm());
         bridge::render_settings(app, Some(&settings_vm()));
@@ -395,6 +408,11 @@ fn main() {
     check(
         "pairing_actions_reach_their_callbacks",
         pairing_actions_reach_their_callbacks,
+    );
+    check("scan_preview_clears_on_lock", scan_preview_clears_on_lock);
+    check(
+        "scan_changes_keep_the_keyboard_with_a_join_request",
+        scan_changes_keep_the_keyboard_with_a_join_request,
     );
     finish();
 }
@@ -3801,6 +3819,9 @@ fn join_waiting_vm() -> JoinVm {
         can_join: false,
         done: false,
         joined: String::new(),
+        scanning: false,
+        scan_text: String::new(),
+        filled: 0,
     }
 }
 
@@ -4010,6 +4031,9 @@ fn join_field_refuses_copy() -> Result<String, String> {
             can_join: true,
             done: false,
             joined: String::new(),
+            scanning: false,
+            scan_text: String::new(),
+            filled: 0,
         }),
     );
     settle();
@@ -4057,6 +4081,9 @@ fn joined_name_elides() -> Result<String, String> {
             can_join: false,
             done: true,
             joined: name.clone(),
+            scanning: false,
+            scan_text: String::new(),
+            filled: 0,
         }),
     );
     settle();
@@ -4310,6 +4337,8 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
     join.on_code_edited(log("edit"));
     join.on_join(log("join"));
     join.on_cancel(mark("cancel-join"));
+    join.on_scan(mark("scan"));
+    join.on_paste(mark("paste"));
     let confirm = app.global::<JoinConfirmState>();
     confirm.on_allow(log("allow"));
     confirm.on_decline(log("decline"));
@@ -4395,12 +4424,20 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
                 can_join: true,
                 done: false,
                 joined: String::new(),
+                scanning: false,
+                scan_text: String::new(),
+                filled: 0,
             }),
         );
         settle();
         click(&app, &one_field(&app, "Invite code")?);
         type_text(&app, "P2");
         one_button(&app, "Join")?.invoke_accessible_default_action();
+        // Task 10: the switch, by a click, by the keyboard (it has the focus after the click) and
+        // by its accessible action.
+        click(&app, &one_button(&app, "Scan QR code")?);
+        key(&app, " ");
+        one_button(&app, "Paste code")?.invoke_accessible_default_action();
         one_button(&app, "Cancel")?.invoke_accessible_default_action();
         bridge::render_join(&app, None);
         settle();
@@ -4468,6 +4505,9 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         "edit P".into(),
         "edit P2".into(),
         "join P2".into(),
+        "scan".into(),
+        "scan".into(),
+        "paste".into(),
         "cancel-join".into(),
         "allow 7".into(),
         "decline 7".into(),
@@ -4483,9 +4523,358 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
     Ok(format!(
         " (add menu, vault menu, disabled while leaving (action, Return, Space, click; an enabled \
         choice by Return and by click), Settings, invite Copy/⌘C/tick ×{ticks}/\
-        Close/Escape, join edits/Join/Cancel, the request's sentence label, Allow/Decline/Escape, \
-        the no-ack OK)"
+        Close/Escape, join edits/Join/Scan QR code (click, Space)/Paste code/Cancel, the request's \
+        sentence label, Allow/Decline/Escape, the no-ack OK)"
     ))
+}
+
+// ------------------------------------------------------------------- Task 10: "Scan QR"
+
+const CAMERA_RUNNING: &str = "Hold the invite QR code in front of the camera.";
+const CAMERA_OFF: &str = "Camera access is off. Allow it in System Settings → Privacy & Security \
+                          → Camera, or paste the code.";
+
+/// The join sheet with the camera (`scanning`) or the field, and `scan_text` under it.
+fn join_scan_vm(scanning: bool, scan_text: &str) -> JoinVm {
+    JoinVm {
+        code_line: String::new(),
+        status: String::new(),
+        error: false,
+        busy: false,
+        can_join: false,
+        done: false,
+        joined: String::new(),
+        scanning,
+        scan_text: scan_text.into(),
+        filled: 0,
+    }
+}
+
+/// A fixed camera frame, 640 × 360 as the scanner makes them: a grey room (shades from left to
+/// right), and the fixed invite's QR code (3 frame pixels a module) on white paper, mirrored as
+/// the preview shows it.
+fn preview_frame() -> SharedPixelBuffer<Rgb8Pixel> {
+    let qr = p2pass_desktop::qr::pixels(FIXED_CODE.get_or_init(fixed_code)).expect("a QR code");
+    let side = qr.width() as usize;
+    let qr_px = qr.as_slice();
+    // 8 px modules to 3 px: a QR image pixel every 8/3 frame pixels.
+    let shown = side * 3 / 8;
+    let (left, top) = ((640 - shown) / 2, (360 - shown) / 2);
+    let mut frame = SharedPixelBuffer::<Rgb8Pixel>::new(640, 360);
+    for (i, px) in frame.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = (639 - i % 640, i / 640);
+        let grey = (70 + x / 8) as u8;
+        *px = Rgb8Pixel {
+            r: grey,
+            g: grey.saturating_sub(6),
+            b: grey.saturating_sub(12),
+        };
+        if (left..left + shown).contains(&x) && (top..top + shown).contains(&y) {
+            let (u, v) = ((x - left) * 8 / 3, (y - top) * 8 / 3);
+            let light = qr_px[v * side + u].r;
+            let tone = if light > 128 { 232 } else { 34 };
+            *px = Rgb8Pixel {
+                r: tone,
+                g: tone,
+                b: tone,
+            };
+        }
+    }
+    frame
+}
+
+type OnCode = Box<dyn FnOnce(Zeroizing<String>) + Send>;
+/// The answer of a macOS camera prompt.
+type OnAnswer = Box<dyn FnOnce(bool) + Send>;
+
+/// R107: the harness camera; it never opens a real camera. `start` keeps the scan's `on_code`
+/// (a case sends a code with it), each handle counts its stop, and `request_access` keeps the
+/// prompt's answer for the case.
+#[derive(Default)]
+struct FakeCamera {
+    /// `None`: authorized.
+    access: Mutex<Option<CameraAccess>>,
+    starts: Mutex<Vec<(u64, Option<OnCode>)>>,
+    asks: Mutex<Vec<OnAnswer>>,
+    stops: Arc<AtomicUsize>,
+}
+
+impl FakeCamera {
+    fn send_code(&self, scan: u64, code: &str) -> Result<(), String> {
+        let on_code = self
+            .starts
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(n, _)| *n == scan)
+            .and_then(|(_, on_code)| on_code.take())
+            .ok_or_else(|| format!("scan {scan} did not start, or sent its code already"))?;
+        on_code(Zeroizing::new(code.into()));
+        Ok(())
+    }
+
+    fn answer(&self, granted: bool) -> Result<(), String> {
+        let done = self
+            .asks
+            .lock()
+            .unwrap()
+            .pop()
+            .ok_or("no camera prompt is open")?;
+        done(granted);
+        Ok(())
+    }
+
+    fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+}
+
+impl ScanCamera for FakeCamera {
+    fn access(&self) -> CameraAccess {
+        self.access
+            .lock()
+            .unwrap()
+            .unwrap_or(CameraAccess::Authorized)
+    }
+
+    fn request_access(&self, done: Box<dyn FnOnce(bool) + Send>) {
+        self.asks.lock().unwrap().push(done);
+    }
+
+    fn start(&self, scan: u64, on_code: OnCode) -> Result<ScanHandle, StartError> {
+        self.starts.lock().unwrap().push((scan, Some(on_code)));
+        let stops = Arc::clone(&self.stops);
+        Ok(ScanHandle::new(move || {
+            stops.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+}
+
+/// The number of the scan of the join sheet of `c` (0: none).
+fn scan_serial(c: &Ctl) -> u64 {
+    c.ui.join.as_ref().map_or(0, |s| s.scan_serial)
+}
+
+fn scan_running(c: &Ctl) -> bool {
+    c.ui.join
+        .as_ref()
+        .is_some_and(|s| matches!(s.scan, ScanState::Running(_)))
+}
+
+/// The join of the sheet of `c` ended with a text (the scanned codes of these cases are not
+/// invites that core can read).
+fn join_failed(c: &Ctl) -> bool {
+    c.join_vm().is_some_and(|vm| vm.error)
+}
+
+/// R50, R109 for Task 10: the camera's preview (it can show the invite QR code) and the scanned
+/// code (in the field and in `JoinState`'s copy) live in the window. A real controller with the
+/// harness camera: a first scan's code fills the field (R97) and its join fails; a second scan
+/// shows a frame. After a lock, `render` leaves the preview empty, the copy blank and the field
+/// gone; a late frame of the scan does not show; both cameras stopped.
+fn scan_preview_clears_on_lock() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (c, rt, _core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let camera = Arc::new(FakeCamera::default());
+    let ctl = Arc::new(Mutex::new(c));
+    lock(&ctl).set_camera(Arc::clone(&camera) as Arc<dyn ScanCamera>);
+    let app = shown_window(Page::Main);
+    let result = (|| -> Result<(), String> {
+        lock(&ctl).open_join();
+        // The sheet's elements are built only when the window is read (here: at the field's
+        // check, after the fill): the field takes the code in its `init`.
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        AppController::scan_join(&ctl, &rt.handle());
+        let first = scan_serial(&lock(&ctl));
+        if !run_until(&jobs, &ctl, scan_running) {
+            return Err("the first scan's camera does not run".into());
+        }
+        camera.send_code(first, "P2PASS1:SCANNEDSECRET")?;
+        if !run_until(&jobs, &ctl, join_failed) {
+            return Err("the scanned code's join does not end".into());
+        }
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        let field = one_field(&app, "Invite code")?;
+        if field.accessible_value().as_deref() != Some("P2PASS1:SCANNEDSECRET") {
+            return Err(format!(
+                "R97: the field holds {:?}, not the scanned code",
+                field.accessible_value()
+            ));
+        }
+        AppController::scan_join(&ctl, &rt.handle());
+        let second = scan_serial(&lock(&ctl));
+        if !run_until(&jobs, &ctl, scan_running) {
+            return Err("the second scan's camera does not run".into());
+        }
+        bridge::render(&app, &lock(&ctl));
+        bridge::show_frame(&app, &lock(&ctl), second, preview_frame());
+        settle();
+        let join = app.global::<JoinState>();
+        if join.get_preview().size().width != 640 || !join.get_scanning() {
+            return Err("the second scan's frame does not show".into());
+        }
+
+        lock(&ctl).lock();
+        bridge::render(&app, &lock(&ctl));
+        bridge::show_frame(&app, &lock(&ctl), second, preview_frame());
+        settle();
+        let mut left: Vec<String> = [
+            ("scan text", join.get_scan_text()),
+            ("field copy", join.get_fill_text()),
+        ]
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(what, text)| format!("{what} {text:?}"))
+        .collect();
+        let preview = join.get_preview().size();
+        if preview.width > 0 {
+            left.push(format!("a preview of {}x{}", preview.width, preview.height));
+        }
+        for (what, on) in [
+            ("an open join sheet", join.get_open()),
+            ("the camera view", join.get_scanning()),
+            ("a field copy number", join.get_fill_serial() != 0),
+        ] {
+            if on {
+                left.push(what.into());
+            }
+        }
+        let exposed = exposing(&app, &["SCANNEDSECRET"]);
+        if exposed > 0 {
+            left.push(format!("{exposed} elements that expose the code"));
+        }
+        if !left.is_empty() {
+            return Err(format!(
+                "after the lock the window still holds: {}",
+                left.join(", ")
+            ));
+        }
+        match camera.stops() {
+            2 => Ok(()),
+            n => Err(format!("R109: {n} camera stops, expected 2")),
+        }
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(
+        " (a scanned code in the field, a preview frame; then a lock: all empty, a late frame \
+        dropped, both cameras stopped)"
+            .into(),
+    )
+}
+
+/// R101/R113 for Task 10: a change of the scan under a join request does not take the keyboard
+/// from it. Through the bridge's own switch handlers on a real controller, with real clicks and
+/// keys: "Scan QR code" opens the camera prompt; a request comes; the prompt's refusal brings the
+/// field back under it; Escape declines the request. Then the camera runs; a request comes; the
+/// camera's code fills the field and starts the join under it; Escape declines it. The sheet has
+/// the keyboard then: Escape closes it.
+fn scan_changes_keep_the_keyboard_with_a_join_request() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (c, rt, _core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let camera = Arc::new(FakeCamera::default());
+    *camera.access.lock().unwrap() = Some(CameraAccess::NotDetermined);
+    let ctl = Arc::new(Mutex::new(c));
+    lock(&ctl).set_camera(Arc::clone(&camera) as Arc<dyn ScanCamera>);
+    let app = shown_window(Page::Main);
+    bridge::install_scan_callbacks(&app, &ctl, &rt.handle());
+    bridge::install_join_confirm_callbacks(&app, &ctl, &rt.handle());
+    app.global::<JoinState>().on_cancel({
+        let ctl = Arc::downgrade(&ctl);
+        move || {
+            if let Some(ctl) = ctl.upgrade() {
+                lock(&ctl).cancel_join();
+            }
+        }
+    });
+    let request = |ctl: &Mutex<Ctl>, n: u64| {
+        let followups = lock(ctl).handle_event(CoreEvent::JoinConfirm {
+            request: JoinRequestId(n),
+            device_name: "Mac B".into(),
+            vault_name: "Work".into(),
+            sas: Sas(123_456),
+        });
+        drop(followups);
+    };
+    let show = |ctl: &Mutex<Ctl>| {
+        while let Ok(job) = jobs.try_recv() {
+            job();
+        }
+        bridge::render(&app, &lock(ctl));
+        settle();
+    };
+    let result = (|| -> Result<(), String> {
+        lock(&ctl).open_join();
+        show(&ctl);
+        click(&app, &one_button(&app, "Scan QR code")?);
+        if !app.global::<JoinState>().get_scanning() {
+            return Err("\"Scan QR code\" does not show the camera prompt's state".into());
+        }
+        request(&ctl, 1);
+        show(&ctl);
+        camera.answer(false)?;
+        show(&ctl);
+        if app.global::<JoinState>().get_scan_text() != CAMERA_OFF {
+            return Err("the refusal's text does not show".into());
+        }
+        press(&app, Key::Escape);
+        if !lock(&ctl).ui.modals.is_empty() {
+            return Err("after the refusal, Escape did not reach the join request".into());
+        }
+
+        *camera.access.lock().unwrap() = Some(CameraAccess::Authorized);
+        show(&ctl);
+        click(&app, &one_button(&app, "Scan QR code")?);
+        let scan = scan_serial(&lock(&ctl));
+        if !run_until(&jobs, &ctl, scan_running) {
+            return Err("the camera does not run".into());
+        }
+        request(&ctl, 2);
+        show(&ctl);
+        camera.send_code(scan, "P2PASS1:NOTANINVITE")?;
+        if !run_until(&jobs, &ctl, join_failed) {
+            return Err("the scanned code's join does not end".into());
+        }
+        show(&ctl);
+        if one_field(&app, "Invite code")?
+            .accessible_value()
+            .as_deref()
+            != Some("P2PASS1:NOTANINVITE")
+        {
+            return Err("the scanned code is not in the field".into());
+        }
+        press(&app, Key::Escape);
+        if !lock(&ctl).ui.modals.is_empty() {
+            return Err("after the scanned code, Escape did not reach the join request".into());
+        }
+        show(&ctl);
+        press(&app, Key::Escape);
+        if lock(&ctl).ui.join.is_some() {
+            return Err("the join sheet did not get the keyboard back: Escape left it open".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(
+        " (camera prompt refused under a request: Escape declines it; a scanned code under a \
+        request: Escape declines it; then Escape closes the sheet)"
+            .into(),
+    )
 }
 
 // ---------------------------------------------------------------------------------- harness

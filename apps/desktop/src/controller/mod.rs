@@ -65,7 +65,9 @@ pub use folders::{
 };
 pub use forms::{GeneratorOptions, GeneratorState, NEW_ITEM_KINDS};
 pub use invite::{InviteSheet, InviteState, InviteVm, JoinConfirmVm, NoAckNotice, NoticeVm};
-pub use join::{JoinEnd, JoinSheet, JoinStage, JoinVm, join_text};
+pub use join::{
+    JoinEnd, JoinSheet, JoinStage, JoinVm, ScanCamera, ScanHandle, ScanState, join_text,
+};
 pub use secret::{
     CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
 };
@@ -162,6 +164,12 @@ pub struct AppController<T: Transport> {
     /// R100: goes up with each successful leave: a vault-list read or a search that started
     /// before it is dropped when it ends (it can still hold the left vault).
     read_fence: u64,
+    /// Task 10 (R107): the camera of "Scan QR"; the bridge sets the app's, a test a fake. None: a
+    /// scan says that there is no camera (no test reaches a real one by default).
+    camera: Option<Arc<dyn join::ScanCamera>>,
+    /// Task 10: the number of the last scan started. Never reset, also not by a new session: what
+    /// an older scan sends never matches a newer one.
+    scan_serial: u64,
     pub ui: UiState,
 }
 
@@ -568,6 +576,8 @@ impl<T: Transport> AppController<T> {
             devices_reads: 0,
             front_request: None,
             read_fence: 0,
+            camera: None,
+            scan_serial: 0,
             ui: UiState::new(page),
         }
     }
@@ -730,7 +740,8 @@ impl<T: Transport> AppController<T> {
         ui.move_sheet = None;
         ui.moving = None;
         // Task 9 (R50): the invite code (core burns the invite on a lock), the join field (its
-        // join stops), the member lists. The no-ack messages stay (R95).
+        // join stops, and its camera: R109, the preview can show the invite QR code), the member
+        // lists. The no-ack messages stay (R95).
         ui.invite = None;
         if let Some(join) = ui.join.take() {
             join.stop();

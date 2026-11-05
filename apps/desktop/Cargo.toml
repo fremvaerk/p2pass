@@ -18,6 +18,12 @@ zeroize = "1.9.1"
 # The QR code of an invite (Task 9, `qr.rs`). No default features: they add the `image` crate,
 # SVG and PIC output; the module matrix is enough.
 qrcode = { version = "0.14.1", default-features = false }
+# Reads the invite QR code in a camera frame (Task 10, `qr::decode`; Task 9's test reads `qr::encode`
+# back with it). No default features: they add the `image` crate's decoders.
+rqrr = { version = "0.11.0", default-features = false }
+# The gray frame type of `qr::decode` (Task 10). No default features: no image file formats. The
+# camera crate uses the same version.
+image = { version = "0.25.10", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The clipboard of the Copy action (Task 6). No default features: they add image support.
@@ -31,6 +37,12 @@ block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSHost", "NSNotification", "NSOperation", "NSString", "NSURL"] }
+# The camera of "Scan QR" (Task 10, `platform::camera`): AVFoundation only. No default features:
+# they add an MJPEG decoder (a C library); the scanner asks for YUYV frames.
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"] }
+# nokhwa's AVFoundation layer, for what nokhwa does not export: the camera permission (status and
+# request) and the formats of a device.
+nokhwa-bindings-macos = "0.2.4"
 
 [dev-dependencies]
 # The headless snapshot harness (tests/snapshots.rs). `default-features = false`, or this entry
@@ -46,9 +58,6 @@ p2pass-core = { path = "../../crates/core", features = ["mem-transport", "testut
 # debug builds.
 i-slint-backend-testing = "=1.18.1"
 png = "0.18"
-# Reads the QR code of `qr::encode` back in its test (Task 9). No default features: they add the
-# `image` crate.
-rqrr = { version = "0.11.0", default-features = false }
 tempfile = "3.27.0"
 
 [build-dependencies]

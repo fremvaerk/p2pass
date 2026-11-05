@@ -34,8 +34,9 @@ use p2pass_desktop::controller::{
     FolderSheet, FolderSheetVm, Followup, GeneratorOptions, IdentityForm, InviteSheet, InviteState,
     JoinEnd, JoinStage, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet,
     MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PasskeyForm, RowKey,
-    SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SidebarRow, SlowTimerProbe,
-    SshKeyForm, Timing, VaultMembers, VaultStatusVm, VaultView, join_text,
+    ScanCamera, ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet,
+    SidebarRow, SlowTimerProbe, SshKeyForm, Timing, VaultMembers, VaultStatusVm, VaultView,
+    join_text,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
@@ -43,6 +44,7 @@ use p2pass_desktop::core_api::{
     Login, MemberInfo, Mode, Node, Passkey, PeerId, Sas, Secret, SecretField, SecretValue, SshKey,
     SyncStatus, TransportError, VaultId, VaultSummary, code,
 };
+use p2pass_desktop::platform::camera::{CameraAccess, StartError};
 use p2pass_desktop::platform::clipboard::{Clipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
 use tempfile::TempDir;
@@ -7544,4 +7546,420 @@ fn a_devices_read_with_no_result_says_so() {
         c.settings_vm().expect("Settings").message,
         "Could not load the devices."
     );
+}
+
+// ------------------------------------------------------------------ Task 10: "Scan QR"
+
+const CAMERA_OFF: &str = "Camera access is off. Allow it in System Settings → Privacy & Security \
+                          → Camera, or paste the code.";
+const NO_CAMERA: &str = "No camera found. Paste the code.";
+const CAMERA_FAILED: &str = "The camera could not start. Paste the code.";
+const CAMERA_ASKING: &str = "Waiting for camera access…";
+const CAMERA_RUNNING: &str = "Hold the invite QR code in front of the camera.";
+
+type OnCode = Box<dyn FnOnce(Zeroizing<String>) + Send>;
+/// The answer of a macOS camera prompt.
+type OnAnswer = Box<dyn FnOnce(bool) + Send>;
+
+/// R107: the camera of the tests; it never opens a real camera. `start` records the scan and its
+/// `on_code` (a test sends a code with it); each handle counts its stop.
+#[derive(Default)]
+struct FakeCamera {
+    /// `None`: authorized.
+    access: Mutex<Option<CameraAccess>>,
+    start_error: Mutex<Option<StartError>>,
+    /// `start` panics.
+    panics: AtomicBool,
+    /// A code that `start` sends before it returns (it reaches the UI thread before the start's
+    /// completion).
+    code_at_start: Mutex<Option<String>>,
+    starts: Mutex<Vec<(u64, Option<OnCode>)>>,
+    asks: Mutex<Vec<OnAnswer>>,
+    stops: Arc<AtomicUsize>,
+}
+
+impl FakeCamera {
+    fn set_access(&self, access: CameraAccess) {
+        *self.access.lock().unwrap() = Some(access);
+    }
+
+    fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+
+    /// The scan numbers that `start` got, in order.
+    fn started(&self) -> Vec<u64> {
+        self.starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| *n)
+            .collect()
+    }
+
+    /// Scan `scan` sees `code` (on the test thread; the controller gets it on its UI thread).
+    fn send_code(&self, scan: u64, code: &str) {
+        let on_code = self
+            .starts
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(n, _)| *n == scan)
+            .and_then(|(_, on_code)| on_code.take())
+            .expect("a started scan that has sent no code");
+        on_code(secret(code));
+    }
+
+    /// The answer of the user to the oldest macOS camera prompt.
+    fn answer(&self, granted: bool) {
+        let done = self.asks.lock().unwrap().remove(0);
+        done(granted);
+    }
+}
+
+impl ScanCamera for FakeCamera {
+    fn access(&self) -> CameraAccess {
+        self.access
+            .lock()
+            .unwrap()
+            .unwrap_or(CameraAccess::Authorized)
+    }
+
+    fn request_access(&self, done: Box<dyn FnOnce(bool) + Send>) {
+        self.asks.lock().unwrap().push(done);
+    }
+
+    fn start(&self, scan: u64, on_code: OnCode) -> Result<ScanHandle, StartError> {
+        assert!(
+            !self.panics.load(Ordering::SeqCst),
+            "the fake camera panics"
+        );
+        if let Some(e) = *self.start_error.lock().unwrap() {
+            return Err(e);
+        }
+        let on_code = match self.code_at_start.lock().unwrap().take() {
+            Some(code) => {
+                on_code(secret(&code));
+                None
+            }
+            None => Some(on_code),
+        };
+        self.starts.lock().unwrap().push((scan, on_code));
+        let stops = Arc::clone(&self.stops);
+        Ok(ScanHandle::new(move || {
+            stops.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+}
+
+/// Device `d`'s controller gets a fake camera.
+fn fake_camera(rig: &TestRig, d: usize) -> Arc<FakeCamera> {
+    let camera = Arc::new(FakeCamera::default());
+    rig.guard(d)
+        .set_camera(Arc::clone(&camera) as Arc<dyn ScanCamera>);
+    camera
+}
+
+/// Where the scan of `c`'s join sheet is.
+fn scan_state(c: &Ctl) -> &'static str {
+    match c.ui.join.as_ref().map(|s| &s.scan) {
+        None => "no sheet",
+        Some(ScanState::Off(None)) => "off",
+        Some(ScanState::Off(Some(_))) => "off, with a text",
+        Some(ScanState::Asking) => "asking",
+        Some(ScanState::Starting) => "starting",
+        Some(ScanState::Running(_)) => "running",
+    }
+}
+
+/// The scan number of `c`'s join sheet (0: none runs).
+fn scan_serial(c: &Ctl) -> u64 {
+    c.ui.join.as_ref().map_or(0, |s| s.scan_serial)
+}
+
+/// Device `d` opens the join sheet and chooses "Scan QR code"; returns the scan's number once
+/// its camera runs.
+fn start_scan(rig: &TestRig, d: usize) -> u64 {
+    rig.guard(d).open_join();
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| scan_state(c) == "running", WAIT);
+    scan_serial(&rig.guard(d))
+}
+
+/// R108, R109, R111 (§6, §8: join by scanning the QR code): Mac B scans Mac A's invite. The
+/// camera shows (no field, no "Join"); its first code stops the camera, goes into the field (the
+/// same `Zeroizing` code as a paste, R97) and starts the join, which reaches Mac A as one request.
+/// A second code does nothing. The code is in no `Debug` of the sheet.
+#[test]
+fn scan_fills_the_field_and_starts_one_join() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let camera = fake_camera(&rig, b);
+    let code = ready_invite(&rig, a, work);
+
+    let scan = start_scan(&rig, b);
+    assert_eq!(camera.started(), [scan]);
+    {
+        let c = rig.guard(b);
+        let vm = c.join_vm().expect("the join sheet");
+        assert!(vm.scanning && !vm.can_join && !vm.busy, "{vm:?}");
+        assert_eq!(vm.scan_text, CAMERA_RUNNING);
+        assert!(c.scan_shows(scan), "its preview frames show");
+    }
+
+    camera.send_code(scan, &code);
+    let sas = waiting_code(&rig, b);
+    let join = {
+        let c = rig.guard(b);
+        let sheet = c.ui.join.as_ref().expect("the join sheet");
+        assert_eq!(
+            sheet.code.as_str(),
+            code,
+            "the scanned code is the field's code"
+        );
+        assert_eq!(
+            sheet.filled, scan,
+            "R97: the window writes it into the field"
+        );
+        assert_eq!(scan_state(&c), "off");
+        assert!(
+            !c.scan_shows(scan),
+            "R109: no frame of the scan shows any more"
+        );
+        let vm = c.join_vm().expect("the join sheet");
+        assert!(!vm.scanning && vm.busy && vm.filled == scan, "{vm:?}");
+        assert!(
+            !format!("{vm:?}").contains(&code[8..]),
+            "R111: no code in a Debug"
+        );
+        sheet.serial
+    };
+    assert_eq!(camera.stops(), 1, "R109: the first code stops the camera");
+
+    // A second code of the scan (or a late one) changes nothing: no second join.
+    AppController::scan_found(
+        rig.ctl(b),
+        &rig.handle(),
+        scan,
+        secret("P2PASS1:SECONDCODE"),
+    );
+    rig.drain();
+    {
+        let c = rig.guard(b);
+        let sheet = c.ui.join.as_ref().expect("the join sheet");
+        assert_eq!((sheet.serial, sheet.code.as_str()), (join, code.as_str()));
+        assert_eq!(sheet.stage, JoinStage::Waiting(sas));
+    }
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    let confirm = rig.guard(a).join_confirm_vm().expect("the join request");
+    assert_eq!(confirm.code, sas.to_string(), "both Macs show one code");
+    assert_eq!(requests(&rig.guard(a)).len(), 1, "one join");
+    assert_eq!(camera.started(), [scan], "one camera start");
+
+    rig.guard(b).cancel_join();
+    rig.settle_on(a, |c| c.join_confirm_vm().is_none(), WAIT);
+}
+
+/// R109: the camera stops on "Paste code", on Cancel (and Escape and Done: the same close), on a
+/// lock and on an event lag (a new session takes the sheet), and at quit (`stop_scan`, as
+/// "Paste code"). No frame of the scan shows after it, and a code that its camera still sends
+/// does nothing.
+#[test]
+fn scan_stops_the_camera_on_every_way_out() {
+    for way in ["paste", "cancel", "lock", "lag"] {
+        let mut rig = TestRig::new();
+        let d = add_quiet_unlocked(&mut rig, "Mac B");
+        let camera = fake_camera(&rig, d);
+        let scan = start_scan(&rig, d);
+        match way {
+            "paste" => rig.guard(d).stop_scan(),
+            "cancel" => rig.guard(d).cancel_join(),
+            "lock" => rig.guard(d).lock(),
+            _ => drop(rig.guard(d).on_events_lagged()),
+        }
+        assert_eq!(camera.stops(), 1, "{way}: the camera stops");
+        {
+            let c = rig.guard(d);
+            assert!(!c.scan_shows(scan), "{way}: its frames do not show");
+            let sheet = if way == "paste" { "off" } else { "no sheet" };
+            assert_eq!(scan_state(&c), sheet, "{way}");
+            if way == "paste" {
+                let vm = c.join_vm().expect("the sheet");
+                assert!(!vm.scanning && vm.scan_text.is_empty(), "{vm:?}");
+            }
+        }
+        camera.send_code(scan, "P2PASS1:LATECODE");
+        rig.drain();
+        let c = rig.guard(d);
+        let joined =
+            c.ui.join
+                .as_ref()
+                .map(|s| (s.stage.clone(), s.code.is_empty()));
+        assert!(
+            matches!(joined, None | Some((JoinStage::Edit { error: None }, true))),
+            "{way}: the late code started nothing"
+        );
+        assert_eq!(camera.started(), [scan], "{way}");
+    }
+}
+
+/// R109: a camera that starts after its scan stopped (Paste, Cancel) stops at once; the start of
+/// an older scan does not show in a newer one, and its code does nothing there.
+#[test]
+fn a_late_camera_start_stops_at_once() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    let camera = fake_camera(&rig, d);
+    // Cancel before the start's completion runs (the test thread runs it in `settle`).
+    rig.guard(d).open_join();
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    rig.guard(d).cancel_join();
+    rig.settle_on(d, |_| camera.stops() == 1, WAIT);
+    assert_eq!(scan_state(&rig.guard(d)), "no sheet");
+
+    // "Paste code", then "Scan QR code" again, before either start's completion runs.
+    rig.guard(d).open_join();
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    let first = scan_serial(&rig.guard(d));
+    rig.guard(d).stop_scan();
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    let second = scan_serial(&rig.guard(d));
+    rig.settle_on(d, |c| scan_state(c) == "running", WAIT);
+    rig.settle_on(d, |_| camera.stops() == 2, WAIT);
+    {
+        let c = rig.guard(d);
+        assert_eq!(scan_serial(&c), second);
+        assert!(c.scan_shows(second) && !c.scan_shows(first));
+    }
+    camera.send_code(first, "P2PASS1:OLDERSCAN");
+    rig.drain();
+    let c = rig.guard(d);
+    assert_eq!(scan_state(&c), "running", "the newer scan goes on");
+    let sheet = c.ui.join.as_ref().expect("the join sheet");
+    assert!(
+        sheet.code.is_empty() && sheet.filled == 0,
+        "no join from the older scan"
+    );
+    assert_eq!(sheet.stage, JoinStage::Edit { error: None });
+}
+
+/// R110: the permission before the camera, and the texts (verbatim, no OS text). Denied or
+/// restricted: no prompt, no start, the text, and the field stays usable. Not determined: the
+/// macOS prompt; a refusal shows the text, a grant starts the camera; an answer for a scan that
+/// has gone does nothing. A camera that cannot start: its text. No camera at all: its text.
+#[test]
+fn scan_permission_and_camera_texts() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    let vm = |rig: &TestRig| rig.guard(d).join_vm().expect("the join sheet");
+    let scan = |rig: &TestRig| AppController::scan_join(rig.ctl(d), &rig.handle());
+
+    // No camera set: the app's bridge sets one; without it, there is none.
+    rig.guard(d).open_join();
+    scan(&rig);
+    assert_eq!(
+        (vm(&rig).scanning, vm(&rig).scan_text.as_str()),
+        (false, NO_CAMERA)
+    );
+    rig.guard(d).cancel_join();
+
+    let camera = fake_camera(&rig, d);
+    for access in [CameraAccess::Denied, CameraAccess::Restricted] {
+        camera.set_access(access);
+        rig.guard(d).open_join();
+        scan(&rig);
+        rig.drain();
+        let shown = vm(&rig);
+        assert!(!shown.scanning && !shown.can_join, "{access:?}: {shown:?}");
+        assert_eq!(shown.scan_text, CAMERA_OFF, "{access:?}");
+        rig.guard(d).set_join_code(secret("P2PASS1:PASTED"));
+        assert!(
+            vm(&rig).can_join,
+            "{access:?}: the paste field stays usable"
+        );
+        rig.guard(d).cancel_join();
+    }
+    assert!(camera.asks.lock().unwrap().is_empty() && camera.started().is_empty());
+
+    camera.set_access(CameraAccess::NotDetermined);
+    rig.guard(d).open_join();
+    scan(&rig);
+    assert_eq!(
+        (vm(&rig).scanning, vm(&rig).scan_text.as_str()),
+        (true, CAMERA_ASKING)
+    );
+    camera.answer(false);
+    rig.drain();
+    assert_eq!(
+        (vm(&rig).scanning, vm(&rig).scan_text.as_str()),
+        (false, CAMERA_OFF)
+    );
+    scan(&rig);
+    camera.answer(true);
+    rig.settle_on(d, |c| scan_state(c) == "running", WAIT);
+    rig.guard(d).stop_scan();
+    // An answer that comes after "Paste code" starts nothing.
+    scan(&rig);
+    rig.guard(d).stop_scan();
+    camera.answer(true);
+    rig.drain();
+    assert_eq!(scan_state(&rig.guard(d)), "off");
+    assert_eq!(camera.started().len(), 1);
+    rig.guard(d).cancel_join();
+
+    camera.set_access(CameraAccess::Authorized);
+    for (error, text) in [
+        (StartError::NoCamera, NO_CAMERA),
+        (StartError::Failed, CAMERA_FAILED),
+        (StartError::Denied, CAMERA_OFF),
+    ] {
+        *camera.start_error.lock().unwrap() = Some(error);
+        rig.guard(d).open_join();
+        scan(&rig);
+        rig.settle_on(d, |c| scan_state(c) == "off, with a text", WAIT);
+        let shown = vm(&rig);
+        assert_eq!((shown.scanning, shown.scan_text.as_str()), (false, text));
+        rig.guard(d).cancel_join();
+    }
+}
+
+/// R108: the camera can see a code before its start's completion reaches the UI thread: the code
+/// still counts (it fills the field and starts the join), and the camera then stops at once.
+#[test]
+fn a_code_before_the_start_completion_counts() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    let camera = fake_camera(&rig, d);
+    *camera.code_at_start.lock().unwrap() = Some("P2PASS1:EARLYCODE".into());
+    rig.guard(d).open_join();
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    let scan = scan_serial(&rig.guard(d));
+    // Not an invite core can read: the join ends with its text.
+    rig.settle_on(d, |c| join_error(c) == Some(NOT_INVITE), WAIT);
+    rig.settle_on(d, |_| camera.stops() == 1, WAIT);
+    let c = rig.guard(d);
+    let sheet = c.ui.join.as_ref().expect("the join sheet");
+    assert_eq!(
+        (sheet.code.as_str(), sheet.filled),
+        ("P2PASS1:EARLYCODE", scan)
+    );
+    assert_eq!(scan_state(&c), "off");
+}
+
+/// R22 shape: a camera start that panics leaves no "Starting the camera…": the start failure
+/// shows, with the toast of a panic.
+#[test]
+fn a_panicking_camera_start_shows_the_failure() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    let camera = fake_camera(&rig, d);
+    camera.panics.store(true, Ordering::SeqCst);
+    rig.guard(d).open_join();
+    AppController::scan_join(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| c.ui.toast.is_some(), WAIT);
+    let c = rig.guard(d);
+    assert_eq!(c.ui.toast.as_deref(), Some(PANIC_TOAST));
+    let vm = c.join_vm().expect("the join sheet");
+    assert_eq!((vm.scanning, vm.scan_text.as_str()), (false, CAMERA_FAILED));
 }

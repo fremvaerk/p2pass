@@ -9,6 +9,10 @@
 //! make a UI call wait, and on an unsigned build a keychain prompt blocks a blocking-pool
 //! thread, so UI calls show `busy` and never block the UI thread.
 
+mod scan;
+
+pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
+
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -61,6 +65,9 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) {
     // R91: a join request while the app is not active brings it forward (AppKit, here in the
     // platform layer; the controller only signals).
     AppController::guard(&ctl).set_on_attention(crate::platform::attention::bring_forward);
+    // Task 10 (R107): the camera of "Scan QR".
+    let camera = scan::AppCamera::new(app, &ctl, &rt);
+    AppController::guard(&ctl).set_camera(Arc::new(camera));
     AppController::forward_events(&ctl, &rt);
     let followups = AppController::guard(&ctl).page_followups();
     AppController::run_followups(&ctl, &rt, followups);
@@ -106,6 +113,7 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     install_edit_callbacks(app, &link);
     install_secret_callbacks(app, &link);
     install_pairing_callbacks(app, &link);
+    install_scan_callbacks(app, ctl, rt);
     install_join_confirm_callbacks(app, ctl, rt);
 }
 
@@ -830,6 +838,13 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     let invite = c.invite_vm(unix_now_ms()).filter(|_| main_page);
     render_invite(app, invite.as_ref());
     render_join(app, c.join_vm().filter(|_| main_page).as_ref());
+    render_join_fill(
+        app,
+        c.ui.join
+            .as_ref()
+            .filter(|_| main_page)
+            .map(|sheet| (sheet.filled, sheet.code.as_str())),
+    );
     render_join_confirm(
         app,
         c.join_confirm_vm().filter(|_| main_page).as_ref(),
@@ -862,7 +877,8 @@ pub fn render_invite(app: &AppWindow, vm: Option<&InviteVm>) {
 }
 
 /// The join sheet (R89); `None` empties it. The field itself is the user's: a new session empties
-/// it (`TextArea`, R50). Public for the snapshot tests.
+/// it (`TextArea`, R50). Task 10: when no scan shows, the camera's preview empties too (R109,
+/// R50: it can show the invite QR code). Public for the snapshot tests.
 pub fn render_join(app: &AppWindow, vm: Option<&JoinVm>) {
     let state = app.global::<JoinState>();
     state.set_open(vm.is_some());
@@ -873,6 +889,29 @@ pub fn render_join(app: &AppWindow, vm: Option<&JoinVm>) {
     state.set_can_join(vm.is_some_and(|v| v.can_join));
     state.set_done(vm.is_some_and(|v| v.done));
     state.set_joined(vm.map_or("", |v| v.joined.as_str()).into());
+    let scanning = vm.is_some_and(|v| v.scanning);
+    state.set_scanning(scanning);
+    state.set_scan_text(vm.map_or("", |v| v.scan_text.as_str()).into());
+    if !scanning {
+        state.set_preview(slint::Image::default());
+    }
+}
+
+/// R97: the code that a scan found goes into the join field, once per scan (`JoinSheet::filled`:
+/// the sheet writes it into the field when the number changes; a Slint set, so no `edited`).
+/// `None`, or a sheet with no scanned code, empties the copy that `JoinState` holds (R50). Public
+/// for the snapshot tests.
+pub fn render_join_fill(app: &AppWindow, fill: Option<(u64, &str)>) {
+    let state = app.global::<JoinState>();
+    // Numbered from 1; 0 is no code.
+    let (serial, code) = match fill {
+        Some((scan, code)) if scan != 0 => ((scan % 0x7FFF_FFFF) as i32 + 1, code),
+        _ => (0, ""),
+    };
+    if state.get_fill_serial() != serial {
+        state.set_fill_text(code.into());
+        state.set_fill_serial(serial);
+    }
 }
 
 /// The join-confirm dialog (R90) and the no-ack message (R95); `None` empties each. Public for

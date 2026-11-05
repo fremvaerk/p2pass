@@ -11,7 +11,18 @@
 //!
 //! The code is in no `Debug`, log, toast or error text; no text here carries a core error's
 //! `Display` (R85). The joined vault's name comes from another device: the window shows it apart
-//! from the fixed word, in a plain eliding text (R102). Task 10 adds the camera scan here.
+//! from the fixed word, in a plain eliding text (R102).
+//!
+//! Task 10: "Scan QR" (spec §8: "join (scan QR via camera or paste string)"). The controller uses
+//! the camera through [`ScanCamera`] (R107): the app's is the bridge's (AVFoundation, and the
+//! preview to the window), the tests' a fake; no test opens a real camera. R110: the permission
+//! comes first (not determined: the macOS prompt, and the camera starts on a grant; denied or
+//! restricted: a text, and the paste field stays usable). The camera starts on the blocking pool
+//! (it waits for the camera, R23). R108: the first invite code of a scan stops the camera, fills
+//! the field (the same field and the same `Zeroizing` code as a paste, R97) and starts the join,
+//! once. R109: the camera stops on that code, on "Paste code", on Cancel and every other close of
+//! the sheet, on a new session (with the sheet) and at quit; the window's preview goes with it.
+//! R111: the scanned code is in no log, `Debug`, toast or error text.
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -20,6 +31,7 @@ use zeroize::Zeroizing;
 use super::vaults::vault_label;
 use super::{AppController, Epoch, Followup};
 use crate::core_api::{Error, Result, Sas, Transport, TransportError, VaultId, VaultSummary};
+use crate::platform::camera::{CameraAccess, StartError};
 use crate::runtime::RtHandle;
 
 const NOT_INVITE: &str = "This is not a p2pass invite code.";
@@ -30,6 +42,79 @@ const UNREACHABLE: &str = "Could not reach the other Mac. Keep its invite open a
 const LOST: &str = "The connection to the other Mac was lost. Create a new invite and try again.";
 const JOIN_FAILED: &str = "Join failed. Try again with a new invite.";
 const WAITING: &str = "Waiting for the other Mac…";
+// Task 10 (R110: the brief's texts, verbatim; no OS text, R85).
+const CAMERA_OFF: &str = "Camera access is off. Allow it in System Settings → Privacy & Security → \
+                          Camera, or paste the code.";
+const NO_CAMERA: &str = "No camera found. Paste the code.";
+const CAMERA_FAILED: &str = "The camera could not start. Paste the code.";
+const CAMERA_ASKING: &str = "Waiting for camera access…";
+const CAMERA_STARTING: &str = "Starting the camera…";
+const CAMERA_RUNNING: &str = "Hold the invite QR code in front of the camera.";
+
+/// R107: the camera of "Scan QR", as the controller sees it. The app's is the bridge's
+/// (`bridge::scan::AppCamera`: AVFoundation through `platform::camera`, and the preview frames to
+/// the window); the tests give a fake.
+pub trait ScanCamera: Send + Sync {
+    /// The camera permission now (a quick read, on the UI thread).
+    fn access(&self) -> CameraAccess;
+    /// Shows the macOS camera prompt; `done(granted)` runs once, on any thread.
+    fn request_access(&self, done: Box<dyn FnOnce(bool) + Send>);
+    /// Starts scan number `scan`: returns once the camera runs, or why it could not. It waits for
+    /// the camera, so the controller calls it on the blocking pool. `on_code` gets the first
+    /// invite code that the camera sees, on another thread.
+    fn start(
+        &self,
+        scan: u64,
+        on_code: Box<dyn FnOnce(Zeroizing<String>) + Send>,
+    ) -> std::result::Result<ScanHandle, StartError>;
+}
+
+/// A running camera (R107). [`ScanHandle::stop`], or a drop, stops it and returns at once (R109:
+/// the app's handle waits for the camera on another thread, never on the UI thread).
+pub struct ScanHandle(Option<Box<dyn FnOnce() + Send>>);
+
+impl ScanHandle {
+    /// A handle that runs `stop` once, on `stop()` or on its drop.
+    pub fn new(stop: impl FnOnce() + Send + 'static) -> ScanHandle {
+        ScanHandle(Some(Box::new(stop)))
+    }
+
+    /// Stops the camera.
+    pub fn stop(mut self) {
+        if let Some(stop) = self.0.take() {
+            stop();
+        }
+    }
+}
+
+impl Drop for ScanHandle {
+    fn drop(&mut self) {
+        if let Some(stop) = self.0.take() {
+            stop();
+        }
+    }
+}
+
+/// Where "Scan QR" is (Task 10). No `Debug`, no `Clone`: it can hold the running camera.
+pub enum ScanState {
+    /// No scan: the field shows; with the text of a scan that could not start (R110), if any.
+    Off(Option<&'static str>),
+    /// The macOS camera prompt is open (the permission was not determined).
+    Asking,
+    /// The camera starts (on the blocking pool).
+    Starting,
+    /// The camera runs; its handle stops it.
+    Running(ScanHandle),
+}
+
+/// The text of a scan that could not start (R110).
+fn start_text(e: StartError) -> &'static str {
+    match e {
+        StartError::Denied => CAMERA_OFF,
+        StartError::NoCamera => NO_CAMERA,
+        StartError::Failed => CAMERA_FAILED,
+    }
+}
 
 /// The open join sheet (R89). No `Debug`: the typed code is a secret.
 pub struct JoinSheet {
@@ -41,14 +126,44 @@ pub struct JoinSheet {
     pub serial: u64,
     /// Aborts the join task (Cancel, a new session).
     abort: Option<tokio::task::AbortHandle>,
+    /// Task 10: "Scan QR".
+    pub scan: ScanState,
+    /// The number of the sheet's scan (`AppController::scan_serial`) while it asks, starts or
+    /// runs; 0 once it stopped. What an older scan sends (a permission answer, a started camera,
+    /// a code, a preview frame) is dropped.
+    pub scan_serial: u64,
+    /// The scan whose code filled the field (0: none). The bridge writes `code` into the window's
+    /// field once per number (R97).
+    pub filled: u64,
 }
 
 impl JoinSheet {
-    /// The sheet goes: its join stops.
-    pub(super) fn stop(self) {
-        if let Some(abort) = self.abort {
+    /// The sheet goes: its join stops, and its camera (R109).
+    pub(super) fn stop(mut self) {
+        if let Some(abort) = self.abort.take() {
             abort.abort();
         }
+        self.stop_scan();
+    }
+
+    /// The scan stops (R109): the camera, if it runs, and the text of a scan that could not start.
+    fn stop_scan(&mut self) {
+        self.scan_serial = 0;
+        if let ScanState::Running(camera) = std::mem::replace(&mut self.scan, ScanState::Off(None))
+        {
+            camera.stop();
+        }
+    }
+
+    /// The scan stops and could not run: its text shows over the field (R110).
+    fn scan_failed(&mut self, text: &'static str) {
+        self.stop_scan();
+        self.scan = ScanState::Off(Some(text));
+    }
+
+    /// A scan asks, starts or runs: the window shows the camera, not the field.
+    fn scanning(&self) -> bool {
+        !matches!(self.scan, ScanState::Off(_))
     }
 }
 
@@ -83,6 +198,13 @@ pub struct JoinVm {
     /// R102: with `done`, the joined vault's name as the sidebar shows it (untrusted: it elides
     /// after the fixed word "Joined").
     pub joined: String,
+    /// Task 10: the camera shows instead of the field (a scan asks, starts or runs).
+    pub scanning: bool,
+    /// The line under the camera while `scanning`; else the text of a scan that could not start
+    /// (R110), or empty.
+    pub scan_text: String,
+    /// The scan whose code filled the field (`JoinSheet::filled`; 0: none).
+    pub filled: u64,
 }
 
 /// How a join ended, on the runtime: `accept` failed, or `finish` returned.
@@ -123,6 +245,9 @@ impl<T: Transport> AppController<T> {
             stage: JoinStage::Edit { error: None },
             serial: self.join_serial,
             abort: None,
+            scan: ScanState::Off(None),
+            scan_serial: 0,
+            filled: 0,
         });
     }
 
@@ -161,6 +286,8 @@ impl<T: Transport> AppController<T> {
             if sheet.code.trim().is_empty() {
                 return;
             }
+            // R109: no camera runs during a join.
+            sheet.stop_scan();
             sheet.serial = serial;
             sheet.stage = JoinStage::Connecting;
             (node, sheet.code.clone(), serial, epoch)
@@ -300,8 +427,227 @@ impl<T: Transport> AppController<T> {
         Vec::new()
     }
 
+    // ------------------------------------------------------------------ Task 10: "Scan QR"
+
+    /// The camera of "Scan QR" (the bridge's, or a test's fake). Without one, a scan says "No
+    /// camera found. Paste the code."
+    pub fn set_camera(&mut self, camera: Arc<dyn ScanCamera>) {
+        self.camera = Some(camera);
+    }
+
+    /// "Scan QR" (R110): with the permission, the camera starts; while it was not determined, the
+    /// macOS prompt first; denied or restricted, its text (the field stays). Nothing without the
+    /// sheet, while a join runs or once it succeeded, or while a scan asks, starts or runs.
+    pub fn scan_join(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        let (camera, serial, epoch, ask) = {
+            let mut c = Self::guard(this);
+            c.scan_serial += 1;
+            let (serial, epoch, camera) = (c.scan_serial, c.epoch, c.camera.clone());
+            let Some(sheet) =
+                c.ui.join
+                    .as_mut()
+                    .filter(|s| matches!(s.stage, JoinStage::Edit { .. }) && !s.scanning())
+            else {
+                return;
+            };
+            let Some(camera) = camera else {
+                sheet.scan_failed(NO_CAMERA);
+                return;
+            };
+            let ask = match camera.access() {
+                CameraAccess::Authorized => false,
+                CameraAccess::NotDetermined => true,
+                CameraAccess::Denied | CameraAccess::Restricted => {
+                    sheet.scan_failed(CAMERA_OFF);
+                    return;
+                }
+            };
+            sheet.scan_serial = serial;
+            sheet.scan = if ask {
+                ScanState::Asking
+            } else {
+                ScanState::Starting
+            };
+            (camera, serial, epoch, ask)
+        };
+        if !ask {
+            Self::start_scan(this, rt, camera, serial);
+            return;
+        }
+        let ctl = Arc::downgrade(this);
+        let post = rt.clone();
+        camera.request_access(Box::new(move |granted| {
+            let rt = post.clone();
+            post.post(move || Self::access_answered(&ctl, &rt, epoch, serial, granted));
+        }));
+    }
+
+    /// The answer of the macOS prompt of scan `serial`, on the UI thread: a grant starts the
+    /// camera, a refusal shows its text. An answer for a scan or session that has gone does
+    /// nothing.
+    fn access_answered(
+        ctl: &Weak<Mutex<Self>>,
+        rt: &RtHandle,
+        epoch: Epoch,
+        serial: u64,
+        granted: bool,
+    ) {
+        let Some(this) = ctl.upgrade() else {
+            return;
+        };
+        let (camera, hook) = {
+            let mut c = Self::guard(&this);
+            let (camera, hook) = (c.camera.clone(), c.on_change.clone());
+            if c.epoch != epoch {
+                return;
+            }
+            let Some(sheet) =
+                c.ui.join
+                    .as_mut()
+                    .filter(|s| s.scan_serial == serial && matches!(s.scan, ScanState::Asking))
+            else {
+                return;
+            };
+            if granted {
+                sheet.scan = ScanState::Starting;
+            } else {
+                sheet.scan_failed(CAMERA_OFF);
+            }
+            (camera.filter(|_| granted), hook)
+        };
+        if let Some(camera) = camera {
+            Self::start_scan(&this, rt, camera, serial);
+        }
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Starts the camera of scan `serial` on the blocking pool (R23: it waits for the camera). Its
+    /// first code comes back to the UI thread (`code_scanned`); its handle comes back in the
+    /// completion (`scan_started`), or stops at once when the scan has gone meanwhile.
+    fn start_scan(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        camera: Arc<dyn ScanCamera>,
+        serial: u64,
+    ) {
+        let epoch = Self::guard(this).epoch;
+        let ctl = Arc::downgrade(this);
+        let post = rt.clone();
+        let on_code: Box<dyn FnOnce(Zeroizing<String>) + Send> = Box::new(move |code| {
+            let rt = post.clone();
+            post.post(move || Self::code_scanned(&ctl, &rt, epoch, serial, code));
+        });
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || camera.start(serial, on_code),
+            move |c| c.scan_start_ended(serial),
+            move |c, started| c.scan_started(serial, started),
+        );
+    }
+
+    /// The end of the camera start of scan `serial`, in every completion (R59 shape): a scan that
+    /// still starts shows the start failure, and `scan_started` (it runs after this) replaces it
+    /// with the result at once; only after a panic does it stay (its toast says so too).
+    fn scan_start_ended(&mut self, serial: u64) -> Vec<Followup> {
+        if let Some(sheet) = self
+            .ui
+            .join
+            .as_mut()
+            .filter(|s| s.scan_serial == serial && matches!(s.scan, ScanState::Starting))
+        {
+            sheet.scan = ScanState::Off(Some(CAMERA_FAILED));
+        }
+        Vec::new()
+    }
+
+    /// The camera of scan `serial` runs, or could not start. When the scan has stopped meanwhile
+    /// (Paste, Cancel, its code: each sets the sheet's scan number to 0), the camera stops at
+    /// once: its handle drops here.
+    fn scan_started(
+        &mut self,
+        serial: u64,
+        started: std::result::Result<ScanHandle, StartError>,
+    ) -> Vec<Followup> {
+        let Some(sheet) = self.ui.join.as_mut().filter(|s| s.scan_serial == serial) else {
+            return Vec::new();
+        };
+        match started {
+            Ok(camera) => sheet.scan = ScanState::Running(camera),
+            Err(e) => sheet.scan_failed(start_text(e)),
+        }
+        Vec::new()
+    }
+
+    /// The first code of scan `serial`, posted by its camera thread: in the session it started
+    /// in, `scan_found`, then the window renders.
+    fn code_scanned(
+        ctl: &Weak<Mutex<Self>>,
+        rt: &RtHandle,
+        epoch: Epoch,
+        serial: u64,
+        code: Zeroizing<String>,
+    ) {
+        let Some(this) = ctl.upgrade() else {
+            return;
+        };
+        if Self::guard(&this).epoch != epoch {
+            return;
+        }
+        Self::scan_found(&this, rt, serial, code);
+        let hook = Self::guard(&this).on_change.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The first invite code of scan `serial` (R108): the camera stops (R109), the code fills the
+    /// field (R97: the window shows it, `JoinSheet::filled`) and the join starts, once. A code of
+    /// another scan, or one that comes after the scan stopped, does nothing. Public so that a test
+    /// can give a second code.
+    pub fn scan_found(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        serial: u64,
+        code: Zeroizing<String>,
+    ) {
+        {
+            let mut c = Self::guard(this);
+            let Some(sheet) = c.ui.join.as_mut().filter(|s| {
+                s.scan_serial == serial
+                    && matches!(s.scan, ScanState::Starting | ScanState::Running(_))
+                    && matches!(s.stage, JoinStage::Edit { .. })
+            }) else {
+                return;
+            };
+            sheet.stop_scan();
+            sheet.filled = serial;
+        }
+        Self::join_with_code(this, rt, code);
+    }
+
+    /// "Paste code", and the quit (R109): the scan stops, with its camera and its text.
+    pub fn stop_scan(&mut self) {
+        if let Some(sheet) = self.ui.join.as_mut() {
+            sheet.stop_scan();
+        }
+    }
+
+    /// Scan `serial` shows the camera: the preview frames of that scan go to the window (R108),
+    /// on the main window only (R50).
+    pub fn scan_shows(&self, serial: u64) -> bool {
+        self.ui.page == super::Page::Main
+            && self.ui.join.as_ref().is_some_and(|s| {
+                serial != 0
+                    && s.scan_serial == serial
+                    && matches!(s.scan, ScanState::Starting | ScanState::Running(_))
+            })
+    }
+
     /// Cancel, Escape or Done: the sheet closes with no text; a join that runs is aborted (its
-    /// `JoinSession` drops, and the inviter's dialog closes).
+    /// `JoinSession` drops, and the inviter's dialog closes), and the camera stops (R109).
     pub fn cancel_join(&mut self) {
         if let Some(sheet) = self.ui.join.take() {
             sheet.stop();
@@ -319,12 +665,22 @@ impl<T: Transport> AppController<T> {
             can_join: false,
             done: false,
             joined: String::new(),
+            scanning: sheet.scanning(),
+            scan_text: match &sheet.scan {
+                ScanState::Off(text) => text.unwrap_or_default(),
+                ScanState::Asking => CAMERA_ASKING,
+                ScanState::Starting => CAMERA_STARTING,
+                ScanState::Running(_) => CAMERA_RUNNING,
+            }
+            .to_owned(),
+            filled: sheet.filled,
         };
         match &sheet.stage {
             JoinStage::Edit { error } => {
                 vm.status = error.unwrap_or_default().to_owned();
                 vm.error = error.is_some();
-                vm.can_join = !sheet.code.trim().is_empty();
+                // While the camera shows, "Join" waits for its code.
+                vm.can_join = !vm.scanning && !sheet.code.trim().is_empty();
             }
             JoinStage::Connecting => vm.busy = true,
             JoinStage::Waiting(sas) => {

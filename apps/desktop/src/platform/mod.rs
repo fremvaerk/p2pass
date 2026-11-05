@@ -1,7 +1,9 @@
-//! Calls into macOS (Foundation, AppKit). Each function wraps one OS call; nothing here knows
-//! about the controller or Slint.
+//! Calls into macOS (Foundation, AppKit, AVFoundation). Each function wraps one OS call; nothing
+//! here knows about the controller. Only `camera` names Slint types: its frames are Slint pixel
+//! buffers (Task 10).
 
 pub mod attention;
+pub mod camera;
 pub mod clipboard;
 mod device_name;
 pub mod terminate;

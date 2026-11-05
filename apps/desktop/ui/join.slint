@@ -8,6 +8,15 @@
 // sheet shows the code of the session ("Code: 123 456 — check that the other Mac shows the same
 // code") and "Waiting for the other Mac…", then the result. A new session empties the field
 // (R50, `TextArea`).
+//
+// Task 10: "Paste code | Scan QR code" over the field. "Scan QR code" shows the camera's preview
+// (the bridge sets each frame, R108) and a line under it instead of the field; the field stays
+// mounted (it keeps its text, and its `init` does not run again). The first code fills the field
+// (`fill-serial`: a Slint set, so no `edited`) and the join starts. The switch takes the keyboard
+// only from a click or a key on it; nothing here moves the focus when the camera comes or goes
+// (R101/R113: a join request or the no-ack message in front keeps it). The switch stays mounted
+// while a join runs (disabled), so a focused switch is never destroyed: Escape still reaches the
+// sheet.
 
 import { Theme } from "theme.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
@@ -28,10 +37,80 @@ export global JoinState {
     // only "Done".
     in property <bool> done;
     in property <string> joined;
+    // Task 10: the camera shows instead of the field (a scan asks, starts or runs).
+    in property <bool> scanning;
+    // The line under the camera, or the text of a scan that could not start (R110).
+    in property <string> scan-text;
+    // The camera's preview (R108); empty when no scan shows (R109, R50).
+    in property <image> preview;
+    // R97: a scanned code for the field, written into it once per `fill-serial` (0: none).
+    in property <string> fill-text;
+    in property <int> fill-serial;
 
     callback code-edited(string);
     callback join(string);
     callback cancel();
+    // "Scan QR code" and "Paste code".
+    callback scan();
+    callback paste();
+}
+
+// One half of the "Paste code | Scan QR code" switch (the generator's switch, with the keyboard:
+// a click or Tab gives it the focus; Space and Return choose).
+component ModeButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: caption.preferred-width + 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: root.selected ? Theme.card : (touch.has-hover && root.enabled ? Theme.row-hover : transparent);
+    border-width: keys.has-focus ? 2px : (root.selected ? 1px : 0px);
+    border-color: keys.has-focus ? Theme.accent : Theme.border-strong;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            keys.focus();
+            root.clicked();
+        }
+    }
+
+    caption := Text {
+        text: root.text;
+        color: Theme.text;
+        font-size: 12px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
 }
 
 export component JoinSheet inherits Sheet {
@@ -54,19 +133,102 @@ export component JoinSheet inherits Sheet {
         }
     }
 
-    field := TextArea {
+    // R97: a scanned code goes into the field; the controller has it already. (A field built
+    // after the fill takes it in its `init`.)
+    property <int> fill: JoinState.fill-serial;
+    changed fill => {
+        if self.fill != 0 {
+            field.text = JoinState.fill-text;
+        }
+    }
+
+    // The switch, and under it the field or the camera: one child of the sheet, so the one that
+    // is hidden adds no gap; all of it goes once the join succeeded.
+    Rectangle {
         visible: !JoinState.done;
-        height: JoinState.done ? 0px : 96px;
-        label: "Invite code";
-        enabled: !JoinState.busy;
-        // R97: the code is a secret; it leaves the field only by Join.
-        refuse-copy: true;
-        init => {
-            self.focus();
+        height: JoinState.done ? 0px : top.preferred-height;
+
+        top := VerticalLayout {
+            spacing: 12px;
+
+            HorizontalLayout {
+                height: 28px;
+                alignment: start;
+
+                Rectangle {
+                    width: modes.preferred-width + 4px;
+                    border-radius: 8px;
+                    background: Theme.sidebar;
+
+                    modes := HorizontalLayout {
+                        padding: 2px;
+                        spacing: 2px;
+
+                        ModeButton {
+                            text: "Paste code";
+                            selected: !JoinState.scanning;
+                            enabled: !JoinState.busy;
+                            clicked => {
+                                JoinState.paste();
+                            }
+                        }
+
+                        ModeButton {
+                            text: "Scan QR code";
+                            selected: JoinState.scanning;
+                            enabled: !JoinState.busy;
+                            clicked => {
+                                JoinState.scan();
+                            }
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                field := TextArea {
+                    visible: !JoinState.done && !JoinState.scanning;
+                    height: JoinState.done || JoinState.scanning ? 0px : 96px;
+                    label: "Invite code";
+                    enabled: !JoinState.busy;
+                    // R97: the code is a secret; it leaves the field only by Join.
+                    refuse-copy: true;
+                    init => {
+                        if JoinState.fill-serial != 0 {
+                            self.text = JoinState.fill-text;
+                        }
+                        self.focus();
+                    }
+                    edited(text) => {
+                        JoinState.code-edited(text);
+                    }
+                }
+
+                // The camera (16:9 in the card), black until its first frame.
+                if JoinState.scanning: Rectangle {
+                    height: 236px;
+                    border-radius: 8px;
+                    clip: true;
+                    background: #000000;
+
+                    Image {
+                        width: parent.width;
+                        height: parent.height;
+                        source: JoinState.preview;
+                        image-fit: cover;
+                        accessible-role: image;
+                        accessible-label: "Camera preview";
+                    }
+                }
+            }
         }
-        edited(text) => {
-            JoinState.code-edited(text);
-        }
+    }
+
+    if JoinState.scan-text != "": Text {
+        text: JoinState.scan-text;
+        color: JoinState.scanning ? Theme.secondary : Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
     }
 
     if JoinState.code-line != "": Text {
