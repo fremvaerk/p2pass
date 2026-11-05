@@ -51,6 +51,7 @@ mod entries;
 mod folders;
 mod forms;
 mod invite;
+mod join;
 mod lock;
 mod secret;
 mod vaults;
@@ -63,10 +64,8 @@ pub use folders::{
     FolderChoice, FolderSheet, FolderSheetVm, MoveSheet, MoveSheetVm, MoveTarget, PendingMove,
 };
 pub use forms::{GeneratorOptions, GeneratorState, NEW_ITEM_KINDS};
-pub use invite::{
-    InviteSheet, InviteState, InviteVm, JoinConfirmVm, JoinEnd, JoinSheet, JoinStage, JoinVm,
-    NoAckNotice, NoticeVm, join_text,
-};
+pub use invite::{InviteSheet, InviteState, InviteVm, JoinConfirmVm, NoAckNotice, NoticeVm};
+pub use join::{JoinEnd, JoinSheet, JoinStage, JoinVm, join_text};
 pub use secret::{
     CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
 };
