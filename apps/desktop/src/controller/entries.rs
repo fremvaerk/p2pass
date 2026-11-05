@@ -126,12 +126,13 @@ pub struct ConfirmVm {
 }
 
 /// What the item actions have done so far (tests settle on it, R41): clipboard writes, clear
-/// timers that have run, and reads of an item that have ended (in any session).
+/// timers that have run, and reads and saves of an item that have ended (in any session).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct EntryStats {
     pub copies: u64,
     pub clear_timers: u64,
     pub gets: u64,
+    pub saves: u64,
 }
 
 /// The choices of the generator panel (SQ14): characters (length 4 to 128, the four sets) or a
@@ -799,6 +800,7 @@ impl<T: Transport> AppController<T> {
             copies: self.clipboard_copies,
             clear_timers: self.clear_timers,
             gets: self.entry_gets,
+            saves: self.entry_saves,
         }
     }
 
@@ -1326,10 +1328,14 @@ impl<T: Transport> AppController<T> {
                 change,
             )
         };
-        Self::dispatch_blocking(
+        Self::dispatch_blocking_finally(
             this,
             rt,
             move || write(&core, vault, target, folder, filled_from, change),
+            |c| {
+                c.entry_saves += 1;
+                Vec::new()
+            },
             move |c, result| c.apply_save(vault, generation, result),
         );
     }
@@ -1351,16 +1357,21 @@ impl<T: Transport> AppController<T> {
             }
             Err(SaveFailure::Core(Error::Locked)) => Vec::new(),
             Err(e) => {
-                if let Some(form) = form {
-                    form.busy = false;
-                    form.error = Some(save_error(&e));
+                match form {
+                    Some(form) => {
+                        form.busy = false;
+                        form.error = Some(save_error(&e));
+                    }
+                    // R58: a navigation closed the form during the save; the reason still shows.
+                    None => self.ui.toast = Some(save_error(&e)),
                 }
                 Vec::new()
             }
         }
     }
 
-    /// "Cancel": the form closes; nothing is saved.
+    /// "Cancel": the form closes; nothing is saved. R58: nothing happens while a save runs (it
+    /// cannot stop the write; the window disables the button too).
     pub fn cancel_edit(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let followups = Self::guard(this).close_form();
         Self::run_followups(this, rt, followups);
@@ -1369,6 +1380,9 @@ impl<T: Transport> AppController<T> {
     /// The form closes; the detail of the selected item, which the form replaced, is read again
     /// (R54).
     fn close_form(&mut self) -> Vec<Followup> {
+        if self.ui.edit.as_ref().is_none_or(|f| f.busy) {
+            return Vec::new();
+        }
         let Some(form) = self.ui.edit.take() else {
             return Vec::new();
         };

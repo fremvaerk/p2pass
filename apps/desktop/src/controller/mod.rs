@@ -109,6 +109,7 @@ pub struct AppController<T: Transport> {
     /// them, R41).
     clear_timers: u64,
     entry_gets: u64,
+    entry_saves: u64,
     /// The newest read of the detail: an older one that ends later does not apply.
     detail_token: u64,
     /// The number of the last edit form opened; the bridge writes a form's fields into the window
@@ -463,6 +464,7 @@ impl<T: Transport> AppController<T> {
             clipboard_key: RandomState::new(),
             clear_timers: 0,
             entry_gets: 0,
+            entry_saves: 0,
             detail_token: 0,
             form_generation: 0,
             ui: UiState::new(page),

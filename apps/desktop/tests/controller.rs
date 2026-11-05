@@ -3867,3 +3867,68 @@ fn stale_form_is_refused_and_keeps_the_newer_item() {
     let saved = rig.core(d).entry().get(work, visa.entry_id).expect("get");
     assert_eq!(saved.body.title(), "Mine");
 }
+
+/// R58: Cancel does nothing while a save runs (it could not stop the write). A navigation can
+/// still close the form during the save; then a save error shows as a toast, so it is not lost.
+/// `Locked` shows nothing (its `Locked` event shows the lock screen).
+#[test]
+fn cancel_waits_for_a_save_and_a_lost_form_error_shows_a_toast() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    let visa = card("Visa");
+    for e in [&bank, &visa] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    let edit_bank = |rig: &TestRig| {
+        open_entry(rig, d, work, bank.entry_id);
+        AppController::edit_entry(rig.ctl(d), &rig.handle());
+        rig.settle(|c| c.ui.edit.is_some(), WAIT);
+        rig.guard(d).ui.edit.as_ref().expect("form").kind.clone()
+    };
+
+    // Cancel while busy: the form stays, and the save ends as usual.
+    let form = edit_bank(&rig);
+    AppController::save_edit(rig.ctl(d), &rig.handle(), form);
+    assert!(rig.guard(d).ui.edit.as_ref().is_some_and(|f| f.busy));
+    AppController::cancel_edit(rig.ctl(d), &rig.handle());
+    assert!(rig.guard(d).ui.edit.is_some(), "Cancel waits for the save");
+    rig.settle(|c| c.ui.edit.is_none() && c.entry_stats().saves == 1, WAIT);
+
+    // A navigation closes the form during a save that fails: the toast says why.
+    let form = edit_bank(&rig);
+    let mut newer = rig.core(d).entry().get(work, bank.entry_id).expect("get");
+    if let EntryBody::Login(l) = &mut newer.body {
+        l.password = "newer".into();
+    }
+    rig.core(d).entry().save(work, &newer).expect("save");
+    AppController::save_edit(rig.ctl(d), &rig.handle(), form);
+    AppController::select_entry(rig.ctl(d), &rig.handle(), work, visa.entry_id);
+    assert!(
+        rig.guard(d).ui.edit.is_none(),
+        "the navigation closed the form"
+    );
+    rig.settle(|c| c.entry_stats().saves == 2, WAIT);
+    assert_eq!(rig.guard(d).ui.toast.as_deref(), Some(CHANGED_TEXT));
+}
+
+/// R58: a save that a lock raced (`Locked`) shows no toast, also when its form is gone.
+#[test]
+fn locked_save_shows_no_toast() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    load_main(&rig, d);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    open_entry(&rig, d, work, bank.entry_id);
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    let form = rig.guard(d).ui.edit.as_ref().expect("form").kind.clone();
+    // No event pump: the core lock starts no new session, so the result applies.
+    rig.core(d).lock();
+    AppController::save_edit(rig.ctl(d), &rig.handle(), form);
+    rig.guard(d).ui.deselect_entry();
+    rig.settle(|c| c.entry_stats().saves == 1, WAIT);
+    assert_eq!(rig.guard(d).ui.toast, None);
+}

@@ -465,10 +465,12 @@ export component EditPane inherits Rectangle {
                 alignment: end;
                 spacing: 8px;
 
+                // R58: a save that runs cannot be cancelled.
                 PrimaryButton {
                     width: 96px;
                     text: "Cancel";
                     secondary: true;
+                    enabled: !EditState.busy;
                     clicked => {
                         EditState.cancel();
                     }
