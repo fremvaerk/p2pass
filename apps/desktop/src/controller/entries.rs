@@ -116,7 +116,8 @@ impl fmt::Debug for TotpVm {
 /// The detail pane. `lost_version`: the notice of a lost parallel edit (§4.4, SQ27). `error`:
 /// the read failed (R11); the rows are empty then. `can_edit`: the kind has an edit form here.
 /// `confirm_on_use`: the line of a Secret whose flag is on (R64); none when it is off.
-/// `can_move`: "Move to vault…" shows (Task 8, R72: another vault is open).
+/// `can_move`: "Move to vault…" shows (Task 8, R72: another vault is open). `moving`: the item's
+/// move to another vault runs (R81): its actions show disabled.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DetailVm {
     pub title: String,
@@ -129,6 +130,7 @@ pub struct DetailVm {
     pub can_edit: bool,
     pub confirm_on_use: Option<String>,
     pub can_move: bool,
+    pub moving: bool,
 }
 
 /// The front dialog when it asks to confirm an action: its title, its text and the button that
@@ -903,6 +905,7 @@ impl<T: Transport> AppController<T> {
                 can_edit: false,
                 confirm_on_use: None,
                 can_move: false,
+                moving: self.is_moving(detail.vault, detail.entry),
             });
         }
         let view = detail.view.as_ref()?;
@@ -919,6 +922,7 @@ impl<T: Transport> AppController<T> {
             can_edit: can_edit(view.kind),
             confirm_on_use: view.confirm_on_use.then(|| secret::CONFIRM_LINE.to_owned()),
             can_move: self.can_move(detail.vault, view.kind),
+            moving: self.is_moving(detail.vault, detail.entry),
         })
     }
 
@@ -1014,6 +1018,11 @@ impl<T: Transport> AppController<T> {
         result: Result<Entry>,
     ) -> Vec<Followup> {
         if !self.is_current(vault, entry) {
+            return Vec::new();
+        }
+        // R81: the item moves to another vault, and core has written its tombstone; the move's
+        // result decides what shows next.
+        if self.is_moving(vault, entry) && matches!(result, Err(Error::NotFound)) {
             return Vec::new();
         }
         let failure = match result {
@@ -1321,9 +1330,11 @@ impl<T: Transport> AppController<T> {
     pub fn edit_entry(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let (target, generation) = {
             let c = Self::guard(this);
+            // R81: not while the item moves to another vault.
             let target = c
                 .shown_detail()
                 .filter(|d| d.view.as_ref().is_some_and(|v| can_edit(v.kind)))
+                .filter(|d| !c.is_moving(d.vault, d.entry))
                 .map(|d| (d.vault, d.entry));
             (target, c.ui.action_generation)
         };
@@ -1566,6 +1577,10 @@ impl<T: Transport> AppController<T> {
             return;
         };
         let (vault, entry) = (detail.vault, detail.entry);
+        // R81: not while the item moves to another vault.
+        if self.is_moving(vault, entry) {
+            return;
+        }
         // R60 (m5): an item whose read failed has no view; its list row names it.
         let title = match &detail.view {
             Some(view) => view.title.clone(),

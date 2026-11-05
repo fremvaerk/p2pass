@@ -44,6 +44,8 @@ export global DetailState {
     in property <bool> can-edit;
     // Task 8 (R72): another vault is open, so "Move to vault…" shows.
     in property <bool> can-move;
+    // R81: the item's move to another vault runs: Edit, Move and Delete are disabled.
+    in property <bool> moving;
     // The one revealed value and the field it belongs to; empty for none.
     in property <string> revealed-field;
     in property <string> revealed-value;
@@ -244,6 +246,7 @@ export component DetailPane inherits Rectangle {
                         width: 72px;
                         text: "Edit";
                         secondary: true;
+                        enabled: !DetailState.moving;
                         clicked => {
                             DetailState.edit();
                         }
@@ -256,6 +259,7 @@ export component DetailPane inherits Rectangle {
                         width: 128px;
                         text: "Move to vault…";
                         secondary: true;
+                        enabled: !DetailState.moving;
                         clicked => {
                             DetailState.move-to-vault();
                         }
@@ -269,6 +273,7 @@ export component DetailPane inherits Rectangle {
                         width: 72px;
                         text: "Delete";
                         secondary: true;
+                        enabled: !DetailState.moving;
                         clicked => {
                             DetailState.delete();
                         }

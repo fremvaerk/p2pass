@@ -1088,6 +1088,7 @@ fn login_detail() -> DetailVm {
         can_edit: true,
         confirm_on_use: None,
         can_move: false,
+        moving: false,
     }
 }
 
@@ -1110,6 +1111,7 @@ fn card_detail() -> DetailVm {
         can_edit: true,
         confirm_on_use: None,
         can_move: false,
+        moving: false,
     }
 }
 
@@ -1148,6 +1150,7 @@ fn identity_vm() -> MainVm {
             can_edit: true,
             confirm_on_use: None,
             can_move: false,
+            moving: false,
         },
     );
     vm.rows
@@ -1213,6 +1216,7 @@ fn secret_detail() -> DetailVm {
         can_edit: true,
         confirm_on_use: Some("Ask before a connected app uses this item".into()),
         can_move: false,
+        moving: false,
     }
 }
 

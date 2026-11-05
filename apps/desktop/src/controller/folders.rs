@@ -454,6 +454,10 @@ impl<T: Transport> AppController<T> {
             }
             _ => return None,
         };
+        // R81: not while the item moves to another vault.
+        if self.is_moving(vault, entry) {
+            return None;
+        }
         let summary = self.list_summary(vault, entry)?;
         (self.shown_folder(vault, summary.folder) != target).then_some(target)
     }
@@ -470,7 +474,8 @@ impl<T: Transport> AppController<T> {
     ) {
         let core = {
             let c = Self::guard(this);
-            if folder.is_some_and(|f| c.folder_of(vault, f).is_none()) {
+            if folder.is_some_and(|f| c.folder_of(vault, f).is_none()) || c.is_moving(vault, entry)
+            {
                 return;
             }
             let here = c
@@ -530,6 +535,11 @@ impl<T: Transport> AppController<T> {
 
     // ------------------------------------------------------------------- move to vault
 
+    /// R81: the move of `entry` of `vault` to another vault runs.
+    pub(super) fn is_moving(&self, vault: VaultId, entry: EntryId) -> bool {
+        self.ui.moving == Some((vault, entry))
+    }
+
     /// R72: "Move to vault…" shows for an item of `vault` while another vault is open.
     pub(super) fn can_move(&self, vault: VaultId, kind: Kind) -> bool {
         kind != Kind::Folder && self.ui.vaults.iter().any(|v| v.summary.id != vault)
@@ -541,7 +551,7 @@ impl<T: Transport> AppController<T> {
         let Some((v, e, kind, title)) = self.shown_item() else {
             return;
         };
-        if (v, e) != (vault, entry) || !self.can_move(vault, kind) {
+        if (v, e) != (vault, entry) || !self.can_move(vault, kind) || self.is_moving(vault, entry) {
             return;
         }
         let title = title.to_owned();
@@ -589,15 +599,36 @@ impl<T: Transport> AppController<T> {
         to: VaultId,
     ) {
         let (core, generation) = {
-            let c = Self::guard(this);
+            let mut c = Self::guard(this);
+            c.ui.moving = Some((from, entry));
             (c.node.core().clone(), c.ui.action_generation)
         };
-        Self::dispatch_blocking(
+        Self::dispatch_blocking_finally(
             this,
             rt,
             move || core.entry().move_to_vault(from, entry, to),
+            move |c| c.move_ended(from, entry),
             move |c, result| c.apply_move(generation, entry, to, result),
         );
+    }
+
+    /// R81: the move of `entry` ends, in every completion (also after a panic, R59 shape). When
+    /// its detail still shows (a stale or failed result, a panic), it is read again: a reload
+    /// that found it gone kept it while the move ran.
+    fn move_ended(&mut self, from: VaultId, entry: EntryId) -> Vec<Followup> {
+        if self.ui.moving == Some((from, entry)) {
+            self.ui.moving = None;
+        }
+        let shown = self
+            .ui
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.vault == from && d.entry == entry);
+        if shown {
+            vec![Followup::LoadDetail]
+        } else {
+            Vec::new()
+        }
     }
 
     /// The result of the move of `entry` to `to`, started with action generation `generation`.

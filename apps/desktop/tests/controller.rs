@@ -5904,6 +5904,23 @@ fn stale_move_result_is_dropped() {
         assert_eq!(c.ui.selected_entry, Some(visa.entry_id), "the item stays");
     }
 
+    // R81 (Claude m1): Hide, a user action that keeps the item selected, also makes it stale.
+    let started = rig.guard(d).ui.action_generation;
+    rig.guard(d).hide();
+    let followups = rig
+        .guard(d)
+        .apply_move(started, visa.entry_id, home, Ok(new_id));
+    assert_eq!(followups, [], "after Hide");
+    {
+        let c = rig.guard(d);
+        assert_eq!(
+            c.ui.selected_vault,
+            Some(work),
+            "the sidebar stays after Hide"
+        );
+        assert_eq!(c.ui.selected_entry, Some(visa.entry_id));
+    }
+
     let now = rig.guard(d).ui.action_generation;
     let followups = rig
         .guard(d)
@@ -5913,4 +5930,107 @@ fn stale_move_result_is_dropped() {
     assert_eq!(c.ui.selected_vault, Some(home));
     assert_eq!(c.ui.selected_folder, FolderFilter::All);
     assert_eq!(c.ui.selected_entry, Some(new_id));
+}
+
+/// R81: core sends both `EntriesChanged` events before `move_to_vault` returns. Reloads of the
+/// source vault that apply before the move result (the detail read says `NotFound`, the list no
+/// longer has the row) do not make the result stale: the target vault and the new id show. While
+/// the move runs, the item's actions show disabled, and Edit, Delete, "Move to vault…" and a drop
+/// of it are refused. Deterministic: a device with no event pump, the move's completion held
+/// until the reloads have applied.
+#[test]
+fn reloads_before_the_move_result_keep_its_selection() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let core = rig.core(d).clone();
+    let work = core.vault().create("Work").expect("create vault");
+    let home = core.vault().create("Home").expect("create vault");
+    let dev = folder("Dev");
+    let bank = login_with("Bank", "me", "hunter2");
+    for e in [&dev, &bank] {
+        core.entry().save(work, e).expect("save");
+    }
+    load_main(&rig, d);
+    select(&rig, d, RowKey::Vault(work));
+    rig.settle_on(d, |c| vm(c).rows.len() == 1 && c.reads().idle, WAIT);
+    open_entry(&rig, d, work, bank.entry_id);
+    {
+        let mut c = rig.guard(d);
+        c.move_to_vault_prompt(work, bank.entry_id);
+        c.move_to_vault_confirm(home);
+    }
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    let held = rig.jobs.recv_timeout(WAIT).expect("the move's completion");
+    assert!(
+        matches!(core.entry().get(work, bank.entry_id), Err(Error::NotFound)),
+        "moved in core"
+    );
+
+    // While it runs.
+    let (gets, saves) = {
+        let mut c = rig.guard(d);
+        assert!(
+            detail(&c).expect("the detail").moving,
+            "the actions show disabled"
+        );
+        c.delete_entry();
+        assert!(c.ui.modals.is_empty(), "no delete");
+        c.move_to_vault_prompt(work, bank.entry_id);
+        assert!(c.ui.move_sheet.is_none(), "no second move");
+        assert_eq!(
+            c.drop_folder(work, bank.entry_id, RowKey::Folder(work, dev.entry_id)),
+            None,
+            "no drop"
+        );
+        (c.entry_stats().gets, c.entry_stats().saves)
+    };
+    AppController::edit_entry(rig.ctl(d), &rig.handle());
+    AppController::set_entry_folder(
+        rig.ctl(d),
+        &rig.handle(),
+        work,
+        bank.entry_id,
+        Some(dev.entry_id),
+    );
+    rig.drain();
+    let stats = rig.guard(d).entry_stats();
+    assert_eq!(
+        (stats.gets, stats.saves),
+        (gets, saves),
+        "no read for Edit, no write for the drop"
+    );
+
+    // The reloads of both vaults, as their `EntriesChanged` events ask for them, apply first.
+    AppController::run_followups(
+        rig.ctl(d),
+        &rig.handle(),
+        vec![Followup::ReloadRows(work), Followup::ReloadRows(home)],
+    );
+    rig.settle_on(
+        d,
+        |c| c.reads().idle && c.ui.rows.is_empty() && c.entry_stats().gets > gets,
+        WAIT,
+    );
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.selected_entry, Some(bank.entry_id), "still selected");
+        assert!(c.ui.edit.is_none(), "no form");
+    }
+
+    held();
+    rig.settle_on(
+        d,
+        |c| {
+            c.ui.selected_vault == Some(home)
+                && c.ui.selected_entry.is_some_and(|e| e != bank.entry_id)
+                && detail_title(c).as_deref() == Some("Bank")
+        },
+        WAIT,
+    );
+    let c = rig.guard(d);
+    assert_eq!(vm(&c).selected, [RowKey::Vault(home)]);
+    assert!(
+        !detail(&c).expect("the new item").moving,
+        "the move has ended"
+    );
 }

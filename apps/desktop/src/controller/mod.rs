@@ -214,6 +214,9 @@ pub struct UiState {
     pub folder_sheet: Option<FolderSheet>,
     /// Task 8: the open "Move to vault…" sheet (its target picker).
     pub move_sheet: Option<MoveSheet>,
+    /// R81: the item whose move to another vault runs. Its actions are refused until the move
+    /// ends, and a reload that no longer finds it does not drop its selection.
+    pub moving: Option<(VaultId, EntryId)>,
     /// The sync status of each vault. Not session state: sync runs while locked.
     pub sync: SyncMap,
     /// The macOS Local Network permission is denied (SQ32). Not session state.
@@ -254,6 +257,7 @@ impl UiState {
             create_vault: None,
             folder_sheet: None,
             move_sheet: None,
+            moving: None,
             sync: SyncMap::new(),
             lan_blocked: false,
             setup_error: None,
@@ -633,6 +637,7 @@ impl<T: Transport> AppController<T> {
         // Task 8: the sheets name a folder or an item.
         ui.folder_sheet = None;
         ui.move_sheet = None;
+        ui.moving = None;
     }
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,

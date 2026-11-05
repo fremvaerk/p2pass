@@ -837,6 +837,7 @@ fn render_detail(app: &AppWindow, detail: Option<&DetailVm>) {
     );
     state.set_can_edit(detail.is_some_and(|d| d.can_edit));
     state.set_can_move(detail.is_some_and(|d| d.can_move));
+    state.set_moving(detail.is_some_and(|d| d.moving));
     state.set_confirm_line(
         detail
             .and_then(|d| d.confirm_on_use.as_deref())
