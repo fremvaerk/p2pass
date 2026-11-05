@@ -424,6 +424,10 @@ fn main() {
         quit_stops_a_camera_that_starts_late,
     );
     check(
+        "quit_stops_a_started_camera_in_a_queued_completion",
+        quit_stops_a_started_camera_in_a_queued_completion,
+    );
+    check(
         "the_switch_action_keeps_escape_for_the_sheet",
         the_switch_action_keeps_escape_for_the_sheet,
     );
@@ -5055,6 +5059,86 @@ fn escape_cancels_a_scanned_join() -> Result<String, String> {
     drop(rt);
     result?;
     Ok(" (Scan QR code by a click, the camera's code starts the join, Escape cancels it)".into())
+}
+
+/// R119 (amends R116): the camera's start succeeded, and its UI completion is queued (the event
+/// loop has not run it) when the quit's first steps run (`bridge::quit_first_steps`, as main.rs
+/// runs them). The camera stops at once, without that completion (which may never run at quit);
+/// a later frame and the camera's code change nothing; the completion, run at last, adopts no
+/// camera.
+fn quit_stops_a_started_camera_in_a_queued_completion() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (c, rt, _core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let camera = Arc::new(FakeCamera::default());
+    let ctl = Arc::new(Mutex::new(c));
+    lock(&ctl).set_camera(Arc::clone(&camera) as Arc<dyn ScanCamera>);
+    let app = shown_window(Page::Main);
+    let mut held = Vec::new();
+    let result = (|| -> Result<(), String> {
+        lock(&ctl).open_join();
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        AppController::scan_join(&ctl, &rt.handle());
+        let scan = scan_serial(&lock(&ctl));
+        // The start's completion, posted once the camera started: held, not run.
+        held.push(
+            jobs.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "the start's completion was not posted")?,
+        );
+        bridge::show_frame(&app, &lock(&ctl), scan, preview_frame());
+        settle();
+        if app.global::<JoinState>().get_preview().size().width == 0 {
+            return Err("no preview while the camera starts".into());
+        }
+        bridge::quit_first_steps(Some(&app), &mut lock(&ctl));
+        settle();
+        if camera.stops() != 1 {
+            return Err(format!(
+                "{} camera stops after the quit's first steps: the started camera waits in its \
+                 queued UI completion",
+                camera.stops()
+            ));
+        }
+        camera.send_code(scan, "P2PASS1:LATECODE")?;
+        bridge::show_frame(&app, &lock(&ctl), scan, preview_frame());
+        settle();
+        if app.global::<JoinState>().get_preview().size().width != 0 {
+            return Err("a frame after the quit shows".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    // At last, the held completion and the posted code: nothing changes.
+    for job in held {
+        job();
+    }
+    while let Ok(job) = jobs.try_recv() {
+        job();
+    }
+    let (joined, stops) = (
+        lock(&ctl).ui.join.as_ref().map(|s| {
+            (
+                s.code.is_empty(),
+                s.filled,
+                matches!(s.scan, ScanState::Running(_)),
+            )
+        }),
+        camera.stops(),
+    );
+    drop(ctl);
+    drop(rt);
+    result?;
+    if joined != Some((true, 0, false)) || stops != 1 {
+        return Err(format!(
+            "the late completion or code changed the sheet: {joined:?}, {stops} stops"
+        ));
+    }
+    Ok(
+        " (a started camera whose completion is queued at quit: it stops at once; the late frame, \
+        code and completion change nothing)"
+            .into(),
+    )
 }
 
 /// R116: a camera whose start is slow. `start` says that it began (`began`), waits for

@@ -8016,3 +8016,46 @@ fn a_capture_end_shows_the_failure_text() {
     let vm = rig.guard(d).join_vm().expect("the join sheet");
     assert_eq!((vm.scanning, vm.scan_text.as_str()), (false, CAMERA_FAILED));
 }
+
+/// R119: a camera start that succeeded, whose UI completion is queued but has not run, stops when
+/// the scan leaves "Starting" (a new session, an event lag, "Paste code", Cancel): the stop does
+/// not wait for that completion, which then finds nothing to do. A code its camera sends after
+/// that changes nothing.
+#[test]
+fn a_started_camera_in_a_queued_completion_stops() {
+    for way in ["lock", "lag", "paste", "cancel"] {
+        let mut rig = TestRig::new();
+        let d = add_quiet_unlocked(&mut rig, "Mac B");
+        let camera = fake_camera(&rig, d);
+        rig.guard(d).open_join();
+        AppController::scan_join(rig.ctl(d), &rig.handle());
+        let scan = scan_serial(&rig.guard(d));
+        // The start's completion, posted once the camera started: held, not run.
+        let completion = rig.jobs.recv_timeout(WAIT).expect("the start's completion");
+        assert_eq!(camera.started(), [scan], "{way}");
+        assert_eq!(scan_state(&rig.guard(d)), "starting", "{way}");
+        match way {
+            "lock" => rig.guard(d).lock(),
+            "lag" => drop(rig.guard(d).on_events_lagged()),
+            "paste" => rig.guard(d).stop_scan(),
+            _ => rig.guard(d).cancel_join(),
+        }
+        assert_eq!(
+            camera.stops(),
+            1,
+            "{way}: the started camera stops without its queued completion"
+        );
+        completion();
+        camera.send_code(scan, "P2PASS1:LATECODE");
+        rig.drain();
+        let c = rig.guard(d);
+        assert!(!c.scan_shows(scan), "{way}");
+        assert!(
+            c.ui.join
+                .as_ref()
+                .is_none_or(|s| s.code.is_empty() && !matches!(s.scan, ScanState::Running(_))),
+            "{way}: the late completion and code change nothing"
+        );
+        assert_eq!(camera.stops(), 1, "{way}: one stop");
+    }
+}

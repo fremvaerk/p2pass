@@ -26,7 +26,6 @@
 //! could not start. Paste the code." and the scan stops.
 //! R111: the scanned code is in no log, `Debug`, toast or error text.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use zeroize::Zeroizing;
@@ -112,24 +111,75 @@ pub enum ScanState {
     Running(ScanHandle),
 }
 
-/// R116: the token of a camera start that runs on the blocking pool. When the scan leaves
-/// "Starting" (it stops, its sheet closes, its session ends, the app quits), the token drops and
-/// cancels the start: when the start returns, its camera stops at once, on the blocking pool, with
-/// no UI-thread completion needed. (Its drop after the start returned changes nothing.)
-pub struct StartToken(Arc<AtomicBool>);
+/// R116, R119: the token of a camera start that runs on the blocking pool. It owns the start's
+/// slot: a started camera goes into the slot (not only into the start's UI completion, which may
+/// never run, at quit), and the UI thread adopts it from there (`scan_started`). When the scan
+/// leaves "Starting" (it stops, its sheet closes, its session ends, the app quits), the token drops
+/// and cancels the start: it takes a camera that is in the slot and stops it (the handle's stop
+/// does not wait: off the UI thread), and a start that returns later stops its camera at once, on
+/// the blocking pool. Whoever takes the camera first owns it; the other finds the slot empty.
+pub struct StartToken(Arc<Mutex<StartSlot>>);
+
+/// The slot of a camera start (`StartToken`).
+#[derive(Default)]
+struct StartSlot {
+    cancelled: bool,
+    camera: Option<ScanHandle>,
+}
 
 impl StartToken {
-    /// A token, and the flag that its drop sets.
-    fn new() -> (StartToken, Arc<AtomicBool>) {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        (StartToken(Arc::clone(&cancelled)), cancelled)
+    /// A token, and the slot that the start fills.
+    fn new() -> (StartToken, Arc<Mutex<StartSlot>>) {
+        let slot = Arc::new(Mutex::new(StartSlot::default()));
+        (StartToken(Arc::clone(&slot)), slot)
+    }
+
+    /// The started camera, taken out of the slot (the UI thread adopts it).
+    fn adopt(&self) -> Option<ScanHandle> {
+        slot(&self.0).camera.take()
+    }
+
+    /// The start put its camera into the slot.
+    fn holds_camera(&self) -> bool {
+        slot(&self.0).camera.is_some()
     }
 }
 
 impl Drop for StartToken {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        let camera = {
+            let mut slot = slot(&self.0);
+            slot.cancelled = true;
+            slot.camera.take()
+        };
+        if let Some(camera) = camera {
+            camera.stop();
+        }
     }
+}
+
+/// The start's slot, also after a panic elsewhere poisoned it.
+fn slot(slot: &Mutex<StartSlot>) -> std::sync::MutexGuard<'_, StartSlot> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// R119: what the start does when the camera returns, on the blocking pool: a started camera goes
+/// into the slot, or, when the start was cancelled meanwhile, stops at once (outside the slot's
+/// lock). `Ok`: the camera is in the slot (or a cancel took it since).
+fn start_into(
+    slot_ref: &Mutex<StartSlot>,
+    started: std::result::Result<ScanHandle, StartError>,
+) -> std::result::Result<(), StartError> {
+    let camera = started?;
+    let mut held = slot(slot_ref);
+    if held.cancelled {
+        drop(held);
+        camera.stop();
+        return Err(StartError::Failed);
+    }
+    held.camera = Some(camera);
+    Ok(())
 }
 
 /// The text of a scan that could not start (R110).
@@ -464,7 +514,7 @@ impl<T: Transport> AppController<T> {
     /// macOS prompt first; denied or restricted, its text (the field stays). Nothing without the
     /// sheet, while a join runs or once it succeeded, or while a scan asks, starts or runs.
     pub fn scan_join(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        // `start`: the cancel flag of a camera start (none while the prompt asks).
+        // `start`: the slot of a camera start (none while the prompt asks).
         let (camera, serial, epoch, start) = {
             let mut c = Self::guard(this);
             c.scan_serial += 1;
@@ -489,18 +539,18 @@ impl<T: Transport> AppController<T> {
                 }
             };
             sheet.scan_serial = serial;
-            let cancelled = if ask {
+            let slot = if ask {
                 sheet.scan = ScanState::Asking;
                 None
             } else {
-                let (token, cancelled) = StartToken::new();
+                let (token, slot) = StartToken::new();
                 sheet.scan = ScanState::Starting(token);
-                Some(cancelled)
+                Some(slot)
             };
-            (camera, serial, epoch, cancelled)
+            (camera, serial, epoch, slot)
         };
-        if let Some(cancelled) = start {
-            Self::start_scan(this, rt, camera, serial, cancelled);
+        if let Some(slot) = start {
+            Self::start_scan(this, rt, camera, serial, slot);
             return;
         }
         let ctl = Arc::downgrade(this);
@@ -538,17 +588,17 @@ impl<T: Transport> AppController<T> {
                 return;
             };
             let start = if granted {
-                let (token, cancelled) = StartToken::new();
+                let (token, slot) = StartToken::new();
                 sheet.scan = ScanState::Starting(token);
-                camera.map(|camera| (camera, cancelled))
+                camera.map(|camera| (camera, slot))
             } else {
                 sheet.scan_failed(CAMERA_OFF);
                 None
             };
             (start, hook)
         };
-        if let Some((camera, cancelled)) = camera {
-            Self::start_scan(&this, rt, camera, serial, cancelled);
+        if let Some((camera, slot)) = camera {
+            Self::start_scan(&this, rt, camera, serial, slot);
         }
         if let Some(hook) = hook {
             hook();
@@ -556,14 +606,15 @@ impl<T: Transport> AppController<T> {
     }
 
     /// Starts the camera of scan `serial` on the blocking pool (R23: it waits for the camera). Its
-    /// first code comes back to the UI thread (`code_scanned`); its handle comes back in the
-    /// completion (`scan_started`), or stops at once when the scan has gone meanwhile.
+    /// first code comes back to the UI thread (`code_scanned`); its handle goes into the start
+    /// token's slot (R119), which the completion (`scan_started`) adopts; when the scan has gone
+    /// meanwhile, the camera stops at once.
     fn start_scan(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
         camera: Arc<dyn ScanCamera>,
         serial: u64,
-        cancelled: Arc<AtomicBool>,
+        slot: Arc<Mutex<StartSlot>>,
     ) {
         let epoch = Self::guard(this).epoch;
         let ctl = Arc::downgrade(this);
@@ -579,17 +630,9 @@ impl<T: Transport> AppController<T> {
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || {
-                let started = camera.start(serial, on_code, on_end);
-                if cancelled.load(Ordering::SeqCst) {
-                    // R116: the scan left "Starting" while the camera started (a stop, a close,
-                    // a new session, the quit): its camera stops now, here. The completion finds
-                    // the scan gone.
-                    drop(started);
-                    return Err(StartError::Failed);
-                }
-                started
-            },
+            // R119: the started camera goes into the token's slot; a cancelled start's camera
+            // stops here. The completion adopts it from the slot, or finds the scan gone.
+            move || start_into(&slot, camera.start(serial, on_code, on_end)),
             move |c| c.scan_start_ended(serial),
             move |c, started| c.scan_started(serial, started),
         );
@@ -599,30 +642,39 @@ impl<T: Transport> AppController<T> {
     /// still starts shows the start failure, and `scan_started` (it runs after this) replaces it
     /// with the result at once; only after a panic does it stay (its toast says so too).
     fn scan_start_ended(&mut self, serial: u64) -> Vec<Followup> {
-        if let Some(sheet) = self
-            .ui
-            .join
-            .as_mut()
-            .filter(|s| s.scan_serial == serial && matches!(s.scan, ScanState::Starting(_)))
-        {
+        // A start whose camera is in the slot succeeded: `scan_started` adopts it.
+        if let Some(sheet) = self.ui.join.as_mut().filter(|s| {
+            s.scan_serial == serial
+                && matches!(&s.scan, ScanState::Starting(token) if !token.holds_camera())
+        }) {
             sheet.scan = ScanState::Off(Some(CAMERA_FAILED));
         }
         Vec::new()
     }
 
-    /// The camera of scan `serial` runs, or could not start. When the scan has stopped meanwhile
-    /// (Paste, Cancel, its code: each sets the sheet's scan number to 0), the camera stops at
-    /// once: its handle drops here.
+    /// The camera of scan `serial` runs (it is adopted from the start token's slot, R119), or could
+    /// not start. When the scan has stopped meanwhile (Paste, Cancel, its code, a new session: each
+    /// sets the sheet's scan number to 0 or drops the sheet), its token has taken the camera out of
+    /// the slot and stopped it already: nothing is left here.
     fn scan_started(
         &mut self,
         serial: u64,
-        started: std::result::Result<ScanHandle, StartError>,
+        started: std::result::Result<(), StartError>,
     ) -> Vec<Followup> {
         let Some(sheet) = self.ui.join.as_mut().filter(|s| s.scan_serial == serial) else {
             return Vec::new();
         };
         match started {
-            Ok(camera) => sheet.scan = ScanState::Running(camera),
+            Ok(()) => {
+                let camera = match &sheet.scan {
+                    ScanState::Starting(token) => token.adopt(),
+                    _ => None,
+                };
+                match camera {
+                    Some(camera) => sheet.scan = ScanState::Running(camera),
+                    None => sheet.scan_failed(CAMERA_FAILED),
+                }
+            }
             Err(e) => sheet.scan_failed(start_text(e)),
         }
         Vec::new()
