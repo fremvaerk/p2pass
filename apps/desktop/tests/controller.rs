@@ -9,8 +9,9 @@
 //! the same pump the bridge uses.
 //!
 //! `p2pass_core` is named here only for the test doubles that the desktop allowlist keeps out
-//! (`MemoryKeyStore`, `MemNetwork`, `MemTransport`) and for `crypto::derive_local_key`, which
-//! times the Argon2id probe of `slow_kdf`; every other name comes from `p2pass_desktop::core_api`.
+//! (`MemoryKeyStore`, `MemNetwork`, `MemTransport`), for `crypto::derive_local_key`, which
+//! times the Argon2id probe of `slow_kdf`, and for the `testutil` fixtures and record types that
+//! make a quarantine and a fork (Task 5); every other name comes from `p2pass_desktop::core_api`.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,16 +19,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use p2pass_core::keystore::MemoryKeyStore;
+use p2pass_core::testutil::{
+    TEST_NOW_MS, foreign_record, insert_foreign_record, paired_cores, second_member, vault_key,
+};
 use p2pass_core::transport::mem::{MemNetwork, MemTransport};
+use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
-    AppController, ConfirmAction, EditForm, Epoch, Followup, KindForm, Modal, OnlineCheck, Page,
+    AppController, Banner, BannerAction, ConfirmAction, EditForm, EntryRow, Epoch, Followup,
+    KindForm, LOCAL_NETWORK_SETTINGS_URL, MainVm, Modal, OnlineCheck, Page, RowKey, SidebarRow,
+    VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
-    Clock, Core, CoreConfig, CoreEvent, EntryId, FolderFilter, JoinRequestId, KdfParams, KeyStore,
-    Kind, LockState, Node, PeerId, Sas, VaultId,
+    Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
+    Folder, FolderFilter, JoinRequestId, KdfParams, KeyStore, Kind, LockState, Login, MemberInfo,
+    Node, PeerId, Sas, SyncStatus, VaultId, VaultSummary,
 };
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
 use tempfile::TempDir;
@@ -106,8 +114,10 @@ fn always_online() -> OnlineCheck {
 struct Device {
     core: Core,
     ctl: Arc<Mutex<Ctl>>,
-    /// Kept for the tests of later tasks (sync, invites).
-    _node: Node<MemTransport>,
+    node: Node<MemTransport>,
+    /// The key store of the core (it shares its items); `None` for a core made elsewhere
+    /// (`add_core`).
+    keystore: Option<MemoryKeyStore>,
 }
 
 /// Fields drop in declaration order: the devices and the queued closures before the runtime,
@@ -144,31 +154,75 @@ impl TestRig {
 
     /// `add_device` with the Argon2id cost `kdf` for its setup.
     fn add_device_with_kdf(&mut self, name: &str, kdf: KdfParams) -> usize {
+        self.add_device_with(name, kdf, always_online(), true)
+    }
+
+    /// A new device with its own `OnlineCheck`. Without `events`, its controller gets no core
+    /// event (no pump): a test then plays the events itself, or checks a completion that a lock
+    /// raced.
+    fn add_device_with(
+        &mut self,
+        name: &str,
+        kdf: KdfParams,
+        online: OnlineCheck,
+        events: bool,
+    ) -> usize {
         let dir = tempfile::tempdir().expect("temp dir");
+        let keystore = MemoryKeyStore::default();
         let core = Core::open(CoreConfig {
             db_path: dir.path().join("p2pass.sqlite3"),
-            keystore: KeyStore::Memory(MemoryKeyStore::default()),
+            keystore: KeyStore::Memory(keystore.clone()),
             kdf,
             clock: Clock::System,
             device_name: name.into(),
         })
         .expect("core opens");
+        self.push_device(core, dir, Some(keystore), online, events)
+    }
+
+    /// A device on a core made elsewhere (`testutil::paired_cores`), with the event pump. An
+    /// unlocked core starts on page `Main`, so the device loads what the main window shows now,
+    /// as the bridge does at start (`page_followups`, then the diagnostics of an unlock).
+    fn add_core(&mut self, core: Core, dir: TempDir) -> usize {
+        let d = self.push_device(core, dir, None, always_online(), true);
+        if self.guard(d).ui.page == Page::Main {
+            AppController::run_followups(
+                self.ctl(d),
+                &self.handle(),
+                vec![
+                    Followup::ReloadStatus,
+                    Followup::ReloadAll,
+                    Followup::Diagnostics,
+                ],
+            );
+        }
+        d
+    }
+
+    fn push_device(
+        &mut self,
+        core: Core,
+        dir: TempDir,
+        keystore: Option<MemoryKeyStore>,
+        online: OnlineCheck,
+        events: bool,
+    ) -> usize {
         // `Node::start` spawns on the current runtime; the guard ends before the rig can drop
         // the runtime.
         let node = {
             let _rt = self.rt.tokio().enter();
             Node::start(core.clone(), self.net.transport(core.peer_id()))
         };
-        let ctl = Arc::new(Mutex::new(AppController::new(
-            node.clone(),
-            always_online(),
-        )));
-        AppController::forward_events(&ctl, &self.handle());
+        let ctl = Arc::new(Mutex::new(AppController::new(node.clone(), online)));
+        if events {
+            AppController::forward_events(&ctl, &self.handle());
+        }
         self.dirs.push(dir);
         self.devices.push(Device {
             core,
             ctl,
-            _node: node,
+            node,
+            keystore,
         });
         self.devices.len() - 1
     }
@@ -183,6 +237,17 @@ impl TestRig {
 
     fn core(&self, d: usize) -> &Core {
         &self.devices[d].core
+    }
+
+    fn node(&self, d: usize) -> &Node<MemTransport> {
+        &self.devices[d].node
+    }
+
+    fn keystore(&self, d: usize) -> &MemoryKeyStore {
+        self.devices[d]
+            .keystore
+            .as_ref()
+            .expect("a device of add_device_with")
     }
 
     fn ctl(&self, d: usize) -> &Arc<Mutex<Ctl>> {
@@ -268,6 +333,40 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
     });
     c.ui.toast = Some("Copied".into());
     c.ui.busy = true;
+    // Task 5: the list models, the search results, the diagnostics and an open name dialog.
+    let summary = |name: &str| VaultSummary {
+        id: vault,
+        name: name.into(),
+        entry_count: 1,
+        quarantined: 0,
+        allow_relay: false,
+        forked: Vec::new(),
+    };
+    c.ui.vaults = vec![VaultView {
+        summary: summary("Work"),
+        folders: Vec::new(),
+        no_folder: 1,
+        others: false,
+    }];
+    let row = EntrySummary {
+        vault,
+        id: entry,
+        kind: Kind::Login,
+        title: "bank".into(),
+        username: Some("me".into()),
+        urls: Vec::new(),
+        rp_id: None,
+        folder: None,
+        field_names: Vec::new(),
+        lost_version: false,
+    };
+    c.ui.rows = vec![row.clone()];
+    c.ui.results = vec![row];
+    c.ui.diagnostics = Some(Diagnostics {
+        damaged_entries: 1,
+        ..Diagnostics::default()
+    });
+    c.open_create_vault();
 }
 
 fn assert_entry_state_cleared(c: &Ctl) {
@@ -281,6 +380,12 @@ fn assert_entry_state_cleared(c: &Ctl) {
     assert!(c.ui.modals.is_empty(), "every modal is gone");
     assert_eq!(c.ui.toast, None);
     assert!(!c.ui.busy, "busy is off");
+    // Task 5: the list models (Review Focus 1).
+    assert!(c.ui.vaults.is_empty(), "the vault list is gone");
+    assert!(c.ui.rows.is_empty(), "the rows are gone");
+    assert!(c.ui.results.is_empty(), "the search results are gone");
+    assert!(c.ui.diagnostics.is_none(), "the diagnostics are gone");
+    assert!(c.ui.create_vault.is_none(), "the name dialog is gone");
 }
 
 #[test]
@@ -500,7 +605,14 @@ fn lagged_events_recover_lock_state() {
         assert_entry_state_cleared(&c);
         assert_eq!(c.ui.page, Page::Main);
     }
-    assert_eq!(followups, [Followup::ReloadStatus, Followup::ReloadAll]);
+    assert_eq!(
+        followups,
+        [
+            Followup::ReloadStatus,
+            Followup::ReloadAll,
+            Followup::Diagnostics
+        ]
+    );
 
     // A core that needs setup goes to onboarding.
     let fresh = rig.add_device("Mac B");
@@ -649,13 +761,18 @@ fn handle_event_rules() {
     ] {
         assert_eq!(c.handle_event(ev), []);
     }
+    // R7: the diagnostics reload with the vault list (a locked core answers `Err(Locked)`, a
+    // no-op, R35).
     assert_eq!(
         c.handle_event(CoreEvent::VaultsChanged),
-        [Followup::ReloadVaults]
+        [Followup::ReloadVaults, Followup::Diagnostics]
     );
 
     let epoch: Epoch = c.epoch();
-    assert_eq!(c.handle_event(CoreEvent::Unlocked), [Followup::ReloadAll]);
+    assert_eq!(
+        c.handle_event(CoreEvent::Unlocked),
+        [Followup::ReloadAll, Followup::Diagnostics]
+    );
     assert_eq!(c.ui.page, Page::Main);
     assert_eq!(c.epoch(), epoch, "an unlock keeps the session");
     assert_eq!(
@@ -850,7 +967,7 @@ fn lock_clears_all_entry_state() {
         );
         assert_entry_state_cleared(&c);
         assert_eq!(c.ui.page, Page::Lock);
-        // Task 5: the list models are empty here too.
+        // Task 5: `assert_entry_state_cleared` checks the list models too.
     }
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
@@ -1069,5 +1186,821 @@ fn lag_during_setup_keeps_form_busy() {
         rig.guard(d).ui.lock_error,
         None,
         "the first password is stored"
+    );
+}
+
+// ---------------------------------------------------------------- Task 5: the main window
+
+/// The texts of the main window (plan 1D Task 5, verbatim).
+const IN_SYNC: &str = "In sync";
+const NO_PEERS: &str = "No other device online";
+const PAUSED: &str = " reachable only via relay — sync paused";
+const RELAY_DETAIL: &str = "No relay server is reachable from this network, so devices on other \
+                            networks cannot be found. Devices on this network still sync.";
+const SLOW_PATH_DETAIL: &str = "If your other device is on, the path to it may be relay-only. A \
+                                slow first connection can show this instead of 'sync paused'.";
+const SLOW_SYNC_DETAIL: &str = "Sync is taking long. On a very slow connection (below about 21 \
+                                KB/s) sync restarts often.";
+const FORK_TEXT: &str = "This device identity is in use on two computers. Remove p2pass data on \
+                         one of them and pair it again.";
+const LAN_TEXT: &str = "LAN sync is blocked by macOS settings. Allow p2pass in System Settings → \
+                        Privacy & Security → Local Network.";
+const DAMAGE_TEXT: &str =
+    "Some data on this Mac could not be read. Your other devices still hold it.";
+
+fn quarantine_text(vault: &str) -> String {
+    format!("Some items in {vault} could not be read on this device.")
+}
+
+fn missing_key_text(vault: &str) -> String {
+    format!("{vault} cannot sync on this Mac: its sync key is missing from the keychain.")
+}
+
+fn lan_banner() -> Banner {
+    Banner {
+        subject: None,
+        text: LAN_TEXT.into(),
+        action: Some(BannerAction::OpenLocalNetworkSettings),
+    }
+}
+
+fn text_banner(text: String) -> Banner {
+    Banner {
+        subject: None,
+        text,
+        action: None,
+    }
+}
+
+/// The main window as the bridge renders it now.
+fn vm(c: &Ctl) -> MainVm {
+    c.main_vm(Instant::now())
+}
+
+/// The vault section of the sidebar: vaults, their folders and "No folder".
+fn vault_rows(vm: &MainVm) -> Vec<SidebarRow> {
+    vm.sidebar
+        .iter()
+        .filter(|r| !matches!(r.key, RowKey::Kind(_)))
+        .cloned()
+        .collect()
+}
+
+/// The "Kinds" section: kind, label and count.
+fn kind_rows(vm: &MainVm) -> Vec<(Kind, String, usize)> {
+    vm.sidebar
+        .iter()
+        .filter_map(|r| match r.key {
+            RowKey::Kind(k) => Some((k, r.label.clone(), r.count)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn titles(vm: &MainVm) -> Vec<String> {
+    vm.rows.iter().map(|r| r.title.clone()).collect()
+}
+
+fn sidebar_row(key: RowKey, label: &str, count: usize, depth: u8) -> SidebarRow {
+    SidebarRow {
+        key,
+        label: label.into(),
+        count,
+        depth,
+    }
+}
+
+fn login(title: &str, username: &str) -> Entry {
+    Entry::new(EntryBody::Login(Login {
+        title: title.into(),
+        username: username.into(),
+        password: "pw".into(),
+        urls: Vec::new(),
+        totp_secret: None,
+        notes: String::new(),
+    }))
+}
+
+fn card(title: &str) -> Entry {
+    Entry::new(EntryBody::Card(Card {
+        title: title.into(),
+        holder: "A".into(),
+        number: "4111111111111111".into(),
+        expiry: "12/30".into(),
+        cvv: "123".into(),
+        notes: String::new(),
+    }))
+}
+
+fn folder(name: &str) -> Entry {
+    Entry::new(EntryBody::Folder(Folder { name: name.into() }))
+}
+
+fn in_folder(mut entry: Entry, folder: &Entry) -> Entry {
+    entry.folder = Some(folder.entry_id);
+    entry
+}
+
+/// The first 8 hex characters of `peer`: how the window names a device that has no name.
+fn short(peer: PeerId) -> String {
+    peer.to_hex()[..8].to_owned()
+}
+
+/// A record stamp of now, for a device on the system clock.
+fn hlc_now() -> Hlc {
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis() as u64;
+    Hlc {
+        wall_ms,
+        counter: 0,
+    }
+}
+
+/// Selects `key` in the sidebar of device `d`, as a click does.
+fn select(rig: &TestRig, d: usize, key: RowKey) {
+    AppController::select_row(rig.ctl(d), &rig.handle(), key);
+}
+
+#[test]
+fn sidebar_lists_vaults_folders_and_no_folder() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let core = rig.core(d).clone();
+    let personal = core.vault().create("Personal").expect("create vault");
+    let work = core.vault().create("Work").expect("create vault");
+    let dev = folder("Dev");
+    for entry in [
+        dev.clone(),
+        in_folder(login("GitHub", "me"), &dev),
+        in_folder(card("Visa"), &dev),
+        login("Bank", "me2"),
+    ] {
+        core.entry().save(personal, &entry).expect("save");
+    }
+    core.entry().save(work, &login("VPN", "ops")).expect("save");
+
+    let expected = vec![
+        sidebar_row(RowKey::Vault(personal), "Personal", 3, 0),
+        sidebar_row(RowKey::Folder(personal, dev.entry_id), "Dev", 2, 1),
+        sidebar_row(RowKey::NoFolder(personal), "No folder", 1, 1),
+        sidebar_row(RowKey::Vault(work), "Work", 1, 0),
+        sidebar_row(RowKey::NoFolder(work), "No folder", 1, 1),
+    ];
+    rig.settle(
+        |c| vault_rows(&vm(c)) == expected && vm(c).rows.len() == 3,
+        WAIT,
+    );
+
+    // The first vault is selected, and the list shows all of its items, sorted by title.
+    let shown = vm(&rig.guard(d));
+    assert_eq!(shown.selected, [RowKey::Vault(personal)]);
+    assert_eq!(titles(&shown), ["Bank", "GitHub", "Visa"]);
+    assert_eq!(shown.list_title, "Personal");
+    // The "Kinds" section counts the items of the list.
+    assert_eq!(
+        kind_rows(&shown),
+        [
+            (Kind::Login, "Logins".to_owned(), 2),
+            (Kind::Passkey, "Passkeys".to_owned(), 0),
+            (Kind::Card, "Cards".to_owned(), 1),
+            (Kind::Identity, "Identities".to_owned(), 0),
+            (Kind::SshKey, "SSH keys".to_owned(), 0),
+            (Kind::Secret, "Secrets".to_owned(), 0),
+        ]
+    );
+
+    // An entry saved into the other vault changes its count, not the list.
+    core.entry()
+        .save(work, &login("Mail", "ops"))
+        .expect("save");
+    rig.settle(
+        |c| vault_rows(&vm(c))[3] == sidebar_row(RowKey::Vault(work), "Work", 2, 0),
+        WAIT,
+    );
+    assert_eq!(titles(&vm(&rig.guard(d))), ["Bank", "GitHub", "Visa"]);
+}
+
+#[test]
+fn fork_banner_names_device() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    for name in ["Work", "Home"] {
+        rig.core(d).vault().create(name).expect("create vault");
+    }
+    rig.settle(|c| c.ui.vaults.len() == 2, WAIT);
+    let named = PeerId([0x11; 32]);
+    let unnamed = PeerId([0xab; 32]);
+
+    let mut c = rig.guard(d);
+    assert_eq!(vm(&c).banners, []);
+    let forked = vec![
+        MemberInfo {
+            peer: named,
+            name: Some("Mac B".into()),
+            is_self: false,
+        },
+        MemberInfo {
+            peer: unnamed,
+            name: None,
+            is_self: false,
+        },
+    ];
+    c.ui.vaults[0].summary.forked = forked.clone();
+    let fork_banner = Banner {
+        subject: Some(format!("Mac B, {}", short(unnamed))),
+        text: FORK_TEXT.into(),
+        action: None,
+    };
+    assert_eq!(vm(&c).banners, std::slice::from_ref(&fork_banner));
+    // The same devices forked in a second vault: one banner.
+    c.ui.vaults[1].summary.forked = forked;
+    assert_eq!(vm(&c).banners, [fork_banner]);
+}
+
+#[test]
+fn lan_blocked_banner_shows_settings_path() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let me = rig.core(d).peer_id();
+    assert_eq!(
+        LOCAL_NETWORK_SETTINGS_URL,
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+    );
+    assert!(!vm(&rig.guard(d)).banners.contains(&lan_banner()));
+
+    // `CoreEvent::LanBlocked { blocked: true }`.
+    rig.net.set_lan_blocked(me, true);
+    rig.settle(|c| vm(c).banners.contains(&lan_banner()), WAIT);
+
+    // `node.lan_blocked()`, read again when events may be lost (start, R14).
+    rig.guard(d).ui.lan_blocked = false;
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::ReloadStatus]);
+    rig.settle(|c| vm(c).banners.contains(&lan_banner()), WAIT);
+
+    // Restored: the banner goes.
+    rig.net.set_lan_blocked(me, false);
+    rig.settle(|c| !vm(c).banners.contains(&lan_banner()), WAIT);
+}
+
+#[test]
+fn kind_filter_and_folder_filter_combine() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let core = rig.core(d).clone();
+    let work = core.vault().create("Work").expect("create vault");
+    let dev = folder("Dev");
+    for entry in [
+        dev.clone(),
+        in_folder(login("GitHub", "me"), &dev),
+        in_folder(card("Visa"), &dev),
+        login("Bank", "me"),
+    ] {
+        core.entry().save(work, &entry).expect("save");
+    }
+    rig.settle(|c| vm(c).rows.len() == 3, WAIT);
+
+    select(&rig, d, RowKey::Folder(work, dev.entry_id));
+    rig.settle(|c| titles(&vm(c)) == ["GitHub", "Visa"], WAIT);
+
+    // The kind filter applies to the loaded list at once: no core call.
+    select(&rig, d, RowKey::Kind(Kind::Login));
+    let shown = vm(&rig.guard(d));
+    assert_eq!(titles(&shown), ["GitHub"]);
+    assert_eq!(
+        shown.selected,
+        [
+            RowKey::Folder(work, dev.entry_id),
+            RowKey::Kind(Kind::Login)
+        ]
+    );
+
+    // A folder change keeps the kind filter.
+    select(&rig, d, RowKey::NoFolder(work));
+    rig.settle(|c| titles(&vm(c)) == ["Bank"], WAIT);
+    assert_eq!(
+        vm(&rig.guard(d)).selected,
+        [RowKey::NoFolder(work), RowKey::Kind(Kind::Login)]
+    );
+    select(&rig, d, RowKey::Kind(Kind::Card));
+    assert_eq!(titles(&vm(&rig.guard(d))), Vec::<String>::new());
+    // The selected kind again: the filter goes.
+    select(&rig, d, RowKey::Kind(Kind::Card));
+    assert_eq!(titles(&vm(&rig.guard(d))), ["Bank"]);
+    assert_eq!(rig.guard(d).ui.selected_kind, None);
+
+    select(&rig, d, RowKey::Vault(work));
+    rig.settle(|c| titles(&vm(c)) == ["Bank", "GitHub", "Visa"], WAIT);
+}
+
+#[test]
+fn search_spans_vaults_and_clears_selection() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let core = rig.core(d).clone();
+    let personal = core.vault().create("Personal").expect("create vault");
+    let work = core.vault().create("Work").expect("create vault");
+    let dev = folder("Dev");
+    let bank = in_folder(login("Bank of A", "me"), &dev);
+    core.entry().save(personal, &dev).expect("save");
+    core.entry().save(personal, &bank).expect("save");
+    core.entry()
+        .save(personal, &login("Other", "x"))
+        .expect("save");
+    core.entry()
+        .save(work, &login("bank card", "ops"))
+        .expect("save");
+    rig.settle(|c| vm(c).rows.len() == 2, WAIT);
+    // An item is open in the detail pane (Task 6 selects it).
+    rig.guard(d).ui.selected_entry = Some(bank.entry_id);
+
+    AppController::set_query(rig.ctl(d), &rig.handle(), "bank".into());
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.selected_entry, None, "a search clears the selection");
+        let shown = vm(&c);
+        assert!(shown.searching);
+        assert_eq!(shown.selected, [], "no sidebar row is highlighted");
+        assert_eq!(shown.status, None);
+    }
+    // Every vault and folder: core.search.
+    rig.settle(|c| vm(c).rows.len() == 2, WAIT);
+    let shown = vm(&rig.guard(d));
+    let found: Vec<(VaultId, String, String)> = shown
+        .rows
+        .iter()
+        .map(|r| (r.vault, r.title.clone(), r.subtitle.clone()))
+        .collect();
+    // Sorted by title, ignoring case (core).
+    assert_eq!(
+        found,
+        [
+            (work, "bank card".to_owned(), "ops".to_owned()),
+            (personal, "Bank of A".to_owned(), "me".to_owned()),
+        ]
+    );
+
+    // Each edit searches again; a slower result of an older query never shows.
+    AppController::set_query(rig.ctl(d), &rig.handle(), "ban".into());
+    AppController::set_query(rig.ctl(d), &rig.handle(), "oth".into());
+    rig.settle(|c| titles(&vm(c)) == ["Other"], WAIT);
+    thread::sleep(Duration::from_millis(200));
+    rig.drain();
+    assert_eq!(titles(&vm(&rig.guard(d))), ["Other"]);
+
+    // An empty query shows the list of the selection again.
+    AppController::set_query(rig.ctl(d), &rig.handle(), String::new());
+    let shown = vm(&rig.guard(d));
+    assert!(!shown.searching);
+    assert_eq!(titles(&shown), ["Bank of A", "Other"]);
+    assert_eq!(shown.selected, [RowKey::Vault(personal)]);
+
+    // A click in the sidebar ends a search.
+    AppController::set_query(rig.ctl(d), &rig.handle(), "bank".into());
+    select(&rig, d, RowKey::Vault(work));
+    assert_eq!(rig.guard(d).ui.query, "");
+    rig.settle(|c| titles(&vm(c)) == ["bank card"], WAIT);
+}
+
+#[test]
+fn paused_status_names_device_and_shows_toggle() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+    let unnamed = PeerId([0xab; 32]);
+
+    // As the dialing side sees it (only that side shows `Paused`, 1C notes 4 and 5).
+    let followups = rig.guard(d).handle_event(CoreEvent::SyncStatus {
+        vault: work,
+        status: SyncStatus::Paused {
+            relay_only: vec![
+                MemberInfo {
+                    peer: PeerId([0x11; 32]),
+                    name: Some("Mac B".into()),
+                    is_self: false,
+                },
+                MemberInfo {
+                    peer: unnamed,
+                    name: None,
+                    is_self: false,
+                },
+            ],
+        },
+    });
+    assert_eq!(followups, []);
+    assert_eq!(
+        vm(&rig.guard(d)).status,
+        Some(VaultStatusVm {
+            text: format!("Mac B, {}{PAUSED}", short(unnamed)),
+            detail: None,
+            warning: true,
+            show_relay_toggle: true,
+            allow_relay: false,
+        })
+    );
+
+    // The toggle: `set_allow_relay` off the UI thread, then the `VaultsChanged` reload.
+    AppController::set_allow_relay(rig.ctl(d), &rig.handle(), true);
+    rig.settle(
+        |c| {
+            vm(c)
+                .status
+                .is_some_and(|s| s.allow_relay && s.show_relay_toggle)
+        },
+        WAIT,
+    );
+    assert!(rig.core(d).vault().allow_relay(work).expect("allow relay"));
+
+    // In sync over the relay: the toggle stays, so it can be turned off again.
+    let _ = rig.guard(d).handle_event(CoreEvent::SyncStatus {
+        vault: work,
+        status: SyncStatus::InSync,
+    });
+    assert_eq!(
+        vm(&rig.guard(d)).status,
+        Some(VaultStatusVm {
+            text: IN_SYNC.into(),
+            detail: None,
+            warning: false,
+            show_relay_toggle: true,
+            allow_relay: true,
+        })
+    );
+}
+
+#[test]
+fn quarantine_banner_appears() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let core = rig.core(d).clone();
+    let work = core.vault().create("Work").expect("create vault");
+    rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+    assert_eq!(vm(&rig.guard(d)).banners, []);
+
+    // A record of another member that does not open under the vault key: quarantine.
+    let member = second_member(&core, work);
+    let record = foreign_record(
+        &member,
+        work,
+        &login("x", "y"),
+        hlc_now(),
+        1,
+        None,
+        &VaultKey::generate(),
+    );
+    insert_foreign_record(&core, work, &record);
+    assert_eq!(core.vault().quarantine_count(work).expect("count"), 1);
+
+    rig.settle(
+        |c| vm(c).banners == [text_banner(quarantine_text("Work"))],
+        WAIT,
+    );
+}
+
+#[test]
+fn no_relay_reason_shown_for_no_peers() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let core = rig.core(d).clone();
+    let work = core.vault().create("Work").expect("create vault");
+    rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+    let status = |c: &Ctl| vm(c).status.expect("the status of the selected vault");
+    assert_eq!(status(&rig.guard(d)).text, NO_PEERS);
+    assert_eq!(status(&rig.guard(d)).detail, None, "no other member");
+
+    // The relay check failed (`OnlineCheck`, R33): the reason shows.
+    rig.guard(d).set_relay_online(false);
+    assert_eq!(status(&rig.guard(d)).detail.as_deref(), Some(RELAY_DETAIL));
+    rig.guard(d).set_relay_online(true);
+    assert_eq!(status(&rig.guard(d)).detail, None);
+
+    // With another member, `NoPeers` may hide a relay-only path (1C final M3).
+    let _member = second_member(&core, work);
+    rig.settle(
+        |c| status(c).detail.as_deref() == Some(SLOW_PATH_DETAIL),
+        WAIT,
+    );
+    // The relay reason comes first.
+    rig.guard(d).set_relay_online(false);
+    assert_eq!(status(&rig.guard(d)).detail.as_deref(), Some(RELAY_DETAIL));
+}
+
+/// Two devices on one `MemNetwork`, the main window loaded on A. During a partition a third
+/// member's identity has seq 2 on A only (A's mark stays 0: seq 1 is missing), and seq 1 and an
+/// other seq 2 on B. After the heal B backfills A from seq 1, A's ingest finds two records under
+/// seq 2 (`ForkDetected`, with no `VaultsChanged`), and A's fork banner names the device.
+#[test]
+fn fork_detected_after_window_populated_shows_banner() {
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    // Known to A now, to B after the first sync.
+    let member = second_member(&a, vault);
+    let (pa, pb) = (a.peer_id(), b.peer_id());
+    let da = rig.add_core(a, dir_a);
+    let db = rig.add_core(b, dir_b);
+    rig.settle_on(
+        da,
+        |c| c.ui.selected_vault == Some(vault) && vm(c).status.is_some(),
+        WAIT,
+    );
+    assert_eq!(vm(&rig.guard(da)).banners, []);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !rig
+        .core(db)
+        .vault()
+        .members(vault)
+        .expect("members")
+        .iter()
+        .any(|m| m.peer == member.peer_id())
+    {
+        assert!(Instant::now() < deadline, "B did not learn the member");
+        rig.drain();
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    rig.net.set_reachable(pa, pb, false);
+    let vk = vault_key(rig.core(da), vault);
+    let stamp = Hlc {
+        wall_ms: TEST_NOW_MS,
+        counter: 1,
+    };
+    for (d, seq, title) in [(da, 2, "from A"), (db, 1, "first"), (db, 2, "from B")] {
+        let record = foreign_record(&member, vault, &login(title, "m"), stamp, seq, None, &vk);
+        insert_foreign_record(rig.core(d), vault, &record);
+    }
+    rig.settle_on(da, |c| titles(&vm(c)) == ["from A"], WAIT);
+    assert_eq!(vm(&rig.guard(da)).banners, []);
+
+    rig.net.set_reachable(pa, pb, true);
+    rig.node(da).sync_now();
+    rig.node(db).sync_now();
+    let fork_banner = Banner {
+        subject: Some(short(member.peer_id())),
+        text: FORK_TEXT.into(),
+        action: None,
+    };
+    rig.settle_on(
+        da,
+        |c| vm(c).banners == std::slice::from_ref(&fork_banner),
+        Duration::from_secs(20),
+    );
+}
+
+#[test]
+fn damage_and_missing_sync_key_warnings() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle(
+        |c| c.ui.selected_vault == Some(work) && c.ui.diagnostics.is_some(),
+        WAIT,
+    );
+    assert_eq!(vm(&rig.guard(d)).banners, []);
+
+    // The topic-key item is gone from the key store; the next unlock reads the diagnostics.
+    rig.core(d).lock();
+    rig.settle(|c| c.ui.page == Page::Lock, WAIT);
+    KeyStore::Memory(rig.keystore(d).clone())
+        .delete(&format!("topic-key/{}", work.to_hex()))
+        .expect("delete the topic key");
+    rig.core(d).unlock(PASSWORD).expect("unlock");
+    rig.settle(
+        |c| vm(c).banners == [text_banner(missing_key_text("Work"))],
+        WAIT,
+    );
+
+    // Each kind of damage gives the window warning.
+    let mut c = rig.guard(d);
+    let damaged = [
+        Diagnostics {
+            unreadable_vaults: vec![VaultId::random()],
+            ..Diagnostics::default()
+        },
+        Diagnostics {
+            damaged_vaults: vec![work],
+            ..Diagnostics::default()
+        },
+        Diagnostics {
+            damaged_entries: 2,
+            ..Diagnostics::default()
+        },
+        Diagnostics {
+            skipped_rows: 1,
+            ..Diagnostics::default()
+        },
+    ];
+    for diagnostics in damaged {
+        c.ui.diagnostics = Some(diagnostics.clone());
+        assert_eq!(
+            vm(&c).banners,
+            [text_banner(DAMAGE_TEXT.into())],
+            "{diagnostics:?}"
+        );
+    }
+    c.ui.diagnostics = Some(Diagnostics::default());
+    assert_eq!(vm(&c).banners, []);
+}
+
+/// R33: the relay poll asks the `OnlineCheck` with 5 s first, and its result applies also after
+/// a new session (relay status is not session state).
+#[test]
+fn relay_poll_result_survives_a_new_session() {
+    let mut rig = TestRig::new();
+    let (asked_tx, asked) = mpsc::channel::<Duration>();
+    let asked_tx = Mutex::new(asked_tx);
+    let online: OnlineCheck = Arc::new(
+        move |timeout: Duration| -> Pin<Box<dyn Future<Output = bool> + Send>> {
+            let _ = asked_tx.lock().unwrap().send(timeout);
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                false
+            })
+        },
+    );
+    let d = rig.add_device_with("Mac A", KdfParams::TEST, online, true);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.settle(|c| c.ui.page == Page::Main, WAIT);
+
+    AppController::start_relay_poll(rig.ctl(d), &rig.handle());
+    assert_eq!(
+        asked.recv_timeout(WAIT).expect("the first check"),
+        Duration::from_secs(5)
+    );
+    // A lock while the check runs.
+    rig.guard(d).lock();
+    rig.settle(|c| c.ui.relay_online == Some(false), WAIT);
+    assert!(
+        asked.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the next check waits 60 s"
+    );
+}
+
+/// R34: `Syncing` for longer than the limit shows the slow-sync line; a one-shot timer per
+/// `Syncing` re-renders when the limit is reached.
+#[test]
+fn long_syncing_shows_detail_after_its_timer() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle(
+        |c| c.ui.selected_vault == Some(work) && vm(c).status.is_some(),
+        WAIT,
+    );
+    let renders = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    {
+        let mut c = rig.guard(d);
+        c.slow_sync_after = Duration::from_millis(300);
+        let renders = Arc::clone(&renders);
+        c.set_on_change(move || renders.lock().unwrap().push(Instant::now()));
+    }
+
+    let since = Instant::now();
+    let followups = rig.guard(d).handle_event(CoreEvent::SyncStatus {
+        vault: work,
+        status: SyncStatus::Syncing,
+    });
+    assert_eq!(followups, [Followup::SlowSyncCheck]);
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    let status = |c: &Ctl| vm(c).status.expect("the status");
+    assert_eq!(status(&rig.guard(d)).text, "Syncing…");
+    assert_eq!(status(&rig.guard(d)).detail, None);
+
+    rig.settle(
+        |_| {
+            renders
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| *t >= since + Duration::from_millis(300))
+        },
+        WAIT,
+    );
+    assert_eq!(
+        status(&rig.guard(d)).detail.as_deref(),
+        Some(SLOW_SYNC_DETAIL)
+    );
+
+    // Any other status ends it.
+    let followups = rig.guard(d).handle_event(CoreEvent::SyncStatus {
+        vault: work,
+        status: SyncStatus::InSync,
+    });
+    assert_eq!(followups, []);
+    assert_eq!(status(&rig.guard(d)).detail, None);
+}
+
+#[test]
+fn create_vault_checks_name_and_selects_it() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    rig.guard(d).open_create_vault();
+    let error = |c: &Ctl| c.ui.create_vault.as_ref().and_then(|f| f.error.clone());
+
+    for (name, message) in [
+        (String::new(), "Enter a vault name.".to_owned()),
+        (
+            "x".repeat(513),
+            "This name is too long (513 of 512 bytes).".to_owned(),
+        ),
+    ] {
+        AppController::create_vault(rig.ctl(d), &rig.handle(), name);
+        assert_eq!(error(&rig.guard(d)), Some(message));
+    }
+    assert!(
+        rig.core(d).vault().list().expect("list").is_empty(),
+        "a refused name calls no core"
+    );
+
+    // 512 bytes is the limit; the new vault is selected.
+    let name = "é".repeat(256);
+    AppController::create_vault(rig.ctl(d), &rig.handle(), name.clone());
+    assert!(
+        rig.guard(d)
+            .ui
+            .create_vault
+            .as_ref()
+            .is_some_and(|f| f.busy)
+    );
+    rig.settle(
+        |c| c.ui.create_vault.is_none() && vm(c).list_title == name,
+        WAIT,
+    );
+    let id = rig.core(d).vault().list().expect("list")[0].id;
+    assert_eq!(rig.guard(d).ui.selected_vault, Some(id));
+}
+
+/// Task 3 m9 and R35: a reload that a lock raced ends with `Err(Locked)`; it changes nothing
+/// and shows no toast. This device has no event pump, so its `Locked` event never starts a new
+/// session and the completions apply in the session they started in.
+#[test]
+fn reloads_that_race_a_lock_change_nothing() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device_with("Mac A", KdfParams::TEST, always_online(), false);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.core(d)
+        .entry()
+        .save(work, &login("Bank", "me"))
+        .expect("save");
+    rig.guard(d).ui.page = Page::Main;
+    AppController::run_followups(
+        rig.ctl(d),
+        &rig.handle(),
+        vec![Followup::ReloadAll, Followup::Diagnostics],
+    );
+    rig.settle(
+        |c| vm(c).rows.len() == 1 && c.ui.diagnostics.is_some(),
+        WAIT,
+    );
+    AppController::set_query(rig.ctl(d), &rig.handle(), "ban".into());
+    rig.settle(|c| vm(c).rows.len() == 1, WAIT);
+    let before = vm(&rig.guard(d));
+
+    rig.core(d).lock();
+    AppController::run_followups(
+        rig.ctl(d),
+        &rig.handle(),
+        vec![
+            Followup::ReloadAll,
+            Followup::ReloadVaults,
+            Followup::ReloadRows(work),
+            Followup::ReloadSummary(work),
+            Followup::Diagnostics,
+        ],
+    );
+    thread::sleep(Duration::from_millis(500));
+    rig.drain();
+    let c = rig.guard(d);
+    assert_eq!(c.ui.toast, None, "no toast");
+    assert!(c.ui.diagnostics.is_some(), "the diagnostics stay");
+    assert_eq!(vm(&c), before, "nothing changed");
+}
+
+/// `EntryRow.subtitle`: the username of a Login (Task 5 interface).
+#[test]
+fn entry_rows_carry_kind_and_subtitle() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let entry = login("Bank", "me");
+    rig.core(d).entry().save(work, &entry).expect("save");
+    rig.settle(|c| vm(c).rows.len() == 1, WAIT);
+    assert_eq!(
+        vm(&rig.guard(d)).rows,
+        [EntryRow {
+            vault: work,
+            id: entry.entry_id,
+            kind: Kind::Login,
+            title: "Bank".into(),
+            subtitle: "me".into(),
+            lost_version: false,
+        }]
     );
 }

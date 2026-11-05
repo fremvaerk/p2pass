@@ -1,0 +1,101 @@
+import { Theme } from "../theme.slint";
+import { StatusItem } from "../main_model.slint";
+import { IconButton } from "buttons.slint";
+import { ClippedText } from "clipped_text.slint";
+import { Toggle } from "toggle.slint";
+
+// The sync status line of the selected vault (§2, §8): a dot, the status text (it can name
+// devices: plain text that elides), "?" for the "About sync" sheet, the relayed-sync toggle
+// while it applies, and the detail line under it.
+export component StatusLine inherits Rectangle {
+    in property <StatusItem> status;
+    callback help();
+    callback set-allow-relay(bool);
+
+    background: root.status.warning ? Theme.warning-bg : Theme.bg;
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            min-height: 24px;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.status.warning ? Theme.warning-text : (root.status.text == "In sync" ? Theme.accent : Theme.secondary);
+                }
+            }
+
+            ClippedText {
+                horizontal-stretch: 1;
+                max-width: self.preferred-width;
+                min-width: 40px;
+                text: root.status.text;
+                text-color: root.status.warning ? Theme.warning-text : Theme.text;
+                font-size: 13px;
+                font-weight: 500;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    text: "?";
+                    label: "About sync";
+                    clicked => {
+                        root.help();
+                    }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            if root.status.show-toggle: HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 8px;
+
+                relay-label := Text {
+                    text: "Allow relayed sync (still end-to-end encrypted)";
+                    color: root.status.warning ? Theme.warning-text : Theme.text;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Toggle {
+                        checked: root.status.allow-relay;
+                        label: relay-label.text;
+                        toggled(on) => {
+                            root.set-allow-relay(on);
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.status.detail != "": Text {
+            text: root.status.detail;
+            color: root.status.warning ? Theme.warning-text : Theme.secondary;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+}

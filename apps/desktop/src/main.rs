@@ -2,7 +2,7 @@
 //!
 //! Order: refuse a build with core test features (R6), the data directory, the single-instance
 //! lock (R20), the core, the window, the runtime, the transport, the `Node`, the controller and
-//! the bridge; then the event loop and the quit sequence (1C carry-forward).
+//! the bridge, the relay poll; then the event loop and the quit sequence (1C carry-forward).
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("p2pass-desktop is a macOS app (phase 1)");
@@ -92,6 +92,8 @@ fn run() -> Result<(), String> {
         online_check(&transport),
     )));
     bridge::install(&app, Arc::clone(&ctl), &rt);
+    // R33: the relay check, 5 s once, then 2 s every 60 s; it ends at the runtime shutdown.
+    AppController::start_relay_poll(&ctl, &rt.handle());
 
     let quit = Rc::new(Quit(Cell::new(Some(QuitParts {
         rt,

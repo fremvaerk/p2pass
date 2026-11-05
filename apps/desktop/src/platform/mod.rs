@@ -6,8 +6,8 @@ pub mod terminate;
 
 pub use device_name::device_name;
 
-use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-use objc2_foundation::NSString;
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use objc2_foundation::{NSString, NSURL};
 
 /// What [`activate_other_instance`] found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,4 +35,11 @@ pub fn activate_other_instance(bundle_id: &str) -> Activation {
         Some(_) => Activation::Refused,
         None => Activation::NotFound,
     }
+}
+
+/// Opens `url` with the app that handles it (`NSWorkspace openURL:`): a System Settings pane
+/// for an `x-apple.systempreferences:` URL. False when macOS could not open it.
+pub fn open_url(url: &str) -> bool {
+    NSURL::URLWithString(&NSString::from_str(url))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
 }

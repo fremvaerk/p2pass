@@ -1,0 +1,40 @@
+import { Theme } from "../theme.slint";
+
+// A modal sheet: the window dims behind a centred card with a title and the children. Clicks
+// on the dimmed part do nothing (the sheet closes through its own buttons).
+export component Sheet inherits Rectangle {
+    in property <string> title;
+    in property <length> card-width: 420px;
+
+    background: Theme.scrim;
+
+    // Takes the clicks meant for the window behind.
+    TouchArea { }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(root.card-width, parent.width - 48px);
+        height: column.preferred-height;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.border-strong;
+        background: Theme.card;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+
+        column := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 600;
+            }
+
+            @children
+        }
+    }
+}

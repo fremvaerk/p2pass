@@ -19,8 +19,8 @@ zeroize = "1.9.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSHost", "NSNotification", "NSOperation", "NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSHost", "NSNotification", "NSOperation", "NSString", "NSURL"] }
 
 [dev-dependencies]
 # The headless snapshot harness (tests/snapshots.rs). `default-features = false`, or this entry
@@ -29,7 +29,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 slint = { version = "1.18", default-features = false, features = ["std", "renderer-software"] }
 # Test features of the core: a test build of this crate sets `TEST_FEATURES_ENABLED`, and
 # `main` refuses to start (R6). `scripts/check.sh` checks that the normal build has none.
-p2pass-core = { path = "../../crates/core", features = ["mem-transport"] }
+# `testutil` (Task 5): the fixtures that make a quarantine and a fork in tests/controller.rs.
+p2pass-core = { path = "../../crates/core", features = ["mem-transport", "testutil"] }
 # The element search of the `PasswordField` checks in tests/snapshots.rs (R8). Pinned to the
 # Slint version: it uses Slint internals. It needs the debug info that build.rs turns on in
 # debug builds.

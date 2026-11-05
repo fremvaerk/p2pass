@@ -1,0 +1,28 @@
+// One line of text that elides at the right and never draws outside its box. Names can be 512
+// bytes, emoji or right-to-left text (Review Focus 5): a right-to-left line that the renderer
+// does not elide is cut at the box edge instead of running over its neighbours. In a layout it
+// asks for its text's width and can shrink to `min-width`.
+export component ClippedText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color;
+    in property <length> font-size: 13px;
+    in property <int> font-weight: 400;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+
+    clip: true;
+    preferred-width: inner.preferred-width;
+    preferred-height: inner.preferred-height;
+    min-height: inner.preferred-height;
+
+    inner := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}

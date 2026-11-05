@@ -1,0 +1,59 @@
+import { Theme } from "../theme.slint";
+
+// An on/off switch. It shows `checked` as the controller has it; a click asks for the other
+// value (`toggled`) and does not flip by itself, so the switch never shows a state that the
+// controller did not confirm. A property set from Rust never calls `toggled` (Task 3 m7).
+export component Toggle inherits Rectangle {
+    in property <bool> checked;
+    // The accessible name.
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Theme.accent : Theme.switch-off;
+    opacity: root.enabled ? 1 : 0.5;
+
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled(!root.checked);
+        }
+    }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 2px : 2px;
+        y: 2px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: #FFFFFF;
+        animate x { duration: 120ms; }
+    }
+}

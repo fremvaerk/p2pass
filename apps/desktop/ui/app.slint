@@ -4,13 +4,13 @@
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { LockPage } from "lock.slint";
+import { MainPage } from "main.slint";
+import { BannerItem, EntryItem, MainState, SidebarItem, StatusItem } from "main_model.slint";
 import { OnboardingPage } from "onboarding.slint";
-import { PrimaryButton } from "widgets/buttons.slint";
-import { Wordmark } from "widgets/wordmark.slint";
 import { Session } from "session.slint";
 
 // For the bridge (`bridge::render`).
-export { Session }
+export { Session, MainState, SidebarItem, EntryItem, StatusItem, BannerItem }
 
 // The page the controller shows (`controller::Page`).
 export enum Page {
@@ -38,7 +38,7 @@ export component AppWindow inherits Window {
     // The message under the onboarding fields; empty for none.
     in property <string> setup-error;
     // The toast (a core call that failed with no message of its own); empty for none. The lock
-    // and onboarding pages show it in their message row; Task 5 shows it on the main window.
+    // and onboarding pages show it in their message row, the main window at its bottom.
     in property <string> toast;
 
     callback setup(string, string);
@@ -75,23 +75,13 @@ export component AppWindow inherits Window {
         }
     }
 
-    // The main window's placeholder until Task 5.
-    if root.page == Page.main: VerticalLayout {
+    // The main window (Task 5); its models are in the `MainState` global.
+    if root.page == Page.main: MainPage {
         width: 100%;
         height: 100%;
-        alignment: center;
-        spacing: 24px;
-        Wordmark { }
-        HorizontalLayout {
-            alignment: center;
-            PrimaryButton {
-                width: 120px;
-                text: "Lock";
-                secondary: true;
-                clicked => {
-                    root.lock();
-                }
-            }
+        toast: root.toast;
+        lock => {
+            root.lock();
         }
     }
 }

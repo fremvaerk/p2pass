@@ -1,0 +1,72 @@
+// What the main window shows (Task 5). The bridge (`bridge::render_main`) maps the
+// controller's `MainVm` into the `MainState` global, and wires its callbacks to the
+// controller. No `changed` handler on these properties calls back into Rust (Task 3 m7).
+
+// One sidebar row (`controller::SidebarRow`). `key` is `RowKey::token()`; `depth` 1 indents a
+// folder or "No folder" under its vault.
+export struct SidebarItem {
+    key: string,
+    label: string,
+    count: string,
+    depth: int,
+    selected: bool,
+}
+
+// One row of the entry list (`controller::EntryRow`). `kind` is `Kind::as_u8()` (it picks the
+// tile colour), `letter` the tile's letter.
+export struct EntryItem {
+    key: string,
+    title: string,
+    subtitle: string,
+    kind: int,
+    letter: string,
+    lost-version: bool,
+    selected: bool,
+}
+
+// The status line of the selected vault (`controller::VaultStatusVm`); `shown` false: none.
+export struct StatusItem {
+    shown: bool,
+    text: string,
+    detail: string,
+    warning: bool,
+    show-toggle: bool,
+    allow-relay: bool,
+}
+
+// A warning banner (`controller::Banner`). `subject`: device names (plain text that elides);
+// `action`: the button label, empty for none; `action-id`: what the button does.
+export struct BannerItem {
+    subject: string,
+    text: string,
+    action: string,
+    action-id: string,
+}
+
+export global MainState {
+    in property <[SidebarItem]> vault-rows;
+    in property <[SidebarItem]> kind-rows;
+    in property <[EntryItem]> entries;
+    in property <string> list-title;
+    in property <string> list-subtitle;
+    // What the list says when it has no row.
+    in property <string> empty-text;
+    in property <bool> searching;
+    in property <bool> has-vaults;
+    in property <StatusItem> status;
+    in property <[BannerItem]> banners;
+    in property <bool> create-vault-open;
+    in property <bool> create-vault-busy;
+    in property <string> create-vault-error;
+    // The search field's text: the user edits it, the bridge renders the controller's query.
+    in-out property <string> query;
+
+    callback select-row(string);
+    callback search-edited(string);
+    callback open-create-vault();
+    callback cancel-create-vault();
+    callback create-vault(string);
+    callback set-allow-relay(bool);
+    callback banner-action(string);
+    callback dismiss-toast();
+}

@@ -37,11 +37,19 @@ use tokio::sync::broadcast::error::RecvError;
 use zeroize::Zeroizing;
 
 use crate::core_api::{
-    CoreEvent, EntryId, FolderFilter, JoinRequestId, Kind, LockState, Node, Sas, Transport, VaultId,
+    CoreEvent, Diagnostics, EntryId, EntrySummary, FolderFilter, JoinRequestId, Kind, LockState,
+    Node, Sas, Transport, VaultId,
 };
 use crate::runtime::RtHandle;
 
 mod lock;
+mod vaults;
+
+pub use vaults::{
+    Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, RowKey,
+    SLOW_SYNC_AFTER, SidebarRow, SyncMap, VaultStatusVm, VaultSync, VaultView, device_label,
+    status_detail, vault_status_vm,
+};
 
 /// How the controller asks "is the home relay connected?" (`IrohTransport::online`; tests:
 /// always true).
@@ -60,10 +68,7 @@ type Finish<C> = fn(&mut C) -> Vec<Followup>;
 
 pub struct AppController<T: Transport> {
     node: Node<T>,
-    #[expect(
-        dead_code,
-        reason = "Task 9 asks for the relay before it makes an invite"
-    )]
+    /// The relay poll (R33, `start_relay_poll`); Task 9 asks it before it makes an invite.
     online: OnlineCheck,
     epoch: Epoch,
     /// Set by the bridge (`set_on_change`); tests have none.
@@ -71,6 +76,18 @@ pub struct AppController<T: Transport> {
     /// A `lock()` came while a setup ran (R28): the lock runs when the setup ends. It survives
     /// `new_session()`.
     lock_after_setup: bool,
+    /// How long `Syncing` lasts before the slow-sync line shows (R34): `SLOW_SYNC_AFTER`;
+    /// tests make it short.
+    pub slow_sync_after: Duration,
+    /// The reads of the list models, one at a time each (`vaults.rs`). They end in any session.
+    loads: vaults::Loads,
+    /// Counts the `SyncStatus` and `LanBlocked` events, so a status read that an event
+    /// overtook does not apply (`vaults.rs`).
+    status_events: u64,
+    /// The `status_events` value of the last `LanBlocked` event.
+    lan_event: u64,
+    /// A vault this session created: selected when the vault list shows it.
+    new_vault: Option<VaultId>,
     pub ui: UiState,
 }
 
@@ -84,11 +101,24 @@ pub struct Epoch(pub u64);
 /// bridge runs them with `run_followups` after it drops the guard. Later tasks add variants.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Followup {
+    /// The vault list, the sync status and (through the vault list) the list of the selection.
     ReloadAll,
+    /// The vault list: summaries, folders, counts.
     ReloadVaults,
+    /// Entries of this vault changed: the counts, the list if it shows this vault, the search.
     ReloadRows(VaultId),
+    /// The summary of this vault (a fork, `ForkDetected`): the vault list.
     ReloadSummary(VaultId),
+    /// The LAN state and the sync status of each vault (`node.lan_blocked`, `sync_status`).
     ReloadStatus,
+    /// The list of the selected vault and folder (`entry().list`).
+    LoadList,
+    /// The search of the current query (`core.search`).
+    Search,
+    /// `core.diagnostics()` (R7, Task 4a).
+    Diagnostics,
+    /// The one-shot timer of a new `Syncing` (R34): a render when `slow_sync_after` has passed.
+    SlowSyncCheck,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -115,8 +145,22 @@ pub struct UiState {
     pub modals: VecDeque<Modal>,
     pub toast: Option<String>,
     pub busy: bool,
-    /// The last `OnlineCheck` result; `None` before the first (Task 5).
+    /// The last `OnlineCheck` result; `None` before the first (R33). Not session state.
     pub relay_online: Option<bool>,
+    /// The vault list of the sidebar, sorted by name (Task 5).
+    pub vaults: Vec<VaultView>,
+    /// The list of the selected vault and folder, before the kind filter.
+    pub rows: Vec<EntrySummary>,
+    /// The search results of `query` (every vault and folder).
+    pub results: Vec<EntrySummary>,
+    /// The last `core.diagnostics()` of this session (R7).
+    pub diagnostics: Option<Diagnostics>,
+    /// The open "New vault" dialog.
+    pub create_vault: Option<CreateVaultForm>,
+    /// The sync status of each vault. Not session state: sync runs while locked.
+    pub sync: SyncMap,
+    /// The macOS Local Network permission is denied (SQ32). Not session state.
+    pub lan_blocked: bool,
     /// The message under the onboarding fields: an empty or mismatched password, or a failed
     /// setup.
     pub setup_error: Option<String>,
@@ -144,6 +188,13 @@ impl UiState {
             toast: None,
             busy: false,
             relay_online: None,
+            vaults: Vec::new(),
+            rows: Vec::new(),
+            results: Vec::new(),
+            diagnostics: None,
+            create_vault: None,
+            sync: SyncMap::new(),
+            lan_blocked: false,
             setup_error: None,
             lock_error: None,
             setup_in_flight: false,
@@ -258,6 +309,11 @@ impl<T: Transport> AppController<T> {
             epoch: Epoch(0),
             on_change: None,
             lock_after_setup: false,
+            slow_sync_after: SLOW_SYNC_AFTER,
+            loads: vaults::Loads::default(),
+            status_events: 0,
+            lan_event: 0,
+            new_vault: None,
             ui: UiState::new(page),
         }
     }
@@ -290,9 +346,9 @@ impl<T: Transport> AppController<T> {
                     return Vec::new();
                 }
                 // The `VaultsChanged` / `QuarantineChanged` of unlock processing came before
-                // this event; the full reload covers them.
+                // this event; the full reload covers them. R7: the diagnostics of the unlock.
                 self.ui.page = Page::Main;
-                vec![Followup::ReloadAll]
+                vec![Followup::ReloadAll, Followup::Diagnostics]
             }
             CoreEvent::EntriesChanged { vault } | CoreEvent::QuarantineChanged { vault, .. } => {
                 if main {
@@ -301,9 +357,10 @@ impl<T: Transport> AppController<T> {
                     Vec::new()
                 }
             }
-            // Task 5 drops the status of a vault that is no longer listed in this reload, and
-            // Task 9 reloads Settings → Devices.
-            CoreEvent::VaultsChanged => vec![Followup::ReloadVaults],
+            // The vault list drops the status of a vault that is no longer listed; Task 9
+            // reloads Settings → Devices. R7: a vault came or went, so the diagnostics too
+            // (while locked both answer `Err(Locked)`, a no-op, R35).
+            CoreEvent::VaultsChanged => vec![Followup::ReloadVaults, Followup::Diagnostics],
             CoreEvent::ForkDetected { vault, .. } => {
                 // Core sends no `VaultsChanged` with it. The summary refreshes the fork banner
                 // (Task 5) and the own-identity warning near the edit controls (Task 6). While
@@ -314,8 +371,12 @@ impl<T: Transport> AppController<T> {
                     Vec::new()
                 }
             }
-            // Task 5: the vault's status line, and the window banner.
-            CoreEvent::SyncStatus { .. } | CoreEvent::LanBlocked { .. } => Vec::new(),
+            // The vault's status line, and the window banner; also while locked.
+            CoreEvent::SyncStatus { vault, status } => self.on_sync_status(vault, status),
+            CoreEvent::LanBlocked { blocked } => {
+                self.on_lan_blocked(blocked);
+                Vec::new()
+            }
             CoreEvent::JoinConfirm {
                 request,
                 device_name,
@@ -368,8 +429,10 @@ impl<T: Transport> AppController<T> {
         self.page_followups()
     }
 
-    /// Selection (vault, folder, kind, entry), query, revealed value, edit form, list models,
-    /// every modal and the toast (it can name an entry).
+    /// Selection (vault, folder, kind, entry), query, revealed value, edit form, list models
+    /// (vault list, rows, search results, diagnostics, the name dialog), every modal and the
+    /// toast (it can name an entry). The sync status, the LAN state and the relay check stay:
+    /// they are not session state.
     pub fn clear_entry_state(&mut self) {
         let ui = &mut self.ui;
         ui.selected_vault = None;
@@ -382,7 +445,11 @@ impl<T: Transport> AppController<T> {
         ui.edit = None;
         ui.modals.clear();
         ui.toast = None;
-        // Task 5: the list models.
+        ui.vaults.clear();
+        ui.rows.clear();
+        ui.results.clear();
+        ui.diagnostics = None;
+        ui.create_vault = None;
     }
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,
@@ -395,6 +462,7 @@ impl<T: Transport> AppController<T> {
     fn new_session(&mut self) {
         self.epoch = Epoch(self.epoch.0 + 1);
         self.clear_entry_state();
+        self.new_vault = None;
         // The field of the lock screen (and of onboarding) is enabled again: it is `!busy`.
         self.ui.busy = false;
         self.ui.lock_error = None;
@@ -409,11 +477,11 @@ impl<T: Transport> AppController<T> {
     }
 
     /// What a page loads when it comes back without its events (start, R14): `ReloadStatus`
-    /// always, `ReloadAll` only on the main window.
+    /// always, `ReloadAll` and the diagnostics (R7) only on the main window.
     pub(crate) fn page_followups(&self) -> Vec<Followup> {
         let mut followups = vec![Followup::ReloadStatus];
         if self.ui.page == Page::Main {
-            followups.push(Followup::ReloadAll);
+            followups.extend([Followup::ReloadAll, Followup::Diagnostics]);
         }
         followups
     }
@@ -444,8 +512,9 @@ impl<T: Transport> AppController<T> {
     /// `dispatch_blocking`, plus `finish`: it runs in every completion of the call, also a stale
     /// one and after a panic (not when the runtime shuts down), under the guard and before the
     /// epoch check; it does not see the result. It is for state that ends with the call whatever
-    /// the session: the setup in flight (R28). Its followups run with those of `apply`. When
-    /// `finish` starts a new session, `apply` is skipped as for any stale result.
+    /// the session: the setup in flight (R28), a read of a list model in flight (`vaults.rs`).
+    /// Its followups run with those of `apply`. When `finish` starts a new session, `apply` is
+    /// skipped as for any stale result.
     pub(crate) fn dispatch_blocking_finally<R: Send + 'static>(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
@@ -535,65 +604,26 @@ impl<T: Transport> AppController<T> {
         }
     }
 
-    /// Runs each followup through `dispatch_blocking` (every reload is a synchronous core
-    /// read). The caller does not hold the guard.
-    ///
-    /// Task 3 has no view models, so each completion only drops what it read; Task 5 maps the
-    /// results into the vault list, the rows, the status lines and the banners. Background
-    /// reloads do not set `busy`.
+    /// Runs each followup. Every reload is a synchronous core read through
+    /// `dispatch_blocking_finally`, at most one at a time per list model (`vaults.rs`); the
+    /// completions map the results into the vault list, the rows, the search, the status lines
+    /// and the banners. Background reloads do not set `busy`. The caller does not hold the
+    /// guard.
     pub fn run_followups(this: &Arc<Mutex<Self>>, rt: &RtHandle, followups: Vec<Followup>) {
-        if followups.is_empty() {
-            return;
-        }
-        let (node, selected) = {
-            let c = Self::guard(this);
-            (c.node.clone(), c.ui.selected_vault)
-        };
         for followup in followups {
-            let node = node.clone();
             match followup {
-                // Task 5: the vault list and the rows of the selected vault (and the
-                // diagnostics, Task 4a).
-                Followup::ReloadAll | Followup::ReloadVaults => Self::dispatch_blocking(
-                    this,
-                    rt,
-                    move || node.core().vault().list(),
-                    |_, _vaults| Vec::new(),
-                ),
-                // Task 5: the rows of the selected vault only. `list` takes about 85 ms at
-                // 10,000 entries (1A carry-forward).
-                Followup::ReloadRows(vault) if selected == Some(vault) => Self::dispatch_blocking(
-                    this,
-                    rt,
-                    move || node.core().entry().list(vault, FolderFilter::All),
-                    |_, _rows| Vec::new(),
-                ),
-                Followup::ReloadRows(_) => {}
-                // Task 5: the fork banner of `vault`; Task 6: the own-identity warning.
-                Followup::ReloadSummary(vault) => Self::dispatch_blocking(
-                    this,
-                    rt,
-                    move || {
-                        let vaults = node.core().vault().list();
-                        vaults.map(|all| all.into_iter().find(|v| v.id == vault))
-                    },
-                    |_, _summary| Vec::new(),
-                ),
-                // Task 5: the LAN banner and the status line of each vault. While locked the
-                // vault list is `Err(Locked)`, so only the LAN state loads.
-                Followup::ReloadStatus => Self::dispatch_blocking(
-                    this,
-                    rt,
-                    move || {
-                        let vaults = node.core().vault().list().unwrap_or_default();
-                        let status: Vec<_> = vaults
-                            .iter()
-                            .map(|v| (v.id, node.sync_status(v.id)))
-                            .collect();
-                        (node.lan_blocked(), status)
-                    },
-                    |_, _status| Vec::new(),
-                ),
+                Followup::ReloadAll => {
+                    Self::load_vaults(this, rt);
+                    Self::load_status(this, rt);
+                }
+                // Task 6: the summary also holds the own-identity warning.
+                Followup::ReloadVaults | Followup::ReloadSummary(_) => Self::load_vaults(this, rt),
+                Followup::ReloadRows(vault) => Self::entries_changed(this, rt, vault),
+                Followup::ReloadStatus => Self::load_status(this, rt),
+                Followup::LoadList => Self::load_list(this, rt),
+                Followup::Search => Self::load_search(this, rt),
+                Followup::Diagnostics => Self::load_diagnostics(this, rt),
+                Followup::SlowSyncCheck => Self::slow_sync_timer(this, rt),
             }
         }
     }

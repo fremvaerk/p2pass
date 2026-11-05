@@ -1,0 +1,102 @@
+import { Theme } from "../theme.slint";
+
+// A one-line text input: the search field and the vault name. Not for passwords: those use
+// `PasswordField` (R8). The inner `TextInput` is the accessible node, labelled `label`.
+//
+// `edited` and `accepted` come only from the user's typing; a property set from Rust (the
+// bridge renders `text`) calls neither (Task 3 review m7).
+export component TextField inherits Rectangle {
+    // The accessible label, also the placeholder.
+    in property <string> label;
+    // A short hint at the right end ("⌘K"); empty for none.
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> has-error: false;
+    in-out property <string> text <=> input.text;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted(string);
+
+    forward-focus: input;
+
+    min-width: 120px;
+    height: 32px;
+    border-radius: 8px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: root.has-error ? Theme.danger : (input.has-focus ? Theme.accent : Theme.border-strong);
+    background: Theme.card;
+    opacity: root.enabled ? 1 : 0.5;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 6px;
+
+        // The visible part of the input: a long text scrolls inside it.
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            Text {
+                width: 100%;
+                height: 100%;
+                text: input.text == "" && input.preedit-text == "" ? root.label : "";
+                color: Theme.secondary;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            input := TextInput {
+                property <length> scroll-x;
+
+                x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.scroll-x));
+                width: max(parent.width - self.text-cursor-width, self.preferred-width);
+                height: 100%;
+                vertical-alignment: center;
+                single-line: true;
+                font-size: 13px;
+                color: Theme.text;
+                selection-background-color: Theme.accent-soft;
+                selection-foreground-color: Theme.text;
+                enabled: root.enabled;
+                accessible-label: root.label;
+
+                cursor-position-changed(position) => {
+                    if position.x + self.scroll-x < 0px {
+                        self.scroll-x = -position.x;
+                    } else if position.x + self.scroll-x > parent.width - self.text-cursor-width {
+                        self.scroll-x = parent.width - position.x - self.text-cursor-width;
+                    }
+                }
+
+                edited => {
+                    root.edited(self.text);
+                }
+
+                accepted => {
+                    root.accepted(self.text);
+                }
+            }
+        }
+
+        if root.hint != "": Rectangle {
+            width: hint-text.preferred-width + 10px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+
+            hint-text := Text {
+                text: root.hint;
+                color: Theme.secondary;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
+}

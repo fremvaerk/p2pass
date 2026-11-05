@@ -38,7 +38,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
-use p2pass_desktop::{AppWindow, Page, Session};
+use p2pass_desktop::bridge;
+use p2pass_desktop::controller::{
+    Banner, BannerAction, CreateVaultForm, EntryRow, MainVm, RowKey, SidebarRow, VaultStatusVm,
+};
+use p2pass_desktop::core_api::{EntryId, Kind, VaultId};
+use p2pass_desktop::{AppWindow, MainState, Page, Session};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
     Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
@@ -109,8 +114,6 @@ fn main() {
     OPTIONS.set(options).expect("options are set once");
     slint::platform::set_platform(Box::new(Headless)).expect("the Slint platform is set once");
 
-    // The main window's placeholder until Task 5 (the self-test below reads its golden).
-    snapshot("empty_window", |app| app.set_page(Page::Main));
     snapshot("onboarding", |app| app.set_page(Page::Onboarding));
     snapshot("lock", |app| app.set_page(Page::Lock));
     snapshot("lock-wrong-password", |app| {
@@ -133,6 +136,30 @@ fn main() {
         },
     );
 
+    // Task 5: the main window.
+    snapshot("main-empty", |app| show_main(app, &empty_vm()));
+    snapshot("main-two-vaults", |app| show_main(app, &two_vaults_vm()));
+    snapshot("main-paused", |app| show_main(app, &paused_vm()));
+    snapshot("main-forked", |app| show_main(app, &forked_vm()));
+    snapshot("main-lan-blocked", |app| show_main(app, &lan_blocked_vm()));
+    snapshot("main-diagnostics", |app| show_main(app, &diagnostics_vm()));
+    // The name dialog over the empty window, with the message of a refused name.
+    snapshot("main-create-vault", |app| {
+        show_main(
+            app,
+            &MainVm {
+                create_vault: Some(CreateVaultForm {
+                    error: Some("This name is too long (513 of 512 bytes).".into()),
+                    busy: false,
+                }),
+                ..empty_vm()
+            },
+        )
+    });
+    // Review Focus 5: 512-byte names, emoji and right-to-left text elide; rows keep their
+    // height and nothing overlaps.
+    snapshot("long_names_elide", |app| show_main(app, &long_names_vm()));
+
     check("comparison_self_test", comparison_self_test);
     check(
         "password_field_hides_text_from_accessibility",
@@ -143,14 +170,17 @@ fn main() {
         "password_field_clears_on_new_session",
         password_field_clears_on_new_session,
     );
+    check("command_k_focuses_search", command_k_focuses_search);
     finish();
 }
 
-/// R19: the comparison sees small content of `empty_window-light`: its accent bar (96×6 pixels)
+/// R19: the comparison sees small content of `lock-light` (the main window's placeholder that
+/// this check used before is gone since Task 5): its wordmark's accent bar (96×6 pixels)
 /// recoloured, and the text of its wordmark removed (only the rows above the bar change: the
-/// wordmark is the only thing there, so the check is about removed text alone).
+/// wordmark is the only thing there, so the check is about removed text alone). The recolour
+/// keeps to the rows of the bar: the Unlock button below it has the accent colour too.
 fn comparison_self_test() -> Result<String, String> {
-    let (width, height, golden) = read_png(&golden_path("empty_window-light"))?;
+    let (width, height, golden) = read_png(&golden_path("lock-light"))?;
     let accent = [0x0E, 0x7C, 0x66];
     let background = [0xFF, 0xFF, 0xFF];
     let near = |px: &[u8; 4], rgb: [u8; 3]| {
@@ -158,15 +188,26 @@ fn comparison_self_test() -> Result<String, String> {
             .zip(rgb)
             .all(|(a, b)| a.abs_diff(b) <= CHANNEL_TOLERANCE)
     };
+    let has_accent = |line: &[u8]| line.as_chunks::<4>().0.iter().any(|px| near(px, accent));
 
     let same = differing_pixels(&golden, &golden);
     if same != 0 {
         return Err(format!("the golden differs from itself in {same} pixels"));
     }
 
+    let row = width as usize * 4;
+    let Some(bar_top) = golden.chunks(row).position(has_accent) else {
+        return Err("the golden has no accent bar".into());
+    };
+    let bar_rows = golden[bar_top * row..]
+        .chunks(row)
+        .take_while(|line| has_accent(line))
+        .count();
+    let bar_bytes = bar_top * row..(bar_top + bar_rows) * row;
+
     let mut recoloured = golden.clone();
     let mut accent_pixels = 0;
-    for px in recoloured.as_chunks_mut::<4>().0 {
+    for px in recoloured[bar_bytes].as_chunks_mut::<4>().0 {
         if near(px, accent) {
             px[..3].copy_from_slice(&[0xFF, 0x00, 0x00]);
             accent_pixels += 1;
@@ -179,13 +220,6 @@ fn comparison_self_test() -> Result<String, String> {
         ));
     }
 
-    let row = width as usize * 4;
-    let Some(bar_top) = golden
-        .chunks(row)
-        .position(|line| line.as_chunks::<4>().0.iter().any(|px| near(px, accent)))
-    else {
-        return Err("the golden has no accent bar".into());
-    };
     let mut no_text = golden.clone();
     for px in no_text[..bar_top * row].as_chunks_mut::<4>().0 {
         if !near(px, background) {
@@ -197,9 +231,323 @@ fn comparison_self_test() -> Result<String, String> {
         return Err(format!("a removed wordmark text passes: {text} differ"));
     }
     Ok(format!(
-        " ({width}x{height} golden: recoloured accent bar {bar} pixels, removed wordmark text \
-         above row {bar_top} {text} pixels > {MAX_DIFFERING_PIXELS})"
+        " ({width}x{height} golden: recoloured accent bar {bar} pixels in {bar_rows} rows, \
+         removed wordmark text above row {bar_top} {text} pixels > {MAX_DIFFERING_PIXELS})"
     ))
+}
+
+// ------------------------------------------------------------------------ main window
+
+/// Shows the main window with `vm`, through the bridge's own mapping (`bridge::render_main`).
+fn show_main(app: &AppWindow, vm: &MainVm) {
+    app.set_page(Page::Main);
+    bridge::render_main(app, vm);
+}
+
+/// Fixed ids: they are keys only, nothing draws them.
+fn vault_id(n: u8) -> VaultId {
+    VaultId([n; 32])
+}
+
+fn entry_id(n: u8) -> EntryId {
+    EntryId([n; 16])
+}
+
+fn row(key: RowKey, label: &str, count: usize, depth: u8) -> SidebarRow {
+    SidebarRow {
+        key,
+        label: label.into(),
+        count,
+        depth,
+    }
+}
+
+/// The "Kinds" section with these counts (Logins, Passkeys, Cards, Identities, SSH keys,
+/// Secrets).
+fn kinds(counts: [usize; 6]) -> Vec<SidebarRow> {
+    let kinds = [
+        (Kind::Login, "Logins"),
+        (Kind::Passkey, "Passkeys"),
+        (Kind::Card, "Cards"),
+        (Kind::Identity, "Identities"),
+        (Kind::SshKey, "SSH keys"),
+        (Kind::Secret, "Secrets"),
+    ];
+    kinds
+        .into_iter()
+        .zip(counts)
+        .map(|((kind, label), count)| row(RowKey::Kind(kind), label, count, 0))
+        .collect()
+}
+
+fn entry(vault: VaultId, n: u8, kind: Kind, title: &str, subtitle: &str) -> EntryRow {
+    EntryRow {
+        vault,
+        id: entry_id(n),
+        kind,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        lost_version: false,
+    }
+}
+
+fn status(text: &str) -> VaultStatusVm {
+    VaultStatusVm {
+        text: text.into(),
+        detail: None,
+        warning: false,
+        show_relay_toggle: false,
+        allow_relay: false,
+    }
+}
+
+fn warning(subject: Option<&str>, text: &str) -> Banner {
+    Banner {
+        subject: subject.map(Into::into),
+        text: text.into(),
+        action: None,
+    }
+}
+
+/// Unlocked, no vault yet.
+fn empty_vm() -> MainVm {
+    MainVm {
+        sidebar: kinds([0; 6]),
+        selected: Vec::new(),
+        searching: false,
+        list_title: "No vault".into(),
+        list_subtitle: String::new(),
+        empty_text: "Create a vault to store your items.".into(),
+        rows: Vec::new(),
+        selected_entry: None,
+        status: None,
+        banners: Vec::new(),
+        create_vault: None,
+    }
+}
+
+/// "Personal" (two folders) selected, "Work" below it, in sync.
+fn two_vaults_vm() -> MainVm {
+    let (personal, work) = (vault_id(1), vault_id(2));
+    MainVm {
+        sidebar: [
+            row(RowKey::Vault(personal), "Personal", 5, 0),
+            row(RowKey::Folder(personal, entry_id(10)), "Dev", 2, 1),
+            row(RowKey::Folder(personal, entry_id(11)), "Finance", 1, 1),
+            row(RowKey::NoFolder(personal), "No folder", 2, 1),
+            row(RowKey::Vault(work), "Work", 3, 0),
+            row(RowKey::NoFolder(work), "No folder", 3, 1),
+        ]
+        .into_iter()
+        .chain(kinds([2, 1, 1, 0, 0, 1]))
+        .collect(),
+        selected: vec![RowKey::Vault(personal)],
+        searching: false,
+        list_title: "Personal".into(),
+        list_subtitle: "All items · 5 items".into(),
+        empty_text: "No items here.".into(),
+        rows: vec![
+            entry(personal, 1, Kind::Login, "Bank", "you@example.com"),
+            entry(personal, 2, Kind::Card, "Debit card", "Card"),
+            entry(
+                personal,
+                3,
+                Kind::Secret,
+                "Deploy secrets",
+                "env file, keystore",
+            ),
+            entry(personal, 4, Kind::Login, "GitHub", "your-handle"),
+            entry(personal, 5, Kind::Passkey, "Linear", "linear.app"),
+        ],
+        selected_entry: Some(entry_id(4)),
+        status: Some(status("In sync")),
+        banners: Vec::new(),
+        create_vault: None,
+    }
+}
+
+/// "Work" selected; its other device is reachable only through a relay.
+fn paused_vm() -> MainVm {
+    let (personal, work) = (vault_id(1), vault_id(2));
+    MainVm {
+        sidebar: [
+            row(RowKey::Vault(personal), "Personal", 5, 0),
+            row(RowKey::NoFolder(personal), "No folder", 5, 1),
+            row(RowKey::Vault(work), "Work", 2, 0),
+            row(RowKey::NoFolder(work), "No folder", 2, 1),
+        ]
+        .into_iter()
+        .chain(kinds([2, 0, 0, 0, 0, 0]))
+        .collect(),
+        selected: vec![RowKey::Vault(work)],
+        searching: false,
+        list_title: "Work".into(),
+        list_subtitle: "All items · 2 items".into(),
+        empty_text: "No items here.".into(),
+        rows: vec![
+            entry(work, 1, Kind::Login, "AWS console", "you@example.com"),
+            entry(work, 2, Kind::Login, "VPN", "ops"),
+        ],
+        selected_entry: None,
+        status: Some(VaultStatusVm {
+            text: "Mac mini reachable only via relay — sync paused".into(),
+            detail: None,
+            warning: true,
+            show_relay_toggle: true,
+            allow_relay: false,
+        }),
+        banners: Vec::new(),
+        create_vault: None,
+    }
+}
+
+/// A forked device identity in "Work", and a quarantine in "Personal".
+fn forked_vm() -> MainVm {
+    MainVm {
+        banners: vec![
+            warning(
+                None,
+                "Some items in Personal could not be read on this device.",
+            ),
+            warning(
+                Some("Mac B"),
+                "This device identity is in use on two computers. Remove p2pass data on one \
+                 of them and pair it again.",
+            ),
+        ],
+        ..paused_vm_in_sync()
+    }
+}
+
+/// `paused_vm` with "Work" in sync.
+fn paused_vm_in_sync() -> MainVm {
+    MainVm {
+        status: Some(status("In sync")),
+        ..paused_vm()
+    }
+}
+
+/// The window banner of a blocked Local Network permission.
+fn lan_blocked_vm() -> MainVm {
+    MainVm {
+        banners: vec![Banner {
+            subject: None,
+            text: "LAN sync is blocked by macOS settings. Allow p2pass in System Settings → \
+                   Privacy & Security → Local Network."
+                .into(),
+            action: Some(BannerAction::OpenLocalNetworkSettings),
+        }],
+        ..two_vaults_vm()
+    }
+}
+
+/// The damage warning, a missing sync key, and the relay reason under "No other device online".
+fn diagnostics_vm() -> MainVm {
+    MainVm {
+        banners: vec![
+            warning(
+                None,
+                "Some data on this Mac could not be read. Your other devices still hold it.",
+            ),
+            warning(
+                None,
+                "Work cannot sync on this Mac: its sync key is missing from the keychain.",
+            ),
+        ],
+        status: Some(VaultStatusVm {
+            detail: Some(
+                "No relay server is reachable from this network, so devices on other networks \
+                 cannot be found. Devices on this network still sync."
+                    .into(),
+            ),
+            ..status("No other device online")
+        }),
+        ..paused_vm()
+    }
+}
+
+/// The longest text the core takes (512 bytes) in every name, with emoji and Arabic.
+fn long_names_vm() -> MainVm {
+    let (arabic, latin) = (vault_id(1), vault_id(2));
+    let fit = |unit: &str| -> String {
+        let mut text = String::new();
+        while text.len() + unit.len() <= 512 {
+            text.push_str(unit);
+        }
+        text
+    };
+    let arabic_name = fit("خزنة العائلة ");
+    let latin_name = fit("A very long vault name ");
+    let emoji_folder = fit("🔐 Ordner 📁 ");
+    let long_title = fit("Extremely long item title ");
+    let device = fit("MacBook Pro of somebody ");
+    MainVm {
+        sidebar: [
+            row(RowKey::Vault(arabic), &arabic_name, 12_345, 0),
+            row(RowKey::Folder(arabic, entry_id(10)), &emoji_folder, 999, 1),
+            row(RowKey::NoFolder(arabic), "No folder", 11_346, 1),
+            row(RowKey::Vault(latin), &latin_name, 3, 0),
+            row(RowKey::NoFolder(latin), "No folder", 3, 1),
+        ]
+        .into_iter()
+        .chain(kinds([12_000, 45, 100, 50, 50, 100]))
+        .collect(),
+        selected: vec![
+            RowKey::Folder(arabic, entry_id(10)),
+            RowKey::Kind(Kind::Login),
+        ],
+        searching: false,
+        list_title: arabic_name.clone(),
+        list_subtitle: format!("{emoji_folder} · Logins · 999 items"),
+        empty_text: "No items here.".into(),
+        rows: vec![
+            entry(arabic, 1, Kind::Login, &long_title, &fit("user.name+tag")),
+            entry(arabic, 2, Kind::Login, "🏦 Bank 🇩🇰 💳", "🙂"),
+            entry(arabic, 3, Kind::Login, &fit("حساب البنك "), &fit("مستخدم ")),
+            entry(arabic, 4, Kind::Secret, &fit("密钥 "), &fit("field name, ")),
+        ],
+        selected_entry: Some(entry_id(1)),
+        status: Some(VaultStatusVm {
+            text: format!("{device} reachable only via relay — sync paused"),
+            detail: None,
+            warning: true,
+            show_relay_toggle: true,
+            allow_relay: true,
+        }),
+        banners: vec![warning(
+            Some(&device),
+            "This device identity is in use on two computers. Remove p2pass data on one of \
+             them and pair it again.",
+        )],
+        create_vault: None,
+    }
+}
+
+/// ⌘K focuses the search field (§8): typed text reaches it only after ⌘K, and each edit goes to
+/// the `search-edited` callback (the controller searches on it).
+fn command_k_focuses_search() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &two_vaults_vm());
+    settle();
+    let edits = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.global::<MainState>().on_search_edited({
+        let edits = Rc::clone(&edits);
+        move |query| edits.borrow_mut().push(query.into())
+    });
+    type_text(&app, "x");
+    if !edits.borrow().is_empty() {
+        return Err(format!(
+            "before ⌘K the typing reached the search: {:?}",
+            edits.borrow()
+        ));
+    }
+    command(&app, "k");
+    type_text(&app, "bank");
+    if *edits.borrow() != ["b", "ba", "ban", "bank"] {
+        return Err(format!("after ⌘K the search got {:?}", edits.borrow()));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (no edit before ⌘K; after it each key edits the search)".into())
 }
 
 // ------------------------------------------------------------------------ PasswordField

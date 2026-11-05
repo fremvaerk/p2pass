@@ -1,0 +1,87 @@
+import { Theme } from "../theme.slint";
+import { BannerItem } from "../main_model.slint";
+import { PrimaryButton } from "buttons.slint";
+import { ClippedText } from "clipped_text.slint";
+
+// A warning banner over the list: an optional subject line (device names from other devices:
+// plain text that elides, never styled text), the message (at most three lines), and an
+// optional button.
+export component BannerView inherits Rectangle {
+    in property <BannerItem> item;
+    callback action(string);
+
+    background: Theme.warning-bg;
+    accessible-role: groupbox;
+    accessible-label: root.item.text;
+
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border-width: 2px;
+                border-color: Theme.warning-text;
+
+                Text {
+                    text: "!";
+                    color: Theme.warning-text;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+
+            if root.item.subject != "": ClippedText {
+                min-width: 24px;
+                text: root.item.subject;
+                text-color: Theme.warning-text;
+                font-size: 13px;
+                font-weight: 600;
+            }
+
+            Text {
+                text: root.item.text;
+                color: Theme.warning-text;
+                font-size: 12px;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: 48px;
+            }
+        }
+
+        if root.item.action != "": VerticalLayout {
+            alignment: center;
+            PrimaryButton {
+                width: 176px;
+                text: root.item.action;
+                secondary: true;
+                clicked => {
+                    root.action(root.item.action-id);
+                }
+            }
+        }
+    }
+
+    // The line under the banner.
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+}

@@ -1,0 +1,416 @@
+// The main window (§8, Task 5): a toolbar with the search, then three panes — the sidebar
+// (vaults with their folders and "No folder", and the kinds), the entry list, and the detail
+// pane (Task 6). Banners and the status line of the selected vault sit over the list and the
+// detail. Layout, styling and bindings only: `MainState` comes from the controller.
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { MainState } from "main_model.slint";
+import { BannerView } from "widgets/banner.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
+import { IconButton, PrimaryButton } from "widgets/buttons.slint";
+import { EntryRowView, SidebarRowView } from "widgets/rows.slint";
+import { Sheet } from "widgets/sheet.slint";
+import { StatusLine } from "widgets/status_line.slint";
+import { TextField } from "widgets/text_field.slint";
+
+// The heading of a sidebar section.
+component SectionTitle inherits Text {
+    color: Theme.secondary;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    vertical-alignment: center;
+}
+
+export component MainPage inherits Rectangle {
+    // The toast (a failure with no message of its own); empty for none.
+    in property <string> toast;
+    // The explicit lock (the toolbar's Lock button; Task 11 adds ⌘L and the menu item).
+    callback lock();
+
+    // The "About sync" sheet: static text, so its open state lives here.
+    property <bool> about-open: false;
+    property <bool> naming: MainState.create-vault-open;
+
+    background: Theme.bg;
+
+    init => {
+        keys.focus();
+    }
+
+    // A closed sheet takes the focus with it: ⌘K works again. Slint-only handlers: they call
+    // no Rust callback (Task 3 m7).
+    changed about-open => {
+        if !self.about-open {
+            keys.focus();
+        }
+    }
+    changed naming => {
+        if !self.naming {
+            keys.focus();
+        }
+    }
+
+    // ⌘K (Slint's `control` is ⌘ on macOS) focuses the search, also from inside a field.
+    keys := FocusScope {
+        capture-key-pressed(event) => {
+            if event.modifiers.control && (event.text == "k" || event.text == "K") {
+                search.focus();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // The toolbar.
+            Rectangle {
+                height: 52px;
+                background: Theme.toolbar;
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 12px;
+
+                    Text {
+                        width: 200px;
+                        text: "p2pass";
+                        color: Theme.text;
+                        font-size: 15px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        search := TextField {
+                            width: 420px;
+                            label: "Search all vaults";
+                            hint: "⌘K";
+                            text <=> MainState.query;
+                            edited(text) => {
+                                MainState.search-edited(text);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    HorizontalLayout {
+                        width: 200px;
+                        alignment: end;
+                        VerticalLayout {
+                            alignment: center;
+                            PrimaryButton {
+                                width: 72px;
+                                text: "Lock";
+                                secondary: true;
+                                clicked => {
+                                    root.lock();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            HorizontalLayout {
+                // The sidebar.
+                sidebar := Rectangle {
+                    width: 232px;
+                    background: Theme.sidebar;
+
+                    Flickable {
+                        content-height: max(self.height, sidebar-column.preferred-height);
+
+                        sidebar-column := VerticalLayout {
+                            width: sidebar.width;
+                            alignment: start;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 14px;
+                            padding-bottom: 14px;
+                            spacing: 2px;
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-bottom: 4px;
+                                SectionTitle {
+                                    horizontal-stretch: 1;
+                                    text: "VAULTS";
+                                }
+                                IconButton {
+                                    text: "+";
+                                    label: "New vault";
+                                    clicked => {
+                                        MainState.open-create-vault();
+                                    }
+                                }
+                            }
+
+                            for item in MainState.vault-rows: SidebarRowView {
+                                item: item;
+                                clicked => {
+                                    MainState.select-row(item.key);
+                                }
+                            }
+
+                            Rectangle {
+                                height: 18px;
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-bottom: 4px;
+                                height: 26px;
+                                SectionTitle {
+                                    text: "KINDS";
+                                }
+                            }
+
+                            for item in MainState.kind-rows: SidebarRowView {
+                                item: item;
+                                clicked => {
+                                    MainState.select-row(item.key);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    width: 1px;
+                    background: Theme.border;
+                }
+
+                // The list and the detail, under the banners and the status line.
+                VerticalLayout {
+                    horizontal-stretch: 1;
+
+                    for banner in MainState.banners: BannerView {
+                        item: banner;
+                        action(id) => {
+                            MainState.banner-action(id);
+                        }
+                    }
+
+                    if MainState.status.shown: StatusLine {
+                        status: MainState.status;
+                        help => {
+                            root.about-open = true;
+                        }
+                        set-allow-relay(on) => {
+                            MainState.set-allow-relay(on);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+
+                        // The entry list.
+                        Rectangle {
+                            width: 320px;
+                            background: Theme.bg;
+
+                            VerticalLayout {
+                                VerticalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 14px;
+                                    padding-bottom: 10px;
+                                    spacing: 3px;
+
+                                    ClippedText {
+                                        min-width: 24px;
+                                        text: MainState.list-title;
+                                        text-color: Theme.text;
+                                        font-size: 18px;
+                                        font-weight: 600;
+                                    }
+
+                                    ClippedText {
+                                        min-width: 24px;
+                                        text: MainState.list-subtitle;
+                                        text-color: Theme.secondary;
+                                        font-size: 12px;
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.border;
+                                }
+
+                                if MainState.entries.length == 0: VerticalLayout {
+                                    vertical-stretch: 1;
+                                    alignment: center;
+                                    padding: 24px;
+                                    spacing: 14px;
+
+                                    Text {
+                                        text: MainState.empty-text;
+                                        color: Theme.secondary;
+                                        font-size: 13px;
+                                        wrap: word-wrap;
+                                        horizontal-alignment: center;
+                                    }
+
+                                    if !MainState.has-vaults && !MainState.searching: HorizontalLayout {
+                                        alignment: center;
+                                        PrimaryButton {
+                                            width: 140px;
+                                            text: "New vault";
+                                            clicked => {
+                                                MainState.open-create-vault();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if MainState.entries.length > 0: ListView {
+                                    vertical-stretch: 1;
+                                    for entry in MainState.entries: Rectangle {
+                                        height: 54px;
+                                        EntryRowView {
+                                            x: 8px;
+                                            y: 1px;
+                                            width: parent.width - 16px;
+                                            item: entry;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 1px;
+                            background: Theme.border;
+                        }
+
+                        // The detail pane (Task 6).
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: Theme.detail-bg;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if MainState.create-vault-open: Sheet {
+        title: "New vault";
+
+        name := TextField {
+            label: "Vault name";
+            enabled: !MainState.create-vault-busy;
+            has-error: MainState.create-vault-error != "";
+            init => {
+                self.focus();
+            }
+            accepted(text) => {
+                MainState.create-vault(text);
+            }
+        }
+
+        if MainState.create-vault-error != "": Text {
+            text: MainState.create-vault-error;
+            color: Theme.danger;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+
+            PrimaryButton {
+                width: 96px;
+                text: "Cancel";
+                secondary: true;
+                clicked => {
+                    MainState.cancel-create-vault();
+                }
+            }
+
+            PrimaryButton {
+                width: 96px;
+                text: MainState.create-vault-busy ? "Creating…" : "Create";
+                enabled: !MainState.create-vault-busy;
+                clicked => {
+                    MainState.create-vault(name.text);
+                }
+            }
+        }
+    }
+
+    if root.about-open: Sheet {
+        title: "About sync";
+        card-width: 520px;
+
+        for paragraph in [
+            "Relayed sync is off by default. When two of your devices find no direct path to each other, a relay server can pass the data between them. It stays end-to-end encrypted. Both devices must turn on \"Allow relayed sync\" for the vault.",
+            "\"LAN sync is blocked by macOS settings\" means that macOS does not let p2pass find your devices on this network. p2pass still syncs over the internet. Allow p2pass in System Settings → Privacy & Security → Local Network.",
+            "On a very slow connection (below about 21 KB/s) sync restarts often and can take long.",
+            "Sync can be slow or fail for some devices when more than 4 of your devices share one public IP address, when you share more than 32 vaults with one device, or when more than about 16 devices share one IPv6 network.",
+            "After a device leaves a vault over a relayed path, it can still show as 'reachable only via relay' until a direct path appears.",
+        ]: Text {
+            text: paragraph;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            PrimaryButton {
+                width: 96px;
+                text: "Done";
+                clicked => {
+                    root.about-open = false;
+                }
+            }
+        }
+    }
+
+    if root.toast != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 20px;
+        width: min(toast-text.preferred-width + 32px, parent.width - 80px);
+        height: 36px;
+        border-radius: 18px;
+        background: Theme.text;
+        accessible-role: button;
+        accessible-label: root.toast;
+        accessible-action-default => {
+            MainState.dismiss-toast();
+        }
+
+        TouchArea {
+            clicked => {
+                MainState.dismiss-toast();
+            }
+        }
+
+        toast-text := ClippedText {
+            x: 16px;
+            width: parent.width - 32px;
+            text: root.toast;
+            text-color: Theme.bg;
+            font-size: 13px;
+        }
+    }
+}
