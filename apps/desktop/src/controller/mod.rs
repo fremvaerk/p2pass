@@ -160,6 +160,9 @@ pub struct AppController<T: Transport> {
     devices_reads: u64,
     /// R98: the front join request and when it became the front one (`note_front`).
     front_request: Option<(JoinRequestId, Instant)>,
+    /// R100: goes up with each successful leave: a vault-list read or a search that started
+    /// before it is dropped when it ends (it can still hold the left vault).
+    read_fence: u64,
     pub ui: UiState,
 }
 
@@ -565,6 +568,7 @@ impl<T: Transport> AppController<T> {
             devices_token: 0,
             devices_reads: 0,
             front_request: None,
+            read_fence: 0,
             ui: UiState::new(page),
         }
     }

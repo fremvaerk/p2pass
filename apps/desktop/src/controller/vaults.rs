@@ -26,7 +26,8 @@
 //!   asked for: the event is newer.
 //!
 //! A result `Err(Locked)` of any of them is a no-op (Task 3 m9, R35): a lock raced the call, and
-//! its `Locked` event shows the lock screen.
+//! its `Locked` event shows the lock screen. A vault-list read or a search that a successful leave
+//! overtook is dropped (R100, `read_fence`): fresh ones follow the leave.
 //!
 //! The relay poll (R33) and the sync status are not session state: they stay across a lock.
 //! The list models go with every new session (`clear_entry_state`), and so do the slow-sync
@@ -1184,19 +1185,25 @@ impl<T: Transport> AppController<T> {
     }
 
     pub(super) fn load_vaults(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (token, core, asked) = {
+        let (token, core, asked, fence) = {
             let mut c = Self::guard(this);
             let Some(token) = c.loads.start(LoadKind::Vaults) else {
                 return;
             };
-            (token, c.node.core().clone(), c.status_events)
+            (token, c.node.core().clone(), c.status_events, c.read_fence)
         };
         Self::dispatch_blocking_finally(
             this,
             rt,
             move || read_vaults(&core),
             move |c| c.loads.end(LoadKind::Vaults, token),
-            move |c, result| c.apply_vaults(asked, result),
+            move |c, result| {
+                // R100: a leave came since the read started: it can still hold the left vault.
+                if c.read_fence != fence {
+                    return Vec::new();
+                }
+                c.apply_vaults(asked, result)
+            },
         );
     }
 
@@ -1306,7 +1313,7 @@ impl<T: Transport> AppController<T> {
     }
 
     pub(super) fn load_search(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (token, core, query) = {
+        let (token, core, query, fence) = {
             let mut c = Self::guard(this);
             if c.ui.query.is_empty() {
                 return;
@@ -1314,7 +1321,12 @@ impl<T: Transport> AppController<T> {
             let Some(token) = c.loads.start(LoadKind::Search) else {
                 return;
             };
-            (token, c.node.core().clone(), c.ui.query.clone())
+            (
+                token,
+                c.node.core().clone(),
+                c.ui.query.clone(),
+                c.read_fence,
+            )
         };
         let asked = query.clone();
         Self::dispatch_blocking_finally(
@@ -1322,7 +1334,14 @@ impl<T: Transport> AppController<T> {
             rt,
             move || core.search(&query),
             move |c| c.loads.end(LoadKind::Search, token),
-            move |c, result| c.apply_search(&asked, result),
+            move |c, result| {
+                // R100: a leave came since the search started: it can still hold the left
+                // vault's rows.
+                if c.read_fence != fence {
+                    return Vec::new();
+                }
+                c.apply_search(&asked, result)
+            },
         );
     }
 

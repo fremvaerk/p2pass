@@ -7441,3 +7441,66 @@ fn prompts_go_behind_join_requests() {
     assert!(c.join_confirm_vm().is_some(), "the request shows");
     assert_eq!(c.confirm_vm(), None);
 }
+
+/// R100: a successful leave makes every vault-list read and every search that started before it
+/// stale: delivered after the leave, neither brings the left vault, its sidebar row or its search
+/// rows back; fresh reads follow.
+#[test]
+fn a_leave_fences_older_reads() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let home = rig.core(d).vault().create("Home").expect("create vault");
+    rig.core(d)
+        .entry()
+        .save(work, &login("Bank", "me"))
+        .expect("save");
+    rig.core(d)
+        .entry()
+        .save(home, &login("Bank card", "me"))
+        .expect("save");
+    load_main(&rig, d);
+    assert_eq!(vault_ids(&rig.guard(d)).len(), 2);
+
+    // A search and a vault-list read, read before the leave; their completions wait.
+    AppController::set_query(rig.ctl(d), &rig.handle(), "bank".into());
+    let search = rig
+        .jobs
+        .recv_timeout(WAIT)
+        .expect("the search's completion");
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::ReloadVaults]);
+    let vaults = rig
+        .jobs
+        .recv_timeout(WAIT)
+        .expect("the vault read's completion");
+
+    AppController::leave_vault(rig.ctl(d), &rig.handle(), work);
+    let left = rig.jobs.recv_timeout(WAIT).expect("the leave's completion");
+    left();
+    assert_eq!(
+        vault_ids(&rig.guard(d)),
+        [home],
+        "the leave took the vault out"
+    );
+    search();
+    vaults();
+    {
+        let c = rig.guard(d);
+        assert_eq!(
+            vault_ids(&c),
+            [home],
+            "an older vault read does not bring it back"
+        );
+        assert!(
+            c.ui.results.iter().all(|r| r.vault != work),
+            "an older search does not bring its rows back"
+        );
+    }
+    // The fresh reads.
+    rig.settle_on(
+        d,
+        |c| c.reads().idle && c.ui.results.len() == 1 && vault_ids(c) == [home],
+        WAIT,
+    );
+    assert!(rig.guard(d).ui.results.iter().all(|r| r.vault == home));
+}

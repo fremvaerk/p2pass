@@ -4,7 +4,8 @@
 //! *vault*? This Mac deletes its copy. Other devices keep the vault." Its confirm runs
 //! `node.leave(vault)` on `dispatch` (up to 30 s: the node first ends the vault's sessions). While
 //! it runs, the vault's "Invite a device…" and "Leave vault…" are disabled and refused. A success
-//! takes the vault out of the window at once (its `VaultsChanged` reload follows): the selection
+//! takes the vault out of the window at once, and makes older vault-list reads and searches stale
+//! (R100: fresh ones follow; core's `VaultsChanged` reloads too): the selection
 //! goes to the first remaining vault's "All items" (or the no-vault window), and the detail, the
 //! form, the folder and move sheets, the confirmations and the invite sheet of the vault close.
 //! `Transport(Timeout)` (a session of the vault did not end; the call may already have cut its
@@ -166,8 +167,23 @@ impl<T: Transport> AppController<T> {
         Vec::new()
     }
 
-    /// `vault` is gone: out of the window now, with everything that shows it.
+    /// `vault` is gone: out of the window now, with everything that shows it. R100: the
+    /// vault-list reads and searches that started before are dropped when they end (they can
+    /// still hold the vault); a fresh vault read, and a fresh search when a query is active,
+    /// follow.
     fn vault_left(&mut self, vault: VaultId) -> Vec<Followup> {
+        self.read_fence += 1;
+        let mut followups = vec![Followup::ReloadVaults];
+        if !self.ui.query.is_empty() {
+            followups.push(Followup::Search);
+        }
+        followups.extend(self.window_without(vault));
+        followups
+    }
+
+    /// The window without `vault`: its status, its rows, its detail, form, sheets and
+    /// confirmations; the selection moves to the first remaining vault.
+    fn window_without(&mut self, vault: VaultId) -> Vec<Followup> {
         // A left vault gets no final `SyncStatus` (1B carry-forward).
         self.slow_timers.end(vault);
         let ui = &mut self.ui;
