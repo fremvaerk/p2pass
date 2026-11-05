@@ -21,8 +21,7 @@ qrcode = { version = "0.14.1", default-features = false }
 # Reads the invite QR code in a camera frame (Task 10, `qr::decode`; Task 9's test reads `qr::encode`
 # back with it). No default features: they add the `image` crate's decoders.
 rqrr = { version = "0.11.0", default-features = false }
-# The gray frame type of `qr::decode` (Task 10). No default features: no image file formats. The
-# camera crate uses the same version.
+# The gray frame type of `qr::decode` (Task 10). No default features: no image file formats.
 image = { version = "0.25.10", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -36,13 +35,14 @@ libc = "0.2.191"
 block2 = "0.6.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSRunningApplication", "NSWorkspace"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSHost", "NSNotification", "NSOperation", "NSString", "NSURL"] }
-# The camera of "Scan QR" (Task 10, `platform::camera`): AVFoundation only. No default features:
-# they add an MJPEG decoder (a C library); the scanner asks for YUYV frames.
-nokhwa = { version = "0.10.11", default-features = false, features = ["input-avfoundation"] }
-# nokhwa's AVFoundation layer, for what nokhwa does not export: the camera permission (status and
-# request) and the formats of a device.
-nokhwa-bindings-macos = "0.2.4"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSDictionary", "NSError", "NSHost", "NSNotification", "NSOperation", "NSString", "NSURL", "NSValue"] }
+# The camera of "Scan QR" (Task 10, R114: `platform::camera` captures through AVFoundation directly):
+# the capture session, its video output and delegate protocol, the camera permission; the frames'
+# sample and pixel buffers; the delegate's serial queue.
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-media", "objc2-core-video", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVMediaFormat"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-video", "CMBase", "CMSampleBuffer"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
 
 [dev-dependencies]
 # The headless snapshot harness (tests/snapshots.rs). `default-features = false`, or this entry

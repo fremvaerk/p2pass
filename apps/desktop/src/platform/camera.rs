@@ -1,51 +1,66 @@
 //! The camera of the join sheet's "Scan QR" (Task 10; spec §8: "join (scan QR via camera …)"):
-//! AVFoundation through nokhwa, and the macOS camera permission. Nothing here knows about the
-//! controller: the bridge wires a [`Scanner`] to the window and the controller (R107).
+//! AVFoundation directly (R114, objc2-av-foundation), and the macOS camera permission. Nothing
+//! here knows about the controller: the bridge wires a [`Scanner`] to the window and the
+//! controller (R107).
 //!
-//! Threads (R108). A scanner has one worker thread, `p2pass-camera`. It opens the camera
-//! (nokhwa's AVFoundation objects never leave that thread), reads the frames, makes a preview of
-//! each (RGB, scaled down, mirrored as a mirror shows the user) and reads the luma of about 10
-//! frames a second for an invite code (`qr::decode`). Both callbacks run on that thread. The first
-//! invite code goes to `on_code`, and the worker decodes no more frames; a QR code with other text
-//! is ignored, and the scan goes on.
+//! Capture. The system's default camera (`defaultDeviceWithMediaType:` video), the 1280 × 720
+//! session preset when the session can use it (else its default), BGRA frames to a delegate
+//! ([`FrameDelegate`], the app's one Objective-C class) on a serial dispatch queue; AVFoundation
+//! drops a frame that comes while the delegate is busy (`alwaysDiscardsLateVideoFrames`). No
+//! `lockForConfiguration`.
 //!
-//! Stop (R109). `stop()` and `Drop` close a gate that every callback passes under a lock: when
-//! either returns, no callback runs any more. Then they wait at most [`STOP_WAIT`] for the worker
-//! to stop the camera and end. nokhwa's frame read has no timeout: a camera that sends no more
-//! frames keeps the worker in it, the wait ends at the bound, and the worker stops the camera
-//! when the read returns. A camera frame comes every 33 ms or so, so the wait is about one frame:
-//! call `stop()` off the UI thread all the same (the bridge does).
+//! Threads (R108). A scanner has an owner thread, `p2pass-camera`: it builds the session, starts
+//! it, waits for the stop and stops it; the AVFoundation objects never leave it. The frames come on
+//! the delegate's queue: each one gives a preview (RGB, scaled down, mirrored as a mirror shows the
+//! user) to `on_frame`; about 10 frames a second go to `qr::decode` until the first invite code,
+//! which goes to `on_code` once (then no frame is decoded). A QR code with other text is ignored.
+//! The delegate body runs in an autorelease pool, and a panic in it is caught there: no unwind
+//! crosses into Objective-C.
+//!
+//! Stop (R109). `stop()` and `Drop` signal the owner thread and wait for it: it calls `stopRunning`,
+//! then runs an empty block synchronously on the delegate queue (every frame already queued has
+//! been handled then), and closes the gate that every callback passes. When either returns, no
+//! callback runs any more. They wait for the camera: call them off the UI thread (the bridge
+//! does).
 //!
 //! The code is a secret (R111): it goes to `on_code` in a `Zeroizing` string, and nothing here
 //! logs it or puts it in an error. The frames show the QR code: their buffers are not wiped (Slint
-//! and nokhwa own them).
+//! and CoreVideo own them).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use image::{GrayImage, Luma};
-use nokhwa::Camera;
-use nokhwa::pixel_format::RgbFormat;
-use nokhwa::utils::{
-    ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_av_foundation::{
+    AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceInput,
+    AVCaptureOutput, AVCaptureSession, AVCaptureSessionPreset1280x720, AVCaptureVideoDataOutput,
+    AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
 };
-use nokhwa_bindings_macos::{AVAuthorizationStatus, AVCaptureDevice};
+use objc2_core_media::CMSampleBuffer;
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+    CVPixelBufferGetDataSize, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_32BGRA,
+    kCVReturnSuccess,
+};
+use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSString};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use zeroize::Zeroizing;
 
-/// The camera format the scanner asks for (the brief: "1280×720 or the nearest").
-const WANTED: (u32, u32, u32) = (1280, 720, 30);
 /// The luma of one frame in this time goes to `qr::decode` (about 10 a second).
 const DECODE_EVERY: Duration = Duration::from_millis(100);
 /// The widest preview: a frame wider than this is scaled down by a whole factor.
 const PREVIEW_WIDTH: usize = 640;
-/// How long `start` waits for the camera to run.
-const START_WAIT: Duration = Duration::from_secs(10);
-/// How long `stop` waits for the worker to stop the camera (about 15 frames).
-pub const STOP_WAIT: Duration = Duration::from_millis(500);
-/// The pause after a failed frame read, before the next one.
-const READ_RETRY: Duration = Duration::from_millis(100);
+/// The label of the delegate's serial queue.
+const QUEUE_LABEL: &str = "dk.fremvaerk.p2pass.camera";
 
 /// The camera permission of the app (`AVCaptureDevice authorizationStatusForMediaType:`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,12 +74,12 @@ pub enum CameraAccess {
     Authorized,
 }
 
-/// Why a scanner did not start. It holds no OS or nokhwa text (R85, R110).
+/// Why a scanner did not start. It holds no OS text (R85, R110).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StartError {
     /// The camera permission is not given.
     Denied,
-    /// macOS lists no camera.
+    /// macOS has no default camera.
     NoCamera,
     /// Any other failure: the camera could not open or start.
     Failed,
@@ -72,97 +87,106 @@ pub enum StartError {
 
 /// The camera permission now. A quick read; any thread.
 pub fn access() -> CameraAccess {
-    match nokhwa_bindings_macos::current_authorization_status() {
+    // SAFETY: a constant of AVFoundation, read only.
+    let Some(video) = (unsafe { AVMediaTypeVideo }) else {
+        return CameraAccess::Restricted;
+    };
+    // SAFETY: a class method with a valid media type; it reads the permission only.
+    match unsafe { AVCaptureDevice::authorizationStatusForMediaType(video) } {
         AVAuthorizationStatus::NotDetermined => CameraAccess::NotDetermined,
-        AVAuthorizationStatus::Denied => CameraAccess::Denied,
-        AVAuthorizationStatus::Restricted => CameraAccess::Restricted,
         AVAuthorizationStatus::Authorized => CameraAccess::Authorized,
+        AVAuthorizationStatus::Denied => CameraAccess::Denied,
+        _ => CameraAccess::Restricted,
     }
 }
 
 /// Shows the macOS camera prompt (`requestAccessForMediaType:completionHandler:`); `done(granted)`
 /// runs once, on a queue of macOS. The bundle needs `NSCameraUsageDescription` (Info.plist).
 pub fn request_access(done: impl FnOnce(bool) + Send + 'static) {
+    // SAFETY: a constant of AVFoundation, read only.
+    let Some(video) = (unsafe { AVMediaTypeVideo }) else {
+        done(false);
+        return;
+    };
     let done = Mutex::new(Some(done));
-    nokhwa_bindings_macos::request_permission_with_callback(move |granted| {
+    let block = RcBlock::new(move |granted: Bool| {
         if let Some(done) = lock(&done).take() {
-            done(granted);
+            done(granted.as_bool());
         }
     });
+    // SAFETY: a valid media type; AVFoundation copies the block, which may run on any thread (it
+    // only takes `done` out of its mutex and calls it).
+    unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &block) };
 }
 
 /// A running camera scan. Dropping it stops it, as [`Scanner::stop`] does.
 pub struct Scanner {
-    gate: Arc<Gate>,
-    /// Disconnects when the worker ends (the camera is stopped then).
-    ended: mpsc::Receiver<()>,
-    worker: Option<thread::JoinHandle<()>>,
+    /// Its drop ends the owner thread's wait: the camera then stops.
+    stop: Option<mpsc::Sender<()>>,
+    owner: Option<thread::JoinHandle<()>>,
+    shared: Arc<Shared>,
 }
 
 impl Scanner {
-    /// Opens the first camera at the format nearest 1280 × 720 and starts it; returns once it
-    /// runs, or why it could not (it waits for the camera, at most [`START_WAIT`]: call it off the
-    /// UI thread). From then on, on the worker thread: each frame's preview to `on_frame`, and the
-    /// first invite code to `on_code`.
+    /// Opens the default camera and starts it; returns once it runs, or why it could not (it waits
+    /// for the camera: call it off the UI thread). From then on, on the delegate's queue: each
+    /// frame's preview to `on_frame`, and the first invite code to `on_code`.
     pub fn start(
         on_frame: impl Fn(SharedPixelBuffer<Rgb8Pixel>) + Send + 'static,
         on_code: impl FnOnce(Zeroizing<String>) + Send + 'static,
     ) -> Result<Scanner, StartError> {
-        let gate = Arc::new(Gate::default());
+        Self::start_with(AvSession::open, on_frame, on_code)
+    }
+
+    /// `start` with the session that `open` builds on the owner thread (the tests give a fake).
+    fn start_with<S: Session>(
+        open: impl FnOnce(&Arc<Shared>) -> Result<S, StartError> + Send + 'static,
+        on_frame: impl Fn(SharedPixelBuffer<Rgb8Pixel>) + Send + 'static,
+        on_code: impl FnOnce(Zeroizing<String>) + Send + 'static,
+    ) -> Result<Scanner, StartError> {
+        let shared = Arc::new(Shared {
+            gate: Gate::default(),
+            frames: Mutex::new(Frames::new(
+                Box::new(on_frame),
+                Box::new(on_code),
+                DECODE_EVERY,
+            )),
+        });
+        let (stop, stopped) = mpsc::channel();
         let (opened_tx, opened) = mpsc::sync_channel(1);
-        let (ended_tx, ended) = mpsc::channel::<()>();
-        let worker = thread::Builder::new()
+        let owner = thread::Builder::new()
             .name("p2pass-camera".into())
             .spawn({
-                let gate = Arc::clone(&gate);
-                move || {
-                    // Dropped last, when the thread ends: `stop` waits for that.
-                    let _ended = ended_tx;
-                    let camera = match open() {
-                        Ok(camera) => camera,
-                        Err(e) => {
-                            let _ = opened_tx.send(Err(e));
-                            return;
-                        }
-                    };
-                    let _ = opened_tx.send(Ok(()));
-                    run(camera, &gate, Frames::new(on_frame, on_code, DECODE_EVERY));
-                }
+                let shared = Arc::clone(&shared);
+                move || own(open, &shared, &stopped, &opened_tx)
             })
             .map_err(|_| StartError::Failed)?;
         let scanner = Scanner {
-            gate,
-            ended,
-            worker: Some(worker),
+            stop: Some(stop),
+            owner: Some(owner),
+            shared,
         };
-        // On an error the scanner drops: the worker has ended, or ends at the closed gate.
-        match opened.recv_timeout(START_WAIT) {
+        // On an error the scanner drops here: the owner thread has ended, or ends at once.
+        match opened.recv() {
             Ok(Ok(())) => Ok(scanner),
             Ok(Err(e)) => Err(e),
-            // No answer in time, or the worker panicked.
+            // The owner thread panicked.
             Err(_) => Err(StartError::Failed),
         }
     }
 
-    /// Stops the scan: no callback runs once this returns; the camera stops within about one
-    /// frame (at most [`STOP_WAIT`] is waited for it).
+    /// Stops the scan (R109): when this returns, the camera has stopped, every frame it had queued
+    /// has been handled, and no callback runs any more.
     pub fn stop(mut self) {
         self.end();
     }
 
     fn end(&mut self) {
-        self.gate.close();
-        let Some(worker) = self.worker.take() else {
-            return;
-        };
-        match self.ended.recv_timeout(STOP_WAIT) {
-            // The worker has stopped the camera and returns now.
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = worker.join();
-            }
-            // It waits in a frame read: it stops the camera when the read returns.
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        drop(self.stop.take());
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.join();
         }
+        self.shared.gate.close();
     }
 }
 
@@ -172,79 +196,235 @@ impl Drop for Scanner {
     }
 }
 
-/// The camera at `CameraIndex::Index(0)` (the first that AVFoundation lists), running.
-fn open() -> Result<Camera, StartError> {
-    if access() != CameraAccess::Authorized {
-        return Err(StartError::Denied);
+/// The owner thread: opens the session and starts it, says whether it runs (`opened`), waits
+/// for the stop (a message, or the scanner's drop) and stops the session; then the gate closes.
+fn own<S: Session>(
+    open: impl FnOnce(&Arc<Shared>) -> Result<S, StartError>,
+    shared: &Arc<Shared>,
+    stopped: &mpsc::Receiver<()>,
+    opened: &mpsc::SyncSender<Result<(), StartError>>,
+) {
+    let mut session = match open(shared) {
+        Ok(session) => session,
+        Err(e) => {
+            shared.gate.close();
+            let _ = opened.send(Err(e));
+            return;
+        }
+    };
+    if session.start() {
+        let _ = opened.send(Ok(()));
+        // Until a stop, or the scanner's drop.
+        let _ = stopped.recv();
+        session.stop();
+        shared.gate.close();
+    } else {
+        session.stop();
+        shared.gate.close();
+        let _ = opened.send(Err(StartError::Failed));
     }
-    let cameras = nokhwa::query(ApiBackend::AVFoundation).map_err(|_| StartError::Failed)?;
-    if cameras.is_empty() {
-        return Err(StartError::NoCamera);
-    }
-    let index = CameraIndex::Index(0);
-    // nokhwa's own `Closest` request fails when the camera has no format of exactly the wanted
-    // size, and its format list of a `Camera` filters the wrong way: the device's list is read here.
-    let formats = AVCaptureDevice::new(&index)
-        .and_then(|device| device.supported_formats())
-        .map_err(|_| StartError::Failed)?;
-    let format = nearest_format(&formats).ok_or(StartError::Failed)?;
-    let request = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(format));
-    let mut camera = Camera::with_backend(index, request, ApiBackend::AVFoundation)
-        .map_err(|_| StartError::Failed)?;
-    camera.open_stream().map_err(|_| StartError::Failed)?;
-    Ok(camera)
 }
 
-/// The worker's loop: each frame to `frames` until the gate closes, then the camera stops (its
-/// drop stops the stream).
-fn run<F, C>(mut camera: Camera, gate: &Gate, mut frames: Frames<F, C>)
-where
-    F: Fn(SharedPixelBuffer<Rgb8Pixel>),
-    C: FnOnce(Zeroizing<String>),
-{
-    while !gate.is_closed() {
-        let buffer = match camera.frame() {
-            Ok(buffer) => buffer,
-            Err(_) => {
-                thread::sleep(READ_RETRY);
-                continue;
+/// What the owner thread drives: the AVFoundation session in the app, a fake in the tests.
+trait Session {
+    /// Starts the capture; false when it does not run.
+    fn start(&mut self) -> bool;
+    /// Stops the capture and handles every frame it had queued; no frame comes after it.
+    fn stop(&mut self);
+}
+
+/// The capture session of the default camera, its output and the delegate's queue. It lives on
+/// the owner thread.
+struct AvSession {
+    session: Retained<AVCaptureSession>,
+    output: Retained<AVCaptureVideoDataOutput>,
+    queue: DispatchRetained<DispatchQueue>,
+    _delegate: Retained<FrameDelegate>,
+}
+
+impl AvSession {
+    /// The session of the default camera at 1280 × 720 (or the session's default), BGRA frames to
+    /// a [`FrameDelegate`] of `shared`. Not started.
+    fn open(shared: &Arc<Shared>) -> Result<AvSession, StartError> {
+        if access() != CameraAccess::Authorized {
+            return Err(StartError::Denied);
+        }
+        autoreleasepool(|_| {
+            // SAFETY: AVFoundation's constants and class methods, called with valid arguments; the
+            // session is configured between `beginConfiguration` and `commitConfiguration`, and an
+            // input or output is added only when `canAdd…` allows it (no Objective-C exception).
+            unsafe {
+                let video = AVMediaTypeVideo.ok_or(StartError::Failed)?;
+                let device = AVCaptureDevice::defaultDeviceWithMediaType(video)
+                    .ok_or(StartError::NoCamera)?;
+                let input = AVCaptureDeviceInput::deviceInputWithDevice_error(&device)
+                    .map_err(|_| StartError::Failed)?;
+                let session = AVCaptureSession::new();
+                session.beginConfiguration();
+                if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
+                    session.setSessionPreset(AVCaptureSessionPreset1280x720);
+                }
+                let output = AVCaptureVideoDataOutput::new();
+                let format = NSNumber::new_u32(kCVPixelFormatType_32BGRA);
+                let key: &NSString = kCVPixelBufferPixelFormatTypeKey.as_ref();
+                let settings =
+                    NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[format.as_ref()]);
+                output.setVideoSettings(Some(&settings));
+                output.setAlwaysDiscardsLateVideoFrames(true);
+                let queue = DispatchQueue::new(QUEUE_LABEL, DispatchQueueAttr::SERIAL);
+                let delegate = FrameDelegate::new(Arc::clone(shared));
+                output.setSampleBufferDelegate_queue(
+                    Some(ProtocolObject::from_ref(&*delegate)),
+                    Some(&queue),
+                );
+                let added = session.canAddInput(&input) && session.canAddOutput(&output);
+                if added {
+                    session.addInput(&input);
+                    session.addOutput(&output);
+                }
+                session.commitConfiguration();
+                if !added {
+                    return Err(StartError::Failed);
+                }
+                Ok(AvSession {
+                    session,
+                    output,
+                    queue,
+                    _delegate: delegate,
+                })
             }
-        };
-        let size = buffer.resolution();
-        let Some(frame) = Yuyv::new(
-            buffer.buffer(),
-            size.width() as usize,
-            size.height() as usize,
-        ) else {
-            continue;
-        };
-        if !frames.frame(gate, &frame) {
-            break;
+        })
+    }
+}
+
+impl Session for AvSession {
+    fn start(&mut self) -> bool {
+        autoreleasepool(|_| {
+            // SAFETY: a configured session; `startRunning` blocks until it runs or fails.
+            unsafe {
+                self.session.startRunning();
+                self.session.isRunning()
+            }
+        })
+    }
+
+    fn stop(&mut self) {
+        autoreleasepool(|_| {
+            // SAFETY: `stopRunning` is synchronous: no frame is queued after it returns.
+            unsafe { self.session.stopRunning() };
+            // Every frame queued before it is handled when this empty block has run.
+            self.queue.exec_sync(|| {});
+            // SAFETY: no delegate and no queue, as the method allows.
+            unsafe { self.output.setSampleBufferDelegate_queue(None, None) };
+        });
+    }
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements, and `FrameDelegate` does not implement
+    // `Drop`.
+    #[unsafe(super(NSObject))]
+    #[ivars = Arc<Shared>]
+    /// The video output's delegate: each sample buffer to [`Shared::sample`], on the serial queue.
+    struct FrameDelegate;
+
+    unsafe impl NSObjectProtocol for FrameDelegate {}
+
+    unsafe impl AVCaptureVideoDataOutputSampleBufferDelegate for FrameDelegate {
+        #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
+        fn did_output_sample_buffer(
+            &self,
+            _output: &AVCaptureOutput,
+            sample_buffer: &CMSampleBuffer,
+            _connection: &AVCaptureConnection,
+        ) {
+            let shared = self.ivars();
+            shared.guarded(|| {
+                autoreleasepool(|_| {
+                    // SAFETY: the sample buffer of this call; the image buffer is retained.
+                    let image = unsafe { sample_buffer.image_buffer() };
+                    let pixels = image.as_deref().and_then(LockedPixels::lock);
+                    shared.sample(pixels.as_ref().and_then(LockedPixels::frame).as_ref());
+                });
+            });
         }
     }
-    let _ = camera.stop_stream();
+);
+
+impl FrameDelegate {
+    fn new(shared: Arc<Shared>) -> Retained<FrameDelegate> {
+        let this = Self::alloc().set_ivars(shared);
+        // SAFETY: `NSObject`'s designated initializer.
+        unsafe { msg_send![super(this), init] }
+    }
 }
 
-/// The YUYV format nearest the wanted size (the distance of the sizes), then the frame rate
-/// nearest 30. nokhwa calls every 8-bit YCbCr format of AVFoundation YUYV, and the output asks for
-/// `yuvs`, which AVFoundation converts to.
-fn nearest_format(formats: &[CameraFormat]) -> Option<CameraFormat> {
-    let (width, height, rate) = WANTED;
-    formats
-        .iter()
-        .filter(|f| f.format() == FrameFormat::YUYV)
-        .min_by_key(|f| {
-            let dx = i64::from(f.width()) - i64::from(width);
-            let dy = i64::from(f.height()) - i64::from(height);
-            (
-                dx * dx + dy * dy,
-                (i64::from(f.frame_rate()) - i64::from(rate)).abs(),
-            )
-        })
-        .copied()
+/// What the delegate, the owner thread and the scanner share: the gate and the frame handling.
+struct Shared {
+    gate: Gate,
+    frames: Mutex<Frames<OnFrame, OnCode>>,
 }
 
-/// What the worker does with each frame (R108): the preview to `on_frame`, and, at most once per
+type OnFrame = Box<dyn Fn(SharedPixelBuffer<Rgb8Pixel>) + Send>;
+type OnCode = Box<dyn FnOnce(Zeroizing<String>) + Send>;
+
+impl Shared {
+    /// A frame of the camera (`None`: one that could not be read).
+    fn sample(&self, frame: Option<&Bgra<'_>>) {
+        if let Some(frame) = frame {
+            lock(&self.frames).frame(&self.gate, frame);
+        }
+    }
+
+    /// Runs `f` and catches a panic in it: no unwind leaves the delegate into Objective-C.
+    fn guarded(&self, f: impl FnOnce()) {
+        let _ = catch_unwind(AssertUnwindSafe(f));
+    }
+}
+
+/// A pixel buffer whose base address is locked for reading; unlocked when this drops.
+struct LockedPixels<'a>(&'a CVPixelBuffer);
+
+impl<'a> LockedPixels<'a> {
+    fn lock(buffer: &'a CVPixelBuffer) -> Option<LockedPixels<'a>> {
+        // SAFETY: a valid pixel buffer; the read-only lock is undone with the same flag in `drop`.
+        let status =
+            unsafe { CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
+        (status == kCVReturnSuccess).then_some(LockedPixels(buffer))
+    }
+
+    /// The frame, if the buffer is BGRA and holds the size it gives.
+    fn frame(&self) -> Option<Bgra<'_>> {
+        let buffer = self.0;
+        if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA {
+            return None;
+        }
+        let base = CVPixelBufferGetBaseAddress(buffer);
+        if base.is_null() {
+            return None;
+        }
+        // SAFETY: while the base address is locked, the buffer's `CVPixelBufferGetDataSize` bytes
+        // from it are readable; the slice lives no longer than the lock (`&self`).
+        let data = unsafe {
+            std::slice::from_raw_parts(base.cast::<u8>(), CVPixelBufferGetDataSize(buffer))
+        };
+        Bgra::new(
+            data,
+            CVPixelBufferGetWidth(buffer),
+            CVPixelBufferGetHeight(buffer),
+            CVPixelBufferGetBytesPerRow(buffer),
+        )
+    }
+}
+
+impl Drop for LockedPixels<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the lock of `lock`, with the same flag.
+        unsafe { CVPixelBufferUnlockBaseAddress(self.0, CVPixelBufferLockFlags::ReadOnly) };
+    }
+}
+
+/// What the delegate does with each frame (R108): the preview to `on_frame`, and, at most once per
 /// `decode_every` and until the first invite code, the luma to `qr::decode`.
 struct Frames<F, C> {
     on_frame: F,
@@ -267,8 +447,8 @@ where
         }
     }
 
-    /// One frame. False once the gate is closed: the worker then ends.
-    fn frame(&mut self, gate: &Gate, frame: &Yuyv<'_>) -> bool {
+    /// One frame. False once the gate is closed.
+    fn frame(&mut self, gate: &Gate, frame: &Bgra<'_>) -> bool {
         let preview = frame.preview();
         if !gate.pass(|| (self.on_frame)(preview)) {
             return false;
@@ -310,33 +490,28 @@ impl Gate {
     fn close(&self) {
         *lock(&self.0) = true;
     }
-
-    fn is_closed(&self) -> bool {
-        *lock(&self.0)
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One frame in `yuvs` order (Y0 Cb Y1 Cr for each two pixels), as nokhwa's AVFoundation output
-/// gives it: `stride` bytes a row, the length over the height (CoreVideo can pad the rows).
-struct Yuyv<'a> {
+/// One BGRA frame (B, G, R, A for each pixel), `stride` bytes a row (CoreVideo can pad the rows).
+struct Bgra<'a> {
     data: &'a [u8],
     width: usize,
     height: usize,
     stride: usize,
 }
 
-impl<'a> Yuyv<'a> {
-    /// `None` for a size that the data does not hold, or an odd width.
-    fn new(data: &'a [u8], width: usize, height: usize) -> Option<Self> {
-        if width < 2 || !width.is_multiple_of(2) || height == 0 {
-            return None;
-        }
-        let stride = data.len() / height;
-        (stride >= width * 2).then_some(Yuyv {
+impl<'a> Bgra<'a> {
+    /// `None` for a size that the data does not hold (a short buffer cannot be read past its end).
+    fn new(data: &'a [u8], width: usize, height: usize, stride: usize) -> Option<Self> {
+        let row = width.checked_mul(4)?;
+        let needed = (height.checked_sub(1)?)
+            .checked_mul(stride)?
+            .checked_add(row)?;
+        (width > 0 && stride >= row && data.len() >= needed).then_some(Bgra {
             data,
             width,
             height,
@@ -344,52 +519,50 @@ impl<'a> Yuyv<'a> {
         })
     }
 
-    /// The Y channel: what `qr::decode` reads (not mirrored).
+    /// The offset of pixel (`x`, `y`).
+    fn at(&self, x: usize, y: usize) -> usize {
+        y * self.stride + 4 * x
+    }
+
+    /// The luma (BT.601 weights): what `qr::decode` reads (not mirrored).
     fn luma(&self) -> GrayImage {
         GrayImage::from_fn(self.width as u32, self.height as u32, |x, y| {
-            Luma([self.data[y as usize * self.stride + 2 * x as usize]])
+            let p = self.at(x as usize, y as usize);
+            let (b, g, r) = (
+                u32::from(self.data[p]),
+                u32::from(self.data[p + 1]),
+                u32::from(self.data[p + 2]),
+            );
+            Luma([((29 * b + 150 * g + 77 * r + 128) >> 8) as u8])
         })
     }
 
-    /// The preview: RGB (BT.601, video range), scaled down by a whole factor to at most
-    /// `PREVIEW_WIDTH` pixels wide, and mirrored left to right.
+    /// The preview: RGB, scaled down by a whole factor to at most `PREVIEW_WIDTH` pixels wide, and
+    /// mirrored left to right.
     fn preview(&self) -> SharedPixelBuffer<Rgb8Pixel> {
         let step = (self.width / PREVIEW_WIDTH).max(1);
         let (width, height) = (self.width / step, self.height / step);
         let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(width as u32, height as u32);
         for (i, pixel) in buffer.make_mut_slice().iter_mut().enumerate() {
-            let x = (width - 1 - i % width) * step;
-            let row = &self.data[(i / width) * step * self.stride..];
-            // The two pixels of a pair share Cb and Cr.
-            let pair = 2 * (x & !1);
-            *pixel = rgb(row[2 * x], row[pair + 1], row[pair + 3]);
+            let p = self.at((width - 1 - i % width) * step, (i / width) * step);
+            *pixel = Rgb8Pixel {
+                r: self.data[p + 2],
+                g: self.data[p + 1],
+                b: self.data[p],
+            };
         }
         buffer
-    }
-}
-
-/// BT.601 video range (Y 16–235, Cb and Cr 16–240) to RGB, in integers.
-fn rgb(y: u8, cb: u8, cr: u8) -> Rgb8Pixel {
-    let c = 298 * (i32::from(y) - 16);
-    let d = i32::from(cb) - 128;
-    let e = i32::from(cr) - 128;
-    let channel = |v: i32| ((v + 128) >> 8).clamp(0, 255) as u8;
-    Rgb8Pixel {
-        r: channel(c + 409 * e),
-        g: channel(c - 100 * d - 208 * e),
-        b: channel(c + 516 * d),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nokhwa::utils::Resolution;
     use std::cell::RefCell;
 
-    /// A YUYV frame of `width` × `height` with `luma(x, y)` and no colour, each row padded by
-    /// `pad` bytes.
-    fn gray_frame(
+    /// A BGRA frame of `width` × `height` with the grey `luma(x, y)`, each row padded by `pad`
+    /// bytes.
+    fn grey_frame(
         width: usize,
         height: usize,
         pad: usize,
@@ -398,86 +571,77 @@ mod tests {
         let mut data = Vec::new();
         for y in 0..height {
             for x in 0..width {
-                data.extend([luma(x, y), 128]);
+                let v = luma(x, y);
+                data.extend([v, v, v, 255]);
             }
             data.extend(std::iter::repeat_n(0, pad));
         }
         data
     }
 
-    /// The luma is the Y bytes, in place (padding skipped); the preview is RGB, mirrored, and
-    /// video-range black and white map to 0 and 255.
+    /// The luma reads the pixels in place (padding skipped); the preview is RGB from BGRA, and
+    /// mirrored. A short buffer, a stride under the row, or a zero size is no frame.
     #[test]
-    fn yuyv_gives_luma_and_a_mirrored_preview() {
-        // Two pixels a row: black then white; a row padding of 4 bytes.
-        let data = gray_frame(2, 3, 4, |x, _| if x == 0 { 16 } else { 235 });
-        let frame = Yuyv::new(&data, 2, 3).expect("a frame");
+    fn bgra_gives_luma_and_a_mirrored_preview() {
+        // Two pixels a row: black then white; a row padding of 8 bytes.
+        let data = grey_frame(2, 3, 8, |x, _| if x == 0 { 0 } else { 255 });
+        let frame = Bgra::new(&data, 2, 3, 16).expect("a frame");
         let luma = frame.luma();
         assert_eq!((luma.width(), luma.height()), (2, 3));
-        assert_eq!(luma.get_pixel(0, 2).0, [16]);
-        assert_eq!(luma.get_pixel(1, 2).0, [235]);
+        assert_eq!(
+            (luma.get_pixel(0, 2).0, luma.get_pixel(1, 2).0),
+            ([0], [255])
+        );
         let preview = frame.preview();
         assert_eq!((preview.width(), preview.height()), (2, 3));
         let px = preview.as_slice();
         // Mirrored: the white pixel comes first.
         assert_eq!((px[0].r, px[0].g, px[0].b), (255, 255, 255));
         assert_eq!((px[1].r, px[1].g, px[1].b), (0, 0, 0));
-        // Colour: Cr high is red, Cb high is blue.
-        assert!(rgb(81, 90, 240).r > 200 && rgb(81, 90, 240).b < 60);
-        assert!(rgb(41, 240, 110).b > 200 && rgb(41, 240, 110).r < 60);
-        // A size that the data does not hold, or an odd width, is no frame.
-        // (The padded rows hold 8 bytes: 4 pixels fit, 6 do not.)
-        assert!(Yuyv::new(&data, 4, 3).is_some());
-        assert!(Yuyv::new(&data, 6, 3).is_none());
-        assert!(Yuyv::new(&data, 3, 1).is_none());
+        // Colour: BGRA order.
+        let blue = [255, 0, 0, 255, 0, 0, 255, 255];
+        let preview = Bgra::new(&blue, 2, 1, 8).expect("a frame").preview();
+        let px = preview.as_slice();
+        assert_eq!((px[1].r, px[1].g, px[1].b), (0, 0, 255), "BGRA blue");
+        assert_eq!((px[0].r, px[0].g, px[0].b), (255, 0, 0), "BGRA red");
+        // The last row needs no padding; one byte less is no frame.
+        assert!(Bgra::new(&data[..40], 2, 3, 16).is_some());
+        assert!(Bgra::new(&data[..39], 2, 3, 16).is_none());
+        assert!(
+            Bgra::new(&data, 2, 3, 7).is_none(),
+            "a stride under the row"
+        );
+        assert!(Bgra::new(&data, 0, 3, 16).is_none());
+        assert!(Bgra::new(&data, 2, 0, 16).is_none());
+        assert!(Bgra::new(&data, usize::MAX, 3, 16).is_none());
     }
 
     /// A 1280-pixel-wide frame gives a 640-pixel preview; the pixels are taken, mirrored, at every
     /// second column and row.
     #[test]
     fn wide_frames_give_a_smaller_preview() {
-        let data = gray_frame(1280, 4, 0, |x, _| if x < 640 { 16 } else { 235 });
-        let preview = Yuyv::new(&data, 1280, 4).expect("a frame").preview();
+        let data = grey_frame(1280, 4, 0, |x, _| if x < 640 { 0 } else { 255 });
+        let preview = Bgra::new(&data, 1280, 4, 5120).expect("a frame").preview();
         assert_eq!((preview.width(), preview.height()), (640, 2));
         let px = preview.as_slice();
         // Column 0 of the preview is column 1278 of the frame (white), column 639 is column 0.
         assert_eq!((px[0].r, px[639].r), (255, 0));
     }
 
-    fn format(width: u32, height: u32, format: FrameFormat, rate: u32) -> CameraFormat {
-        CameraFormat::new(Resolution::new(width, height), format, rate)
-    }
-
-    /// 1280 × 720 YUYV at the rate nearest 30; without that size, the nearest size.
-    #[test]
-    fn the_format_nearest_1280_by_720() {
-        let formats = [
-            format(640, 480, FrameFormat::YUYV, 30),
-            format(1280, 720, FrameFormat::MJPEG, 30),
-            format(1280, 720, FrameFormat::YUYV, 15),
-            format(1280, 720, FrameFormat::YUYV, 29),
-            format(1920, 1080, FrameFormat::YUYV, 30),
-        ];
-        assert_eq!(nearest_format(&formats), Some(formats[3]));
-        assert_eq!(nearest_format(&formats[4..]), Some(formats[4]));
-        assert_eq!(nearest_format(&formats[1..2]), None, "no YUYV format");
-    }
-
-    /// A gray YUYV frame of 640 × 480 with `code`'s QR code (`qr::pixels`, 8 px modules) at the
+    /// A grey BGRA frame of 640 × 480 with `code`'s QR code (`qr::pixels`, 8 px modules) at the
     /// top left; no code for `None`.
     fn code_frame(code: Option<&str>) -> Vec<u8> {
         let qr = code.map(|code| crate::qr::pixels(code).expect("a QR code"));
-        gray_frame(640, 480, 0, |x, y| match &qr {
+        grey_frame(640, 480, 0, |x, y| match &qr {
             Some(qr) if x < qr.width() as usize && y < qr.height() as usize => {
-                // The QR image is black on white; video range.
-                if qr.as_slice()[y * qr.width() as usize + x].r < 128 {
-                    16
-                } else {
-                    235
-                }
+                qr.as_slice()[y * qr.width() as usize + x].r
             }
             _ => 128,
         })
+    }
+
+    fn frame_of(data: &[u8]) -> Bgra<'_> {
+        Bgra::new(data, 640, 480, 2560).expect("a frame")
     }
 
     /// R108: every frame's preview goes to `on_frame`; a QR code with other text is ignored and
@@ -500,18 +664,18 @@ mod tests {
             .enumerate()
         {
             let data = code_frame(code);
-            assert!(frames.frame(&gate, &Yuyv::new(&data, 640, 480).expect("a frame")));
+            assert!(frames.frame(&gate, &frame_of(&data)));
             assert_eq!(frames.on_code.is_none(), n == 2, "after frame {n}");
         }
         assert_eq!(*codes.borrow(), [first]);
         let second = code_frame(Some("P2PASS1:SECOND"));
-        assert!(frames.frame(&gate, &Yuyv::new(&second, 640, 480).expect("a frame")));
+        assert!(frames.frame(&gate, &frame_of(&second)));
         assert_eq!(*frames_seen.borrow(), 4);
         assert_eq!(*codes.borrow(), [first], "one code per scan");
 
         gate.close();
         let data = code_frame(None);
-        assert!(!frames.frame(&gate, &Yuyv::new(&data, 640, 480).expect("a frame")));
+        assert!(!frames.frame(&gate, &frame_of(&data)));
         assert_eq!(
             *frames_seen.borrow(),
             4,
@@ -526,7 +690,6 @@ mod tests {
         let ran = RefCell::new(0);
         assert!(gate.pass(|| *ran.borrow_mut() += 1));
         gate.close();
-        assert!(gate.is_closed());
         assert!(!gate.pass(|| *ran.borrow_mut() += 1));
         assert_eq!(*ran.borrow(), 1);
     }
@@ -544,8 +707,123 @@ mod tests {
         let blank = code_frame(None);
         let coded = code_frame(Some("P2PASS1:RATECODE"));
         // The first frame is decoded (no code in it); the coded one comes within the hour.
-        assert!(frames.frame(&gate, &Yuyv::new(&blank, 640, 480).expect("a frame")));
-        assert!(frames.frame(&gate, &Yuyv::new(&coded, 640, 480).expect("a frame")));
+        assert!(frames.frame(&gate, &frame_of(&blank)));
+        assert!(frames.frame(&gate, &frame_of(&coded)));
         assert_eq!(*codes.borrow(), 0);
+    }
+
+    // ------------------------------------------------------------ the owner thread (R109)
+
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    /// The tests' session: it records `start` and `stop`, and on `stop` sends one more frame, as
+    /// a frame still queued on the delegate's queue would come during the drain.
+    struct FakeSession {
+        events: Events,
+        shared: Arc<Shared>,
+        runs: bool,
+    }
+
+    impl Session for FakeSession {
+        fn start(&mut self) -> bool {
+            lock(&self.events).push("start");
+            self.runs
+        }
+
+        fn stop(&mut self) {
+            lock(&self.events).push("stop");
+            let data = code_frame(None);
+            self.shared.sample(Some(&frame_of(&data)));
+        }
+    }
+
+    /// The start's result, the session's events, the count of frames, and the session's state.
+    type FakeScanner = (
+        Result<Scanner, StartError>,
+        Events,
+        Arc<Mutex<usize>>,
+        mpsc::Receiver<Arc<Shared>>,
+    );
+
+    /// A scanner on a fake session that `runs` or not; its frames are counted, and the session's
+    /// shared state comes back for the test to send frames.
+    fn fake_scanner(runs: bool) -> FakeScanner {
+        let events = Events::default();
+        let frames = Arc::new(Mutex::new(0));
+        let (shared_tx, shared) = mpsc::channel();
+        let scanner = Scanner::start_with(
+            {
+                let events = Arc::clone(&events);
+                move |shared: &Arc<Shared>| {
+                    let _ = shared_tx.send(Arc::clone(shared));
+                    Ok(FakeSession {
+                        events,
+                        shared: Arc::clone(shared),
+                        runs,
+                    })
+                }
+            },
+            {
+                let frames = Arc::clone(&frames);
+                move |_| *lock(&frames) += 1
+            },
+            |_| {},
+        );
+        (scanner, events, frames, shared)
+    }
+
+    /// R109: `stop` returns after the session stopped and drained its queue (the frame it still
+    /// had queued is handled before `stop` returns); a frame after that calls nothing. `Drop` does
+    /// the same.
+    #[test]
+    fn stop_returns_after_the_camera_stopped() {
+        for by_drop in [false, true] {
+            let (scanner, events, frames, shared) = fake_scanner(true);
+            let scanner = scanner.expect("the scanner starts");
+            let shared = shared.recv().expect("the session's state");
+            let data = code_frame(None);
+            shared.sample(Some(&frame_of(&data)));
+            assert_eq!(*lock(&frames), 1);
+            if by_drop {
+                drop(scanner);
+            } else {
+                scanner.stop();
+            }
+            assert_eq!(*lock(&events), ["start", "stop"], "drop: {by_drop}");
+            assert_eq!(
+                *lock(&frames),
+                2,
+                "the queued frame came before the stop returned"
+            );
+            shared.sample(Some(&frame_of(&data)));
+            assert_eq!(*lock(&frames), 2, "no callback after the stop returned");
+        }
+    }
+
+    /// A session that does not run is a start failure; the session is stopped and nothing runs.
+    #[test]
+    fn a_session_that_does_not_run_fails() {
+        let (scanner, events, frames, shared) = fake_scanner(false);
+        assert_eq!(scanner.err(), Some(StartError::Failed));
+        assert_eq!(*lock(&events), ["start", "stop"]);
+        let shared = shared.recv().expect("the session's state");
+        let data = code_frame(None);
+        shared.sample(Some(&frame_of(&data)));
+        assert_eq!(
+            *lock(&frames),
+            1,
+            "only the frame of the drain, before the failure"
+        );
+    }
+
+    /// An open error (no camera) is the start's error; no session starts.
+    #[test]
+    fn an_open_error_is_the_start_error() {
+        let scanner = Scanner::start_with(
+            |_: &Arc<Shared>| -> Result<FakeSession, StartError> { Err(StartError::NoCamera) },
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(scanner.err(), Some(StartError::NoCamera));
     }
 }

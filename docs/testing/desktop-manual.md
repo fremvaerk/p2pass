@@ -56,7 +56,8 @@ implementer did not open a camera.
 
 What it checks: the automated tests use a fake camera (R107: no test opens a real camera), so they
 cannot see AVFoundation, the macOS camera prompt, the conversion of the camera's frames (colours,
-mirror) or a scan of a real screen. Task 9 also could not confirm that its invite QR code scans:
+mirror) or a scan of a real screen. The app uses the system's default camera (the one FaceTime
+uses unless you chose another) at 1280 × 720 when it can, with BGRA frames (R114). Task 9 also could not confirm that its invite QR code scans:
 the sheet shows it at 220 pt, about 4.9 screen pixels a module on a 2× display. rqrr, the decoder,
 misses some frames of a tilted code (Task 10 report); the scanner decodes about 10 frames a
 second, so a held code should be found within a few seconds.
@@ -73,7 +74,7 @@ data directory, as in D8a; use throwaway vaults.
 3. On Mac B, choose "+" → **Join a vault…** → **Scan QR code**. On the first scan, macOS asks for
    the camera with the text "p2pass uses the camera to scan a vault invite QR code." Click
    **Allow**. Check that the preview shows the camera image mirrored (raise your right hand: it
-   shows on the right) and in natural colours (a green or purple tint means a wrong byte order),
+   shows on the right) and in natural colours (blue and red swapped means a wrong channel order),
    and that the line under it says "Hold the invite QR code in front of the camera."
 4. Hold Mac A's screen with the 220 pt QR code in front of Mac B's camera, 20 to 40 cm away. Pass:
    within a few seconds the camera view closes and the camera light goes off, the field shows the
