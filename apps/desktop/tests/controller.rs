@@ -3932,3 +3932,26 @@ fn locked_save_shows_no_toast() {
     rig.settle(|c| c.entry_stats().saves == 1, WAIT);
     assert_eq!(rig.guard(d).ui.toast, None);
 }
+
+/// R59: the end of a save frees its form, also when the write panicked (then only the `finish`
+/// of the dispatch runs, not `apply_save`). Tested at that level: core has no panic to inject.
+#[test]
+fn a_save_that_ends_without_a_result_frees_its_form() {
+    let mut rig = TestRig::new();
+    let (d, _) = add_with_vault(&mut rig);
+    let mut c = rig.guard(d);
+    c.new_entry(Kind::Login);
+    let form = c.ui.edit.as_mut().expect("form");
+    form.busy = true;
+    let generation = form.generation;
+    assert_eq!(c.save_ended(generation + 1), []);
+    assert!(
+        c.ui.edit.as_ref().is_some_and(|f| f.busy),
+        "another form's save"
+    );
+    assert_eq!(c.save_ended(generation), []);
+    assert!(
+        c.ui.edit.as_ref().is_some_and(|f| !f.busy),
+        "its form is free again"
+    );
+}

@@ -1332,12 +1332,20 @@ impl<T: Transport> AppController<T> {
             this,
             rt,
             move || write(&core, vault, target, folder, filled_from, change),
-            |c| {
-                c.entry_saves += 1;
-                Vec::new()
-            },
+            move |c| c.save_ended(generation),
             move |c, result| c.apply_save(vault, generation, result),
         );
+    }
+
+    /// The end of the save of form `generation`, in every completion: in any session, and also
+    /// after a panic of the write, when `apply_save` does not run (R59). Public so that a test
+    /// can end a save the way a panic does.
+    pub fn save_ended(&mut self, generation: u64) -> Vec<Followup> {
+        self.entry_saves += 1;
+        if let Some(form) = self.ui.edit.as_mut().filter(|f| f.generation == generation) {
+            form.busy = false;
+        }
+        Vec::new()
     }
 
     fn apply_save(
