@@ -310,6 +310,8 @@ struct AvSession {
     queue: DispatchRetained<DispatchQueue>,
     _delegate: Retained<FrameDelegate>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    /// `stop` ran (it runs once; a drop without it, after a panic on the owner thread, stops).
+    stopped: bool,
 }
 
 impl AvSession {
@@ -383,6 +385,7 @@ impl AvSession {
                     queue,
                     _delegate: delegate,
                     observers,
+                    stopped: false,
                 })
             }
         })
@@ -401,6 +404,9 @@ impl Session for AvSession {
     }
 
     fn stop(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
         autoreleasepool(|_| {
             // SAFETY: `stopRunning` is synchronous: no frame is queued after it returns.
             unsafe { self.session.stopRunning() };
@@ -415,6 +421,12 @@ impl Session for AvSession {
                 }
             }
         });
+    }
+}
+
+impl Drop for AvSession {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
