@@ -3,13 +3,18 @@
 // controller. No `changed` handler on these properties calls back into Rust (Task 3 m7).
 
 // One sidebar row (`controller::SidebarRow`). `key` is `RowKey::token()`; `depth` 1 indents a
-// folder or "No folder" under its vault.
+// folder or "No folder" under its vault. Task 8: a vault row has "New folder…" (`vault-row`), a
+// folder row its actions (`folder-row`), and a folder or "No folder" row takes a dropped list row
+// (`drop-target`).
 export struct SidebarItem {
     key: string,
     label: string,
     count: string,
     depth: int,
     selected: bool,
+    vault-row: bool,
+    folder-row: bool,
+    drop-target: bool,
 }
 
 // One row of the entry list (`controller::EntryRow`). `kind` is `Kind::as_u8()` (it picks the
@@ -54,6 +59,13 @@ export struct NewKindItem {
     label: string,
 }
 
+// A vault that an item can move to (Task 8, `controller::MoveTarget`): `key` is the vault's hex
+// id, `label` its name (plain text that elides).
+export struct MoveTargetItem {
+    key: string,
+    label: string,
+}
+
 export global MainState {
     in property <[SidebarItem]> vault-rows;
     in property <[SidebarItem]> kind-rows;
@@ -84,6 +96,16 @@ export global MainState {
     in property <string> confirm-title;
     in property <string> confirm-text;
     in property <string> confirm-button;
+    // Task 8: the "New folder" / "Rename folder" sheet (the name its field starts with, R69).
+    in property <bool> folder-sheet-open;
+    in property <string> folder-sheet-title;
+    in property <string> folder-sheet-name;
+    in property <bool> folder-sheet-busy;
+    in property <string> folder-sheet-error;
+    // Task 8: the target picker of "Move to vault…" (R72).
+    in property <bool> move-open;
+    in property <string> move-text;
+    in property <[MoveTargetItem]> move-targets;
 
     callback select-row(string);
     callback search-edited(string);
@@ -98,4 +120,19 @@ export global MainState {
     callback new-entry(int);
     callback confirm-accepted();
     callback confirm-dismissed();
+    // Task 8: the row actions (the key of a vault or folder row), the folder sheet (the typed
+    // name), the move picker (the key of a target).
+    callback new-folder(string);
+    callback rename-folder(string);
+    callback delete-folder(string);
+    callback save-folder(string);
+    callback cancel-folder();
+    callback move-target-chosen(string);
+    callback cancel-move();
+    // Task 8 (R71): the drag payload of a list row (its key), and a drop of a payload on a
+    // sidebar row (the row's key). `can-drop-entry` runs at each pointer move over a row: it
+    // reads the controller and changes nothing.
+    pure callback entry-drag-data(string) -> data-transfer;
+    pure callback can-drop-entry(data-transfer, string) -> bool;
+    callback drop-entry(data-transfer, string);
 }

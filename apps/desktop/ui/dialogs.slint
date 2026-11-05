@@ -1,0 +1,161 @@
+// The sheets of Task 8 (§8): the name of a new or renamed folder, and the target picker of
+// "Move to vault…". Layout, styling and bindings only: `MainState` comes from the controller
+// (`bridge::render_main`), and no `changed` handler here calls back into Rust (Task 3 m7).
+
+import { Theme } from "theme.slint";
+import { MainState } from "main_model.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
+import { Sheet } from "widgets/sheet.slint";
+import { TextField } from "widgets/text_field.slint";
+
+// "New folder" or "Rename folder" (R69). The field starts with the folder's name; Save (or
+// Return) hands the typed name to the controller, which checks it. R58: while the save runs,
+// Cancel is disabled (Escape does nothing either: the controller keeps the sheet). A new session
+// empties the field (R50, `TextField`).
+export component FolderSheet inherits Sheet {
+    title: MainState.folder-sheet-title;
+    dismissed => {
+        MainState.cancel-folder();
+    }
+
+    name := TextField {
+        label: "Folder name";
+        text: MainState.folder-sheet-name;
+        enabled: !MainState.folder-sheet-busy;
+        has-error: MainState.folder-sheet-error != "";
+        init => {
+            self.focus();
+        }
+        accepted(text) => {
+            MainState.save-folder(text);
+        }
+    }
+
+    if MainState.folder-sheet-error != "": Text {
+        text: MainState.folder-sheet-error;
+        color: Theme.danger;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+
+        PrimaryButton {
+            width: 96px;
+            text: "Cancel";
+            secondary: true;
+            enabled: !MainState.folder-sheet-busy;
+            clicked => {
+                MainState.cancel-folder();
+            }
+        }
+
+        PrimaryButton {
+            width: 96px;
+            text: MainState.folder-sheet-busy ? "Saving…" : "Save";
+            enabled: !MainState.folder-sheet-busy;
+            clicked => {
+                MainState.save-folder(name.text);
+            }
+        }
+    }
+}
+
+// One vault of the target picker: its name elides (a name from another device, 512 bytes at
+// most).
+component TargetRow inherits Rectangle {
+    in property <string> label;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 6px;
+    background: touch.has-hover ? Theme.row-hover : transparent;
+    accessible-role: button;
+    accessible-label: "Move to " + root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+
+        ClippedText {
+            horizontal-stretch: 1;
+            min-width: 24px;
+            text: root.label;
+            text-color: Theme.text;
+            font-size: 13px;
+            font-weight: 500;
+        }
+    }
+}
+
+// "Move to vault…" (R72): the item, then every other open vault; a vault gives the confirmation
+// of the move (the confirmation sheet of `main.slint`), which alone moves the item (R12). Many
+// vaults scroll.
+export component MoveToVaultSheet inherits Sheet {
+    title: "Move to vault";
+    init => {
+        self.focus();
+    }
+    dismissed => {
+        MainState.cancel-move();
+    }
+
+    Text {
+        text: MainState.move-text;
+        color: Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+
+    Rectangle {
+        height: min(target-column.preferred-height, 240px);
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.bg;
+
+        targets := Flickable {
+            width: 100%;
+            height: 100%;
+            content-height: target-column.preferred-height;
+
+            target-column := VerticalLayout {
+                width: targets.width;
+                padding: 4px;
+
+                for target in MainState.move-targets: TargetRow {
+                    label: target.label;
+                    clicked => {
+                        MainState.move-target-chosen(target.key);
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+
+        PrimaryButton {
+            width: 96px;
+            text: "Cancel";
+            secondary: true;
+            clicked => {
+                MainState.cancel-move();
+            }
+        }
+    }
+}

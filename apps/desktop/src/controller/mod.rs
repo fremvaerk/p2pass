@@ -45,6 +45,7 @@ use crate::platform::clipboard::Clipboard;
 use crate::runtime::RtHandle;
 
 mod entries;
+mod folders;
 mod lock;
 mod secret;
 mod vaults;
@@ -54,6 +55,7 @@ pub use entries::{
     ConfirmVm, DetailVm, EntryDetail, EntryStats, FieldRow, GeneratorOptions, GeneratorState,
     NEW_ITEM_KINDS, TotpVm,
 };
+pub use folders::{FolderChoice, FolderSheet, FolderSheetVm, MoveSheet, MoveSheetVm, MoveTarget};
 pub use secret::{
     CONFIRM_LINE, FieldValueForm, FileTarget, MeasureTarget, SecretFieldForm, SecretForm,
 };
@@ -122,6 +124,8 @@ pub struct AppController<T: Transport> {
     form_generation: u64,
     /// The Secret form's counters and its measure timer (Task 7, `secret.rs`).
     secret: secret::SecretTrack,
+    /// The number of the last folder sheet opened (Task 8, `folders.rs`).
+    folder_sheets: u64,
     pub ui: UiState,
 }
 
@@ -206,6 +210,10 @@ pub struct UiState {
     pub diagnostics: Option<Diagnostics>,
     /// The open "New vault" dialog.
     pub create_vault: Option<CreateVaultForm>,
+    /// Task 8: the open "New folder" or "Rename folder" sheet.
+    pub folder_sheet: Option<FolderSheet>,
+    /// Task 8: the open "Move to vault…" sheet (its target picker).
+    pub move_sheet: Option<MoveSheet>,
     /// The sync status of each vault. Not session state: sync runs while locked.
     pub sync: SyncMap,
     /// The macOS Local Network permission is denied (SQ32). Not session state.
@@ -244,6 +252,8 @@ impl UiState {
             results: Vec::new(),
             diagnostics: None,
             create_vault: None,
+            folder_sheet: None,
+            move_sheet: None,
             sync: SyncMap::new(),
             lan_blocked: false,
             setup_error: None,
@@ -291,6 +301,9 @@ pub struct EditForm {
     /// R57: the `updated_at` of the stored item that filled an edit form; a save refuses when
     /// the item changed since. `None` for a new item.
     pub filled_from: Option<u64>,
+    /// R70 (Task 8): the user picked `folder` in the form's Folder picker. An edit writes the
+    /// picked folder; without a pick it keeps the folder id as stored.
+    pub folder_picked: bool,
 }
 
 impl EditForm {
@@ -314,6 +327,7 @@ impl EditForm {
             site: None,
             shown_before: None,
             filled_from: None,
+            folder_picked: false,
         }
     }
 }
@@ -475,6 +489,7 @@ impl<T: Transport> AppController<T> {
             detail_token: 0,
             form_generation: 0,
             secret: secret::SecretTrack::default(),
+            folder_sheets: 0,
             ui: UiState::new(page),
         }
     }
@@ -591,8 +606,8 @@ impl<T: Transport> AppController<T> {
     }
 
     /// Selection (vault, folder, kind, entry), query, revealed value, edit form, list models
-    /// (vault list, rows, search results, diagnostics, the name dialog), every modal and the
-    /// toast (it can name an entry). The sync status, the LAN state and the relay check stay:
+    /// (vault list, rows, search results, diagnostics, the name dialog), the folder and move
+    /// sheets, every modal and the toast (it can name an entry). The sync status, the LAN state and the relay check stay:
     /// they are not session state.
     pub fn clear_entry_state(&mut self) {
         let ui = &mut self.ui;
@@ -615,6 +630,9 @@ impl<T: Transport> AppController<T> {
         ui.results.clear();
         ui.diagnostics = None;
         ui.create_vault = None;
+        // Task 8: the sheets name a folder or an item.
+        ui.folder_sheet = None;
+        ui.move_sheet = None;
     }
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,

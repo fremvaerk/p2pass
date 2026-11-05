@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementRoot};
 use p2pass_core::keystore::MemoryKeyStore;
@@ -46,14 +46,15 @@ use p2pass_core::transport::mem::MemTransport;
 use p2pass_desktop::bridge;
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm, EditForm,
-    EntryDetail, EntryRow, FieldRow, FieldValueForm, GeneratorOptions, GeneratorState, KindForm,
-    LoginForm, MainVm, OnlineCheck, Page as CtlPage, RowKey, SecretFieldForm, SecretForm,
-    SidebarRow, TotpVm, VaultStatusVm, VaultView,
+    EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice, FolderSheetVm, Followup,
+    GeneratorOptions, GeneratorState, KindForm, LoginForm, MainVm, MoveSheet, MoveSheetVm,
+    MoveTarget, OnlineCheck, Page as CtlPage, RowKey, SecretFieldForm, SecretForm, SidebarRow,
+    TotpVm, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
-    Clock, Core, CoreConfig, Diagnostics, Entry, EntryBody, EntryId, EntrySummary, FolderSummary,
-    KdfParams, KeyStore, Kind, Login, Node, Secret, SecretField, SecretValue, VaultId,
-    VaultSummary, code,
+    Card, Clock, Core, CoreConfig, Diagnostics, Entry, EntryBody, EntryId, EntrySummary, Folder,
+    FolderSummary, KdfParams, KeyStore, Kind, Login, Node, Secret, SecretField, SecretValue,
+    VaultId, VaultSummary, code,
 };
 use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, UiPost};
@@ -64,7 +65,10 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 use slint::platform::{
     Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
 };
-use slint::{ComponentHandle, LogicalPosition, Model, Rgba8Pixel, SharedPixelBuffer, SharedString};
+use slint::{
+    ComponentHandle, DataTransfer, LogicalPosition, Model, Rgba8Pixel, SharedPixelBuffer,
+    SharedString,
+};
 use zeroize::Zeroizing;
 
 /// Logical window size and scale: the snapshot is 2200×1400 pixels.
@@ -188,6 +192,8 @@ fn main() {
     snapshot("edit-login-generator", |app| {
         show_main(app, &with_detail(4, login_detail()));
         bridge::render_edit(app, Some(&login_form_with_generator()), None, None);
+        // Task 8: the Folder picker shows the item's folder.
+        bridge::render_folder_picker(app, &personal_folders(), 1);
     });
     snapshot("detail-card", |app| {
         show_main(app, &with_detail(2, card_detail()))
@@ -240,6 +246,51 @@ fn main() {
         },
     );
 
+    // Task 8: folders (a folder row selected, the pointer over another, which shows its menu
+    // button instead of its count), the target picker of "Move to vault…", and its confirmation.
+    snapshot_with(
+        "sidebar-folders",
+        |app| show_main(app, &folders_vm()),
+        |app| {
+            hover(app, &sidebar_row_element(app, "Finance")?);
+            Ok(())
+        },
+    );
+    snapshot("move-to-vault-dialog", |app| {
+        show_main(
+            app,
+            &MainVm {
+                move_sheet: Some(MoveSheetVm {
+                    text: "Move “GitHub” to:".into(),
+                    targets: vec![
+                        MoveTarget {
+                            vault: vault_id(2),
+                            label: "Work".into(),
+                        },
+                        MoveTarget {
+                            vault: vault_id(3),
+                            label: "Family".into(),
+                        },
+                    ],
+                }),
+                ..move_vm()
+            },
+        )
+    });
+    snapshot("move-to-vault-confirm", |app| {
+        show_main(
+            app,
+            &MainVm {
+                confirm: Some(ConfirmVm {
+                    title: "Move to vault".into(),
+                    text: MOVE_TEXT.into(),
+                    confirm: "Move".into(),
+                }),
+                ..move_vm()
+            },
+        )
+    });
+
     check("comparison_self_test", comparison_self_test);
     check(
         "password_field_hides_text_from_accessibility",
@@ -284,6 +335,15 @@ fn main() {
     check(
         "shown_multiline_value_scrolls_to_its_cursor",
         shown_multiline_value_scrolls_to_its_cursor,
+    );
+    check(
+        "drop_on_folder_through_callbacks",
+        drop_on_folder_through_callbacks,
+    );
+    check("folder_sheets_clear_on_lock", folder_sheets_clear_on_lock);
+    check(
+        "folder_actions_reach_their_callbacks",
+        folder_actions_reach_their_callbacks,
     );
     finish();
 }
@@ -460,6 +520,8 @@ fn empty_vm() -> MainVm {
         detail: None,
         can_create: false,
         confirm: None,
+        folder_sheet: None,
+        move_sheet: None,
     }
 }
 
@@ -504,6 +566,8 @@ fn two_vaults_vm() -> MainVm {
         detail: None,
         can_create: false,
         confirm: None,
+        folder_sheet: None,
+        move_sheet: None,
     }
 }
 
@@ -537,6 +601,8 @@ fn paused_vm() -> MainVm {
         detail: None,
         can_create: false,
         confirm: None,
+        folder_sheet: None,
+        move_sheet: None,
     }
 }
 
@@ -684,6 +750,8 @@ fn long_names_vm() -> MainVm {
         detail: None,
         can_create: false,
         confirm: None,
+        folder_sheet: None,
+        move_sheet: None,
     }
 }
 
@@ -1019,6 +1087,7 @@ fn login_detail() -> DetailVm {
         error: None,
         can_edit: true,
         confirm_on_use: None,
+        can_move: false,
     }
 }
 
@@ -1040,6 +1109,7 @@ fn card_detail() -> DetailVm {
         error: None,
         can_edit: true,
         confirm_on_use: None,
+        can_move: false,
     }
 }
 
@@ -1077,6 +1147,7 @@ fn identity_vm() -> MainVm {
             error: None,
             can_edit: true,
             confirm_on_use: None,
+            can_move: false,
         },
     );
     vm.rows
@@ -1141,6 +1212,7 @@ fn secret_detail() -> DetailVm {
         error: None,
         can_edit: true,
         confirm_on_use: Some("Ask before a connected app uses this item".into()),
+        can_move: false,
     }
 }
 
@@ -1178,10 +1250,12 @@ fn secret_edit_form(size: usize, errors: Vec<String>) -> EditForm {
     )
 }
 
-/// `form` in the edit pane, through the bridge's own mapping (`render_edit`, `render_secret`).
+/// `form` in the edit pane, through the bridge's own mapping (`render_edit`, `render_secret`,
+/// and the Folder picker of Task 8: "No folder").
 fn show_secret_form(app: &AppWindow, form: &EditForm) {
     bridge::render_edit(app, Some(form), None, None);
     bridge::render_secret(app, Some(form), 1, false);
+    bridge::render_folder_picker(app, &personal_folders(), 0);
 }
 
 /// A stored Secret: a concealed text (`SECRET`) and a file of `marker_bytes()`.
@@ -1558,6 +1632,11 @@ type Ctl = AppController<MemTransport>;
 /// A controller on an unlocked core of its own (in `dir`), on the main window. Its runtime posts
 /// nothing (no load runs here).
 fn real_controller(dir: &Path) -> Result<(Ctl, Rt, Core), String> {
+    real_controller_with(dir, Arc::new(NoPost))
+}
+
+/// `real_controller` whose runtime posts its completions to `post`.
+fn real_controller_with(dir: &Path, post: Arc<dyn UiPost>) -> Result<(Ctl, Rt, Core), String> {
     let core = Core::open(CoreConfig {
         db_path: dir.join("p2pass.sqlite3"),
         keystore: KeyStore::Memory(MemoryKeyStore::default()),
@@ -1567,7 +1646,7 @@ fn real_controller(dir: &Path) -> Result<(Ctl, Rt, Core), String> {
     })
     .map_err(|e| e.to_string())?;
     core.setup("correct horse").map_err(|e| e.to_string())?;
-    let rt = Rt::start(Arc::new(NoPost));
+    let rt = Rt::start(post);
     let net = MemNetwork::new();
     let node = {
         let _rt = rt.tokio().enter();
@@ -1681,6 +1760,11 @@ fn entry_data_left(app: &AppWindow) -> Vec<String> {
     let fields = secret.get_fields().row_count();
     if fields > 0 {
         left.push(format!("{fields} Secret field rows"));
+    }
+    // Task 8: the Folder picker names the folders of the vault.
+    let folders = edit.get_folders().row_count();
+    if folders > 0 {
+        left.push(format!("{folders} Folder picker choices"));
     }
     for (what, on) in [
         ("a shown detail", detail.get_shown()),
@@ -2676,6 +2760,584 @@ fn command(app: &AppWindow, letter: &str) {
         text: Key::Control.into(),
     });
     settle();
+}
+
+// ------------------------------------------------------------------------ Task 8: folders
+
+/// The Folder picker of an item of "Personal" in `two_vaults_vm`.
+fn personal_folders() -> Vec<FolderChoice> {
+    vec![
+        FolderChoice {
+            folder: None,
+            label: "No folder".into(),
+        },
+        FolderChoice {
+            folder: Some(entry_id(10)),
+            label: "Dev".into(),
+        },
+        FolderChoice {
+            folder: Some(entry_id(11)),
+            label: "Finance".into(),
+        },
+    ]
+}
+
+/// "Personal" with two folders, "Work" with one; the folder "Dev" is selected and lists its two
+/// items.
+fn folders_vm() -> MainVm {
+    let (personal, work) = (vault_id(1), vault_id(2));
+    MainVm {
+        sidebar: [
+            row(RowKey::Vault(personal), "Personal", 5, 0),
+            row(RowKey::Folder(personal, entry_id(10)), "Dev", 2, 1),
+            row(RowKey::Folder(personal, entry_id(11)), "Finance", 1, 1),
+            row(RowKey::NoFolder(personal), "No folder", 2, 1),
+            row(RowKey::Vault(work), "Work", 3, 0),
+            row(RowKey::Folder(work, entry_id(12)), "Ops", 1, 1),
+            row(RowKey::NoFolder(work), "No folder", 2, 1),
+        ]
+        .into_iter()
+        .chain(kinds([1, 0, 0, 0, 0, 1]))
+        .collect(),
+        selected: vec![RowKey::Folder(personal, entry_id(10))],
+        list_place: "Dev".into(),
+        list_count: "2 items".into(),
+        rows: vec![
+            entry(
+                personal,
+                3,
+                Kind::Secret,
+                "Deploy secrets",
+                "env file, keystore",
+            ),
+            entry(personal, 4, Kind::Login, "GitHub", "your-handle"),
+        ],
+        selected_entry: None,
+        can_create: true,
+        ..two_vaults_vm()
+    }
+}
+
+/// "GitHub" shown with "Move to vault…", and a third vault "Family".
+fn move_vm() -> MainVm {
+    let mut vm = with_detail(
+        4,
+        DetailVm {
+            can_move: true,
+            ..login_detail()
+        },
+    );
+    let family = vault_id(3);
+    let at = vm
+        .sidebar
+        .iter()
+        .position(|r| matches!(r.key, RowKey::Kind(_)))
+        .unwrap_or(vm.sidebar.len());
+    vm.sidebar.splice(
+        at..at,
+        [
+            row(RowKey::Vault(family), "Family", 4, 0),
+            row(RowKey::NoFolder(family), "No folder", 4, 1),
+        ],
+    );
+    vm
+}
+
+/// The confirmation of the move of "GitHub" from "Personal" to "Work" (the brief's text).
+const MOVE_TEXT: &str = "Move “GitHub” to Work? This re-encrypts the item under the other \
+                         vault's key and changes which devices hold it. After sync, devices that \
+                         hold only Personal normally no longer show the item. Earlier versions \
+                         stay in Personal's history.";
+
+/// The one sidebar row labelled `label` (its accessible button).
+fn sidebar_row_element(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
+    one_button(app, label)
+}
+
+/// The middle of `element`, in window coordinates.
+fn center(element: &ElementHandle) -> LogicalPosition {
+    let at = element.absolute_position();
+    let size = element.size();
+    LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
+}
+
+/// The pointer moves over the middle of `element`.
+fn hover(app: &AppWindow, element: &ElementHandle) {
+    app.window().dispatch_event(WindowEvent::PointerMoved {
+        position: center(element),
+    });
+    settle();
+}
+
+/// The in-window drag of the headless window (no native drag: `start_drag` of its window adapter
+/// is the default `false`): press on `from`, a move sideways past the 8 px threshold (the list
+/// cannot scroll sideways, so it does not take the gesture), a move over `to`, release there.
+fn drag(app: &AppWindow, from: &ElementHandle, to: &ElementHandle) {
+    let (start, end) = (center(from), center(to));
+    let past = LogicalPosition::new(start.x - 20.0, start.y);
+    let button = PointerEventButton::Left;
+    let window = app.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button,
+    });
+    window.dispatch_event(WindowEvent::PointerMoved { position: past });
+    window.dispatch_event(WindowEvent::PointerMoved { position: end });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: end,
+        button,
+    });
+    settle();
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The `UiPost` of a harness case whose completions must apply: the case runs each closure.
+struct ChannelPost(mpsc::Sender<Job>);
+
+impl UiPost for ChannelPost {
+    fn post(&self, f: Job) {
+        let _ = self.0.send(f);
+    }
+}
+
+/// The controller behind `ctl` (`AppController::guard` is crate-private).
+fn lock(ctl: &Mutex<Ctl>) -> std::sync::MutexGuard<'_, Ctl> {
+    ctl.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs the posted closures until `cond` holds for the controller, for at most 5 s.
+fn run_until(
+    jobs: &mpsc::Receiver<Job>,
+    ctl: &Mutex<Ctl>,
+    mut cond: impl FnMut(&Ctl) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        while let Ok(job) = jobs.try_recv() {
+            job();
+        }
+        if cond(&lock(ctl)) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        if let Ok(job) = jobs.recv_timeout(left.min(Duration::from_millis(50))) {
+            job();
+        }
+    }
+}
+
+/// R71: a list row dropped on a folder row of the sidebar files the item there, through the
+/// bridge's own drop handlers (`bridge::install_drop_callbacks`) on a real controller: first by
+/// the callbacks (`can-drop-entry`, `drop-entry`), then by the drag gesture itself. A payload
+/// that is not exactly a row key, a row that is not a folder of the item's vault, and the folder
+/// the item is in now take no drop, and a refused drop writes nothing.
+fn drop_on_folder_through_callbacks() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (c, rt, core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let e = |e: p2pass_desktop::core_api::Error| e.to_string();
+    let work = core.vault().create("Work").map_err(e)?;
+    let home = core.vault().create("Home").map_err(e)?;
+    let folder = |name: &str| Entry::new(EntryBody::Folder(Folder { name: name.into() }));
+    let (dev, family) = (folder("Dev"), folder("Family"));
+    let bank = bank_login();
+    let visa = Entry::new(EntryBody::Card(Card {
+        title: "Visa".into(),
+        holder: "A".into(),
+        number: "4111111111111111".into(),
+        expiry: "12/30".into(),
+        cvv: "123".into(),
+        notes: String::new(),
+    }));
+    for item in [&dev, &bank, &visa] {
+        core.entry().save(work, item).map_err(e)?;
+    }
+    core.entry().save(home, &family).map_err(e)?;
+    let ctl = Arc::new(Mutex::new(c));
+    let handle = rt.handle();
+    // The vault list and the list of "Work", as the loads give them.
+    AppController::run_followups(&ctl, &handle, vec![Followup::ReloadAll]);
+    if !run_until(&jobs, &ctl, |c| c.reads().vaults > 0 && c.reads().idle) {
+        return Err("the vault list did not load".into());
+    }
+    AppController::select_row(&ctl, &handle, RowKey::Vault(work));
+    if !run_until(&jobs, &ctl, |c| c.ui.rows.len() == 2 && c.reads().idle) {
+        return Err("the list of Work did not load".into());
+    }
+    let app = shown_window(Page::Main);
+    bridge::install_drop_callbacks(&app, &ctl, &handle);
+    bridge::render(&app, &lock(&ctl));
+    settle();
+
+    let main = app.global::<MainState>();
+    let key = |entry: &Entry| format!("{}:{}", work.to_hex(), entry.entry_id.to_hex());
+    let text = |t: &str| DataTransfer::from(SharedString::from(t));
+    let dev_row: SharedString = RowKey::Folder(work, dev.entry_id).token().into();
+    let payload = main.invoke_entry_drag_data(key(&bank).into());
+    if payload.plain_text().ok().as_deref() != Some(key(&bank).as_str()) {
+        return Err("the payload of a row is not its key".into());
+    }
+    if !main.invoke_entry_drag_data("nonsense".into()).is_empty() {
+        return Err("a key that is not one gives a payload".into());
+    }
+    if !main.invoke_can_drop_entry(text(&key(&bank)), dev_row.clone()) {
+        return Err("a folder of the item's vault refuses the drop".into());
+    }
+    let short = format!("{}:{}", work.to_hex(), &bank.entry_id.to_hex()[..30]);
+    let refused = [
+        (
+            text(&key(&bank)),
+            RowKey::Folder(home, family.entry_id).token(),
+            "a folder of another vault",
+        ),
+        (
+            text(&key(&bank)),
+            RowKey::NoFolder(work).token(),
+            "the folder it is in now",
+        ),
+        (
+            text(&key(&bank)),
+            RowKey::Vault(work).token(),
+            "a vault row",
+        ),
+        (
+            text(&key(&bank)),
+            "garbage".to_owned(),
+            "a row key that does not parse",
+        ),
+        (
+            text(&key(&bank).to_uppercase()),
+            dev_row.to_string(),
+            "uppercase hex",
+        ),
+        (
+            text(&format!("{}0", key(&bank))),
+            dev_row.to_string(),
+            "one character more",
+        ),
+        (text(&short), dev_row.to_string(), "a short id"),
+        (text("nonsense"), dev_row.to_string(), "another text"),
+        (
+            DataTransfer::default(),
+            dev_row.to_string(),
+            "an empty payload",
+        ),
+    ];
+    for (data, row, why) in refused.iter().cloned() {
+        if main.invoke_can_drop_entry(data, row.into()) {
+            return Err(format!("{why}: the drop is taken"));
+        }
+    }
+    let saves = lock(&ctl).entry_stats().saves;
+    for (data, row, _) in refused {
+        main.invoke_drop_entry(data, row.into());
+    }
+    run_until(&jobs, &ctl, |_| false);
+    let stored = |entry: &Entry| {
+        core.entry()
+            .get(work, entry.entry_id)
+            .ok()
+            .map(|x| x.folder)
+    };
+    if lock(&ctl).entry_stats().saves != saves || stored(&bank) != Some(None) {
+        return Err("a refused drop wrote".into());
+    }
+
+    // Through the callback.
+    main.invoke_drop_entry(text(&key(&bank)), dev_row.clone());
+    if !run_until(&jobs, &ctl, |c| c.entry_stats().saves > saves) {
+        return Err("the drop did not save".into());
+    }
+    if stored(&bank) != Some(Some(dev.entry_id)) {
+        return Err(format!("after the drop the item is in {:?}", stored(&bank)));
+    }
+
+    // The gesture: the row "Visa" onto the folder row "Dev".
+    let rows: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Visa")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::ListItem))
+        .collect();
+    let [visa_row] = rows.as_slice() else {
+        return Err(format!("{} list rows labelled \"Visa\"", rows.len()));
+    };
+    drag(&app, visa_row, &sidebar_row_element(&app, "Dev")?);
+    let gesture = run_until(&jobs, &ctl, |c| c.entry_stats().saves > saves + 1);
+    let filed = stored(&visa);
+    app.hide().map_err(|e| e.to_string())?;
+    drop(ctl);
+    drop(rt);
+    if !gesture || filed != Some(Some(dev.entry_id)) {
+        return Err(format!(
+            "the drag gesture did not file the item (saved: {gesture}, folder {filed:?})"
+        ));
+    }
+    Ok(
+        " (payload = row key; 9 refused payloads and rows write nothing; drop-entry and the \
+        in-window drag gesture each file the item)"
+            .into(),
+    )
+}
+
+/// R50 (R36 extended) for Task 8: the folder sheet (with a typed name), the target picker of
+/// "Move to vault…" and the Folder picker of a form live in the `MainState` and `EditState`
+/// globals. After a lock, `render` leaves every string of them blank and every model empty, and
+/// no element of the window exposes a folder, vault or item name.
+fn folder_sheets_clear_on_lock() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, core) = real_controller(dir.path())?;
+    let e = |e: p2pass_desktop::core_api::Error| e.to_string();
+    let work = core.vault().create("Work").map_err(e)?;
+    let home = core.vault().create("Home").map_err(e)?;
+    let dev = Entry::new(EntryBody::Folder(Folder { name: "Dev".into() }));
+    let bank = bank_login();
+    core.entry().save(work, &dev).map_err(e)?;
+    core.entry().save(work, &bank).map_err(e)?;
+    let view = |id: VaultId, name: &str, folders: Vec<FolderSummary>| VaultView {
+        summary: VaultSummary {
+            id,
+            name: name.into(),
+            entry_count: 1,
+            quarantined: 0,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders,
+        no_folder: 1,
+        others: false,
+    };
+    c.ui.vaults = vec![
+        view(home, "Home", Vec::new()),
+        view(
+            work,
+            "Work",
+            vec![FolderSummary {
+                id: dev.entry_id,
+                name: "Dev".into(),
+                entry_count: 0,
+            }],
+        ),
+    ];
+    c.ui.selected_vault = Some(work);
+    c.ui.rows = vec![summary_of(work, &bank)];
+
+    // The rename sheet, typed into.
+    c.open_rename_folder(work, dev.entry_id);
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let main = app.global::<MainState>();
+    if !main.get_folder_sheet_open() || main.get_folder_sheet_name() != "Dev" {
+        return Err("the rename sheet does not show the folder's name".into());
+    }
+    click(&app, &one_field(&app, "Folder name")?);
+    command(&app, "a");
+    type_text(&app, "Dev typed");
+    // The Folder picker of a form, and the target picker over it.
+    c.ui.edit = Some(EditForm::new(
+        work,
+        Some(bank.entry_id),
+        Some(dev.entry_id),
+        KindForm::Login(LoginForm {
+            title: "Bank".into(),
+            ..LoginForm::default()
+        }),
+    ));
+    c.ui.move_sheet = Some(MoveSheet {
+        from: work,
+        entry: bank.entry_id,
+        title: "Bank".into(),
+    });
+    bridge::render(&app, &c);
+    settle();
+    let edit = app.global::<EditState>();
+    if edit.get_folders().row_count() != 2
+        || edit.get_folder_index() != 1
+        || main.get_move_targets().row_count() != 1
+        || !main.get_move_text().contains("Bank")
+    {
+        return Err("the pickers do not show the folders and the other vault".into());
+    }
+
+    c.lock();
+    bridge::render(&app, &c);
+    settle();
+    let mut left: Vec<String> = [
+        ("folder sheet title", main.get_folder_sheet_title()),
+        ("folder sheet name", main.get_folder_sheet_name()),
+        ("folder sheet error", main.get_folder_sheet_error()),
+        ("move text", main.get_move_text()),
+    ]
+    .into_iter()
+    .filter(|(_, text)| !text.is_empty())
+    .map(|(what, text)| format!("{what} {text:?}"))
+    .collect();
+    for (what, on) in [
+        ("an open folder sheet", main.get_folder_sheet_open()),
+        ("a busy folder sheet", main.get_folder_sheet_busy()),
+        ("an open move sheet", main.get_move_open()),
+    ] {
+        if on {
+            left.push(what.into());
+        }
+    }
+    let targets = main.get_move_targets().row_count();
+    if targets > 0 {
+        left.push(format!("{targets} move targets"));
+    }
+    left.extend(entry_data_left(&app));
+    let exposed = exposing(&app, &["Dev", "typed", "Bank", "Home", "Work"]);
+    if exposed > 0 {
+        left.push(format!("{exposed} elements that expose a name"));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    if !left.is_empty() {
+        return Err(format!(
+            "after the lock the window still holds: {}",
+            left.join(", ")
+        ));
+    }
+    Ok(
+        " (a typed rename sheet, the move picker and a form's Folder picker, then a lock: all \
+        empty)"
+            .into(),
+    )
+}
+
+/// Each new control of Task 8 calls its callback with the right argument: the hidden row actions
+/// (in the accessibility tree), a real click on a row's "+" (its action, not the row's select),
+/// "Move to vault…", a target of the picker, Save and Cancel of the folder sheet, and a choice of
+/// the Folder picker.
+fn folder_actions_reach_their_callbacks() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let shown = MainVm {
+        selected_entry: Some(entry_id(4)),
+        detail: Some(DetailVm {
+            can_move: true,
+            ..login_detail()
+        }),
+        ..folders_vm()
+    };
+    bridge::render_main(&app, &shown);
+    settle();
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let log = |prefix: &'static str| {
+        let calls = Rc::clone(&calls);
+        move |arg: SharedString| calls.borrow_mut().push(format!("{prefix} {arg}"))
+    };
+    let mark = |what: &'static str| {
+        let calls = Rc::clone(&calls);
+        move || calls.borrow_mut().push(what.to_owned())
+    };
+    let main = app.global::<MainState>();
+    main.on_select_row(log("select"));
+    main.on_new_folder(log("new-folder"));
+    main.on_rename_folder(log("rename"));
+    main.on_delete_folder(log("delete"));
+    main.on_move_target_chosen(log("target"));
+    main.on_save_folder(log("save"));
+    main.on_cancel_folder(mark("cancel-folder"));
+    app.global::<DetailState>()
+        .on_move_to_vault(mark("move-to-vault"));
+    app.global::<EditState>().on_pick_folder(log("pick"));
+
+    one_button(&app, "New folder in Personal")?.invoke_accessible_default_action();
+    for item in ["Rename folder…", "Delete folder…"] {
+        one_button(&app, "Actions for Dev")?.invoke_accessible_default_action();
+        settle();
+        one_button(&app, item)?.invoke_accessible_default_action();
+        settle();
+    }
+    // A real click on the "+" of "Work": the new folder only, no select of the row.
+    hover(&app, &sidebar_row_element(&app, "Work")?);
+    click(&app, &one_button(&app, "New folder in Work")?);
+    one_button(&app, "Move to vault…")?.invoke_accessible_default_action();
+
+    bridge::render_main(
+        &app,
+        &MainVm {
+            move_sheet: Some(MoveSheetVm {
+                text: "Move “GitHub” to:".into(),
+                targets: vec![MoveTarget {
+                    vault: vault_id(2),
+                    label: "Work".into(),
+                }],
+            }),
+            ..shown.clone()
+        },
+    );
+    settle();
+    one_button(&app, "Move to Work")?.invoke_accessible_default_action();
+
+    bridge::render_main(
+        &app,
+        &MainVm {
+            folder_sheet: Some(FolderSheetVm {
+                title: "New folder".into(),
+                name: String::new(),
+                error: None,
+                busy: false,
+            }),
+            ..shown.clone()
+        },
+    );
+    settle();
+    click(&app, &one_field(&app, "Folder name")?);
+    type_text(&app, "Ops");
+    one_button(&app, "Save")?.invoke_accessible_default_action();
+    one_button(&app, "Cancel")?.invoke_accessible_default_action();
+
+    bridge::render_main(&app, &shown);
+    bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
+    bridge::render_folder_picker(&app, &personal_folders(), 1);
+    settle();
+    let pickers: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Folder")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+        .collect();
+    let [picker] = pickers.as_slice() else {
+        return Err(format!("{} Folder pickers", pickers.len()));
+    };
+    if picker.accessible_value().as_deref() != Some("Dev") {
+        return Err(format!("the picker shows {:?}", picker.accessible_value()));
+    }
+    picker.invoke_accessible_default_action();
+    settle();
+    let finance: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Finance")
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::RadioButton))
+        .collect();
+    let [finance] = finance.as_slice() else {
+        return Err(format!("{} \"Finance\" choices", finance.len()));
+    };
+    finance.invoke_accessible_default_action();
+    app.hide().map_err(|e| e.to_string())?;
+
+    let (personal, work) = (vault_id(1), vault_id(2));
+    let dev = RowKey::Folder(personal, entry_id(10)).token();
+    let expected = [
+        format!("new-folder {}", RowKey::Vault(personal).token()),
+        format!("rename {dev}"),
+        format!("delete {dev}"),
+        format!("new-folder {}", RowKey::Vault(work).token()),
+        "move-to-vault".into(),
+        format!("target {}", work.to_hex()),
+        "save Ops".into(),
+        "cancel-folder".into(),
+        format!("pick {}", entry_id(11).to_hex()),
+    ];
+    if *calls.borrow() != expected {
+        return Err(format!("calls {:?}, expected {expected:?}", calls.borrow()));
+    }
+    Ok(
+        " (New folder ×2, Rename, Delete, a click on \"+\" without a select, Move to vault…, a \
+        target, Save, Cancel, a Folder choice)"
+            .into(),
+    )
 }
 
 // ---------------------------------------------------------------------------------- harness

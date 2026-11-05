@@ -60,10 +60,12 @@ export component PrimaryButton inherits Rectangle {
 }
 
 // A small square button with a one-character label ("+", "?"); `label` is its accessible name.
+// `has-focus`: it has the keyboard focus (a sidebar row shows its hidden actions then).
 export component IconButton inherits Rectangle {
     in property <string> text;
     in property <string> label;
     in property <color> tint: Theme.secondary;
+    out property <bool> has-focus: keys.has-focus;
     callback clicked();
 
     width: 22px;

@@ -1,5 +1,6 @@
 import { Theme } from "../theme.slint";
 import { EntryItem, SidebarItem } from "../main_model.slint";
+import { IconButton } from "buttons.slint";
 import { ClippedText } from "clipped_text.slint";
 
 // The colour of an item's tile by kind (`Kind::as_u8`). White text on each is at least 4.5:1.
@@ -47,18 +48,16 @@ export component KindTile inherits Rectangle {
     }
 }
 
-// One sidebar row: a vault, a folder, "No folder" or a kind, with its count. Labels can be 512
-// bytes, emoji or right-to-left text: they elide, and the row keeps its height.
-export component SidebarRowView inherits Rectangle {
-    in property <SidebarItem> item;
+// One entry of the menu of a folder row.
+component MenuRow inherits Rectangle {
+    in property <string> text;
     callback clicked();
 
     height: 28px;
-    border-radius: 7px;
-    background: root.item.selected ? Theme.sidebar-selected : (touch.has-hover ? Theme.row-hover : transparent);
-
+    border-radius: 6px;
+    background: touch.has-hover ? Theme.row-hover : transparent;
     accessible-role: button;
-    accessible-label: root.item.label;
+    accessible-label: root.text;
     accessible-action-default => {
         root.clicked();
     }
@@ -70,27 +69,145 @@ export component SidebarRowView inherits Rectangle {
         }
     }
 
-    HorizontalLayout {
-        padding-left: 8px + root.item.depth * 16px;
-        padding-right: 8px;
-        spacing: 8px;
+    Text {
+        x: 10px;
+        text: root.text;
+        color: Theme.text;
+        font-size: 13px;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
 
-        ClippedText {
-            horizontal-stretch: 1;
-            min-width: 24px;
-            text: root.item.label;
-            text-color: Theme.text;
-            font-size: 13px;
-            font-weight: root.item.depth == 0 ? 500 : 400;
+// One sidebar row: a vault, a folder, "No folder" or a kind, with its count. Labels can be 512
+// bytes, emoji or right-to-left text: they elide, and the row keeps its height.
+//
+// Task 8. A vault row has "New folder…" ("+") and a folder row a menu ("…": Rename, Delete).
+// The button covers the count while the pointer is over the row or the button has the keyboard
+// focus; else it is transparent, and it stays in the accessibility tree (opacity does not hide an
+// element there), so a keyboard or VoiceOver user reaches it. It is a sibling of the row's own
+// accessible button, not its child. A folder row and "No folder" take a list row dropped on them
+// (R71): `can-drop` asks the controller, and the row is highlighted while it would take it.
+export component SidebarRowView inherits Rectangle {
+    in property <SidebarItem> item;
+    callback clicked();
+    callback new-folder();
+    callback rename-folder();
+    callback delete-folder();
+    pure callback can-drop(data-transfer) -> bool;
+    callback dropped(data-transfer);
+
+    property <bool> has-action: root.item.vault-row || root.item.folder-row;
+    // Set by the action button (Slint only, no Rust callback).
+    property <bool> action-focused;
+    property <bool> action-shown: root.has-action && (touch.has-hover || root.action-focused);
+
+    height: 28px;
+    border-radius: 7px;
+    background: drop.has-drag ? Theme.accent-soft : (root.item.selected ? Theme.sidebar-selected : (touch.has-hover ? Theme.row-hover : transparent));
+
+    drop := DropArea {
+        enabled: root.item.drop-target;
+        can-drop(event) => {
+            root.can-drop(event.data) ? DragAction.move : DragAction.none
+        }
+        dropped(event) => {
+            root.dropped(event.data);
+            event.proposed-action
         }
 
-        Text {
-            text: root.item.count;
-            color: Theme.secondary;
-            font-size: 12px;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            accessible-role: none;
+        // The parent of the button too: it keeps `has-hover` while the pointer is on the button.
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                accessible-role: button;
+                accessible-label: root.item.label;
+                accessible-action-default => {
+                    root.clicked();
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px + root.item.depth * 16px;
+                    padding-right: 8px;
+                    spacing: 8px;
+
+                    ClippedText {
+                        horizontal-stretch: 1;
+                        min-width: 24px;
+                        text: root.item.label;
+                        text-color: Theme.text;
+                        font-size: 13px;
+                        font-weight: root.item.depth == 0 ? 500 : 400;
+                    }
+
+                    Text {
+                        text: root.item.count;
+                        color: Theme.secondary;
+                        font-size: 12px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        opacity: root.action-shown ? 0 : 1;
+                        accessible-role: none;
+                    }
+                }
+            }
+
+            if root.has-action: IconButton {
+                x: parent.width - self.width - 3px;
+                y: (parent.height - self.height) / 2;
+                text: root.item.vault-row ? "+" : "…";
+                label: root.item.vault-row ? "New folder in " + root.item.label : "Actions for " + root.item.label;
+                opacity: root.action-shown ? 1 : 0;
+                changed has-focus => {
+                    root.action-focused = self.has-focus;
+                }
+                clicked => {
+                    if root.item.vault-row {
+                        root.new-folder();
+                    } else {
+                        menu.show();
+                    }
+                }
+            }
+        }
+    }
+
+    menu := PopupWindow {
+        x: root.width - 170px;
+        y: root.height;
+        width: 170px;
+
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+
+            VerticalLayout {
+                padding: 4px;
+
+                MenuRow {
+                    text: "Rename folder…";
+                    clicked => {
+                        menu.close();
+                        root.rename-folder();
+                    }
+                }
+
+                MenuRow {
+                    text: "Delete folder…";
+                    clicked => {
+                        menu.close();
+                        root.delete-folder();
+                    }
+                }
+            }
         }
     }
 }

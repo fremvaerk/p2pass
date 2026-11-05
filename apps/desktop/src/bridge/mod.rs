@@ -15,21 +15,21 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use p2pass_net_iroh::IrohTransport;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, DataTransfer, Model, ModelRc, SharedString, VecModel};
 use zeroize::Zeroizing;
 
 use crate::controller::{
     AppController, Banner, BannerAction, CONFIRM_LINE, CardForm, DetailVm, EditForm, EntryRow,
-    FieldRow, FieldValueForm, FileTarget, Followup, GeneratorOptions, IdentityForm, KindForm,
-    LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, Page, PasskeyForm, RowKey,
-    SecretFieldForm, SidebarRow, SshKeyForm, TotpVm, unix_now,
+    FieldRow, FieldValueForm, FileTarget, FolderChoice, Followup, GeneratorOptions, IdentityForm,
+    KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, Page, PasskeyForm,
+    RowKey, SecretFieldForm, SidebarRow, SshKeyForm, TotpVm, unix_now,
 };
 use crate::core_api::{EntryId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
 use crate::{
-    AppWindow, BannerItem, DetailState, EditState, EntryItem, FieldItem, GeneratorItem, MainState,
-    NewKindItem, Page as UiPage, SecretEditState, SecretFieldItem, Session, SidebarItem,
-    StatusItem,
+    AppWindow, BannerItem, DetailState, EditState, EntryItem, FieldItem, FolderChoiceItem,
+    GeneratorItem, MainState, MoveTargetItem, NewKindItem, Page as UiPage, SecretEditState,
+    SecretFieldItem, Session, SidebarItem, StatusItem,
 };
 
 type Ctl = AppController<IrohTransport>;
@@ -95,9 +95,127 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
         }
     });
     install_main_callbacks(app, &link);
+    install_folder_callbacks(app, &link);
+    install_drop_callbacks(app, ctl, rt);
     install_detail_callbacks(app, &link);
     install_edit_callbacks(app, &link);
     install_secret_callbacks(app, &link);
+}
+
+/// The callbacks of the folders and of "Move to vault…" (Task 8): the row actions of the sidebar
+/// (each gets the row's key) and the two sheets. A key that does not parse, or a row of another
+/// kind, does nothing.
+fn install_folder_callbacks(app: &AppWindow, link: &Link) {
+    let main = app.global::<MainState>();
+    main.on_new_folder({
+        let link = link.clone();
+        move |token| {
+            if let Some(RowKey::Vault(vault)) = RowKey::parse(&token) {
+                link.call(|ctl, _| AppController::guard(ctl).open_new_folder(vault));
+            }
+        }
+    });
+    main.on_rename_folder({
+        let link = link.clone();
+        move |token| {
+            if let Some(RowKey::Folder(vault, folder)) = RowKey::parse(&token) {
+                link.call(|ctl, _| AppController::guard(ctl).open_rename_folder(vault, folder));
+            }
+        }
+    });
+    main.on_delete_folder({
+        let link = link.clone();
+        move |token| {
+            if let Some(RowKey::Folder(vault, folder)) = RowKey::parse(&token) {
+                link.call(|ctl, _| AppController::guard(ctl).delete_folder(vault, folder));
+            }
+        }
+    });
+    main.on_save_folder({
+        let link = link.clone();
+        move |name| {
+            link.call(|ctl, rt| AppController::save_folder(ctl, rt, name.as_str().to_owned()));
+        }
+    });
+    main.on_cancel_folder({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).cancel_folder_sheet())
+    });
+    main.on_move_target_chosen({
+        let link = link.clone();
+        move |key| {
+            if let Ok(target) = VaultId::from_hex(&key) {
+                link.call(|ctl, _| AppController::guard(ctl).move_to_vault_confirm(target));
+            }
+        }
+    });
+    main.on_cancel_move({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).cancel_move())
+    });
+}
+
+/// R71: the drag and drop of list rows onto the sidebar: the payload of a row (`entry-drag-data`,
+/// its key), and the check and the drop of a payload on a sidebar row (`can-drop-entry`,
+/// `drop-entry`). The payload must be exactly a row key ([`parse_drag_data`]) and the row a folder
+/// or "No folder" row of the item's vault (`AppController::drop_folder`); anything else is no
+/// drop. `can-drop-entry` runs at each pointer move over a row: it reads the controller and
+/// renders nothing. Generic over the transport, so the snapshot harness installs these same
+/// handlers on its controller.
+pub fn install_drop_callbacks<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+) {
+    let main = app.global::<MainState>();
+    main.on_entry_drag_data(|key| drag_data(&key));
+    main.on_can_drop_entry({
+        let ctl = Arc::downgrade(ctl);
+        move |data, row| {
+            ctl.upgrade()
+                .is_some_and(|ctl| drop_target(&AppController::guard(&ctl), &data, &row).is_some())
+        }
+    });
+    main.on_drop_entry({
+        let (ctl, app, rt) = (Arc::downgrade(ctl), app.as_weak(), rt.clone());
+        move |data, row| {
+            let Some(ctl) = ctl.upgrade() else {
+                return;
+            };
+            let Some((vault, entry, folder)) =
+                drop_target(&AppController::guard(&ctl), &data, &row)
+            else {
+                return;
+            };
+            AppController::set_entry_folder(&ctl, &rt, vault, entry, folder);
+            if let Some(app) = app.upgrade() {
+                render(&app, &AppController::guard(&ctl));
+            }
+        }
+    });
+}
+
+/// What a drop of `data` on the sidebar row `row` (its key) does: the item, and the folder it goes
+/// into (`None`: "No folder").
+fn drop_target<T: Transport>(
+    c: &AppController<T>,
+    data: &DataTransfer,
+    row: &str,
+) -> Option<(VaultId, EntryId, Option<EntryId>)> {
+    let (vault, entry) = parse_drag_data(data)?;
+    let folder = c.drop_folder(vault, entry, RowKey::parse(row)?)?;
+    Some((vault, entry, folder))
+}
+
+/// The drag payload of the list row with key `key`: the key itself; an empty payload (no drag
+/// starts) for a key that is not one.
+fn drag_data(key: &str) -> DataTransfer {
+    match parse_entry_key(key) {
+        Some((vault, entry)) if key.as_bytes() == key_bytes(&vault, &entry) => {
+            DataTransfer::from(SharedString::from(key))
+        }
+        _ => DataTransfer::default(),
+    }
 }
 
 /// The callbacks of the main window (`MainState`, Task 5).
@@ -200,6 +318,18 @@ fn install_detail_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).delete_entry())
     });
+    // Task 8: the picker of the item that the detail shows.
+    detail.on_move_to_vault({
+        let link = link.clone();
+        move || {
+            link.call(|ctl, _| {
+                let mut c = AppController::guard(ctl);
+                if let Some((vault, entry)) = c.ui.detail.as_ref().map(|d| (d.vault, d.entry)) {
+                    c.move_to_vault_prompt(vault, entry);
+                }
+            });
+        }
+    });
     detail.on_dismiss_lost_version({
         let link = link.clone();
         move || link.call(AppController::dismiss_lost_version)
@@ -282,6 +412,21 @@ fn install_edit_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move |item| {
             link.call(|ctl, _| AppController::guard(ctl).generate(generator_options(&item)));
+        }
+    });
+    // Task 8 (R70): a pick of the Folder picker goes to the controller at once. An empty key is
+    // "No folder"; a key that does not parse does nothing.
+    edit.on_pick_folder({
+        let link = link.clone();
+        move |key| {
+            let folder = match key.as_str() {
+                "" => None,
+                hex => match EntryId::from_hex(hex) {
+                    Ok(folder) => Some(folder),
+                    Err(_) => return,
+                },
+            };
+            link.change(|c| c.set_form_folder(folder));
         }
     });
 }
@@ -374,6 +519,15 @@ fn install_secret_callbacks(app: &AppWindow, link: &Link) {
             }
         }
     });
+}
+
+/// R71: the item of a drag payload. Only the exact key of a list row counts, `<vault hex>:<entry
+/// hex>` in lowercase as `entry_key` writes it; any other payload (another text, uppercase hex, an
+/// image, files from another app) is none. Public for the tests.
+pub fn parse_drag_data(data: &DataTransfer) -> Option<(VaultId, EntryId)> {
+    let text = data.plain_text().ok()?;
+    let (vault, entry) = parse_entry_key(&text)?;
+    (text.as_bytes() == key_bytes(&vault, &entry)).then_some((vault, entry))
 }
 
 /// A list row's key back: `<vault hex>:<entry hex>` (`entry_key`).
@@ -508,6 +662,29 @@ fn render_form<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     let form = c.ui.edit.as_ref().filter(|_| c.ui.page == Page::Main);
     render_edit(app, form, c.own_fork_warning(), c.form_site().as_deref());
     render_secret(app, form, c.secret_layout(), c.secret_loading());
+    // Task 8 (R70): the Folder picker of the form; empty with no form.
+    let (choices, current) = match form {
+        Some(_) => c.form_folders(),
+        None => (Vec::new(), 0),
+    };
+    render_folder_picker(app, &choices, current);
+}
+
+/// The Folder picker of the open form (R70): its choices and the one that shows; no choice
+/// empties it. Public for the snapshot tests.
+pub fn render_folder_picker(app: &AppWindow, choices: &[FolderChoice], current: usize) {
+    let edit = app.global::<EditState>();
+    let items = choices
+        .iter()
+        .map(|choice| FolderChoiceItem {
+            key: choice.folder.map(|f| f.to_hex()).unwrap_or_default().into(),
+            label: choice.label.as_str().into(),
+        })
+        .collect();
+    if let Some(rows) = changed(&edit.get_folders(), items) {
+        edit.set_folders(rows);
+    }
+    edit.set_folder_index(i32::try_from(current).unwrap_or(0));
 }
 
 /// Maps the main window's view model into `MainState`. Public for the snapshot tests, which
@@ -520,6 +697,10 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
         count: row.count.to_string().into(),
         depth: i32::from(row.depth),
         selected: vm.selected.contains(&row.key),
+        // Task 8: the row actions and the drop targets (R71, R74).
+        vault_row: matches!(row.key, RowKey::Vault(_)),
+        folder_row: matches!(row.key, RowKey::Folder(..)),
+        drop_target: matches!(row.key, RowKey::Folder(..) | RowKey::NoFolder(_)),
     };
     let (kinds, vaults): (Vec<&SidebarRow>, Vec<&SidebarRow>) = vm
         .sidebar
@@ -594,6 +775,33 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
     main.set_confirm_title(confirm.map_or("", |c| c.title.as_str()).into());
     main.set_confirm_text(confirm.map_or("", |c| c.text.as_str()).into());
     main.set_confirm_button(confirm.map_or("", |c| c.confirm.as_str()).into());
+    // Task 8: the folder sheet and the target picker of "Move to vault…".
+    let sheet = vm.folder_sheet.as_ref();
+    main.set_folder_sheet_open(sheet.is_some());
+    main.set_folder_sheet_title(sheet.map_or("", |s| s.title.as_str()).into());
+    main.set_folder_sheet_name(sheet.map_or("", |s| s.name.as_str()).into());
+    main.set_folder_sheet_busy(sheet.is_some_and(|s| s.busy));
+    main.set_folder_sheet_error(
+        sheet
+            .and_then(|s| s.error.as_deref())
+            .unwrap_or_default()
+            .into(),
+    );
+    let picker = vm.move_sheet.as_ref();
+    main.set_move_open(picker.is_some());
+    main.set_move_text(picker.map_or("", |m| m.text.as_str()).into());
+    let targets = picker.map_or_else(Vec::new, |m| {
+        m.targets
+            .iter()
+            .map(|t| MoveTargetItem {
+                key: t.vault.to_hex().into(),
+                label: t.label.as_str().into(),
+            })
+            .collect()
+    });
+    if let Some(rows) = changed(&main.get_move_targets(), targets) {
+        main.set_move_targets(rows);
+    }
     render_detail(app, vm.detail.as_ref());
 }
 
@@ -628,6 +836,7 @@ fn render_detail(app: &AppWindow, detail: Option<&DetailVm>) {
             .into(),
     );
     state.set_can_edit(detail.is_some_and(|d| d.can_edit));
+    state.set_can_move(detail.is_some_and(|d| d.can_move));
     state.set_confirm_line(
         detail
             .and_then(|d| d.confirm_on_use.as_deref())

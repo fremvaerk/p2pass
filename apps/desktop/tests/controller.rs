@@ -30,10 +30,11 @@ use p2pass_core::transport::mem::{MemNetwork, MemTransport};
 use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, CardForm, ConfirmAction, DetailVm, EditForm, EntryDetail,
-    EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget, Followup, GeneratorOptions,
-    IdentityForm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, NEW_ITEM_KINDS,
-    OnlineCheck, Page, PasskeyForm, RowKey, SecretFieldForm, SecretForm, SidebarRow,
-    SlowTimerProbe, SshKeyForm, Timing, VaultStatusVm, VaultView,
+    EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget, FolderChoice, FolderSheet,
+    FolderSheetVm, Followup, GeneratorOptions, IdentityForm, KindForm, LOCAL_NETWORK_SETTINGS_URL,
+    LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, OnlineCheck,
+    Page, PasskeyForm, RowKey, SecretFieldForm, SecretForm, SidebarRow, SlowTimerProbe, SshKeyForm,
+    Timing, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
@@ -404,6 +405,21 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
         ..Diagnostics::default()
     });
     c.open_create_vault();
+    // Task 8: an open folder sheet and an open "Move to vault…" picker; they name a folder and
+    // an item.
+    c.ui.folder_sheet = Some(FolderSheet {
+        vault,
+        folder: Some(EntryId::random()),
+        name: "Dev".into(),
+        error: None,
+        busy: true,
+        generation: 1,
+    });
+    c.ui.move_sheet = Some(MoveSheet {
+        from: vault,
+        entry,
+        title: "bank".into(),
+    });
 }
 
 fn assert_entry_state_cleared(c: &Ctl) {
@@ -424,6 +440,9 @@ fn assert_entry_state_cleared(c: &Ctl) {
     assert!(c.ui.results.is_empty(), "the search results are gone");
     assert!(c.ui.diagnostics.is_none(), "the diagnostics are gone");
     assert!(c.ui.create_vault.is_none(), "the name dialog is gone");
+    // Task 8.
+    assert!(c.ui.folder_sheet.is_none(), "the folder sheet is gone");
+    assert!(c.ui.move_sheet.is_none(), "the move sheet is gone");
 }
 
 #[test]
@@ -5327,4 +5346,571 @@ fn a_stale_save_to_file_result_is_dropped() {
     open_entry(&rig, d, work, item.entry_id);
     let toast = save_failing(&rig, &|_| {}).expect("a current failure shows");
     assert!(toast.starts_with("Could not save “out.bin”"), "{toast}");
+}
+
+// ------------------------------------------------------------- Task 8: folders, move to vault
+
+const FOLDER_EMPTY: &str = "Enter a folder name.";
+const FOLDER_LONG: &str = "A folder name can have at most 512 bytes.";
+const FOLDER_DELETED: &str = "This folder was deleted on another device.";
+
+/// The folder rows of `vault` in the sidebar: label and count.
+fn folder_rows(vm: &MainVm, vault: VaultId) -> Vec<(String, usize)> {
+    vm.sidebar
+        .iter()
+        .filter(|r| matches!(r.key, RowKey::Folder(v, _) if v == vault))
+        .map(|r| (r.label.clone(), r.count))
+        .collect()
+}
+
+/// The count of the "No folder" row of `vault`.
+fn no_folder_count(vm: &MainVm, vault: VaultId) -> Option<usize> {
+    vm.sidebar
+        .iter()
+        .find(|r| r.key == RowKey::NoFolder(vault))
+        .map(|r| r.count)
+}
+
+/// The names of the live folders of `vault` in core.
+fn folder_names(rig: &TestRig, d: usize, vault: VaultId) -> Vec<String> {
+    rig.core(d)
+        .entry()
+        .folders(vault)
+        .expect("folders")
+        .into_iter()
+        .map(|f| f.name)
+        .collect()
+}
+
+fn choice(folder: Option<&Entry>, label: &str) -> FolderChoice {
+    FolderChoice {
+        folder: folder.map(|f| f.entry_id),
+        label: label.into(),
+    }
+}
+
+/// Waits until the vault list of device `d` shows `vault` with `n` folders.
+fn settle_folders(rig: &TestRig, d: usize, vault: VaultId, n: usize) {
+    rig.settle_on(
+        d,
+        |c| {
+            c.ui.vaults
+                .iter()
+                .any(|v| v.summary.id == vault && v.folders.len() == n)
+        },
+        WAIT,
+    );
+}
+
+/// ADR 0022, R12, R73: "Delete folder" asks first with the brief's text; the confirm deletes the
+/// folder only (one tombstone): its items are not rewritten and show under "No folder". The
+/// deleted folder was the selected row, so the vault's "All items" shows.
+#[test]
+fn delete_folder_moves_items_to_no_folder() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let core = rig.core(d).clone();
+    let dev = folder("Dev");
+    let github = in_folder(login("GitHub", "me"), &dev);
+    let visa = in_folder(card("Visa"), &dev);
+    let bank = login("Bank", "me");
+    for e in [&dev, &github, &visa, &bank] {
+        core.entry().save(work, e).expect("save");
+    }
+    let stored = |id: EntryId| core.entry().get(work, id).expect("get");
+    let before = [stored(github.entry_id), stored(visa.entry_id)];
+    rig.settle(
+        |c| folder_rows(&vm(c), work) == [("Dev".to_owned(), 2)],
+        WAIT,
+    );
+    select(&rig, d, RowKey::Folder(work, dev.entry_id));
+    rig.settle(|c| titles(&vm(c)) == ["GitHub", "Visa"], WAIT);
+
+    rig.guard(d).delete_folder(work, dev.entry_id);
+    assert_eq!(
+        rig.guard(d).ui.modals.front(),
+        Some(&Modal::Confirm {
+            text: "Delete folder “Dev”? Its items move to No folder.".into(),
+            action: ConfirmAction::DeleteFolder {
+                vault: work,
+                folder: dev.entry_id
+            },
+        })
+    );
+    let confirm = vm(&rig.guard(d)).confirm.expect("the confirmation shows");
+    assert_eq!(
+        (confirm.title.as_str(), confirm.confirm.as_str()),
+        ("Delete folder", "Delete")
+    );
+    assert!(core.entry().get(work, dev.entry_id).is_ok(), "nothing yet");
+
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.settle(
+        |c| {
+            c.ui.modals.is_empty()
+                && vm(c).selected == [RowKey::Vault(work)]
+                && titles(&vm(c)) == ["Bank", "GitHub", "Visa"]
+                && folder_rows(&vm(c), work).is_empty()
+                && no_folder_count(&vm(c), work) == Some(3)
+        },
+        WAIT,
+    );
+    assert!(matches!(
+        core.entry().get(work, dev.entry_id),
+        Err(Error::NotFound)
+    ));
+    for old in &before {
+        let now = stored(old.entry_id);
+        assert_eq!(
+            (now.folder, now.updated_at),
+            (old.folder, old.updated_at),
+            "{}: not rewritten",
+            old.body.title()
+        );
+    }
+    let unfiled = core
+        .entry()
+        .list(work, FolderFilter::NoFolder)
+        .expect("list");
+    assert_eq!(unfiled.len(), 3, "every item shows under No folder");
+}
+
+/// R70: the Folder picker of an edit form lists "No folder" and the folders of the item's vault
+/// from the loaded vault list, never a folder of another vault. A pick moves the item on Save;
+/// an unknown folder id shows as "No folder", and a save without a pick keeps it as stored; a
+/// pick of "No folder" clears it. A new item in a selected folder starts in that folder.
+#[test]
+fn folder_picker_lists_only_same_vault_folders() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let core = rig.core(d).clone();
+    let home = core.vault().create("Home").expect("create vault");
+    let (dev, ops, family) = (folder("Dev"), folder("Ops"), folder("Family"));
+    let github = in_folder(login("GitHub", "me"), &dev);
+    let mut stray = login("Stray", "me");
+    let unknown = EntryId::random();
+    stray.folder = Some(unknown);
+    for e in [&ops, &dev, &github, &stray] {
+        core.entry().save(work, e).expect("save");
+    }
+    core.entry().save(home, &family).expect("save");
+    settle_folders(&rig, d, work, 2);
+    settle_folders(&rig, d, home, 1);
+    let edit = |rig: &TestRig, entry: &Entry| {
+        open_entry(rig, d, work, entry.entry_id);
+        AppController::edit_entry(rig.ctl(d), &rig.handle());
+        rig.settle(|c| c.ui.edit.is_some(), WAIT);
+    };
+    let save = |rig: &TestRig| {
+        let kind = rig.guard(d).ui.edit.as_ref().expect("form").kind.clone();
+        AppController::save_edit(rig.ctl(d), &rig.handle(), kind);
+        rig.settle(|c| c.ui.edit.is_none(), WAIT);
+    };
+    let folder_of = |id: EntryId| core.entry().get(work, id).expect("get").folder;
+
+    edit(&rig, &github);
+    let (choices, current) = rig.guard(d).form_folders();
+    assert_eq!(
+        choices,
+        [
+            choice(None, "No folder"),
+            choice(Some(&dev), "Dev"),
+            choice(Some(&ops), "Ops")
+        ]
+    );
+    assert_eq!(current, 1, "the item's folder");
+    assert_eq!(
+        rig.guard(d).set_form_folder(Some(family.entry_id)),
+        [],
+        "a folder of another vault"
+    );
+    assert_eq!(rig.guard(d).form_folders().1, 1, "refused");
+    rig.guard(d).set_form_folder(Some(ops.entry_id));
+    assert_eq!(rig.guard(d).form_folders().1, 2);
+    save(&rig);
+    assert_eq!(
+        folder_of(github.entry_id),
+        Some(ops.entry_id),
+        "moved on Save"
+    );
+
+    // An unknown folder id: "No folder" shows, and a save without a pick keeps the id.
+    edit(&rig, &stray);
+    assert_eq!(rig.guard(d).form_folders().1, 0);
+    save(&rig);
+    assert_eq!(folder_of(stray.entry_id), Some(unknown), "kept as stored");
+    // A pick of "No folder" clears it.
+    edit(&rig, &stray);
+    rig.guard(d).set_form_folder(None);
+    save(&rig);
+    assert_eq!(folder_of(stray.entry_id), None);
+
+    // A new item in the selected folder starts there.
+    select(&rig, d, RowKey::Folder(work, dev.entry_id));
+    rig.guard(d).new_entry(Kind::Card);
+    assert_eq!(rig.guard(d).form_folders().1, 1, "Dev");
+    AppController::save_edit(
+        rig.ctl(d),
+        &rig.handle(),
+        KindForm::Card(CardForm {
+            title: "Visa".into(),
+            ..CardForm::default()
+        }),
+    );
+    rig.settle(|c| c.ui.edit.is_none(), WAIT);
+    let id = rig.guard(d).ui.selected_entry.expect("the new item");
+    assert_eq!(folder_of(id), Some(dev.entry_id));
+}
+
+/// R71: a drop of an item on a folder row or the "No folder" row of its own vault files it there
+/// (one get, one save); a row of another vault, a vault row, a kind row and the folder it is in
+/// now take no drop. A drop on its current folder writes nothing.
+#[test]
+fn drop_on_folder_moves_entry() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let core = rig.core(d).clone();
+    let home = core.vault().create("Home").expect("create vault");
+    let (dev, family) = (folder("Dev"), folder("Family"));
+    let bank = login("Bank", "me");
+    for e in [&dev, &bank] {
+        core.entry().save(work, e).expect("save");
+    }
+    core.entry().save(home, &family).expect("save");
+    settle_folders(&rig, d, home, 1);
+    rig.settle(
+        |c| folder_rows(&vm(c), work) == [("Dev".to_owned(), 0)] && vm(c).rows.len() == 1,
+        WAIT,
+    );
+    let id = bank.entry_id;
+    {
+        let c = rig.guard(d);
+        let drop_on = |row: RowKey| c.drop_folder(work, id, row);
+        assert_eq!(
+            drop_on(RowKey::Folder(work, dev.entry_id)),
+            Some(Some(dev.entry_id))
+        );
+        for (row, why) in [
+            (
+                RowKey::Folder(home, family.entry_id),
+                "another vault's folder",
+            ),
+            (RowKey::NoFolder(home), "another vault's No folder"),
+            (RowKey::Vault(work), "a vault row"),
+            (RowKey::Kind(Kind::Login), "a kind row"),
+            (RowKey::NoFolder(work), "the folder it is in now"),
+            (
+                RowKey::Folder(work, EntryId::random()),
+                "a folder the sidebar does not show",
+            ),
+        ] {
+            assert_eq!(drop_on(row), None, "{why}");
+        }
+        assert_eq!(
+            c.drop_folder(home, id, RowKey::Folder(home, family.entry_id)),
+            None,
+            "an item that is not in that vault's list"
+        );
+    }
+
+    AppController::set_entry_folder(rig.ctl(d), &rig.handle(), work, id, Some(dev.entry_id));
+    rig.settle(
+        |c| {
+            folder_rows(&vm(c), work) == [("Dev".to_owned(), 1)]
+                && no_folder_count(&vm(c), work) == Some(0)
+        },
+        WAIT,
+    );
+    assert_eq!(
+        core.entry().get(work, id).expect("get").folder,
+        Some(dev.entry_id)
+    );
+
+    // Back to "No folder".
+    rig.settle(
+        |c| {
+            c.ui.rows
+                .iter()
+                .any(|r| r.id == id && r.folder == Some(dev.entry_id))
+        },
+        WAIT,
+    );
+    assert_eq!(
+        rig.guard(d).drop_folder(work, id, RowKey::NoFolder(work)),
+        Some(None)
+    );
+    AppController::set_entry_folder(rig.ctl(d), &rig.handle(), work, id, None);
+    rig.settle(|c| no_folder_count(&vm(c), work) == Some(1), WAIT);
+    let stored = core.entry().get(work, id).expect("get");
+    assert_eq!(stored.folder, None);
+
+    // On its current folder: nothing is written.
+    rig.settle(
+        |c| c.ui.rows.iter().any(|r| r.id == id && r.folder.is_none()) && c.reads().idle,
+        WAIT,
+    );
+    let saves = rig.guard(d).entry_stats().saves;
+    AppController::set_entry_folder(rig.ctl(d), &rig.handle(), work, id, None);
+    rig.drain();
+    assert_eq!(rig.guard(d).entry_stats().saves, saves, "no save");
+    assert_eq!(
+        core.entry().get(work, id).expect("get").updated_at,
+        stored.updated_at
+    );
+}
+
+/// R72, R12: "Move to vault…" shows only with another vault open. Its picker lists the other
+/// vaults; a target gives the confirmation with the brief's text; only the confirm moves the
+/// item (a new id in the target, no folder), and then the target vault and the new item show.
+#[test]
+fn move_to_vault_needs_confirm_and_selects_new_entry() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let core = rig.core(d).clone();
+    let dev = folder("Dev");
+    let bank = in_folder(login_with("Bank", "me", "hunter2"), &dev);
+    for e in [&dev, &bank] {
+        core.entry().save(work, e).expect("save");
+    }
+    open_entry(&rig, d, work, bank.entry_id);
+    assert!(
+        !detail(&rig.guard(d)).expect("detail").can_move,
+        "one vault"
+    );
+    rig.guard(d).move_to_vault_prompt(work, bank.entry_id);
+    assert_eq!(vm(&rig.guard(d)).move_sheet, None, "no other vault");
+
+    let home = core.vault().create("Home").expect("create vault");
+    rig.settle(|c| c.ui.vaults.len() == 2, WAIT);
+    assert!(detail(&rig.guard(d)).expect("detail").can_move);
+    rig.guard(d).move_to_vault_prompt(work, bank.entry_id);
+    assert_eq!(
+        vm(&rig.guard(d)).move_sheet,
+        Some(MoveSheetVm {
+            text: "Move “Bank” to:".into(),
+            targets: vec![MoveTarget {
+                vault: home,
+                label: "Home".into()
+            }],
+        })
+    );
+    rig.guard(d).move_to_vault_confirm(work);
+    assert!(rig.guard(d).ui.modals.is_empty(), "not to its own vault");
+    rig.guard(d).move_to_vault_confirm(home);
+    {
+        let c = rig.guard(d);
+        assert_eq!(vm(&c).move_sheet, None, "the picker closed");
+        assert_eq!(
+            c.ui.modals.front(),
+            Some(&Modal::Confirm {
+                text: "Move “Bank” to Home? This re-encrypts the item under the other vault's \
+                       key and changes which devices hold it. After sync, devices that hold \
+                       only Work normally no longer show the item. Earlier versions stay in \
+                       Work's history."
+                    .into(),
+                action: ConfirmAction::MoveToVault {
+                    from: work,
+                    entry: bank.entry_id,
+                    to: home
+                },
+            })
+        );
+        let confirm = vm(&c).confirm.expect("the confirmation shows");
+        assert_eq!(
+            (confirm.title.as_str(), confirm.confirm.as_str()),
+            ("Move to vault", "Move")
+        );
+    }
+    assert!(
+        core.entry().get(work, bank.entry_id).is_ok(),
+        "not moved yet"
+    );
+
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.settle(
+        |c| {
+            c.ui.selected_vault == Some(home)
+                && c.ui.selected_entry.is_some_and(|e| e != bank.entry_id)
+                && detail_title(c).as_deref() == Some("Bank")
+        },
+        WAIT,
+    );
+    let c = rig.guard(d);
+    assert_eq!(vm(&c).selected, [RowKey::Vault(home)]);
+    assert_eq!(c.ui.selected_folder, FolderFilter::All);
+    let new_id = c.ui.selected_entry.expect("the new item");
+    drop(c);
+    assert!(matches!(
+        core.entry().get(work, bank.entry_id),
+        Err(Error::NotFound)
+    ));
+    let moved = core.entry().get(home, new_id).expect("in the target");
+    assert_eq!(moved.folder, None, "folders do not cross vaults");
+    assert_eq!(moved.body, bank.body);
+}
+
+/// R69: a folder name is refused before any core call when it is empty, only whitespace or over
+/// 512 bytes; else it is stored as typed. R58: Cancel waits for a save that runs.
+#[test]
+fn folder_names_are_checked_before_core() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).open_new_folder(work);
+    assert_eq!(
+        vm(&rig.guard(d)).folder_sheet,
+        Some(FolderSheetVm {
+            title: "New folder".into(),
+            name: String::new(),
+            error: None,
+            busy: false,
+        })
+    );
+    for (name, error) in [
+        (String::new(), FOLDER_EMPTY),
+        (" \t ".to_owned(), FOLDER_EMPTY),
+        ("x".repeat(513), FOLDER_LONG),
+        ("é".repeat(257), FOLDER_LONG),
+    ] {
+        AppController::create_folder(rig.ctl(d), &rig.handle(), work, name.clone());
+        let sheet = vm(&rig.guard(d)).folder_sheet.expect("the sheet stays");
+        assert_eq!(
+            (sheet.error.as_deref(), sheet.busy),
+            (Some(error), false),
+            "{} bytes",
+            name.len()
+        );
+    }
+    rig.drain();
+    assert_eq!(rig.guard(d).entry_stats().saves, 0, "no core call");
+    assert!(folder_names(&rig, d, work).is_empty());
+
+    // As typed, spaces too; 512 bytes fit.
+    for name in [" Dev ".to_owned(), "x".repeat(512)] {
+        AppController::create_folder(rig.ctl(d), &rig.handle(), work, name);
+        rig.settle(|c| c.ui.folder_sheet.is_none(), WAIT);
+        rig.guard(d).open_new_folder(work);
+    }
+    let mut names = folder_names(&rig, d, work);
+    names.sort();
+    assert_eq!(names, [" Dev ".to_owned(), "x".repeat(512)]);
+
+    // R58: Cancel does nothing while the save runs.
+    AppController::create_folder(rig.ctl(d), &rig.handle(), work, "Ops".into());
+    assert!(
+        rig.guard(d)
+            .ui
+            .folder_sheet
+            .as_ref()
+            .is_some_and(|s| s.busy)
+    );
+    rig.guard(d).cancel_folder_sheet();
+    assert!(rig.guard(d).ui.folder_sheet.is_some(), "Cancel waits");
+    rig.settle(|c| c.ui.folder_sheet.is_none(), WAIT);
+    rig.guard(d).open_new_folder(work);
+    rig.guard(d).cancel_folder_sheet();
+    assert!(rig.guard(d).ui.folder_sheet.is_none(), "Cancel closes");
+    settle_folders(&rig, d, work, 3);
+}
+
+/// R69: Rename starts with the folder's name and saves the new one; a rename of a folder that
+/// was deleted meanwhile says so, and the sheet stays open.
+#[test]
+fn rename_of_a_deleted_folder_says_so() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let core = rig.core(d).clone();
+    let dev = folder("Dev");
+    core.entry().save(work, &dev).expect("save");
+    settle_folders(&rig, d, work, 1);
+
+    rig.guard(d).open_rename_folder(work, dev.entry_id);
+    assert_eq!(
+        vm(&rig.guard(d)).folder_sheet,
+        Some(FolderSheetVm {
+            title: "Rename folder".into(),
+            name: "Dev".into(),
+            error: None,
+            busy: false,
+        })
+    );
+    AppController::rename_folder(rig.ctl(d), &rig.handle(), work, dev.entry_id, " ".into());
+    assert_eq!(
+        vm(&rig.guard(d))
+            .folder_sheet
+            .and_then(|s| s.error)
+            .as_deref(),
+        Some(FOLDER_EMPTY)
+    );
+    AppController::rename_folder(
+        rig.ctl(d),
+        &rig.handle(),
+        work,
+        dev.entry_id,
+        "Development".into(),
+    );
+    rig.settle(
+        |c| {
+            c.ui.folder_sheet.is_none()
+                && folder_rows(&vm(c), work) == [("Development".to_owned(), 0)]
+        },
+        WAIT,
+    );
+    assert_eq!(folder_names(&rig, d, work), ["Development"]);
+
+    rig.guard(d).open_rename_folder(work, dev.entry_id);
+    core.entry().delete(work, dev.entry_id).expect("delete");
+    AppController::rename_folder(rig.ctl(d), &rig.handle(), work, dev.entry_id, "Gone".into());
+    rig.settle(
+        |c| c.ui.folder_sheet.as_ref().is_some_and(|s| !s.busy),
+        WAIT,
+    );
+    assert_eq!(
+        rig.guard(d)
+            .ui
+            .folder_sheet
+            .as_ref()
+            .and_then(|s| s.error.as_deref()),
+        Some(FOLDER_DELETED)
+    );
+    assert!(folder_names(&rig, d, work).is_empty(), "nothing written");
+}
+
+/// R72, R53: a move result applies its selection only while the action generation it started
+/// with is current: after another item was selected, a late success leaves the selection as it
+/// is. Tested at the apply level (no real reorder).
+#[test]
+fn stale_move_result_is_dropped() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let core = rig.core(d).clone();
+    let home = core.vault().create("Home").expect("create vault");
+    let (bank, visa) = (login("Bank", "me"), card("Visa"));
+    for e in [&bank, &visa] {
+        core.entry().save(work, e).expect("save");
+    }
+    rig.settle(|c| c.ui.vaults.len() == 2 && vm(c).rows.len() == 2, WAIT);
+    open_entry(&rig, d, work, bank.entry_id);
+    let started = rig.guard(d).ui.action_generation;
+    open_entry(&rig, d, work, visa.entry_id);
+
+    let new_id = EntryId::random();
+    let followups = rig
+        .guard(d)
+        .apply_move(started, bank.entry_id, home, Ok(new_id));
+    assert_eq!(followups, []);
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.selected_vault, Some(work), "the sidebar stays");
+        assert_eq!(c.ui.selected_entry, Some(visa.entry_id), "the item stays");
+    }
+
+    let now = rig.guard(d).ui.action_generation;
+    let followups = rig
+        .guard(d)
+        .apply_move(now, visa.entry_id, home, Ok(new_id));
+    assert!(followups.contains(&Followup::LoadDetail), "{followups:?}");
+    let c = rig.guard(d);
+    assert_eq!(c.ui.selected_vault, Some(home));
+    assert_eq!(c.ui.selected_folder, FolderFilter::All);
+    assert_eq!(c.ui.selected_entry, Some(new_id));
 }

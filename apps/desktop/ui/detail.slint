@@ -42,6 +42,8 @@ export global DetailState {
     // A Secret's `confirm_on_use` line (R64); empty when the flag is off.
     in property <string> confirm-line;
     in property <bool> can-edit;
+    // Task 8 (R72): another vault is open, so "Move to vault…" shows.
+    in property <bool> can-move;
     // The one revealed value and the field it belongs to; empty for none.
     in property <string> revealed-field;
     in property <string> revealed-value;
@@ -56,6 +58,7 @@ export global DetailState {
     callback copy(string);
     callback edit();
     callback delete();
+    callback move-to-vault();
     callback dismiss-lost-version();
     // "Save to file…" on a bytes row: its field, and its label (the panel's file name).
     callback save-file(string, string);
@@ -201,7 +204,7 @@ export component DetailPane inherits Rectangle {
             padding: 24px;
             spacing: 16px;
 
-            // The header: tile, title, kind and folder; Edit and Delete.
+            // The header: tile, title, kind and folder; Edit, Move to vault… and Delete.
             HorizontalLayout {
                 spacing: 12px;
 
@@ -243,6 +246,18 @@ export component DetailPane inherits Rectangle {
                         secondary: true;
                         clicked => {
                             DetailState.edit();
+                        }
+                    }
+                }
+
+                if DetailState.can-move: VerticalLayout {
+                    alignment: center;
+                    PrimaryButton {
+                        width: 128px;
+                        text: "Move to vault…";
+                        secondary: true;
+                        clicked => {
+                            DetailState.move-to-vault();
                         }
                     }
                 }

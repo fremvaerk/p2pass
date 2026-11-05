@@ -38,7 +38,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::entries::unix_now;
-use super::{AppController, ConfirmVm, DetailVm, Followup};
+use super::folders::folder_label;
+use super::{AppController, ConfirmVm, DetailVm, FolderSheetVm, Followup, MoveSheetVm};
 use crate::core_api::{
     Core, Diagnostics, EntryId, EntrySummary, Error, FolderFilter, FolderSummary, Kind, MemberInfo,
     NAME_LIMIT, Node, Result, SyncStatus, Transport, VaultId, VaultSummary,
@@ -118,7 +119,7 @@ const LAN_BLOCKED: &str = "LAN sync is blocked by macOS settings. Allow p2pass i
                            Settings → Privacy & Security → Local Network.";
 const DAMAGE: &str = "Some data on this Mac could not be read. Your other devices still hold it.";
 const NAME_EMPTY: &str = "Enter a vault name.";
-const NO_FOLDER: &str = "No folder";
+pub(super) const NO_FOLDER: &str = "No folder";
 
 /// The "Kinds" section, in this order.
 const KINDS: [(Kind, &str); 6] = [
@@ -262,6 +263,10 @@ pub struct MainVm {
     pub can_create: bool,
     /// The front dialog when it is a confirmation (the delete of an item, Task 6).
     pub confirm: Option<ConfirmVm>,
+    /// Task 8: the "New folder" or "Rename folder" sheet.
+    pub folder_sheet: Option<FolderSheetVm>,
+    /// Task 8: the target picker of "Move to vault…".
+    pub move_sheet: Option<MoveSheetVm>,
 }
 
 /// One vault of the sidebar.
@@ -530,7 +535,7 @@ fn too_long(len: usize) -> String {
     format!("This name is too long ({len} of {NAME_LIMIT} bytes).")
 }
 
-fn vault_label(name: &str) -> String {
+pub(super) fn vault_label(name: &str) -> String {
     if name.is_empty() {
         "Unnamed vault".into()
     } else {
@@ -723,6 +728,8 @@ impl<T: Transport> AppController<T> {
             detail: self.detail_vm(unix_now()),
             can_create: ui.selected_vault.is_some(),
             confirm: self.confirm_vm(),
+            folder_sheet: self.folder_sheet_vm(),
+            move_sheet: self.move_sheet_vm(),
         }
     }
 
@@ -738,11 +745,7 @@ impl<T: Transport> AppController<T> {
             });
             rows.extend(view.folders.iter().map(|f| SidebarRow {
                 key: RowKey::Folder(vault, f.id),
-                label: if f.name.is_empty() {
-                    "Unnamed folder".into()
-                } else {
-                    f.name.clone()
-                },
+                label: folder_label(&f.name),
                 count: f.entry_count,
                 depth: 1,
             }));
@@ -844,7 +847,7 @@ impl<T: Transport> AppController<T> {
         Self::run_followups(this, rt, followups);
     }
 
-    fn select(&mut self, key: RowKey) -> Vec<Followup> {
+    pub(super) fn select(&mut self, key: RowKey) -> Vec<Followup> {
         let ui = &mut self.ui;
         let searching = !ui.query.is_empty();
         ui.query.clear();

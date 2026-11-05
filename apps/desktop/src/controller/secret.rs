@@ -330,12 +330,13 @@ fn named<'a>(s: &'a Secret, field: &str) -> Option<&'a SecretField> {
 }
 
 /// The wire size of the record that a save of `body` would write (`write` in `entries.rs`): a
-/// new item in `folder`, or the stored item `target` with this body.
+/// new item in `folder`, or the stored item `target` with this body, in `folder` when the user
+/// `picked` it (R70, Task 8).
 fn measure(
     core: &Core,
     vault: VaultId,
     target: Option<EntryId>,
-    folder: Option<EntryId>,
+    (folder, picked): (Option<EntryId>, bool),
     body: EntryBody,
 ) -> Result<usize> {
     let entry = match target {
@@ -343,10 +344,14 @@ fn measure(
             folder,
             ..Entry::new(body)
         },
-        Some(id) => Entry {
-            body,
-            ..core.entry().get(vault, id)?
-        },
+        Some(id) => {
+            let stored = core.entry().get(vault, id)?;
+            Entry {
+                body,
+                folder: if picked { folder } else { stored.folder },
+                ..stored
+            }
+        }
     };
     core.entry().measure(vault, &entry)
 }
@@ -506,6 +511,16 @@ impl<T: Transport> AppController<T> {
         if redraw {
             self.secret.layout += 1;
         }
+        vec![Followup::MeasureSecret]
+    }
+
+    /// Task 8: the folder of the open form changed (its picker). A Secret form measures again: the
+    /// folder counts in the size (R63). Nothing for another kind.
+    pub(super) fn secret_folder_changed(&mut self) -> Vec<Followup> {
+        if self.secret_form_mut().is_none() {
+            return Vec::new();
+        }
+        self.secret.changes += 1;
         vec![Followup::MeasureSecret]
     }
 
@@ -852,7 +867,7 @@ impl<T: Transport> AppController<T> {
                 c.node.core().clone(),
                 form.vault,
                 form.entry,
-                form.folder,
+                (form.folder, form.folder_picked),
                 secret.body(),
             )
         };

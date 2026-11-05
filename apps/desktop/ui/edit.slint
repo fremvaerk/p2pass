@@ -8,15 +8,26 @@
 // `PasswordField` (R8). A new session empties every field (R25, R50): the bridge writes an empty
 // form, and each input clears itself on the `Session` epoch. A Secret form is the exception: it
 // lives in the controller, and its title and notes edits go there too (`SecretEditState`).
+//
+// Task 8: every form has a Folder picker (R70). Its choice is the controller's: a pick goes there
+// at once (`pick-folder`), and the bridge renders `folder-index` back.
 
 import { Theme } from "theme.slint";
 import { GeneratorItem, GeneratorPanel } from "generator.slint";
 import { SecretConfirm, SecretEditState, SecretFields, SecretMeter } from "secret_edit.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { TextArea } from "widgets/text_area.slint";
 import { TextField } from "widgets/text_field.slint";
 import { Toggle } from "widgets/toggle.slint";
+
+// One choice of the Folder picker (`controller::FolderChoice`): `key` is the folder's hex id, or
+// empty for "No folder"; `label` its name (it elides).
+export struct FolderChoiceItem {
+    key: string,
+    label: string,
+}
 
 export global EditState {
     in property <bool> open;
@@ -77,8 +88,14 @@ export global EditState {
     in property <string> generated;
     in property <string> generator-error;
 
+    // Task 8 (R70): the Folder picker: "No folder" and the folders of the item's vault, and the
+    // one that shows.
+    in property <[FolderChoiceItem]> folders;
+    in property <int> folder-index;
+
     callback save();
     callback cancel();
+    callback pick-folder(string);
     callback open-generator();
     callback close-generator();
     callback generate(GeneratorItem);
@@ -102,6 +119,123 @@ component Labelled inherits VerticalLayout {
     }
 
     @children
+}
+
+// The Folder picker: the folder that shows, and a menu of the choices (a long list scrolls).
+// Space or Return opens the menu; a choice goes to the controller. Disabled while a save runs.
+component FolderPicker inherits Rectangle {
+    property <string> current: EditState.folder-index >= 0 && EditState.folder-index < EditState.folders.length ? EditState.folders[EditState.folder-index].label : "";
+
+    height: 32px;
+    border-radius: 8px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Theme.accent : Theme.border-strong;
+    background: Theme.card;
+    opacity: EditState.busy ? 0.5 : 1;
+    accessible-role: combobox;
+    accessible-label: "Folder";
+    accessible-value: root.current;
+    accessible-enabled: !EditState.busy;
+    accessible-action-default => {
+        if !EditState.busy {
+            menu.show();
+        }
+    }
+    forward-focus: keys;
+
+    keys := FocusScope {
+        enabled: !EditState.busy;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                menu.show();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        enabled: !EditState.busy;
+        mouse-cursor: pointer;
+        clicked => {
+            menu.show();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        ClippedText {
+            horizontal-stretch: 1;
+            min-width: 24px;
+            text: root.current;
+            text-color: Theme.text;
+            font-size: 13px;
+        }
+
+        Text {
+            text: "▾";
+            color: Theme.secondary;
+            font-size: 15px;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    menu := PopupWindow {
+        x: 0;
+        y: root.height + 2px;
+        width: root.width;
+        height: min(choice-column.preferred-height, 280px);
+
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+
+            choices := Flickable {
+                content-height: choice-column.preferred-height;
+
+                choice-column := VerticalLayout {
+                    width: choices.width;
+                    padding: 4px;
+
+                    for choice[i] in EditState.folders: Rectangle {
+                        height: 28px;
+                        border-radius: 6px;
+                        background: choice-touch.has-hover ? Theme.row-hover : transparent;
+                        accessible-role: radio-button;
+                        accessible-label: choice.label;
+                        accessible-checked: i == EditState.folder-index;
+                        accessible-action-default => {
+                            menu.close();
+                            EditState.pick-folder(choice.key);
+                        }
+
+                        choice-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                EditState.pick-folder(choice.key);
+                            }
+                        }
+
+                        ClippedText {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            text: choice.label;
+                            text-color: Theme.text;
+                            font-size: 13px;
+                            font-weight: i == EditState.folder-index ? 600 : 400;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 export component EditPane inherits Rectangle {
@@ -155,6 +289,12 @@ export component EditPane inherits Rectangle {
                     color: Theme.danger;
                     font-size: 12px;
                     wrap: word-wrap;
+                }
+
+                // Task 8 (R70).
+                Labelled {
+                    caption: "Folder";
+                    FolderPicker { }
                 }
 
                 // Login.

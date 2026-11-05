@@ -35,6 +35,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
+use super::folders::folder_label;
 use super::secret::{self, SecretForm};
 use super::{
     AppController, CardForm, ConfirmAction, EditForm, Followup, IdentityForm, KindForm, LoginForm,
@@ -63,10 +64,10 @@ const LOST_VERSION: &str = "Another version of this item was saved on another de
                             time. It is stored but not shown.";
 const OWN_FORK: &str =
     "Changes saved on this Mac do not sync while its device identity is in use on two computers.";
-const BEHIND: &str = "Catching up with your other devices — try again in a moment.";
+pub(super) const BEHIND: &str = "Catching up with your other devices — try again in a moment.";
 /// R57: the item of an edit form changed, or was deleted, after the form was filled.
 const CHANGED: &str = "This item changed on another device. Cancel, then edit it again.";
-const DELETED: &str = "This item was deleted on another device.";
+pub(super) const DELETED: &str = "This item was deleted on another device.";
 /// R68: core refused the delete of an item that the list still holds.
 const DELETE_REFUSED: &str = "This item could not be deleted on this device.";
 
@@ -115,6 +116,7 @@ impl fmt::Debug for TotpVm {
 /// The detail pane. `lost_version`: the notice of a lost parallel edit (§4.4, SQ27). `error`:
 /// the read failed (R11); the rows are empty then. `can_edit`: the kind has an edit form here.
 /// `confirm_on_use`: the line of a Secret whose flag is on (R64); none when it is off.
+/// `can_move`: "Move to vault…" shows (Task 8, R72: another vault is open).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DetailVm {
     pub title: String,
@@ -126,6 +128,7 @@ pub struct DetailVm {
     pub error: Option<String>,
     pub can_edit: bool,
     pub confirm_on_use: Option<String>,
+    pub can_move: bool,
 }
 
 /// The front dialog when it asks to confirm an action: its title, its text and the button that
@@ -784,11 +787,15 @@ impl KindForm {
 /// the form's fields. R57: an edit refuses when the item is gone, or when it is not the version
 /// that filled the form (`filled_from`): a replace would silently revert a newer edit. No
 /// field-level merge.
+///
+/// R70 (Task 8): a new item goes into `folder`; an edit writes `folder` only when the user
+/// `picked` it in the form's Folder picker, else it keeps the folder id as stored (also one that
+/// the picker could not show).
 fn write(
     core: &Core,
     vault: VaultId,
     target: Option<EntryId>,
-    folder: Option<EntryId>,
+    (folder, picked): (Option<EntryId>, bool),
     filled_from: Option<u64>,
     change: Change,
 ) -> std::result::Result<EntryId, SaveFailure> {
@@ -800,7 +807,7 @@ fn write(
         (None, Change::Passkey { .. }) => {
             return Err(Error::Schema("a passkey cannot be made here".into()).into());
         }
-        // The id, the folder (Task 8: unless the picker changed it) and `created_at` stay.
+        // The id, the folder (unless the picker changed it, R70) and `created_at` stay.
         (Some(id), change) => {
             let mut entry = match core.entry().get(vault, id) {
                 Ok(entry) if !entry.deleted => entry,
@@ -817,6 +824,9 @@ fn write(
                 }
                 (Change::Body(body), stored) if body.kind() == stored.kind() => *stored = *body,
                 _ => return Err(SaveFailure::Changed),
+            }
+            if picked {
+                entry.folder = folder;
             }
             entry
         }
@@ -892,6 +902,7 @@ impl<T: Transport> AppController<T> {
                 error: refused.or_else(|| Some(UNREADABLE.into())),
                 can_edit: false,
                 confirm_on_use: None,
+                can_move: false,
             });
         }
         let view = detail.view.as_ref()?;
@@ -907,6 +918,7 @@ impl<T: Transport> AppController<T> {
             error: refused,
             can_edit: can_edit(view.kind),
             confirm_on_use: view.confirm_on_use.then(|| secret::CONFIRM_LINE.to_owned()),
+            can_move: self.can_move(detail.vault, view.kind),
         })
     }
 
@@ -926,11 +938,14 @@ impl<T: Transport> AppController<T> {
         let folder = folder?;
         let view = self.ui.vaults.iter().find(|v| v.summary.id == vault)?;
         let found = view.folders.iter().find(|f| f.id == folder)?;
-        Some(if found.name.is_empty() {
-            "Unnamed folder".into()
-        } else {
-            found.name.clone()
-        })
+        Some(folder_label(&found.name))
+    }
+
+    /// The item of the detail once its read has ended: its vault, id, kind and title (Task 8).
+    pub(super) fn shown_item(&self) -> Option<(VaultId, EntryId, Kind, &str)> {
+        let detail = self.shown_detail()?;
+        let view = detail.view.as_ref()?;
+        Some((detail.vault, detail.entry, view.kind, &view.title))
     }
 
     /// A click on a list row: the item is selected and read. A new selection drops the revealed
@@ -940,7 +955,7 @@ impl<T: Transport> AppController<T> {
         Self::load_detail(this, rt);
     }
 
-    fn show_entry(&mut self, vault: VaultId, entry: EntryId) {
+    pub(super) fn show_entry(&mut self, vault: VaultId, entry: EntryId) {
         if !self.is_current(vault, entry) {
             self.ui.deselect_entry();
             self.ui.selected_entry = Some(entry);
@@ -1406,7 +1421,7 @@ impl<T: Transport> AppController<T> {
                 core,
                 form.vault,
                 form.entry,
-                form.folder,
+                (form.folder, form.folder_picked),
                 form.filled_from,
                 form.generation,
                 change,
@@ -1565,36 +1580,59 @@ impl<T: Transport> AppController<T> {
         });
     }
 
-    /// The front dialog, if it is a confirmation that this window shows (Tasks 8 and 9 add
-    /// theirs).
+    /// The front dialog, if it is a confirmation that this window shows (Task 9 adds its own).
     pub fn confirm_vm(&self) -> Option<ConfirmVm> {
-        match self.ui.modals.front()? {
-            Modal::Confirm {
-                text,
-                action: ConfirmAction::DeleteEntry { .. },
-            } => Some(ConfirmVm {
-                title: "Delete item".into(),
-                text: text.clone(),
-                confirm: "Delete".into(),
-            }),
-            _ => None,
+        let Modal::Confirm { text, action } = self.ui.modals.front()? else {
+            return None;
+        };
+        let (title, confirm) = match action {
+            ConfirmAction::DeleteEntry { .. } => ("Delete item", "Delete"),
+            // Task 8.
+            ConfirmAction::DeleteFolder { .. } => ("Delete folder", "Delete"),
+            ConfirmAction::MoveToVault { .. } => ("Move to vault", "Move"),
+            ConfirmAction::LeaveVault(_) => return None,
+        };
+        Some(ConfirmVm {
+            title: title.into(),
+            text: text.clone(),
+            confirm: confirm.into(),
+        })
+    }
+
+    /// The confirm button of the front confirmation: the delete of an item, and (Task 8,
+    /// `folders.rs`) the delete of a folder and the move of an item to another vault.
+    pub fn confirm_modal(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        let action = {
+            let mut c = Self::guard(this);
+            let action = match c.ui.modals.front() {
+                // Task 9 confirms its own.
+                Some(Modal::Confirm { action, .. })
+                    if !matches!(action, ConfirmAction::LeaveVault(_)) =>
+                {
+                    *action
+                }
+                _ => return,
+            };
+            c.ui.modals.pop_front();
+            action
+        };
+        match action {
+            ConfirmAction::DeleteEntry { vault, entry } => {
+                Self::entry_delete(this, rt, vault, entry)
+            }
+            ConfirmAction::DeleteFolder { vault, folder } => {
+                Self::folder_delete(this, rt, vault, folder);
+            }
+            ConfirmAction::MoveToVault { from, entry, to } => {
+                Self::item_move(this, rt, from, entry, to);
+            }
+            ConfirmAction::LeaveVault(_) => {}
         }
     }
 
-    /// The confirm button of the front confirmation.
-    pub fn confirm_modal(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (core, vault, entry) = {
-            let mut c = Self::guard(this);
-            let Some(Modal::Confirm {
-                action: ConfirmAction::DeleteEntry { vault, entry },
-                ..
-            }) = c.ui.modals.front().cloned()
-            else {
-                return;
-            };
-            c.ui.modals.pop_front();
-            (c.node.core().clone(), vault, entry)
-        };
+    /// The confirmed delete of an item.
+    fn entry_delete(this: &Arc<Mutex<Self>>, rt: &RtHandle, vault: VaultId, entry: EntryId) {
+        let core = Self::guard(this).node.core().clone();
         Self::dispatch_blocking(
             this,
             rt,
