@@ -24,17 +24,20 @@
 //!
 //! Files (R62). A load reads a regular file of at most 65,536 bytes: its length first, then at
 //! most one byte more, into a buffer that zeroizes on drop. "Save to file" reads the item again
-//! (the detail holds no bytes) and writes the field's bytes for the owner only (mode 0600, also
-//! over an existing file), then `sync_all`. Both run through `dispatch_blocking_finally`; a
-//! message names the file, never a folder above it, and never a byte of its content. The panels
-//! (`rfd`) open in the bridge, which hands over the path.
+//! (the detail holds no bytes) and writes the field's bytes into a new file for the owner only
+//! (mode 0600) next to the chosen path, then renames it over the path (R75): a symlink there is
+//! replaced, not followed, and a failure leaves the old file as it was. Both run through
+//! `dispatch_blocking_finally`; a message names the file, never a folder above it, and never a
+//! byte of its content. The panels (`rfd`) open in the bridge, which hands over the path.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use zeroize::Zeroizing;
 
@@ -370,21 +373,38 @@ fn read_file(path: &Path) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
     Ok(buffer)
 }
 
-/// Writes `data` to `path` for its owner only (R62): mode 0600 for a new file, and an existing
-/// file is narrowed to 0600 before a byte is written; then every byte, then `sync_all`.
+/// Writes `data` to `path` for its owner only (R75, amends R62): a new file in the same folder
+/// (`create_new`, mode 0600, a random name: nothing else is opened or truncated), every byte,
+/// `sync_all`, then a rename over `path`. The rename replaces what is at `path`, a symlink too,
+/// and never follows it. On a failure the temporary file goes and the old file stays as it was.
 fn write_file(path: &Path, data: &[u8]) -> std::result::Result<(), String> {
     let failed = |e: io::Error| format!("Could not save “{}”: {e}", file_label(path));
-    let mut file = OpenOptions::new()
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let temporary = folder.join(format!(
+        ".p2pass-{:016x}.tmp",
+        RandomState::new().hash_one((std::process::id(), SystemTime::now()))
+    ));
+    // On an error here nothing was made: no file of another program is removed.
+    let file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)
+        .open(&temporary)
         .map_err(failed)?;
-    file.set_permissions(Permissions::from_mode(0o600))
-        .map_err(failed)?;
-    file.write_all(data).map_err(failed)?;
-    file.sync_all().map_err(failed)
+    write_then_rename(file, data, &temporary, path).map_err(|e| {
+        let _ = fs::remove_file(&temporary);
+        failed(e)
+    })
+}
+
+fn write_then_rename(mut file: File, data: &[u8], temporary: &Path, path: &Path) -> io::Result<()> {
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(temporary, path)
 }
 
 /// Why a "Save to file" wrote nothing.

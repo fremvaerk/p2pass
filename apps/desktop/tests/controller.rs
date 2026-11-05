@@ -4981,3 +4981,73 @@ fn stale_measure_result_is_dropped() {
     assert_eq!(secret_form(&c).size, 0, "not measured yet");
     assert_eq!(secret_form(&c).size_text(), "");
 }
+
+/// R75 (amends R62): "Save to file" writes a new temporary file next to the chosen path and
+/// renames it over the path. A symlink at the path is replaced, not followed (its target stays
+/// as it was); a write that fails (a folder that is not writable) leaves the old file as it was
+/// and no temporary file; an existing file of mode 0644 is replaced by one of mode 0600.
+#[test]
+fn save_to_file_replaces_a_link_and_keeps_the_old_file_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let content = binary_content();
+    let item = secret_entry("Blob", vec![bytes_field("blob", &content)], "", false);
+    rig.core(d).entry().save(work, &item).expect("save");
+    open_entry(&rig, d, work, item.entry_id);
+    let save_to = |path: &std::path::Path| {
+        let files = rig.guard(d).entry_stats().files;
+        AppController::secret_save_file(rig.ctl(d), &rig.handle(), "field:blob", path.into());
+        rig.settle(|c| c.entry_stats().files > files, WAIT);
+    };
+    let names = |folder: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .expect("read the folder")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // A symlink at the chosen path: replaced by the file; its target unchanged.
+    let target = dir.path().join("target.txt");
+    std::fs::write(&target, "the link's target").expect("the target");
+    let link = dir.path().join("link.p12");
+    std::os::unix::fs::symlink(&target, &link).expect("a symlink");
+    save_to(&link);
+    assert_eq!(rig.guard(d).ui.toast, None);
+    let meta = std::fs::symlink_metadata(&link).expect("metadata");
+    assert!(meta.file_type().is_file(), "the path is a regular file now");
+    assert!(std::fs::read(&link).expect("the saved file") == content);
+    assert_eq!(mode_of(&link), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the target"),
+        "the link's target"
+    );
+
+    // An existing file of mode 0644: the result has mode 0600.
+    let open = dir.path().join("open.p12");
+    std::fs::write(&open, "older").expect("an older file");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).expect("0644");
+    save_to(&open);
+    assert!(std::fs::read(&open).expect("the saved file") == content);
+    assert_eq!(mode_of(&open), 0o600);
+    assert_eq!(names(dir.path()), ["link.p12", "open.p12", "target.txt"]);
+
+    // A folder that is not writable: the old file stays as it was, no temporary file stays.
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).expect("a folder");
+    let old = locked.join("old.p12");
+    std::fs::write(&old, "old content").expect("the old file");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("0500");
+    save_to(&old);
+    let toast = rig.guard(d).ui.toast.clone();
+    let kept = std::fs::read_to_string(&old).expect("the old file");
+    let left = names(&locked);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("0700");
+    let toast = toast.expect("a toast");
+    assert!(toast.starts_with("Could not save “old.p12”"), "{toast}");
+    assert_eq!(kept, "old content", "the old file is unchanged");
+    assert_eq!(left, ["old.p12"], "no temporary file stays");
+}
