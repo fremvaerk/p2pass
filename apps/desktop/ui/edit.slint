@@ -26,8 +26,13 @@ import { Toggle } from "widgets/toggle.slint";
 
 export global EditState {
     in property <bool> open;
-    // `Kind::as_u8()`: 2 Login, 3 SSH key, 4 Card, 5 Identity, 6 Passkey, 7 Secret.
-    in property <int> kind;
+    // The kind of the open form: one of them is true (none with no form).
+    in property <bool> is-login;
+    in property <bool> is-ssh-key;
+    in property <bool> is-card;
+    in property <bool> is-identity;
+    in property <bool> is-passkey;
+    in property <bool> is-secret;
     // "New login", "Edit card", …
     in property <string> heading;
     // The form whose fields the window holds (the bridge compares it).
@@ -260,14 +265,14 @@ export component EditPane inherits Rectangle {
                 padding-bottom: 16px;
                 spacing: 10px;
 
-                if EditState.kind != 6: Labelled {
+                if !EditState.is-passkey: Labelled {
                     caption: "Title";
                     TextField {
                         label: "Title";
                         has-error: EditState.title-error != "";
                         text <=> EditState.title;
                         edited(text) => {
-                            if EditState.kind == 7 {
+                            if EditState.is-secret {
                                 SecretEditState.title-edited(text);
                             }
                         }
@@ -288,7 +293,7 @@ export component EditPane inherits Rectangle {
                 }
 
                 // Login.
-                if EditState.kind == 2: Labelled {
+                if EditState.is-login: Labelled {
                     caption: "Username";
                     TextField {
                         label: "Username";
@@ -296,7 +301,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 2: Labelled {
+                if EditState.is-login: Labelled {
                     caption: "Password";
                     HorizontalLayout {
                         spacing: 8px;
@@ -316,7 +321,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 2 && EditState.generator-open: GeneratorPanel {
+                if EditState.is-login && EditState.generator-open: GeneratorPanel {
                     options: EditState.generator;
                     value: EditState.generated;
                     error: EditState.generator-error;
@@ -332,7 +337,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 2: Labelled {
+                if EditState.is-login: Labelled {
                     caption: "Websites (one per line)";
                     TextArea {
                         label: "Websites";
@@ -340,7 +345,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 2: Labelled {
+                if EditState.is-login: Labelled {
                     caption: "One-time code secret";
                     PasswordField {
                         label: "One-time code secret";
@@ -349,7 +354,7 @@ export component EditPane inherits Rectangle {
                 }
 
                 // SSH key.
-                if EditState.kind == 3: Labelled {
+                if EditState.is-ssh-key: Labelled {
                     caption: "Private key";
                     PasswordField {
                         label: "Private key";
@@ -358,7 +363,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 3: Labelled {
+                if EditState.is-ssh-key: Labelled {
                     caption: "Public key";
                     TextArea {
                         label: "Public key";
@@ -366,7 +371,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 3: Labelled {
+                if EditState.is-ssh-key: Labelled {
                     caption: "Comment";
                     TextField {
                         label: "Comment";
@@ -374,7 +379,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 3: HorizontalLayout {
+                if EditState.is-ssh-key: HorizontalLayout {
                     spacing: 10px;
                     Toggle {
                         label: "Confirm each use";
@@ -396,7 +401,7 @@ export component EditPane inherits Rectangle {
                 }
 
                 // Card.
-                if EditState.kind == 4: Labelled {
+                if EditState.is-card: Labelled {
                     caption: "Cardholder";
                     TextField {
                         label: "Cardholder";
@@ -404,7 +409,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 4: Labelled {
+                if EditState.is-card: Labelled {
                     caption: "Number";
                     PasswordField {
                         label: "Number";
@@ -412,7 +417,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 4: HorizontalLayout {
+                if EditState.is-card: HorizontalLayout {
                     spacing: 12px;
                     Labelled {
                         caption: "Expiry";
@@ -431,7 +436,7 @@ export component EditPane inherits Rectangle {
                 }
 
                 // Identity.
-                if EditState.kind == 5: HorizontalLayout {
+                if EditState.is-identity: HorizontalLayout {
                     spacing: 12px;
                     Labelled {
                         caption: "First name";
@@ -456,7 +461,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 5: Labelled {
+                if EditState.is-identity: Labelled {
                     caption: "Company";
                     TextField {
                         label: "Company";
@@ -464,7 +469,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 5: Labelled {
+                if EditState.is-identity: Labelled {
                     caption: "Address";
                     TextField {
                         label: "Address line 1";
@@ -476,7 +481,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 5: HorizontalLayout {
+                if EditState.is-identity: HorizontalLayout {
                     spacing: 12px;
                     Labelled {
                         caption: "Postal code";
@@ -494,7 +499,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 5: HorizontalLayout {
+                if EditState.is-identity: HorizontalLayout {
                     spacing: 12px;
                     Labelled {
                         caption: "Region";
@@ -512,7 +517,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 5: HorizontalLayout {
+                if EditState.is-identity: HorizontalLayout {
                     spacing: 12px;
                     Labelled {
                         caption: "Phone";
@@ -531,7 +536,7 @@ export component EditPane inherits Rectangle {
                 }
 
                 // Passkey (SQ12): the site shows; only the two names change.
-                if EditState.kind == 6: Labelled {
+                if EditState.is-passkey: Labelled {
                     caption: "Website";
                     Text {
                         text: EditState.rp-id;
@@ -541,7 +546,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 6: Labelled {
+                if EditState.is-passkey: Labelled {
                     caption: "Name";
                     TextField {
                         label: "Name";
@@ -549,7 +554,7 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.kind == 6: Labelled {
+                if EditState.is-passkey: Labelled {
                     caption: "User name";
                     TextField {
                         label: "User name";
@@ -558,22 +563,22 @@ export component EditPane inherits Rectangle {
                 }
 
                 // Secret (Task 7): the fields.
-                if EditState.kind == 7: SecretFields { }
+                if EditState.is-secret: SecretFields { }
 
-                if EditState.kind == 2 || EditState.kind == 4 || EditState.kind == 5 || EditState.kind == 7: Labelled {
+                if EditState.is-login || EditState.is-card || EditState.is-identity || EditState.is-secret: Labelled {
                     caption: "Notes";
                     TextArea {
                         label: "Notes";
                         text <=> EditState.notes;
                         edited(text) => {
-                            if EditState.kind == 7 {
+                            if EditState.is-secret {
                                 SecretEditState.notes-edited(text);
                             }
                         }
                     }
                 }
 
-                if EditState.kind == 7: SecretConfirm { }
+                if EditState.is-secret: SecretConfirm { }
             }
         }
 
@@ -585,7 +590,7 @@ export component EditPane inherits Rectangle {
             padding-bottom: 16px;
             spacing: 8px;
 
-            if EditState.kind == 7: SecretMeter { }
+            if EditState.is-secret: SecretMeter { }
 
             if EditState.fork-warning != "": Rectangle {
                 border-radius: 8px;
@@ -630,7 +635,7 @@ export component EditPane inherits Rectangle {
                 PrimaryButton {
                     width: 96px;
                     text: EditState.busy ? "Saving…" : "Save";
-                    enabled: !EditState.busy && (EditState.kind != 7 || (SecretEditState.errors == "" && !SecretEditState.loading));
+                    enabled: !EditState.busy && (!EditState.is-secret || (SecretEditState.errors == "" && !SecretEditState.loading));
                     clicked => {
                         EditState.save();
                     }

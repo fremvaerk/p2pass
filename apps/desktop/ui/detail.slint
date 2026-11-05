@@ -25,6 +25,10 @@ export struct FieldItem {
     multiline: bool,
     // A Secret's bytes value: `value` is its size; the row has "Save to file…".
     file: bool,
+    // The one-time code row: it shows `DetailState.totp-code`, not `value`.
+    is-code: bool,
+    // A long value without spaces (a key, a revealed secret) breaks anywhere, not at words.
+    wrap-anywhere: bool,
 }
 
 export global DetailState {
@@ -52,7 +56,7 @@ export global DetailState {
     in property <string> revealed-field;
     in property <string> revealed-value;
     // The one-time code ("287 082"), the seconds it holds ("21 s"), and whether the 1 s timer
-    // runs; the row with the field "totp_code" shows them.
+    // runs; the row with `is-code` shows them.
     in property <string> totp-code;
     in property <string> totp-left;
     in property <bool> totp-running;
@@ -76,7 +80,7 @@ component FieldRowView inherits Rectangle {
     in property <bool> last;
 
     property <bool> revealed: root.item.concealed && DetailState.revealed-field == root.item.field;
-    property <bool> code: root.item.field == "totp_code";
+    property <bool> code: root.item.is-code;
 
     VerticalLayout {
         HorizontalLayout {
@@ -116,12 +120,11 @@ component FieldRowView inherits Rectangle {
                     }
                 }
 
-                // A long value without spaces (a key, a URL) breaks anywhere.
                 if !root.code && (root.item.multiline || root.revealed): Text {
                     text: root.revealed ? DetailState.revealed-value : root.item.value;
                     color: Theme.text;
                     font-size: 13px;
-                    wrap: root.item.concealed || root.item.field == "public_key" ? char-wrap : word-wrap;
+                    wrap: root.item.wrap-anywhere ? char-wrap : word-wrap;
                 }
 
                 if !root.code && !root.item.multiline && !root.revealed: ClippedText {

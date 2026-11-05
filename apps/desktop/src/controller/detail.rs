@@ -46,6 +46,19 @@ pub struct FieldRow {
     pub file: bool,
 }
 
+impl FieldRow {
+    /// The one-time code row: the window shows the current code (`DetailVm.totp`) in it.
+    pub fn is_code(&self) -> bool {
+        self.field == TOTP_CODE
+    }
+
+    /// The value breaks anywhere, not only at spaces: a concealed value (when revealed) and the
+    /// public key of an SSH key are long runs without spaces.
+    pub fn wraps_anywhere(&self) -> bool {
+        self.concealed || self.field == PUBLIC_KEY
+    }
+}
+
 impl fmt::Debug for FieldRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FieldRow")
@@ -208,6 +221,8 @@ impl Spec {
 
 /// The one-time code row: its value is the current code (`DetailVm.totp`), not a stored text.
 const TOTP_CODE: &str = "totp_code";
+/// The public key of an SSH key.
+const PUBLIC_KEY: &str = "public_key";
 
 /// The rows of each kind, in order (a Secret's rows come from `secret::rows`).
 fn specs(body: &EntryBody) -> Vec<Spec> {
@@ -241,7 +256,7 @@ fn specs(body: &EntryBody) -> Vec<Spec> {
             spec("notes", "Notes").multiline(),
         ],
         EntryBody::SshKey(_) => vec![
-            spec("public_key", "Public key").multiline(),
+            spec(PUBLIC_KEY, "Public key").multiline(),
             spec("private_key", "Private key").concealed().multiline(),
             spec("comment", "Comment"),
             spec("confirm_on_use", "Confirm each use").no_copy(),
@@ -331,7 +346,7 @@ pub(super) fn field_value(body: &EntryBody, field: &str, unix_s: u64) -> Option<
         (EntryBody::Identity(i), "phone") => i.phone.clone(),
         (EntryBody::Identity(i), "email") => i.email.clone(),
         (EntryBody::Identity(i), "notes") => i.notes.clone(),
-        (EntryBody::SshKey(k), "public_key") => k.public_key.clone(),
+        (EntryBody::SshKey(k), PUBLIC_KEY) => k.public_key.clone(),
         (EntryBody::SshKey(k), "private_key") => k.private_key_pem.clone(),
         (EntryBody::SshKey(k), "comment") => k.comment.clone(),
         (EntryBody::SshKey(k), "confirm_on_use") => {

@@ -1194,6 +1194,8 @@ fn field_item(row: &FieldRow) -> FieldItem {
         copyable: row.copyable,
         multiline: row.multiline,
         file: row.file,
+        is_code: row.is_code(),
+        wrap_anywhere: row.wraps_anywhere(),
     }
 }
 
@@ -1249,7 +1251,12 @@ pub fn render_edit(
     }
     edit.set_open(form.is_some());
     let kind = form.map(|f| f.kind.kind());
-    edit.set_kind(kind.map_or(0, |k| i32::from(k.as_u8())));
+    edit.set_is_login(kind == Some(Kind::Login));
+    edit.set_is_ssh_key(kind == Some(Kind::SshKey));
+    edit.set_is_card(kind == Some(Kind::Card));
+    edit.set_is_identity(kind == Some(Kind::Identity));
+    edit.set_is_passkey(kind == Some(Kind::Passkey));
+    edit.set_is_secret(kind == Some(Kind::Secret));
     let heading = form.map_or_else(String::new, |f| {
         let name = kind_name(f.kind.kind()).to_lowercase();
         let name = if name == "ssh key" {

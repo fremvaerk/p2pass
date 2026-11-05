@@ -73,18 +73,20 @@ export component MoveToVaultSheet inherits Sheet {
         wrap: word-wrap;
     }
 
+    // Task 8 review m11: the look of the Folder picker's menu (`edit.slint`): its border, its
+    // background, its row height and its scroll bound; the focused choice has the same colour
+    // (both are `ChoiceList` rows).
     Rectangle {
         height: targets.preferred-height;
         border-radius: 8px;
         border-width: 1px;
-        border-color: Theme.border;
-        background: Theme.bg;
+        border-color: Theme.border-strong;
+        background: Theme.card;
 
         targets := ChoiceList {
             items: MainState.move-targets;
             accessible-prefix: "Move to ";
-            row-height: 32px;
-            scroll-after: 240px;
+            scroll-after: 280px;
             chosen(i) => {
                 MainState.move-target-chosen(MainState.move-targets[i].key);
             }
