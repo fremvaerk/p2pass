@@ -222,7 +222,37 @@ pub struct NoticeVm {
 /// The ticket of one `create`, from the blocking pool to the `finish` of its dispatch, which
 /// runs in every completion (a stale one too): there `invite_created` decides whether a sheet
 /// takes it or it is cancelled.
-type TicketSlot = Arc<Mutex<Option<Result<InviteTicket>>>>;
+/// R106 (m9): a ticket that no `finish` took (the runtime shut down first: `Outcome::Cancelled`)
+/// has its code wiped when the slot drops (core's `InviteTicket` does not wipe itself).
+#[derive(Default)]
+struct TicketSlot(Mutex<Option<Result<InviteTicket>>>);
+
+impl TicketSlot {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Result<InviteTicket>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn put(&self, ticket: Result<InviteTicket>) {
+        *self.slot() = Some(ticket);
+    }
+
+    fn take(&self) -> Option<Result<InviteTicket>> {
+        self.slot().take()
+    }
+
+    /// Wipes the code of a ticket that is still here.
+    fn wipe(&self) {
+        if let Some(Ok(ticket)) = self.slot().as_mut() {
+            ticket.code.zeroize();
+        }
+    }
+}
+
+impl Drop for TicketSlot {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
 
 /// "Expires in 9:41": the whole seconds left, rounded up (10:00 right after `create`).
 fn countdown(ms_left: u64) -> String {
@@ -303,17 +333,14 @@ impl<T: Transport> AppController<T> {
             };
             (c.node.clone(), sheet.vault)
         };
-        let slot = TicketSlot::default();
+        let slot = Arc::new(TicketSlot::default());
         let put = Arc::clone(&slot);
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || {
-                let ticket = node.invite().create(vault);
-                *put.lock().unwrap_or_else(PoisonError::into_inner) = Some(ticket);
-            },
+            move || put.put(node.invite().create(vault)),
             move |c| {
-                let ticket = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let ticket = slot.take();
                 match ticket {
                     Some(result) => c.invite_created(serial, result),
                     // `create` panicked (the completion's toast says so).
@@ -932,6 +959,21 @@ impl<T: Transport> AppController<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R106 (m9): the code of a ticket that stays in its slot is wiped (the slot's `Drop`).
+    #[test]
+    fn a_ticket_left_in_its_slot_is_wiped() {
+        let slot = TicketSlot::default();
+        slot.put(Ok(InviteTicket {
+            code: "P2PASS1:SECRETCODE".into(),
+            expires_at: 1,
+        }));
+        slot.wipe();
+        match slot.take() {
+            Some(Ok(ticket)) => assert_eq!(ticket.code, "", "the code is wiped"),
+            _ => panic!("the ticket stays in the slot"),
+        }
+    }
 
     #[test]
     fn countdown_rounds_up_to_whole_seconds() {

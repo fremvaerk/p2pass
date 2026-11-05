@@ -158,13 +158,15 @@ export component SidebarRowView inherits Rectangle {
         { key: "delete", label: "Delete folder…", disabled: false },
     ];
 
-    // R82: the keyboard works in it (`ChoiceList`).
+    // R82: the keyboard works in it (`ChoiceList`). A click inside on a disabled choice keeps it
+    // open (R93, R106); a choice closes it (`chosen`), a click outside too.
     menu := PopupWindow {
         x: root.width - 170px;
         y: root.height;
         width: 170px;
         height: menu-choices.preferred-height;
         forward-focus: menu-choices;
+        close-policy: close-on-click-outside;
 
         Rectangle {
             border-radius: 8px;

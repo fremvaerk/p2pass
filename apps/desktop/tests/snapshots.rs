@@ -2769,6 +2769,22 @@ fn reveal(app: &AppWindow, field: &ElementHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// `click` on an element of a popup whose top left corner is at `origin` in the window (the
+/// testing backend gives an element of a popup its position inside the popup).
+fn click_in(app: &AppWindow, origin: LogicalPosition, element: &ElementHandle) {
+    let at = element.absolute_position();
+    let position = LogicalPosition::new(
+        origin.x + at.x + 12.0,
+        origin.y + at.y + element.size().height / 2.0,
+    );
+    let button = PointerEventButton::Left;
+    let window = app.window();
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    settle();
+}
+
 /// A left click 12 px inside the left edge of `element`, at half its height.
 fn click(app: &AppWindow, element: &ElementHandle) {
     let at = element.absolute_position();
@@ -3837,6 +3853,7 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
             }],
         }]),
         error: None,
+        read: 0,
     });
     let app = shown_window(Page::Main);
     bridge::render(&app, &c);
@@ -3880,6 +3897,22 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
     drop(followups);
     bridge::render(&app, &c);
     settle();
+    if !app.global::<JoinConfirmState>().get_notice_open() {
+        return Err("the no-ack message does not show".into());
+    }
+    // A join request in front of it (R106 m6: the dialog shows before the lock).
+    let followups = c.handle_event(CoreEvent::JoinConfirm {
+        request: JoinRequestId(9),
+        device_name: "Mac Xi".into(),
+        vault_name: "Work".into(),
+        sas: Sas(654_321),
+    });
+    drop(followups);
+    bridge::render(&app, &c);
+    settle();
+    if !app.global::<JoinConfirmState>().get_open() || exposing(&app, &["Mac Xi"]) == 0 {
+        return Err("the join request does not show".into());
+    }
 
     c.lock();
     bridge::render(&app, &c);
@@ -3893,6 +3926,8 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         ("join code line", join.get_code_line()),
         ("join status", join.get_status()),
         ("request device", confirm.get_device()),
+        ("request code", confirm.get_code()),
+        ("request label", confirm.get_label()),
         ("no-ack device", confirm.get_notice_device()),
         ("no-ack label", confirm.get_notice_label()),
         ("settings message", settings.get_message()),
@@ -3921,7 +3956,17 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
     if rows > 0 {
         left.push(format!("{rows} device rows"));
     }
-    let exposed = exposing(&app, &["P2PASS1", "TYPEDSECRET", "Mac Zed", "Mac Yod"]);
+    let exposed = exposing(
+        &app,
+        &[
+            "P2PASS1",
+            "TYPEDSECRET",
+            "Mac Zed",
+            "Mac Yod",
+            "Mac Xi",
+            "654 321",
+        ],
+    );
     if exposed > 0 {
         left.push(format!("{exposed} elements that expose the code or a name"));
     }
@@ -3939,8 +3984,8 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         return Err(format!("R95: {waits} no-ack messages wait after the lock"));
     }
     Ok(
-        " (invite code and QR, a typed join field, member names, a no-ack message; then a lock: \
-        all empty, the message waits in the controller)"
+        " (invite code and QR, a typed join field, member names, a join request and a no-ack \
+        message; then a lock: all empty, the message waits in the controller)"
             .into(),
     )
 }
@@ -4111,7 +4156,7 @@ fn join_requests_keep_the_keyboard() -> Result<String, String> {
 
 /// The controls of Task 9 call their callbacks with the right argument: the "+" menu (New vault…,
 /// Join a vault…), the vault menu (Invite a device…, Leave vault…; both refused while the vault
-/// leaves), the gear button, the invite sheet (Copy, ⌘C on the code, its 1 s tick, Close,
+/// leaves, by the accessible action, Return, Space and a click, R106), the gear button, the invite sheet (Copy, ⌘C on the code, its 1 s tick, Close,
 /// Escape), the join sheet (each edit, Join with the field's text, Cancel), the join request
 /// (its accessible label is the whole sentence; Allow, Decline and Escape answer its request) and
 /// the no-ack message (OK).
@@ -4128,6 +4173,7 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
     };
     let main = app.global::<MainState>();
     main.on_open_create_vault(mark("new-vault"));
+    main.on_new_folder(log("new-folder"));
     main.on_open_join(mark("open-join"));
     main.on_invite_device(log("invite"));
     main.on_leave_vault(log("leave"));
@@ -4175,7 +4221,30 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
             one_button(&app, item)?.invoke_accessible_default_action();
             settle();
         }
-        press(&app, Key::Escape);
+        // R106 (m6): the keyboard and a click are refused too.
+        press(&app, Key::DownArrow);
+        press(&app, Key::Return);
+        press(&app, Key::DownArrow);
+        key(&app, " ");
+        settle();
+        // The menu is a popup under the row: its elements give positions inside it.
+        let row = one_button(&app, "Personal")?;
+        let (at, size) = (row.absolute_position(), row.size());
+        let menu = LogicalPosition::new(at.x + size.width - 170.0, at.y + size.height);
+        click_in(&app, menu, &one_button(&app, "Invite a device…")?);
+        if one_button(&app, "Invite a device…").is_err() {
+            return Err("a click on a disabled choice closed the menu".into());
+        }
+        // The same paths work on the enabled choice: Return, then a click.
+        press(&app, Key::UpArrow);
+        press(&app, Key::UpArrow);
+        press(&app, Key::Return);
+        one_button(&app, "Actions for Personal")?.invoke_accessible_default_action();
+        settle();
+        click_in(&app, menu, &one_button(&app, "New folder…")?);
+        if one_button(&app, "New folder…").is_ok() {
+            return Err("a click on an enabled choice did not choose it".into());
+        }
 
         // The invite sheet: Copy, ⌘C in the code, the tick (the clock moves 60 s per settle),
         // Close, Escape.
@@ -4266,6 +4335,8 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         format!("invite {personal}"),
         format!("leave {personal}"),
         "settings".into(),
+        format!("new-folder {personal}"),
+        format!("new-folder {personal}"),
         "copy".into(),
         "copy".into(),
         "close-invite".into(),
@@ -4286,7 +4357,8 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         return Err("the countdown never ticked".into());
     }
     Ok(format!(
-        " (add menu, vault menu, disabled while leaving, Settings, invite Copy/⌘C/tick ×{ticks}/\
+        " (add menu, vault menu, disabled while leaving (action, Return, Space, click; an enabled \
+        choice by Return and by click), Settings, invite Copy/⌘C/tick ×{ticks}/\
         Close/Escape, join edits/Join/Cancel, the request's sentence label, Allow/Decline/Escape, \
         the no-ack OK)"
     ))

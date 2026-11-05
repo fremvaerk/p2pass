@@ -441,6 +441,7 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
             members: Vec::new(),
         }]),
         error: None,
+        read: 0,
     });
 }
 
@@ -6881,29 +6882,34 @@ fn invite_waits_for_online_once_with_2s() {
 fn late_ticket_is_cancelled() {
     let mut rig = TestRig::new();
     let (a, work) = add_with_vault(&mut rig);
+    let home = rig.core(a).vault().create("Home").expect("create vault");
+    rig.settle_on(a, |c| c.ui.vaults.len() == 2, WAIT);
     let b = rig.add_unlocked("Mac B");
+    // No sheet is open (and no `create` runs that could burn the invite): only the cancel can.
+    assert!(rig.guard(a).ui.invite.is_none());
     let ticket = rig.node(a).invite().create(work).expect("an invite");
     let code = ticket.code.clone();
-    // An open sheet with another number keeps its state.
-    AppController::open_invite(rig.ctl(a), &rig.handle(), work);
-    let open = rig
-        .guard(a)
-        .ui
-        .invite
-        .as_ref()
-        .map(|s| s.serial)
-        .expect("a sheet");
-    let followups = rig.guard(a).invite_created(open + 100, Ok(ticket));
+    let followups = rig.guard(a).invite_created(99, Ok(ticket));
     assert_eq!(followups, [Followup::CancelInvites]);
     AppController::run_followups(rig.ctl(a), &rig.handle(), followups);
     rig.settle_on(a, |c| c.invite_cancels() == 1, WAIT);
-    assert_eq!(
-        rig.guard(a).ui.invite.as_ref().map(|s| s.serial),
-        Some(open),
-        "the open sheet stays"
-    );
     start_join(&rig, b, &code);
     rig.settle_on(b, |c| join_error(c) == Some(REJECTED), WAIT);
+
+    // An open sheet (of another vault) with another number keeps its state.
+    let home_code = ready_invite(&rig, a, home);
+    let open = rig.guard(a).ui.invite.as_ref().map(|s| s.serial);
+    let late = rig.node(a).invite().create(work).expect("an invite");
+    let followups = rig
+        .guard(a)
+        .invite_created(open.expect("a sheet") + 100, Ok(late));
+    assert_eq!(followups, [Followup::CancelInvites]);
+    assert_eq!(rig.guard(a).ui.invite.as_ref().map(|s| s.serial), open);
+    assert_eq!(
+        shown_code(&rig.guard(a)),
+        Some(home_code),
+        "the open sheet stays"
+    );
 }
 
 /// R88: "Expires in m:ss" from `expires_at` against the clock; at 0:00 the code goes, the sheet
@@ -7100,6 +7106,7 @@ fn join_result_after_a_lock_is_dropped() {
             rig.guard(d).ui.page = Page::Main;
         }
         start_join(&rig, d, "not an invite");
+        let serial = rig.guard(d).ui.join.as_ref().expect("the sheet").serial;
         // The completion is posted (an undecodable code ends at once); the new session comes
         // first.
         let completion = rig.jobs.recv_timeout(WAIT).expect("the join's completion");
@@ -7114,7 +7121,12 @@ fn join_result_after_a_lock_is_dropped() {
             rig.guard(d).ui.join.is_none(),
             "the sheet went with the session"
         );
+        // The next session's sheet, with the old join's number (R106 m5): only the epoch can
+        // drop the result.
         rig.guard(d).open_join();
+        if let Some(sheet) = rig.guard(d).ui.join.as_mut() {
+            sheet.serial = serial;
+        }
         completion();
         let c = rig.guard(d);
         assert_eq!(
@@ -7504,4 +7516,32 @@ fn a_leave_fences_older_reads() {
         WAIT,
     );
     assert!(rig.guard(d).ui.results.iter().all(|r| r.vault == home));
+}
+
+/// R106 (m9): a read of Settings → Devices that ends with no result (a panic: only the `finish`
+/// of its dispatch runs) says so, instead of "Loading…"; the end of an older read changes
+/// nothing. Tested at that level: core has no panic to inject.
+#[test]
+fn a_devices_read_with_no_result_says_so() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let mut c = rig.guard(d);
+    c.ui.settings = Some(SettingsSheet {
+        section: SettingsSection::Devices,
+        devices: None,
+        error: None,
+        read: 5,
+    });
+    assert_eq!(c.settings_vm().expect("Settings").message, "Loading…");
+    assert_eq!(c.devices_read_ended(4), []);
+    assert_eq!(
+        c.settings_vm().expect("Settings").message,
+        "Loading…",
+        "an older read"
+    );
+    assert_eq!(c.devices_read_ended(5), []);
+    assert_eq!(
+        c.settings_vm().expect("Settings").message,
+        "Could not load the devices."
+    );
 }

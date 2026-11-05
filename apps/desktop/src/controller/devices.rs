@@ -59,6 +59,8 @@ pub struct SettingsSheet {
     pub devices: Option<Vec<VaultMembers>>,
     /// The last read failed.
     pub error: Option<&'static str>,
+    /// The number of the newest read (`AppController::devices_token`).
+    pub read: u64,
 }
 
 /// One row of Settings → Devices: a vault's heading, or a member (`detail`: "This Mac" for this
@@ -239,6 +241,7 @@ impl<T: Transport> AppController<T> {
                 section: SettingsSection::Devices,
                 devices: None,
                 error: None,
+                read: 0,
             });
         }
         Self::load_devices(this, rt);
@@ -254,25 +257,21 @@ impl<T: Transport> AppController<T> {
     pub(super) fn load_devices(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let (core, token) = {
             let mut c = Self::guard(this);
-            if c.ui.settings.is_none() {
-                return;
-            }
             c.devices_token += 1;
-            (c.node.core().clone(), c.devices_token)
+            let token = c.devices_token;
+            let Some(sheet) = c.ui.settings.as_mut() else {
+                return;
+            };
+            sheet.read = token;
+            (c.node.core().clone(), token)
         };
         Self::dispatch_blocking_finally(
             this,
             rt,
             move || read_members(&core),
-            |c| {
-                c.devices_reads += 1;
-                Vec::new()
-            },
+            move |c| c.devices_read_ended(token),
             move |c, result| {
-                if c.devices_token != token {
-                    return Vec::new();
-                }
-                let Some(sheet) = c.ui.settings.as_mut() else {
+                let Some(sheet) = c.ui.settings.as_mut().filter(|s| s.read == token) else {
                     return Vec::new();
                 };
                 match result {
@@ -280,8 +279,8 @@ impl<T: Transport> AppController<T> {
                         sheet.devices = Some(devices);
                         sheet.error = None;
                     }
-                    // R35 shape: a lock raced the read.
-                    Err(Error::Locked) => {}
+                    // R35 shape: a lock raced the read; its `Locked` event takes the sheet.
+                    Err(Error::Locked) => sheet.error = None,
                     Err(e) => {
                         eprintln!("p2pass-desktop: could not read the devices: {e}");
                         sheet.error = Some(DEVICES_FAILED);
@@ -290,6 +289,19 @@ impl<T: Transport> AppController<T> {
                 Vec::new()
             },
         );
+    }
+
+    /// The end of read `token` of Settings → Devices, in every completion (R59 shape): it runs
+    /// before the result applies, and sets the failure text, which a result then replaces. So a
+    /// read that ends with no result (a panic) says "Could not load the devices." instead of
+    /// "Loading…" (R106). The end of an older read changes nothing. Public so that a test can
+    /// end a read with no result: core has no panic to inject.
+    pub fn devices_read_ended(&mut self, token: u64) -> Vec<Followup> {
+        self.devices_reads += 1;
+        if let Some(sheet) = self.ui.settings.as_mut().filter(|s| s.read == token) {
+            sheet.error = Some(DEVICES_FAILED);
+        }
+        Vec::new()
     }
 
     /// The reads of Settings → Devices that have ended, in any session (tests settle on them).
