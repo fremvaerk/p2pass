@@ -337,12 +337,12 @@ impl<T: Transport> AppController<T> {
         let setup = std::mem::take(&mut self.setup_offer);
         if changed {
             self.after_password_change(status.unwrap_or(BiometricStatus::Unavailable));
-        } else if self.reset_offer && status == Some(BiometricStatus::NotEnrolled) {
+        } else if self.reset_offer.is_some() && status == Some(BiometricStatus::NotEnrolled) {
             // R159, R162: spent when an offer shows (this one, or one that still waits).
-            let _ = self.offer_touch_id(RESET_OFFER);
-            self.reset_offer = false;
+            self.offer_touch_id(RESET_OFFER);
+            self.reset_offer = None;
         } else if setup {
-            let _ = self.offer_touch_id(SETUP_OFFER);
+            self.offer_touch_id(SETUP_OFFER);
         }
     }
 
@@ -459,7 +459,9 @@ impl<T: Transport> AppController<T> {
         }
         self.touch_id_ends += 1;
         if invalidated {
-            self.reset_offer = true;
+            // R163: stamped now, on the clock of the status reads (the attempt has ended).
+            let stamp = self.touch_id_clock.fetch_add(1, Ordering::SeqCst) + 1;
+            self.note_reset(stamp);
         }
         let mut followups = self.attempt_ended(stamp, ok);
         if !ok {
@@ -551,12 +553,17 @@ impl<T: Transport> AppController<T> {
     /// the re-enrol obligation, whatever the stamp.
     pub(super) fn store_touch_id(&mut self, stamp: u64, status: BiometricStatus) {
         if status == BiometricStatus::LockedOut {
-            self.reset_offer = true;
+            self.note_reset(stamp);
         }
         if stamp > self.touch_id_stamp {
             self.touch_id_stamp = stamp;
             self.touch_id = Some(status);
         }
+    }
+
+    /// R150, R163: the reset obligation, with the newest stamp of what set it.
+    pub(super) fn note_reset(&mut self, stamp: u64) {
+        self.reset_offer = Some(self.reset_offer.map_or(stamp, |s| s.max(stamp)));
     }
 
     /// A status that a read gave, as the newest (the lock screen and Settings show it), then the
@@ -593,8 +600,7 @@ impl<T: Transport> AppController<T> {
 
     /// R4, R145: the offer to unlock with Touch ID, as a confirmation of the main window ("Use
     /// Touch ID" enrols, "Not Now" closes it); an offer that waits already is not added again.
-    /// True when this offer was added.
-    pub(super) fn offer_touch_id(&mut self, text: &str) -> bool {
+    pub(super) fn offer_touch_id(&mut self, text: &str) {
         let offered = self.ui.modals.iter().any(|m| {
             matches!(
                 m,
@@ -610,7 +616,6 @@ impl<T: Transport> AppController<T> {
                 action: ConfirmAction::EnrollTouchId,
             });
         }
-        !offered
     }
 
     /// The lock screen's Touch ID button: shown (on the lock screen, the newest status says
@@ -624,7 +629,7 @@ impl<T: Transport> AppController<T> {
 
     /// R150, R159: the re-enrol obligation waits for its offer (tests).
     pub fn touch_id_offer_pending(&self) -> bool {
-        self.reset_offer
+        self.reset_offer.is_some()
     }
 
     /// The lock-fence stamp of the Touch ID attempt that runs (R152).

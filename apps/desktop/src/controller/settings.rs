@@ -39,8 +39,9 @@
 //! password: R4, R145) enrols through the same call. After a committed change of the master
 //! password (core deleted the Touch ID item), the change's own call reads the status back, and
 //! `after_password_change` offers Touch ID again unless the newest status is `Unavailable` (R4).
-//! R153: every read and every change that reads the status back is stamped at dispatch, and its
-//! `finish` (in any session) keeps the newest status; the failure text stays session state.
+//! R153, R160: every status read (a read of its own, or the read-back of a change) takes its stamp
+//! in the worker right before it reads, and its `finish` (in any session) keeps the newest status;
+//! the failure text stays session state.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -680,9 +681,9 @@ impl<T: Transport> AppController<T> {
             status,
             BiometricStatus::Unavailable | BiometricStatus::LockedOut
         ) {
-            let _ = self.offer_touch_id(REENROL_OFFER);
+            self.offer_touch_id(REENROL_OFFER);
             // R162: one offer shown spends both obligations; a decline brings no second offer.
-            self.reset_offer = false;
+            self.reset_offer = None;
         }
     }
 
@@ -738,18 +739,13 @@ impl<T: Transport> AppController<T> {
             },
             // R59: the switch is free again in every completion, a stale or a panicked one too.
             move |c| {
-                c.touch_id_setting = false;
                 let read = read_back
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                if let Some((enrolled, (status_stamp, status))) = read {
-                    c.store_touch_id(status_stamp, status);
-                    if enrolled {
-                        c.reset_offer = false;
-                    }
-                }
-                Vec::new()
+                c.touch_id_change_ended(
+                    read.map(|(enrolled, (stamp, status))| (enrolled, stamp, status)),
+                )
             },
             move |c, result| {
                 if let Err(e) = result
@@ -764,6 +760,30 @@ impl<T: Transport> AppController<T> {
                 Vec::new()
             },
         );
+    }
+
+    /// The `finish` of a change of Touch ID (R59, R153, R159, R163): it runs in every completion,
+    /// a stale or a panicked one too (`read` is `None` then): the switch is free again; the status
+    /// read back (`read`: the enrolment succeeded, the stamp of the read-back and its status) is
+    /// kept when it is the newest; a successful enrolment spends the reset obligation only when
+    /// its read-back is newer than what set the obligation and says `Enrolled` (a lockout read
+    /// after it, or its own `LockedOut` read-back, keeps it). Public so that a test can end a
+    /// change with a status that core does not make on demand.
+    pub fn touch_id_change_ended(
+        &mut self,
+        read: Option<(bool, u64, BiometricStatus)>,
+    ) -> Vec<Followup> {
+        self.touch_id_setting = false;
+        if let Some((enrolled, stamp, status)) = read {
+            self.store_touch_id(stamp, status);
+            if enrolled
+                && status == BiometricStatus::Enrolled
+                && self.reset_offer.is_some_and(|set| set < stamp)
+            {
+                self.reset_offer = None;
+            }
+        }
+        Vec::new()
     }
 
     /// A change of Touch ID runs (R146).

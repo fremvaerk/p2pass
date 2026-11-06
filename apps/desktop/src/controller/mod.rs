@@ -212,11 +212,12 @@ pub struct AppController<T: Transport> {
     /// `Unlocked` runs `after_password_change` with the newest Touch ID status (R153). Not session
     /// state, and no secret.
     reenrol_pending: bool,
-    /// R150, R159: a Touch ID attempt ended `BiometricInvalidated`, or a status read saw
-    /// `LockedOut` (core deleted the item): a page Main after an unlock offers Touch ID again,
-    /// once the newest status is `NotEnrolled`. Spent only by that offer or by an enrolment. Not
-    /// session state.
-    reset_offer: bool,
+    /// R150, R159, R163: a Touch ID attempt ended `BiometricInvalidated`, or a status read saw
+    /// `LockedOut` (core deleted the item), with the newest status stamp (R160) of what set it: a
+    /// page Main after an unlock offers Touch ID again, once the newest status is `NotEnrolled`.
+    /// Spent when a Touch ID offer shows (R162), or by an enrolment whose read-back is newer and
+    /// says `Enrolled`. Not session state.
+    reset_offer: Option<u64>,
     /// Task 12, R153, R160: the newest Touch ID status (`BiometricApi::status`), and the stamp of
     /// the read that gave it; `None` before the first. Every status read (a read of its own, or
     /// the read-back of an enrolment, a disable, a password change or a setup) takes its stamp
@@ -679,7 +680,7 @@ impl<T: Transport> AppController<T> {
             password_serial: 0,
             password_changes: 0,
             reenrol_pending: false,
-            reset_offer: false,
+            reset_offer: None,
             touch_id: None,
             touch_id_stamp: 0,
             touch_id_clock: Arc::new(AtomicU64::new(0)),

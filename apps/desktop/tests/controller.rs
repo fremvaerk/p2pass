@@ -9966,7 +9966,7 @@ fn a_lockout_offers_touch_id_again_after_the_password() {
     assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
 
     // A lockout seen while the OS still has Touch ID locked out at the unlock: no offer, and the
-    // obligation is spent.
+    // obligation is kept (R159) until Touch ID is back.
     rig.guard(d).dismiss_modal();
     rig.core(d).biometric().enroll().expect("enrol");
     window_lock(&rig, d);
@@ -10135,7 +10135,7 @@ fn hold_next_completion(rig: &TestRig) -> Job {
 }
 
 /// R153 (Codex 5): a status read that started before an enrolment and completes after its
-/// read-back does not overwrite `Enrolled` (one newest status, stamped at dispatch).
+/// read-back does not overwrite `Enrolled` (one newest status, stamped by its read, R160).
 #[test]
 fn an_older_status_read_does_not_overwrite_a_newer_one() {
     let mut rig = TestRig::new();
@@ -10324,4 +10324,71 @@ fn a_read_before_a_change_write_does_not_win() {
         Some(BiometricStatus::NotEnrolled),
         "the earlier read does not win"
     );
+}
+
+/// R163 (Codex, Claude M1): an enrolment spends only an older reset obligation. Here a lockout
+/// read that comes after the enrolment's read-back sets the obligation, and the enrolment's
+/// completion, held back behind it, must not spend it: once Touch ID is back (`NotEnrolled`), the
+/// next unlock offers it again.
+#[test]
+fn an_enrolment_keeps_a_newer_reset_obligation() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    rig.keystore(d).set_biometric_available(true);
+    open_general(&rig, d);
+    rig.settle_on(
+        d,
+        |c| {
+            general(c).touch_id_enabled
+                && c.ui.settings.as_ref().is_some_and(|s| s.devices.is_some())
+        },
+        WAIT,
+    );
+    rig.drain();
+    AppController::set_touch_id(rig.ctl(d), &rig.handle(), true);
+    let enrolment = hold_next_completion(&rig);
+    assert_eq!(rig.core(d).biometric().status(), BiometricStatus::Enrolled);
+    // The lockout: a newer read deletes the item and sets the obligation.
+    rig.keystore(d).set_biometric_lockout(true);
+    read_touch_id(&rig, d);
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::LockedOut)
+    );
+    assert!(rig.guard(d).touch_id_offer_pending());
+    enrolment();
+    assert!(
+        rig.guard(d).touch_id_offer_pending(),
+        "the older enrolment keeps it"
+    );
+    rig.keystore(d).set_biometric_lockout(false);
+    read_touch_id(&rig, d);
+    rig.guard(d).close_settings();
+    rig.guard(d).lock();
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+}
+
+/// R163 (Claude M1): an enrolment whose own read-back says `LockedOut` (the lockout began
+/// between the add and the read-back; core deleted the new item) keeps the obligation; one whose
+/// newer read-back says `Enrolled` spends it; an older one does not. Tested at the level of the
+/// change's end: core has no lockout to inject between the add and the read-back.
+#[test]
+fn an_enrolment_spends_the_obligation_only_when_it_is_newer_and_enrolled() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let mut c = rig.guard(d);
+    let _ = c.show_touch_id_status(BiometricStatus::LockedOut);
+    assert!(c.touch_id_offer_pending());
+    let newer = 1_000;
+    let _ = c.touch_id_change_ended(Some((true, newer, BiometricStatus::LockedOut)));
+    assert!(c.touch_id_offer_pending(), "its read-back says LockedOut");
+    let _ = c.touch_id_change_ended(Some((true, 0, BiometricStatus::Enrolled)));
+    assert!(c.touch_id_offer_pending(), "an older read-back");
+    let _ = c.touch_id_change_ended(Some((false, newer + 1, BiometricStatus::Enrolled)));
+    assert!(c.touch_id_offer_pending(), "no enrolment");
+    let _ = c.touch_id_change_ended(Some((true, newer + 2, BiometricStatus::Enrolled)));
+    assert!(!c.touch_id_offer_pending(), "a newer enrolment spends it");
+    assert!(!c.touch_id_setting());
 }

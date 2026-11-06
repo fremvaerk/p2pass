@@ -431,12 +431,13 @@ fn read(item: &Item, ctx: &LAContext) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
-/// The Keychain probe of plan 1D Task 12 (Step 3) and the tests of this backend. They need a
-/// build signed with the profile that authorizes the access group, so they are ignored here:
-/// `apps/desktop/bundle/keychain-probe.sh` bundles this test binary, signs it as the app is
-/// signed and runs them. The only item they create is the app's own `biometric-local-key`
-/// item (R142), and they delete it again (a drop guard); they refuse to run unless the status
-/// is exactly `NotEnrolled` (R154).
+/// The Keychain probe of plan 1D Task 12 (Step 3) and the tests of this backend. The probe tests
+/// need a build signed with the profile that authorizes the access group, so they are ignored
+/// here: `apps/desktop/bundle/keychain-probe.sh` bundles this test binary, signs it as the app is
+/// signed and runs them. The only item they create is the app's own `biometric-local-key` item
+/// (R142), and they delete it again (a drop guard); they refuse to run unless the status is
+/// exactly `NotEnrolled` (R154). The test of the owner's message order (R158) needs no keychain
+/// and no `LAContext`, and runs with the other unit tests.
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;

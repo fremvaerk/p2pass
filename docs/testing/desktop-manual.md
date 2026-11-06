@@ -240,11 +240,15 @@ exist (turn Touch ID off in Settings first), and it deletes the signed `p2pass-p
    sensor with a finger that is not enrolled. After 3 failures the prompt ends ("Touch ID could
    not unlock p2pass. Use your password."); click **Unlock with Touch ID** and fail again until
    macOS locks Touch ID out (5 failures in all). Pass: p2pass stays locked with "Touch ID is no
-   longer set up. Unlock with your password."; the master password unlocks. End the lockout with the Mac's login password (lock
+   longer set up. Unlock with your password."; the master password unlocks, and no offer shows
+   while macOS still has Touch ID locked out. End the lockout with the Mac's login password (lock
    the screen with ⌃⌘Q and log in with the password). Lock p2pass again. Pass: no "Unlock with
    Touch ID" button and no automatic prompt (the lockout deleted the item: the Mac's password alone
-   does not bring Touch ID back); Settings → General shows the switch off, and turning it on (with
-   the master password session open) makes T1 work again.
+   does not bring Touch ID back). Click another app and then p2pass (an activation reads the
+   status), and unlock with the master password. Pass: the main window offers "Use Touch ID to
+   unlock" with the text "Touch ID was turned off for p2pass, so p2pass asked for the master
+   password. Unlock p2pass with your fingerprint again?" (R150, R159); **Use Touch ID** turns it on
+   (Settings → General shows the switch on), and T1 works again.
 10. At the end, turn **Unlock with Touch ID** off (or keep it, if you keep this store).
 
 Pass: steps 1 to 9 as described.
