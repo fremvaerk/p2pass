@@ -382,8 +382,8 @@ impl<T: Transport> AppController<T> {
             self.lock();
             false
         } else {
-            if self.unlock_in_flight {
-                self.lock_after_unlock = true;
+            if let Some(attempt) = self.unlock_in_flight {
+                self.lock_after_unlock = Some(attempt);
             }
             false
         }

@@ -108,12 +108,16 @@ pub struct AppController<T: Transport> {
     /// A `lock()` came while a setup ran (R28): the lock runs when the setup ends. It survives
     /// `new_session()`.
     lock_after_setup: bool,
-    /// R129: an unlock runs (`unlock_password`, until its completion, in any session).
-    unlock_in_flight: bool,
-    /// R129: the Mac went to sleep while an unlock ran: when it ends with `Unlocked`, the window
-    /// locks instead of showing page Main. A new session and an attempt that ends without
-    /// `Unlocked` drop it.
-    lock_after_unlock: bool,
+    /// R134: the unlock attempts started so far (each attempt's number). Never reset.
+    unlock_attempts: u64,
+    /// R129, R134: the newest unlock attempt, until its completion (in any session).
+    unlock_in_flight: Option<u64>,
+    /// R129, R134: the Mac went to sleep while this unlock attempt ran: when it (or any attempt,
+    /// through the `Unlocked` event) unlocks core, the window locks instead of showing page Main.
+    /// Only the end of that attempt drops it (it failed); a new session and an event lag keep it.
+    lock_after_unlock: Option<u64>,
+    /// The unlock attempts that have ended (tests).
+    unlock_ends: u64,
     /// The timers of the main window (R33, R34): `Timing::DEFAULT`; tests make them short.
     timing: Timing,
     /// The reads of the list models, one at a time each (`vaults.rs`). They end in any session.
@@ -577,8 +581,10 @@ impl<T: Transport> AppController<T> {
             epoch: Epoch(0),
             on_change: None,
             lock_after_setup: false,
-            unlock_in_flight: false,
-            lock_after_unlock: false,
+            unlock_attempts: 0,
+            unlock_in_flight: None,
+            lock_after_unlock: None,
+            unlock_ends: 0,
             timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),
             status_events: 0,
@@ -651,7 +657,7 @@ impl<T: Transport> AppController<T> {
                 // runs now, instead of the main window. R129: so does a sleep during an unlock.
                 self.ui.setup_in_flight = false;
                 let after_setup = std::mem::take(&mut self.lock_after_setup);
-                if std::mem::take(&mut self.lock_after_unlock) || after_setup {
+                if self.lock_after_unlock.take().is_some() || after_setup {
                     self.lock_now();
                     return Vec::new();
                 }
@@ -746,14 +752,15 @@ impl<T: Transport> AppController<T> {
             Vec::new()
         };
         let front = self.front_request;
-        // R129: a sleep kept for an unlock that has ended with `Unlocked` (its event lost).
-        let sleep_lock = std::mem::take(&mut self.lock_after_unlock);
         self.new_session();
         self.ui.modals.extend(requests);
         self.front_request = front;
         self.note_front(Instant::now());
         self.ui.page = page_for(self.node.core().lock_state());
-        if sleep_lock && self.ui.page == Page::Main {
+        // R129, R134: a sleep's lock kept for an unlock: it stays while core is locked (the
+        // attempt's end decides); core unlocked already (its `Unlocked` event may be lost): it
+        // runs now, instead of the main window.
+        if self.ui.page == Page::Main && self.lock_after_unlock.take().is_some() {
             self.lock_now();
         }
         let mut followups = self.page_followups();
@@ -822,8 +829,7 @@ impl<T: Transport> AppController<T> {
         self.ui.busy = false;
         self.ui.lock_error = None;
         self.ui.setup_error = None;
-        // R129: a sleep kept for an unlock goes with the session.
-        self.lock_after_unlock = false;
+        // R134: a sleep's lock kept for an unlock in flight stays (the attempt's end decides).
         // Task 12: the Touch ID attempt goes back to idle here.
         // R17: the clipboard is cleared now if it still holds p2pass's copy (no copy-number
         // check). Directly, not through `dispatch_blocking` or `dispatch`, which an epoch change

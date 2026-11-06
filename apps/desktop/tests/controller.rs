@@ -8200,13 +8200,13 @@ fn auto_lock_setting_persists() {
     rig.guard(d).close_settings();
     assert!(tick(&rig, d, 299));
     assert_eq!(rig.guard(d).ui.page, Page::Main);
+    let before = rig.guard(d).epoch();
     assert!(tick(&rig, d, 300));
     assert_eq!(rig.guard(d).ui.page, Page::Lock, "5 minutes idle locks");
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
-    // Never: no idle lock at all.
-    let locked = rig.guard(d).epoch();
-    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    // Never: no idle lock at all. (The lock's session, then its `Locked` event's.)
+    rig.settle_on(d, |c| c.epoch() == Epoch(before.0 + 2), WAIT);
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
     rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
     open_general(&rig, d);
@@ -8304,6 +8304,7 @@ fn idle_tick_reads_the_stored_minutes_each_time() {
         !tick(&rig, d, 59),
         "below 60 s no setting can lock: no read"
     );
+    let before = rig.guard(d).epoch();
     assert!(tick(&rig, d, 60));
     assert_eq!(
         rig.guard(d).ui.page,
@@ -8312,9 +8313,8 @@ fn idle_tick_reads_the_stored_minutes_each_time() {
     );
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
-    // While locked: no read.
-    let locked = rig.guard(d).epoch();
-    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    // While locked: no read. (The lock's session, then its `Locked` event's.)
+    rig.settle_on(d, |c| c.epoch() == Epoch(before.0 + 2), WAIT);
     assert!(!tick(&rig, d, u64::MAX), "no read while locked");
 
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
@@ -8838,4 +8838,79 @@ fn a_committed_password_change_keeps_its_hook_across_a_lock() {
     rig.settle_on(d, |c| !general(c).busy, SLOW);
     assert_eq!(rig.guard(d).password_changes(), 2);
     assert!(!rig.guard(d).reenrol_pending());
+}
+
+/// R134: a sleep's lock belongs to the unlock attempt that ran when the Mac went to sleep. ⌘L
+/// cancels attempt 1, attempt 2 starts while attempt 1 still derives; attempt 1 ends (Err(Locked))
+/// before the sleep, which comes during attempt 2; attempt 2 ends Ok → the window locks.
+#[test]
+fn a_sleep_lock_belongs_to_its_own_unlock_attempt() {
+    let mut rig = TestRig::new();
+    let (d, derive) = add_slow_device(&mut rig, "Mac A", Duration::from_secs(1));
+    rig.settle_on(d, |c| c.ui.page == Page::Main, SLOW);
+    rig.guard(d).lock();
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    let ends = rig.guard(d).unlock_ends();
+
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    // Well into attempt 1's derive (a ⌘L before its thread reads the lock count does not cancel
+    // it, R24), then ⌘L.
+    thread::sleep(derive / 5);
+    rig.guard(d).lock();
+    // Attempt 2 starts half a derive later, so attempt 1 (cancelled) ends first by a wide margin;
+    // the assertions below fail loudly if it did not.
+    thread::sleep(derive / 2);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.unlock_ends() == ends + 1, SLOW);
+    assert!(rig.guard(d).ui.busy, "precondition: attempt 2 still runs");
+    assert_eq!(
+        rig.core(d).lock_state(),
+        LockState::Locked,
+        "precondition: attempt 2 still derives"
+    );
+    let epoch = rig.guard(d).epoch();
+    assert!(!rig.guard(d).on_system_sleep());
+    rig.settle_on(
+        d,
+        |c| !c.ui.busy && (c.ui.page == Page::Main || c.epoch() != epoch),
+        SLOW,
+    );
+    assert_eq!(
+        rig.guard(d).ui.page,
+        Page::Lock,
+        "attempt 2's sleep lock ran"
+    );
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+}
+
+/// R134: an event lag (a new session) during an unlock whose sleep lock is pending keeps it; the
+/// unlock ends Ok → the window locks.
+#[test]
+fn a_lag_keeps_the_sleep_lock_of_an_unlock_in_flight() {
+    let mut rig = TestRig::new();
+    let (d, _) = add_slow_device(&mut rig, "Mac A", Duration::from_secs(1));
+    rig.settle_on(d, |c| c.ui.page == Page::Main, SLOW);
+    rig.guard(d).lock();
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    let ends = rig.guard(d).unlock_ends();
+
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    assert!(!rig.guard(d).on_system_sleep());
+    let _ = rig.guard(d).on_events_lagged();
+    assert_eq!(
+        rig.core(d).lock_state(),
+        LockState::Locked,
+        "precondition: the unlock still derives"
+    );
+    let epoch = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.unlock_ends() == ends + 1, SLOW);
+    rig.settle_on(d, |c| c.ui.page == Page::Main || c.epoch() != epoch, WAIT);
+    assert_eq!(
+        rig.guard(d).ui.page,
+        Page::Lock,
+        "the sleep lock survived the lag"
+    );
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 }

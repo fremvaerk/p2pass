@@ -12,6 +12,7 @@
 //! The passwords come as `Zeroizing<String>` (the bridge copies the Slint string into one): the
 //! blocking call owns its copy and wipes it when the call ends.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
@@ -85,9 +86,14 @@ impl<T: Transport> AppController<T> {
 
     /// The lock screen (§7): `core.unlock(password)` with `busy` on. "Wrong password" on
     /// `WrongPassword`; on success the main window (the `Unlocked` event reloads it), unless the Mac
-    /// went to sleep during the unlock (R129: then the lock path runs, at the completion or the
-    /// `Unlocked` event, whichever comes first). An empty field is ignored:
-    /// core would only answer `WrongPassword`, after a full Argon2id run.
+    /// went to sleep during the attempt (R129, R134: then the lock path runs, at the attempt's end
+    /// or at the `Unlocked` event, whichever comes first). An empty field is ignored: core would
+    /// only answer `WrongPassword`, after a full Argon2id run.
+    ///
+    /// R134: each attempt has its number (`unlock_attempts`, never reset). Only the end of the
+    /// attempt that a sleep's lock was kept for (in its `finish`, in any session) drops that lock
+    /// (the attempt failed) or runs it (the attempt ended `Ok`); a new session, an event lag and
+    /// the end of another attempt leave it.
     pub fn unlock_password(this: &Arc<Mutex<Self>>, rt: &RtHandle, password: Zeroizing<String>) {
         let core = {
             let mut c = Self::guard(this);
@@ -97,27 +103,41 @@ impl<T: Transport> AppController<T> {
             c.ui.lock_error = None;
             c.ui.toast = None;
             c.ui.busy = true;
-            c.unlock_in_flight = true;
-            c.node.core().clone()
+            c.unlock_attempts += 1;
+            c.unlock_in_flight = Some(c.unlock_attempts);
+            (c.node.core().clone(), c.unlock_attempts)
         };
+        let (core, attempt) = core;
+        // R134: the attempt ended `Ok`; read by its `finish`, which runs in any session.
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&unlocked);
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || core.unlock(&password),
-            |c| {
-                c.unlock_in_flight = false;
+            move || {
+                let result = core.unlock(&password);
+                done.store(result.is_ok(), Ordering::SeqCst);
+                result
+            },
+            move |c| {
+                c.unlock_ends += 1;
+                if c.unlock_in_flight == Some(attempt) {
+                    c.unlock_in_flight = None;
+                }
+                // R129, R134: the sleep's lock of this attempt: it ran `Ok`, so lock now (a
+                // new session: its result then does not apply, and its late `Unlocked` event
+                // finds core locked and shows nothing); it failed, so the lock goes with it.
+                if c.lock_after_unlock == Some(attempt) {
+                    c.lock_after_unlock = None;
+                    if unlocked.load(Ordering::SeqCst) {
+                        c.lock_now();
+                    }
+                }
                 Vec::new()
             },
             |c, result| {
                 c.ui.busy = false;
-                if result.is_err() {
-                    // R129: a sleep kept for this attempt goes with it.
-                    c.lock_after_unlock = false;
-                }
                 match result {
-                    // R129: the Mac went to sleep during it: the normal lock path now (its late
-                    // `Unlocked` event then finds core locked and shows nothing).
-                    Ok(()) if std::mem::take(&mut c.lock_after_unlock) => c.lock_now(),
                     Ok(()) => c.ui.page = Page::Main,
                     Err(Error::WrongPassword) => c.ui.lock_error = Some(WRONG_PASSWORD.into()),
                     // A lock in this session: no text (1A carry-forward). Every lock of the
@@ -181,5 +201,10 @@ impl<T: Transport> AppController<T> {
             self.lock_now();
         }
         Vec::new()
+    }
+
+    /// The unlock attempts that have ended, in any session (tests settle on them).
+    pub fn unlock_ends(&self) -> u64 {
+        self.unlock_ends
     }
 }
