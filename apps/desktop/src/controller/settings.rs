@@ -681,6 +681,8 @@ impl<T: Transport> AppController<T> {
             BiometricStatus::Unavailable | BiometricStatus::LockedOut
         ) {
             let _ = self.offer_touch_id(REENROL_OFFER);
+            // R162: one offer shown spends both obligations; a decline brings no second offer.
+            self.reset_offer = false;
         }
     }
 

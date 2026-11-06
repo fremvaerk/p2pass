@@ -327,9 +327,10 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The offers of page Main after an unlock, from the newest status (R153), one at a time: the
-    /// change of the master password (R132, R136, R4: spent here); else Touch ID turned off
-    /// (R150, R159: only with the status `NotEnrolled`, and only then spent; else it waits for a
-    /// later page Main); else the setup's (R145, spent here).
+    /// change of the master password (R132, R136, R4: spent here; when its offer shows it spends
+    /// the reset obligation too, R162); else Touch ID turned off (R150, R159: only with the status
+    /// `NotEnrolled`, and only then spent; else it waits for a later page Main); else the setup's
+    /// (R145, spent here).
     fn offer_after_unlock(&mut self) {
         let status = self.touch_id;
         let changed = std::mem::take(&mut self.reenrol_pending);
@@ -337,10 +338,9 @@ impl<T: Transport> AppController<T> {
         if changed {
             self.after_password_change(status.unwrap_or(BiometricStatus::Unavailable));
         } else if self.reset_offer && status == Some(BiometricStatus::NotEnrolled) {
-            // R159: spent only when its offer shows (not when another offer still waits).
-            if self.offer_touch_id(RESET_OFFER) {
-                self.reset_offer = false;
-            }
+            // R159, R162: spent when an offer shows (this one, or one that still waits).
+            let _ = self.offer_touch_id(RESET_OFFER);
+            self.reset_offer = false;
         } else if setup {
             let _ = self.offer_touch_id(SETUP_OFFER);
         }

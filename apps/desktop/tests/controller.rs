@@ -9987,9 +9987,9 @@ fn a_lockout_offers_touch_id_again_after_the_password() {
     assert!(!rig.guard(d).touch_id_offer_pending());
 }
 
-/// R150, R159: a committed password change whose result a lock dropped and an invalidated attempt
-/// give one offer at a page Main: the password change's first (it is spent); the reset offer at
-/// the next page Main (spent by its own offer).
+/// R150, R162: a committed password change whose result a lock dropped and an invalidated attempt
+/// give one offer at the next page Main (the password change's text); it spends both, so no offer
+/// comes at the next unlock.
 #[test]
 fn both_reenrol_obligations_give_one_offer() {
     let mut rig = TestRig::new();
@@ -10021,16 +10021,8 @@ fn both_reenrol_obligations_give_one_offer() {
         assert_eq!(c.confirm_vm(), offer(REENROL_OFFER));
         assert_eq!(c.ui.modals.len(), 1, "one offer");
     }
-    rig.guard(d).dismiss_modal();
-    // R159: the reset obligation is spent only by its own offer (or an enrolment).
-    assert!(rig.guard(d).touch_id_offer_pending());
-    window_lock(&rig, d);
-    ui_unlock(&rig, d, NEW_PASSWORD);
-    assert_eq!(
-        rig.guard(d).confirm_vm(),
-        offer(RESET_OFFER),
-        "the reset offer next"
-    );
+    // R162: the one offer shown spends both obligations; its decline brings no second offer.
+    assert!(!rig.guard(d).touch_id_offer_pending());
     rig.guard(d).dismiss_modal();
     window_lock(&rig, d);
     ui_unlock(&rig, d, NEW_PASSWORD);
