@@ -7,6 +7,81 @@ task by task; Task 13 runs the full §12 list (D1–D11) on the signed app.
 Record each run on the item's result line: date, macOS version, build (commit and how it was
 built) and the result (pass, or fail with what you saw).
 
+## Before the run (read this first)
+
+Added by plan 1D Task 13 and fixed in its fix round 1 (R173). It fixes the order of the whole run
+and the builds. Every item below that needs Mac B points back here.
+
+**Order of the run.**
+
+1. Mac B's profile, code and toolchain (the last part of this section). Mac A's profile exists.
+2. Build the signed bundle once per Mac (next part). Do not launch it.
+3. **D9 is the first launch of the signed app on each Mac**: the macOS Local Network alert shows
+   once, at the first launch, and the person who runs the check must read it. Everything that
+   launches the signed app comes after it: S (T1–T7, step 2), the RSS row of Step 1, D1–D8, D10,
+   D11, the carried checks and the acceptance rows. The probe (K0, T1–T7 step 1) is a different
+   program (`p2pass-probe.app`) and may run before.
+4. Step 1's first-frame run uses an unsigned binary in Terminal; it is not the signed app (see its
+   caution).
+
+**The signed bundle, built once per Mac.** The profile of the free Personal Team lasts 7 days and
+**expires 2026-11-08 07:55:21 UTC**; after that `make-app.sh` stops with "the provisioning profile
+expired at …: renew it in Xcode" (carried check 14).
+
+```sh
+IDENTITY="Apple Development: anatolii.lapytskyi@gmail.com (MMF5SA93UV)"
+PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/118714f0-35cc-482a-bfbd-2cdc3bc89468.provisionprofile"
+CARGO_INCREMENTAL=0 apps/desktop/bundle/make-app.sh --sign "$IDENTITY" --profile "$PROFILE"   # prints the path of p2pass.app
+git rev-parse --short HEAD                                                 # the build commit
+sw_vers -productVersion                                                    # the macOS version
+```
+
+Those two values are for Mac A. On Mac B use its own values (below).
+
+Use this one bundle for every signed check. **No later step runs `make-app.sh` without `--sign`
+and `--profile`**: an unsigned `make-app.sh` replaces the bundle and drops its profile and
+entitlements. Any required rebuild is explicitly signed, with the command above. D3, D5 and D8
+reference only their interaction and inspection steps, not the build steps of D3, D5 or D8a.
+
+Caution: the app uses its real data directory, `~/Library/Application Support/p2pass/`, as in
+D8a; use throwaway master passwords and vaults.
+
+**Mac B (R172).** The profile above is for Mac A only, so Mac B cannot run a build signed with it.
+
+1. Install Xcode on Mac B and sign in with the Apple ID of its Personal Team (Xcode → Settings →
+   Accounts). If `security find-identity -v -p codesigning` lists no valid identity after step 2,
+   install the Apple WWDR G3 intermediate certificate.
+2. Make a temporary Xcode project (macOS → App) with the bundle id `dk.fremvaerk.p2pass.desktop`
+   and the Personal Team as its team. In **Signing & Capabilities** turn on **Automatically manage
+   signing** and add the **Keychain Sharing** capability. Build it once (⌘B) so that Xcode writes
+   the profile to `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`. Then
+   `ls -lt "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"` shows the new file;
+   it lasts 7 days.
+3. Install the Rust toolchain on Mac B (`rustup`, with the version of `rust-toolchain.toml` or the
+   workspace `rust-version`). The first build of the signed bundle downloads and builds Skia: it
+   takes long and needs network and free disk (about 8 GiB for the target directory).
+4. There is no git remote, so move the code from Mac A at the same commit. On Mac A:
+   `git bundle create "$HOME/p2pass.bundle" main`. Copy the file to Mac B (AirDrop or `scp`). On
+   Mac B: `git clone "$HOME/p2pass.bundle" p2pass && cd p2pass && git checkout main`; the commit
+   must equal Mac A's `git rev-parse --short HEAD` (a clone of a bundle of `main` has the same
+   commits). If you changed the manual after the build, the commit differs; the build commit of
+   the record is then the one `git rev-parse` prints on each Mac.
+5. On Mac B, with B's own values:
+
+   ```sh
+   IDENTITY_B="<the name that security find-identity -v -p codesigning prints on Mac B>"
+   PROFILE_B="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/<the new file>.provisionprofile"
+   CARGO_INCREMENTAL=0 apps/desktop/bundle/make-app.sh --sign "$IDENTITY_B" --profile "$PROFILE_B"
+   codesign -d --entitlements - <the path it prints>
+   ```
+
+   `make-app.sh` puts the Team ID of B's profile into the entitlements; the output of `codesign`
+   must list `keychain-access-groups` with `<that Team ID>.dk.fremvaerk.p2pass.desktop` (it differs
+   from `FKCZ69Z8U6` when B's Apple ID is another account; then K0 and S on B use B's group).
+   `make-app.sh` stops if the profile has expired. Do not launch it before D9 on Mac B.
+6. Every command of D3, D4, D9, D10, D11 and the acceptance rows that says `$IDENTITY` and
+   `$PROFILE` uses `$IDENTITY_B` and `$PROFILE_B` on Mac B.
+
 ## D8a — the lock-screen password field is not exposed to accessibility
 
 Run after plan 1D Task 4 and before Task 5 starts. Task 13 (D8) repeats it on the signed app for
@@ -202,8 +277,8 @@ exist (turn Touch ID off in Settings first), and it deletes the signed `p2pass-p
    - `Err(BiometricInvalidated)` after a real match: the read was refused with -25293 (or
      -25300), and the app deletes the enrolment on every attempt: report it.
 2. **The signed app launches (S).** This is not the first launch of the signed app: D9 comes first
-   ("Before the run", below). `apps/desktop/bundle/make-app.sh --sign "$IDENTITY" --profile
-   "$PROFILE"`, then `open` the path it prints. Pass: the window shows (no alert that the app is
+   ("Before the run", at the top). Do not build again: `open` the path of the one signed bundle
+   that "Before the run" built. Pass: the window shows (no alert that the app is
    damaged or cannot be opened). Check also: `codesign -d --entitlements - <path>` lists
    `keychain-access-groups` with `FKCZ69Z8U6.dk.fremvaerk.p2pass.desktop`.
 3. **T1 — enrol, lock, Touch ID unlocks.** Unlock (or set up: after the setup, "Use Touch ID to
@@ -261,81 +336,6 @@ Pass: steps 1 to 9 as described.
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
 
-## Before the run (read this first)
-
-Added by plan 1D Task 13 and fixed in its fix round 1 (R173). It fixes the order of the whole run
-and the builds. Every item below that needs Mac B points back here.
-
-**Order of the run.**
-
-1. Mac B's profile, code and toolchain (the last part of this section). Mac A's profile exists.
-2. Build the signed bundle once per Mac (next part). Do not launch it.
-3. **D9 is the first launch of the signed app on each Mac**: the macOS Local Network alert shows
-   once, at the first launch, and the person who runs the check must read it. Everything that
-   launches the signed app comes after it: S (T1–T7, step 2), the RSS row of Step 1, D1–D8, D10,
-   D11, the carried checks and the acceptance rows. The probe (K0, T1–T7 step 1) is a different
-   program (`p2pass-probe.app`) and may run before.
-4. Step 1's first-frame run uses an unsigned binary in Terminal; it is not the signed app (see its
-   caution).
-
-**The signed bundle, built once per Mac.** The profile of the free Personal Team lasts 7 days and
-**expires 2026-11-08 07:55:21 UTC**; after that `make-app.sh` stops with "the provisioning profile
-expired at …: renew it in Xcode" (carried check 13).
-
-```sh
-IDENTITY="Apple Development: anatolii.lapytskyi@gmail.com (MMF5SA93UV)"
-PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/118714f0-35cc-482a-bfbd-2cdc3bc89468.provisionprofile"
-CARGO_INCREMENTAL=0 apps/desktop/bundle/make-app.sh --sign "$IDENTITY" --profile "$PROFILE"   # prints the path of p2pass.app
-git rev-parse --short HEAD                                                 # the build commit
-sw_vers -productVersion                                                    # the macOS version
-```
-
-Those two values are for Mac A. On Mac B use its own values (below).
-
-Use this one bundle for every signed check. **No later step runs `make-app.sh` without `--sign`
-and `--profile`**: an unsigned `make-app.sh` replaces the bundle and drops its profile and
-entitlements. Any required rebuild is explicitly signed, with the command above. D3, D5 and D8
-reference only their interaction and inspection steps, not the build steps of D3, D5 or D8a.
-
-Caution: the app uses its real data directory, `~/Library/Application Support/p2pass/`, as in
-D8a; use throwaway master passwords and vaults.
-
-**Mac B (R172).** The profile above is for Mac A only, so Mac B cannot run a build signed with it.
-
-1. Install Xcode on Mac B and sign in with the Apple ID of its Personal Team (Xcode → Settings →
-   Accounts). If `security find-identity -v -p codesigning` lists no valid identity after step 2,
-   install the Apple WWDR G3 intermediate certificate.
-2. Make a temporary Xcode project (macOS → App) with the bundle id `dk.fremvaerk.p2pass.desktop`
-   and the Personal Team as its team. In **Signing & Capabilities** turn on **Automatically manage
-   signing** and add the **Keychain Sharing** capability. Build it once (⌘B) so that Xcode writes
-   the profile to `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`. Then
-   `ls -lt "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"` shows the new file;
-   it lasts 7 days.
-3. Install the Rust toolchain on Mac B (`rustup`, with the version of `rust-toolchain.toml` or the
-   workspace `rust-version`). The first build of the signed bundle downloads and builds Skia: it
-   takes long and needs network and free disk (about 8 GiB for the target directory).
-4. There is no git remote, so move the code from Mac A at the same commit. On Mac A:
-   `git bundle create "$HOME/p2pass.bundle" main`. Copy the file to Mac B (AirDrop or `scp`). On
-   Mac B: `git clone "$HOME/p2pass.bundle" p2pass && cd p2pass && git checkout main`; the commit
-   must equal Mac A's `git rev-parse --short HEAD` (a clone of a bundle of `main` has the same
-   commits). If you changed the manual after the build, the commit differs; the build commit of
-   the record is then the one `git rev-parse` prints on each Mac.
-5. On Mac B, with B's own values:
-
-   ```sh
-   IDENTITY_B="<the name that security find-identity -v -p codesigning prints on Mac B>"
-   PROFILE_B="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/<the new file>.provisionprofile"
-   CARGO_INCREMENTAL=0 apps/desktop/bundle/make-app.sh --sign "$IDENTITY_B" --profile "$PROFILE_B"
-   codesign -d --entitlements - <the path it prints>
-   ```
-
-   `make-app.sh` puts the Team ID of B's profile into the entitlements; the output of `codesign`
-   must list `keychain-access-groups` with `<that Team ID>.dk.fremvaerk.p2pass.desktop` (it differs
-   from `FKCZ69Z8U6` when B's Apple ID is another account; then K0 and S on B use B's group).
-   `make-app.sh` stops if the profile has expired. Do not launch it before D9 on Mac B.
-6. Every command of D3, D4, D9, D10, D11 and the acceptance rows that says `$IDENTITY` and
-   `$PROFILE` uses `$IDENTITY_B` and `$PROFILE_B` on Mac B.
-
 ## Step 1 — measurements (ADR 0025 asks for Skia numbers)
 
 Added by plan 1D Task 13. The ADR 0025 prototype used FemtoVG (OpenGL) and the software renderer;
@@ -384,8 +384,10 @@ no Local Network alert (D9 needs the signed app) and it is not the signed app's 
    `/Users/ala/.tmp/cargo/release/p2pass-desktop 2>&1 >/dev/null | grep 'first frame'`. The window
    shows the lock screen (or onboarding); the line prints; quit with ⌘Q.
 3. Run the same command 5 more times, quitting each time. Record the five numbers.
-4. Afterwards build the signed bundle again with the command of "Before the run" (the feature
-   binary shares the path of the default release binary; the signed `make-app.sh` rebuilds it).
+4. No rebuild is needed afterwards: the signed bundle holds its own copy of the binary, and the
+   feature build does not change it. (The feature binary replaces the default release binary at
+   `/Users/ala/.tmp/cargo/release/p2pass-desktop`, which carried check 1 uses: build the default
+   one again with `cargo build --release -p p2pass-desktop` before that check.)
 
 **RSS after 30 s on the main window.** Only after D9 and S: with the **signed** app, unlocked, on
 page Main (the list of the first vault), leave it 30 seconds without input, then in Terminal:
@@ -405,7 +407,7 @@ The number is in KiB. ADR 0025: about 100 MB (99–105 MB) with FemtoVG.
 
 ## Known limits
 
-The brief's text, verbatim: "'Known limits' — the accepted limits of the Task 5 'About sync' text
+The brief's text, verbatim: ""Known limits" — the accepted limits of the Task 5 "About sync" text
 (more than 4 member devices behind one public IP, more than 32 vaults shared with one device, more
 than about 16 devices on one IPv6 /64)".
 
@@ -415,9 +417,12 @@ vaults with one device, or when more than about 16 devices share one IPv6 networ
 
 The causes, from the code (`crates/net-iroh/src/inbound.rs` header, 1C notes):
 
-- The inbound caps per source: 4 connections in flight and 8 open for each source address; for
-  LAN IPv6 the source is its /64 prefix, with 16 in flight and 32 open. A device over a cap is
-  refused until a connection closes.
+- The inbound caps per source (`inbound.rs`, header): 4 connections in flight and 8 open for each
+  source. A LAN source (private IPv4, link-local, ULA, an IPv6 address in the /64 of the local
+  address) is its full address with those 4 / 8 caps, plus an aggregate cap for its LAN IPv6 /64:
+  16 in flight and 32 open (the "about 16 devices on one IPv6 network" limit). An internet source
+  is a full IPv4 address, or an IPv6 /64 prefix with the 4 / 8 caps, plus a /48 bucket (8 / 16). A
+  device over a cap is refused until a connection closes.
 - The vault limit: one QUIC stream per shared vault (`conn.rs`, a stream window of 32), and the
   discovery record carries at most 27 topic tags (`discovery.rs`, `MAX_TAGS`). The exact source of
   "32 vaults" is the stream window; the 27-tag limit is stricter for discovery by tag. Recorded as
@@ -425,8 +430,8 @@ The causes, from the code (`crates/net-iroh/src/inbound.rs` header, 1C notes):
 
 ## Before an App Store build
 
-The brief's text, verbatim: "'Before an App Store build' — iroh's default feature
-`fast-apple-datapath` uses a private XNU API (fine for Developer ID)."
+The brief's text, verbatim: ""Before an App Store build" — iroh's default feature
+`fast-apple-datapath` uses a private XNU API (fine for Developer ID)".
 
 That is fine for a Developer ID build (outside the App Store). Before an App Store build, check
 whether App Store review accepts it, or turn the feature off and measure the sync speed again.
@@ -436,9 +441,10 @@ whether App Store review accepts it, or turn the feature off and measure the syn
 Added by plan 1D Task 13 (the brief's Step 2). Nobody has run these on the signed app yet. The
 agent prepared them and did not launch the app (R168). Read "Before the run" first. Run them on
 the signed bundle of that section; record each run on its result table: date, macOS version,
-build commit, Mac, pass / fail / blocked, evidence (a screenshot path or a log line). A pass
-criterion marked "expected; record what happens" has no source in the code: write down what you
-saw.
+build commit, Mac, pass / fail / blocked, evidence (a screenshot path or a log line). Two labels mark a
+step whose result nobody has seen: "not run yet" (the source sets the behaviour, and the step
+names it with its file and line; check that the run agrees) and "not established by source" (only
+a run can tell: write down what you saw).
 
 ### D1 — Touch ID, including Cancel
 
@@ -523,12 +529,12 @@ D5 table.
    at once, with no stray Latin letters and no doubled characters.
 2. Select Japanese (Hiragana). Type `pasuwa-do` (the composition becomes `ぱすわーど`), then press
    **Space**. Pass: the composition (underlined) shows inline in the field and the candidate window
-   opens near the field. Expected; record what happens: Return takes the choice and the field
-   holds the chosen text; Escape during a composition ends the composition and does not close the
-   sheet.
+   opens near the field. Not established by source (only a run can tell): where the candidate window
+   opens, whether Return takes the choice and the field holds the chosen text, and whether Escape
+   during a composition ends the composition without closing the sheet.
 3. Do steps 1 and 2 in a search field and in a multiline field (a Secret's text field).
 4. In a password field (Settings → General → Change master password) switch to the Ukrainian
-   source and type. Expected; record what happens: macOS secure-input rules apply (the input
+   source and type. Not established by source: record what happens (macOS secure-input rules apply: the input
    method may switch to ABC).
 
 | Date | macOS | Build | Mac | Result | Evidence |
@@ -543,10 +549,12 @@ D5 table.
 2. ⌘C then ⌘V: the text is copied and pasted. ⌘X cuts it. ⌘Z undoes the last change. Record each.
 3. Paste text copied in another app into the field. Record what happens.
 4. In a password field type `hunter2`, click **Show**: the text shows; **Hide**: dots again. The
-   cursor and selection stay sensible. Expected; record what happens: ⌘C in a concealed password
-   field copies nothing (the join code field is documented to ignore ⌘C and ⌘X, R97).
-5. In a multiline field (a Secret's text field) press Return: expected, a new line; record what
-   happens.
+   cursor and selection stay sensible (not established by source). Not run yet: ⌘C and ⌘X do
+   nothing in a password field, concealed or shown (`widgets/password_field.slint` ~178, R26);
+   check that nothing reaches the clipboard (paste into a text editor; this is the only clipboard
+   use of the run and the editor shows it).
+5. In a multiline field (a Secret's text field) press Return. Not run yet: it inserts a new line
+   (`widgets/text_area.slint` ~56, `single-line: false`).
 
 | Date | macOS | Build | Mac | Result | Evidence |
 |------|-------|-------|-----|--------|----------|
@@ -631,8 +639,9 @@ sqlite3 -readonly "$HOME/Library/Application Support/p2pass/p2pass.sqlite3" \
   'SELECT lower(hex(peer_id)) FROM devices WHERE id = 1;'
 ```
 
-The 64 hex characters should equal the `device <hex>` that `p2pass-node init` prints for such a
-peer (`PeerId::to_hex`); expected, not checked.
+The 64 hex characters are the 32 bytes of the peer id in the form `PeerId::to_hex` prints
+(`crates/core/src/ids.rs` ~35, ~82), the same form as the `device <hex>` line of `p2pass-node init`
+(`p2pass-node.rs` ~335). Not run yet: the query shows the same form.
 
 1. On Mac A, quit p2pass. Run the command. Record the full value (**before**).
 2. Migrate or restore Mac A's user to a second macOS user account or a VM (Migration Assistant, or
@@ -655,15 +664,25 @@ Keep the restored account or VM for D11.
 > "D11 forked identity: run the restored copy and the original against one vault → the fork banner appears on the third device and nothing loops in "syncing""
 
 A: the original; R: the restored copy of D10 (the same device identity; second account or VM); C:
-a third device (Mac B or `p2pass-node`), a member of the same vault.
+a third device, a member of the same vault. **The banner check needs the signed desktop app on
+C** (Mac B, with its own bundle from "Before the run"). `p2pass-node` on C is supplementary
+evidence only: when it sees the fork it prints `p2pass-node: device <short id> is forked in vault
+<vault id>` (`p2pass-node.rs` ~723); that line does not replace the banner.
 
-1. Start both from the same snapshot: A and R hold the same state, and C is a member and synced.
-   Take A and R off every network (Wi-Fi off, Ethernet unplugged) so they cannot sync with each
-   other or with C (mDNS would connect them on one LAN).
-2. On A add an entry "from A"; on R add an entry "from R" (each writes with the same device
-   identity, so each record has the same author and a different content).
-3. Put A on the network and wait until A and C show "In sync". Then put R on the network and wait
-   for R and C to sync. Do not let R sync before A has.
+1. Make the snapshot first. C must be a member of the vault **before** R is restored (D10 may have
+   made R earlier: then restore R again from the same backup after C has joined, or run D11 with
+   a fresh restore). A and R then hold the same state, and A and C are "In sync". Take A and R
+   off every network (Wi-Fi off, Ethernet unplugged) so they cannot sync with each other or with
+   C (mDNS would connect them on one LAN). If R is a second macOS user or a VM on the **same Mac**
+   as A, a network switch cannot separate them, because they share the Mac's network. Run only
+   one of the two at a time: quit p2pass in the other account (a fast-user-switched account can
+   keep it running; log out of it, or quit the VM).
+2. On A add an entry "from A", then quit p2pass on A. On R add an entry "from R" (each writes with
+   the same device identity, so each record has the same author and a different content). On one
+   Mac, do this one account at a time: A first, then quit; R second.
+3. Put A on the network (or start A, if A and R share a Mac) and wait until A and C show "In
+   sync"; then quit A. Then put R on the network (or start R) and wait for R and C to sync. Do not
+   let R sync before A has.
 4. Pass on C: the banner "This device identity is in use on two computers. Remove p2pass data on
    one of them and pair it again." shows above the list of that vault (one banner per vault, with
    the forked device's name; `controller/vaults.rs`), and no device loops in "syncing": record the
@@ -758,12 +777,26 @@ All of them run after D9, on the signed bundle, unless they say otherwise.
     - **Fixture.** `p2pass-node` has `put-login VAULT_ID TITLE USERNAME PW` and no bulk
       command; no fixture fills the app's vault with 10,000 rows in reasonable time (one process
       per row). Pair `p2pass-node` as a member of a throwaway vault (the app's **Invite a device…**,
-      then `p2pass-node … join <code>` as in `docs/testing/net-iroh-manual.md` L1) and fill it with
-      `for i in $(seq 1 1000); do "$P" --dir "$D" put-login "$V" "row-$i" alice "pw-$i" >/dev/null || break; done`
-      (`$P`, `$D`, `$V` as in that manual). Expected; record what happens, including how long the
-      loop took.
+      then `"$P" --dir "$D" "${F[@]}" join <code>` as in `docs/testing/net-iroh-manual.md` L1;
+      `$P`, `$D`, `$V` and `F=(--relay default)` as in that manual, in Apple Terminal). `join` ends
+      its node before it returns, and `put-login` only saves to the node's own store, so the rows
+      reach the app only through a running `serve`. In order:
+      1. Fill the node's store (the loop takes a while; record how long):
+         `for i in $(seq 1 1000); do "$P" --dir "$D" "${F[@]}" put-login "$V" "row-$i" alice "pw-$i" >/dev/null || break; done`.
+      2. Keep the app online and unlocked, with that vault selected, and start the node:
+         `"$P" --dir "$D" "${F[@]}" serve` (it runs until Ctrl-C; `serve --seconds N` stops by
+         itself).
+      3. Wait until the app's status line of the vault shows "In sync" (it shows "Syncing…"
+         while the rows arrive; the node prints `status <vault id> InSync`).
+      4. Before recording any result, check the app's real row count: the count in the list's
+         header (the line under the title) reads `{n} items` with no thousands separator
+         (`controller/vaults.rs` ~552–556, ~694): `1000 items` or more, the node's rows on top of
+         the vault's own. If the count is lower, wait for the next
+         sync session and look again.
+      5. Stop the node with Ctrl-C when the checks below are done.
     - **By eye, with 1,000 rows:** select rows, scroll, and **Show** / **Copy** / **Hide** a
-      password on one row: expected, no visible lag; record what you saw.
+      password on one row. Not established by source: whether there is a visible lag; record what
+      you saw.
     - **10,000 rows and millisecond timings: blocked without a fixture.** Listed in the report's
       code follow-ups (a timing hook or a seeding tool).
 13. **The Login "L" glyph (ledger line 237, R61).** Open a Login's detail in dark mode and in
