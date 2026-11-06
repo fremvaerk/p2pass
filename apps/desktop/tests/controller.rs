@@ -8376,12 +8376,14 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     assert_eq!(rig.guard(d).epoch(), epoch, "below the threshold: nothing");
     assert!(tick(&rig, d, 900));
     {
+        // Through lock(): a new session (and the `Locked` event's, which the same wait can
+        // already have run).
         let c = rig.guard(d);
         assert_eq!(c.ui.page, Page::Lock);
-        assert_eq!(
-            c.epoch(),
-            Epoch(epoch.0 + 1),
-            "through lock(): a new session"
+        assert!(
+            [Epoch(epoch.0 + 1), Epoch(epoch.0 + 2)].contains(&c.epoch()),
+            "through lock(): a new session ({:?} after {epoch:?})",
+            c.epoch()
         );
     }
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
