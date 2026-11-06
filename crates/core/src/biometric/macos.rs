@@ -165,10 +165,18 @@ pub(crate) fn status(service: &str) -> BiometricStatus {
     };
     match can_evaluate() {
         Evaluate::Yes => {}
-        Evaluate::LockedOut if matches!(delete_item(&item), Ok(true)) => {
-            return BiometricStatus::LockedOut;
+        Evaluate::LockedOut => {
+            return match delete_item(&item) {
+                Ok(true) => BiometricStatus::LockedOut,
+                Ok(false) => BiometricStatus::Unavailable,
+                Err(e) => {
+                    // R158: no user text (R85); a manual run can see it.
+                    eprintln!("p2pass: the Touch ID item did not delete in a lockout: {e}");
+                    BiometricStatus::Unavailable
+                }
+            };
         }
-        Evaluate::LockedOut | Evaluate::No => return BiometricStatus::Unavailable,
+        Evaluate::No => return BiometricStatus::Unavailable,
     }
     autoreleasepool(|_| {
         let ctx = quiet_context();
@@ -309,29 +317,53 @@ fn owner(
             &block,
         );
     }
+    wait_for_answer(
+        inbox,
+        // SAFETY: `ctx` is this thread's; invalidate ends its evaluation.
+        || unsafe { ctx.invalidate() },
+        || {
+            if let Err(e) = delete_item(&item) {
+                eprintln!("p2pass: the Touch ID item did not delete after a lockout: {e}");
+            }
+        },
+        || read(&item, &ctx),
+    )
+}
+
+/// The owner's wait on its one channel (R158: no `LAContext` here, so a test drives it).
+/// `Cancel` calls `invalidate` once; a reply ends the wait. The OS lockout calls `delete` first,
+/// also after a `Cancel` (R149, R158: a cancelled attempt must not keep an item that the device
+/// password could bring back); then a cancelled attempt ends `BiometricCancelled` and never uses a
+/// match; else a match calls `read`, and any other reply is the mapped error.
+fn wait_for_answer(
+    inbox: &mpsc::Receiver<OwnerMsg>,
+    invalidate: impl Fn(),
+    delete: impl Fn(),
+    read: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut cancelled = false;
     loop {
         match inbox.recv() {
             Ok(OwnerMsg::Cancel) => {
                 if !cancelled {
                     cancelled = true;
-                    // SAFETY: `ctx` is this thread's; invalidate ends its evaluation.
-                    unsafe { ctx.invalidate() };
+                    invalidate();
                 }
             }
-            // A match that came with or after the cancel is not used.
-            Ok(OwnerMsg::Reply { .. }) if cancelled => return Err(Error::BiometricCancelled),
-            Ok(OwnerMsg::Reply { ok: true, .. }) => return read(&item, &ctx),
-            Ok(OwnerMsg::Reply {
-                ok: false,
-                la_error,
-            }) => {
+            Ok(OwnerMsg::Reply { ok, la_error }) => {
                 // R149: after the OS lockout the master password is needed, also once the
-                // device password has ended the lockout: the item goes.
-                if la_error == Some(LAError::BiometryLockout.0) {
-                    let _ = delete_item(&item);
+                // device password has ended the lockout: the item goes, whatever came before.
+                if !ok && la_error == Some(LAError::BiometryLockout.0) {
+                    delete();
                 }
-                return Err(la_error_of(la_error));
+                // A match that came with or after the cancel is not used.
+                return if cancelled {
+                    Err(Error::BiometricCancelled)
+                } else if ok {
+                    read()
+                } else {
+                    Err(la_error_of(la_error))
+                };
             }
             // Every sender is gone: no reply can come.
             Err(_) => return Err(Error::BiometricCancelled),
@@ -407,6 +439,8 @@ fn read(item: &Item, ctx: &LAContext) -> Result<Zeroizing<Vec<u8>>> {
 /// is exactly `NotEnrolled` (R154).
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
     use crate::keystore::KeyStore;
 
@@ -506,5 +540,87 @@ mod tests {
     fn keychain_probe_cleanup() {
         delete(SERVICE).expect("the delete succeeds");
         assert_ne!(status(SERVICE), BiometricStatus::Enrolled);
+    }
+
+    /// The owner's wait (R158) with its message order, and what it called.
+    fn wait(messages: &[OwnerMsg]) -> (Result<Zeroizing<Vec<u8>>>, usize, usize, usize) {
+        let (tx, inbox) = mpsc::channel();
+        for message in messages {
+            let message = match message {
+                OwnerMsg::Cancel => OwnerMsg::Cancel,
+                OwnerMsg::Reply { ok, la_error } => OwnerMsg::Reply {
+                    ok: *ok,
+                    la_error: *la_error,
+                },
+            };
+            tx.send(message).expect("the inbox is open");
+        }
+        let (invalidated, deleted, read) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let answer = wait_for_answer(
+            &inbox,
+            || invalidated.set(invalidated.get() + 1),
+            || deleted.set(deleted.get() + 1),
+            || {
+                read.set(read.get() + 1);
+                Ok(Zeroizing::new(b"payload".to_vec()))
+            },
+        );
+        (answer, invalidated.get(), deleted.get(), read.get())
+    }
+
+    const LOCKOUT: Option<isize> = Some(LAError::BiometryLockout.0);
+
+    /// R149, R158: a lockout reply deletes the item, also after a Cancel (the cancelled attempt
+    /// still ends `BiometricCancelled`); a match after a Cancel is never read; other replies
+    /// delete nothing.
+    #[test]
+    fn a_lockout_reply_deletes_the_item_also_after_a_cancel() {
+        let lockout = OwnerMsg::Reply {
+            ok: false,
+            la_error: LOCKOUT,
+        };
+        let (answer, invalidated, deleted, read) = wait(&[OwnerMsg::Cancel, lockout]);
+        assert!(matches!(answer, Err(Error::BiometricCancelled)));
+        assert_eq!(
+            (invalidated, deleted, read),
+            (1, 1, 0),
+            "cancel, then the lockout"
+        );
+
+        let lockout = OwnerMsg::Reply {
+            ok: false,
+            la_error: LOCKOUT,
+        };
+        let (answer, invalidated, deleted, read) = wait(&[lockout]);
+        assert!(matches!(answer, Err(Error::BiometricInvalidated)));
+        assert_eq!((invalidated, deleted, read), (0, 1, 0), "the lockout alone");
+
+        let matched = OwnerMsg::Reply {
+            ok: true,
+            la_error: None,
+        };
+        let (answer, invalidated, deleted, read) = wait(&[OwnerMsg::Cancel, matched]);
+        assert!(matches!(answer, Err(Error::BiometricCancelled)));
+        assert_eq!(
+            (invalidated, deleted, read),
+            (1, 0, 0),
+            "cancel, then a match"
+        );
+
+        let matched = OwnerMsg::Reply {
+            ok: true,
+            la_error: None,
+        };
+        let (answer, _, deleted, read) = wait(&[matched]);
+        assert_eq!(&answer.expect("the payload")[..], b"payload");
+        assert_eq!((deleted, read), (0, 1), "a match");
+
+        let user_cancel = OwnerMsg::Reply {
+            ok: false,
+            la_error: Some(LAError::UserCancel.0),
+        };
+        let (answer, _, deleted, _) = wait(&[user_cancel]);
+        assert!(matches!(answer, Err(Error::BiometricCancelled)));
+        assert_eq!(deleted, 0, "Cancel in the prompt keeps the item");
     }
 }
