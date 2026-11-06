@@ -148,7 +148,7 @@ data directory, as in D8a; use throwaway vaults.
 
 1. On Mac B, build and open the bundle: `apps/desktop/bundle/make-app.sh`, then `open <path>`.
    (For the Task 13 run on the signed app skip this step: use the signed bundle of "Before the
-   run", below, and follow steps 2 onward. Mac B needs its own profile and code from there.)
+   run", above, and follow steps 2 onward. Mac B needs its own profile and code from there.)
 2. On Mac A, choose a vault's "…" menu → **Invite a device…**. The sheet shows the QR code.
 3. On Mac B, choose "+" → **Join a vault…** → **Scan QR code**. On the first scan, macOS asks for
    the camera with the text "p2pass uses the camera to scan a vault invite QR code." Click
@@ -676,7 +676,7 @@ How the source detects a fork (read before the steps). Records are named by `(au
 (spec §5, "Forked author"). A fork shows only when a record arrives whose `(vault, author, seq)`
 is already held with another hash (`ingest.rs` ~259–266, then `Forked` in `session.rs` ~733–735).
 A session sends a record only in three ways: the checkpoint for a fresh peer (`session.rs` ~572),
-the backfill from the peer's mark **plus one** (`session.rs` ~634), or a live push of a record
+the backfill from the peer's mark **plus one** (`session.rs` ~633), or a live push of a record
 written while the session is open (`session.rs` ~186, `core.rs` ~691 `local_writes`: only local
 writes). The core test `forked_vault` (`session.rs` ~2173–2245) is the pattern: C' (the clone)
 has a **complete session open** with B; B gets X from C in another session; C' then writes Y at
@@ -685,11 +685,23 @@ the same `seq` and pushes it live; B holds X at that `seq`, so B answers `Forked
 
 **An ordering that stays undetected (code follow-up, not a fault of the steps).** If A and R each
 write offline at the same next `seq` and then sync with C, the version vectors are equal, so
-nothing is backfilled (`session.rs` ~634) and `on_done` finds the vectors equal (`session.rs`
-~773–777): both sides report "In sync" with different records at one `(author, seq)`. A fork
+nothing is backfilled (`session.rs` ~633) and `on_done` finds the vectors equal (`session.rs`
+~787): both sides report "In sync" with different records at one `(author, seq)`. A fork
 stays undetected until a record at an already held `seq` is sent live. Do not use this ordering
 for D11. If you did it by accident, record "no banner" and the statuses; that is the code
 follow-up, not a pass.
+
+**Steps 2–5 are blocked in the app (R176).** Record steps 2–4 as "blocked in the app" with this
+reason, and step 5 with them (it needs the fork of step 4); do not look for another route (no
+route with more devices is established by source). Steps 2–3 need an open R–C session and an
+open A–C session at the same time. A and R are one device identity (one `PeerId`), and C keeps at
+most one session per vault and `PeerId`: a new session of that peer replaces the old one
+(`crates/core/src/sync/manager.rs` ~29–30, ~560, ~1474–1479). So R's live push of step 3 cannot
+meet A's record on C in an open session, and offline writes at an equal `seq` are not exchanged
+(the paragraph above: `sync/session.rs` ~633, ~787; `ingest.rs` ~259–266). The open spec question (R181): spec
+§5 "Forked author" (`docs/superpowers/specs/2026-08-23-p2pass-design.md` ~477; §4.5 ~190 says a
+clone "is caught by fork detection") — must the divergence of a cloned identity be detected before
+both sides show "In sync"? D11 stays blocked until core changes. Steps 1 and 6 still apply.
 
 1. Make a **new snapshot** after the join and the sync: C is a member of the vault **and** A and C
    have finished syncing ("In sync" on both). Do not restore an older backup. Take the snapshot of
@@ -698,23 +710,29 @@ follow-up, not a pass.
    machine on its own network address: R on another Mac or in a VM with a bridged network. Two
    macOS users on **one** Mac with one network identity: blocked (not established by source; both
    would run one endpoint identity on one machine at once, which step 3 needs).
-2. Bring R online with C and wait until R and C show "In sync" (the R–C session is now open). A is
-   online and "In sync" with C too. Leave all three running.
-3. On A add an entry "from A". Wait until it shows on C (A and C "In sync"). Do not touch R and do
-   not restart it: restarting opens a new session and R would receive "from A" and its
-   own-author rule would block its writes instead (`session.rs` ~596–612). If "from A" already
-   shows on R, C forwarded it and no fork can follow: record that.
+2. **Blocked in the app** (see above). Bring R online with C and wait until R and C show "In
+   sync" (the R–C session is now open). A is online and "In sync" with C too. Leave all three
+   running.
+3. **Blocked in the app** (see above). On A add an entry "from A". Wait until it shows on C (A
+   and C "In sync"). Do not touch R and do not restart it: restarting opens a new session and R
+   would receive "from A". Its own-author rule blocks its writes only during that catch-up
+   (`session.rs` ~596–612; the block ends when the peer's `Done` passes, ~774–775); after it, R
+   writes above A's `seq` and no fork shows. If "from A" already shows on R, C forwarded it and
+   no fork can follow: record that.
    Then, at once, on R add an entry "from R" (R's next `seq` is A's: the same `(author, seq)`).
    R pushes it live; C holds A's record at that `seq`, so C answers `Forked`.
    The one-account-at-a-time variant (A quits before R starts) is **blocked**: R either writes
    offline at the same `seq` (the undetected ordering above) or connects first and receives A's
-   record, after which its own-author rule blocks its writes (`session.rs` ~596–612).
-4. Pass on C: the banner "This device identity is in use on two computers. Remove p2pass data on
-   one of them and pair it again." shows above the list of that vault (one banner per vault, with
+   record; its own-author rule then blocks its writes during the catch-up only (`session.rs`
+   ~596–612, ~774–775), and after it R writes above A's `seq`, so no fork shows.
+4. **Blocked in the app** (see above). Pass on C: the banner "This device identity is in use on
+   two computers. Remove p2pass data on one of them and pair it again." shows above the list of
+   that vault (one banner per vault, with
    the forked device's name; `controller/vaults.rs`), and no device loops in "syncing": record the
    final status of each (an "In sync" or a stable pause).
-5. On A or R open the edit form of an entry in that vault. Pass: the form shows "Changes saved on
-   this Mac do not sync while its device identity is in use on two computers."
+5. **Blocked in the app** (it needs the fork of step 4). On A or R open the edit form of an entry
+   in that vault. Pass: the form shows "Changes saved on this Mac do not sync while its device
+   identity is in use on two computers."
    (`controller/forms.rs`).
 6. Cleanup: do **not** delete the database to reset the identity. The device identity is an item
    of the login keychain that `Core::open` adopts again (`core.rs`, `load_identity`: "an item, no
@@ -817,8 +835,9 @@ All of them run after D9, on the signed bundle, unless they say otherwise.
       3. Wait until the app's status line of the vault shows "In sync" (it shows "Syncing…"
          while the rows arrive; the node prints `status <vault id> InSync`).
       4. Before recording any result, check the app's real row count: the count in the list's
-         header. Select the vault with the folder **All items** and no kind filter (a kind filter
-         shows `Kind · {n} items` and counts only that kind; a folder counts only its rows;
+         header. Select the vault with the folder **All items**, no kind filter and the search box
+         empty (a kind filter shows `Kind · {n} items` and counts only that kind; a folder counts
+         only its rows; a query shows its results, `{n} in all vaults`;
          `controller/vaults.rs` ~672–696). With those choices it reads `{n} items` with no
          thousands separator: `1000 items` or more, the node's rows on top of the vault's own. If the count is lower, wait for the next
          sync session and look again.
