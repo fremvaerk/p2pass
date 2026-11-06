@@ -370,8 +370,8 @@ impl<T: Transport> AppController<T> {
     /// A setup in flight: the lock is kept for the setup's end. Core locked: the lock path too
     /// (a new session), whose `core.lock()` cancels every unlock attempt that has already read
     /// core's lock count; an attempt that reads it later and succeeds meets the lock fence in
-    /// `enter_main` (the sleep's lock is newer than that attempt). Needs setup, nothing in
-    /// flight: nothing.
+    /// `enter_main` (it started before the sleep's lock, R139). Needs setup, nothing in flight:
+    /// nothing.
     pub fn on_system_sleep(&mut self) {
         self.lock();
     }

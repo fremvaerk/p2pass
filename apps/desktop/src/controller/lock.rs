@@ -12,6 +12,7 @@
 //! The passwords come as `Zeroizing<String>` (the bridge copies the Slint string into one): the
 //! blocking call owns its copy and wipes it when the call ends.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
@@ -60,21 +61,27 @@ impl<T: Transport> AppController<T> {
             c.ui.busy = true;
             c.ui.setup_in_flight = true;
             // R135: the attempt's stamp, now (on the UI thread, at dispatch).
-            c.stamp_attempt();
-            c.node.core().clone()
+            (c.node.core().clone(), c.stamp_attempt())
         };
+        let (core, stamp) = core;
         drop(confirm);
+        // R139: the setup ended Ok; read by its `finish`, which runs in any session.
+        let ok = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&ok);
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || core.setup(&password),
-            Self::end_setup,
+            move || {
+                let result = core.setup(&password);
+                done.store(result.is_ok(), Ordering::SeqCst);
+                result
+            },
+            move |c| c.end_setup(stamp, ok.load(Ordering::SeqCst)),
             |c, result| {
                 c.ui.busy = false;
                 match result {
-                    Ok(()) => {
-                        c.enter_main();
-                    }
+                    // Page Main came (or waits) through the `finish` (R139).
+                    Ok(()) => {}
                     // Set up already (for example by an earlier run of the app): the lock screen
                     // takes over.
                     Err(Error::AlreadySetUp) => c.ui.page = Page::Lock,
@@ -92,10 +99,10 @@ impl<T: Transport> AppController<T> {
     /// reloads it). An empty field is ignored: core would only answer `WrongPassword`, after a
     /// full Argon2id run.
     ///
-    /// R135: the attempt is stamped on the lock fence now, on the UI thread, when it is
-    /// dispatched (not in the worker): a lock that comes after this moment and before the
-    /// attempt's success is newer than the attempt, and `enter_main` then locks instead of
-    /// showing page Main.
+    /// R135, R139: the attempt is stamped on the lock fence now, on the UI thread, when it is
+    /// dispatched (not in the worker), and is in flight until its completion's `finish` (in any
+    /// session) records its end: page Main needs an attempt that started after the newest lock
+    /// and ended Ok (`enter_main`).
     pub fn unlock_password(this: &Arc<Mutex<Self>>, rt: &RtHandle, password: Zeroizing<String>) {
         let core = {
             let mut c = Self::guard(this);
@@ -105,23 +112,29 @@ impl<T: Transport> AppController<T> {
             c.ui.lock_error = None;
             c.ui.toast = None;
             c.ui.busy = true;
-            c.stamp_attempt();
-            c.node.core().clone()
+            (c.node.core().clone(), c.stamp_attempt())
         };
+        let (core, stamp) = core;
+        // R139: the attempt ended Ok; read by its `finish`, which runs in any session.
+        let ok = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&ok);
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || core.unlock(&password),
-            |c| {
+            move || {
+                let result = core.unlock(&password);
+                done.store(result.is_ok(), Ordering::SeqCst);
+                result
+            },
+            move |c| {
                 c.unlock_ends += 1;
-                Vec::new()
+                c.attempt_ended(stamp, ok.load(Ordering::SeqCst))
             },
             |c, result| {
                 c.ui.busy = false;
                 match result {
-                    Ok(()) => {
-                        c.enter_main();
-                    }
+                    // Page Main came (or waits) through the `finish` (R139).
+                    Ok(()) => {}
                     Err(Error::WrongPassword) => c.ui.lock_error = Some(WRONG_PASSWORD.into()),
                     // A lock in this session: no text (1A carry-forward). Every lock of the
                     // desktop goes through `lock()`, which drops this completion before it
@@ -174,10 +187,12 @@ impl<T: Transport> AppController<T> {
         self.ui.page = Page::Lock;
     }
 
-    /// R135: a new attempt (an unlock or a setup) starts now: its stamp on the lock fence.
-    pub(super) fn stamp_attempt(&mut self) {
+    /// R135, R139: a new attempt (an unlock or a setup) starts now: its stamp on the lock fence,
+    /// in flight until its end.
+    pub(super) fn stamp_attempt(&mut self) -> u64 {
         self.lock_fence += 1;
-        self.newest_attempt = self.lock_fence;
+        self.in_flight.push(self.lock_fence);
+        self.lock_fence
     }
 
     /// R135: a lock happens now: its stamp on the lock fence.
@@ -186,51 +201,81 @@ impl<T: Transport> AppController<T> {
         self.newest_lock = self.lock_fence;
     }
 
-    /// R135: the one way to page Main after an unlock or a setup — the `Unlocked` event, the event
-    /// lag's recovery, and the unlock's and the setup's own completions call it. True when page
-    /// Main shows.
-    ///
-    /// 1. The fence first, before any followup: when the newest lock is newer than the newest
-    ///    attempt start, the unlock that got here started before a lock (a sleep, ⌘L): the lock
-    ///    runs again instead (`lock_now` while core is unlocked; while core is locked already, only
-    ///    `core.lock()`, which cancels an attempt that may still derive, and page Lock — no new
-    ///    session, so the field of the lock screen keeps what the user types).
-    /// 2. A late event of a session that a lock has ended (its `Locked` event follows): nothing.
-    /// 3. Page Main, and the hook of a committed password change whose result a lock dropped
-    ///    (R132, R136: once).
-    pub(super) fn enter_main(&mut self) -> bool {
-        let state = self.node.core().lock_state();
-        if self.newest_lock > self.newest_attempt {
-            if state == LockState::Unlocked {
-                self.lock_now();
-            } else {
-                self.stamp_lock();
-                self.node.core().lock();
-                self.ui.page = page_for(state);
-            }
-            return false;
+    /// R139: the attempt `stamp` has ended (`ok`: core unlocked or set up), in its completion's
+    /// `finish` (any session, a stale or a panicked call too). It leaves the attempts in flight;
+    /// an `Ok` raises `ok_stamp`. While core is unlocked, `enter_main` decides again: the window
+    /// may wait for this attempt (page Main), or the attempt failed while an older one unlocked
+    /// core (the lock path).
+    fn attempt_ended(&mut self, stamp: u64, ok: bool) -> Vec<Followup> {
+        self.in_flight.retain(|s| *s != stamp);
+        if ok {
+            self.ok_stamp = self.ok_stamp.max(stamp);
         }
-        if state == LockState::Locked {
-            return false;
+        if self.node.core().lock_state() == LockState::Unlocked {
+            self.enter_main()
+        } else {
+            Vec::new()
         }
-        self.ui.page = Page::Main;
-        if std::mem::take(&mut self.reenrol_pending) {
-            self.after_password_change();
-        }
-        true
     }
 
-    /// The `finish` of a setup (R28): runs in every completion of the setup, in any session. The
-    /// setup has ended; a lock kept for its end runs now, unless the setup stored nothing (core
-    /// still needs setup: the onboarding form shows the setup's error).
-    fn end_setup(&mut self) -> Vec<Followup> {
+    /// R135, R139: the one way to page Main after an unlock or a setup — the `Unlocked` event,
+    /// the event lag's recovery and the end of each attempt (`attempt_ended`) call it. It returns
+    /// the reloads of the main window when it shows it now.
+    ///
+    /// 1. An attempt that started after the newest lock ended Ok (`ok_stamp`), or there was no
+    ///    lock since the start: page Main (unless core is locked: a late event of a session that
+    ///    a lock ended, whose `Locked` event follows), and the hook of a committed password
+    ///    change whose result a lock dropped (R132, R136: once).
+    /// 2. Else, an attempt that started after the newest lock is still in flight: wait (no page
+    ///    Main, no lock); its end calls this again.
+    /// 3. Else (core was unlocked by an attempt older than the newest lock, or by none): the lock
+    ///    runs again — `lock_now` while core is unlocked; while core is locked already, only
+    ///    `core.lock()` (it cancels an attempt that may still derive) and the lock screen, with
+    ///    no new session, so the field of the lock screen keeps what the user types.
+    pub(super) fn enter_main(&mut self) -> Vec<Followup> {
+        let state = self.node.core().lock_state();
+        if self.newest_lock == 0 || self.ok_stamp > self.newest_lock {
+            if state == LockState::Locked {
+                return Vec::new();
+            }
+            let shown = self.ui.page == Page::Main;
+            self.ui.page = Page::Main;
+            if std::mem::take(&mut self.reenrol_pending) {
+                self.after_password_change();
+            }
+            return if shown {
+                Vec::new()
+            } else {
+                vec![Followup::ReloadAll, Followup::Diagnostics]
+            };
+        }
+        if self.in_flight.iter().any(|s| *s > self.newest_lock) {
+            return Vec::new();
+        }
+        if state == LockState::Unlocked {
+            self.lock_now();
+        } else {
+            self.stamp_lock();
+            self.node.core().lock();
+            self.ui.page = page_for(state);
+        }
+        Vec::new()
+    }
+
+    /// The `finish` of setup `stamp` (R28, R139): runs in every completion of the setup, in any
+    /// session (`ok`: core set up). The setup has ended; a lock kept for its end runs now, unless
+    /// the setup stored nothing (core still needs setup: the onboarding form shows the setup's
+    /// error); else the end of an attempt (R139).
+    fn end_setup(&mut self, stamp: u64, ok: bool) -> Vec<Followup> {
         self.ui.setup_in_flight = false;
         if std::mem::take(&mut self.lock_after_setup)
             && self.node.core().lock_state() != LockState::NeedsSetup
         {
+            self.in_flight.retain(|s| *s != stamp);
             self.lock_now();
+            return Vec::new();
         }
-        Vec::new()
+        self.attempt_ended(stamp, ok)
     }
 
     /// The unlock attempts that have ended, in any session (tests settle on them).

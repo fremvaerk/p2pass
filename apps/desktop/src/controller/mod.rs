@@ -108,12 +108,14 @@ pub struct AppController<T: Transport> {
     /// A `lock()` came while a setup ran (R28): the lock runs when the setup ends. It survives
     /// `new_session()`.
     lock_after_setup: bool,
-    /// R135: the lock fence. One counter, never reset (not by a new session, not by a lag), that
-    /// stamps each attempt start (every unlock and every setup, on the UI thread when it is
-    /// dispatched) and each lock; `newest_attempt` and `newest_lock` keep the newest stamps.
-    /// `enter_main` refuses page Main when the newest lock is newer than the newest attempt.
+    /// R135, R139: the lock fence. One counter, never reset (not by a new session, not by a lag),
+    /// that stamps each attempt start (every unlock and every setup, on the UI thread when it is
+    /// dispatched) and each lock. `in_flight`: the stamps of the attempts that have not ended;
+    /// `ok_stamp`: the newest attempt that ended Ok; `newest_lock`: the newest lock. Page Main
+    /// needs `ok_stamp > newest_lock` (`enter_main`).
     lock_fence: u64,
-    newest_attempt: u64,
+    in_flight: Vec<u64>,
+    ok_stamp: u64,
     newest_lock: u64,
     /// The unlock attempts that have ended (tests).
     unlock_ends: u64,
@@ -584,7 +586,8 @@ impl<T: Transport> AppController<T> {
             on_change: None,
             lock_after_setup: false,
             lock_fence: 0,
-            newest_attempt: 0,
+            in_flight: Vec::new(),
+            ok_stamp: 0,
             newest_lock: 0,
             unlock_ends: 0,
             no_render: false,
@@ -666,11 +669,7 @@ impl<T: Transport> AppController<T> {
                 // R135: page Main only through `enter_main` (the fence). The `VaultsChanged` /
                 // `QuarantineChanged` of unlock processing came before this event; the full
                 // reload covers them. R7: the diagnostics of the unlock.
-                if self.enter_main() {
-                    vec![Followup::ReloadAll, Followup::Diagnostics]
-                } else {
-                    Vec::new()
-                }
+                self.enter_main()
             }
             CoreEvent::EntriesChanged { vault } | CoreEvent::QuarantineChanged { vault, .. } => {
                 if main {
@@ -755,8 +754,9 @@ impl<T: Transport> AppController<T> {
         self.note_front(Instant::now());
         // R135: page Main only through `enter_main` (the fence; the `Unlocked` event may be lost).
         match self.node.core().lock_state() {
+            // Its reloads are the page's (below).
             LockState::Unlocked => {
-                self.enter_main();
+                let _ = self.enter_main();
             }
             state => self.ui.page = page_for(state),
         }

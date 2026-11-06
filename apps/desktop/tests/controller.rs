@@ -9060,17 +9060,16 @@ fn the_reenrol_hook_runs_once_in_each_order() {
     let _ = rig.guard(d).handle_event(CoreEvent::Unlocked);
     assert_eq!(rig.guard(d).password_changes(), 1, "once");
 
-    // The unlock before the completion: the window shows page Main (its `Unlocked`) before the
-    // change's completion runs.
+    // The unlock before the completion: the window shows page Main before the change's
+    // completion runs. (A lock from core itself and its `Locked` event make the completion stale;
+    // with no lock of the window since the start, the `Unlocked` event shows page Main at once:
+    // through the lock screen, R139 would make it wait for the attempt's own completion, which
+    // the channel keeps behind the change's.)
     let d = quiet_with_general(&mut rig, "Mac B");
     commit_change(&rig, d);
-    rig.guard(d).lock();
-    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(NEW_PASSWORD));
-    let deadline = Instant::now() + WAIT;
-    while rig.core(d).lock_state() != LockState::Unlocked {
-        assert!(Instant::now() < deadline, "the unlock did not end");
-        thread::sleep(Duration::from_millis(1));
-    }
+    rig.core(d).lock();
+    let _ = rig.guard(d).handle_event(CoreEvent::Locked);
+    rig.core(d).unlock(NEW_PASSWORD).expect("unlock");
     let _ = rig.guard(d).handle_event(CoreEvent::Unlocked);
     assert_eq!(rig.guard(d).ui.page, Page::Main);
     assert_eq!(
@@ -9087,11 +9086,14 @@ fn the_reenrol_hook_runs_once_in_each_order() {
         "unlock, then completion"
     );
 
-    // The completion, then an unlock whose `Unlocked` and completion an event lag replaced.
+    // The completion, then an unlock whose `Unlocked` and completion an event lag replaced:
+    // through the lock screen, the lag waits for the attempt (R139), whose end shows page Main
+    // and runs the hook.
     let d = quiet_with_general(&mut rig, "Mac C");
     commit_change(&rig, d);
     rig.guard(d).lock();
     rig.settle_on(d, |c| c.reenrol_pending(), WAIT);
+    let ends = rig.guard(d).unlock_ends();
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(NEW_PASSWORD));
     let deadline = Instant::now() + WAIT;
     while rig.core(d).lock_state() != LockState::Unlocked {
@@ -9099,12 +9101,33 @@ fn the_reenrol_hook_runs_once_in_each_order() {
         thread::sleep(Duration::from_millis(1));
     }
     let _ = rig.guard(d).on_events_lagged();
+    assert_eq!(
+        rig.guard(d).ui.page,
+        Page::Lock,
+        "the lag waits for the attempt"
+    );
+    assert_eq!(rig.guard(d).password_changes(), 0);
+    rig.settle_on(d, |c| c.unlock_ends() > ends, WAIT);
+    assert_eq!(rig.guard(d).ui.page, Page::Main);
+    assert_eq!(
+        rig.guard(d).password_changes(),
+        1,
+        "lag, then the attempt's end"
+    );
+    assert!(!rig.guard(d).reenrol_pending());
+
+    // The lag's recovery itself shows page Main: an unlock from core itself after a lock from
+    // core itself (no lock of the window), its `Unlocked` lost to the lag.
+    let d = quiet_with_general(&mut rig, "Mac D");
+    commit_change(&rig, d);
+    rig.core(d).lock();
+    let _ = rig.guard(d).handle_event(CoreEvent::Locked);
+    rig.settle_on(d, |c| c.reenrol_pending(), WAIT);
+    rig.core(d).unlock(NEW_PASSWORD).expect("unlock");
+    let _ = rig.guard(d).on_events_lagged();
     assert_eq!(rig.guard(d).ui.page, Page::Main);
     assert_eq!(rig.guard(d).password_changes(), 1, "lag recovery");
     assert!(!rig.guard(d).reenrol_pending());
-    let ends = rig.guard(d).unlock_ends();
-    rig.settle_on(d, |c| c.unlock_ends() > ends, WAIT);
-    assert_eq!(rig.guard(d).password_changes(), 1, "once");
 }
 
 /// R137: a tick whose read does not lock causes no render; a tick that locks renders once.
@@ -9123,4 +9146,71 @@ fn an_idle_tick_that_does_not_lock_does_not_render() {
     assert!(tick(&rig, d, 900));
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
     assert!(renders.load(Ordering::SeqCst) >= 1, "the lock renders");
+}
+
+/// R139 (f), the security ordering: attempt A is held across a ⌘L (its worker reads the lock
+/// count after it, R24); attempt B, a wrong password, starts after the lock; then both run (A Ok,
+/// B Err). Page Main never shows (B is newer than the lock but did not end Ok), and core ends
+/// locked.
+#[test]
+fn r139_a_pre_lock_attempt_that_ends_ok_never_shows_main() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.guard(d).lock();
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    let main = watch_main(&rig, d);
+
+    let held = HeldWorkers::hold(&rig);
+    let ends = rig.guard(d).unlock_ends();
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.guard(d).lock();
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret("not the password"));
+    held.release();
+    rig.settle_on(d, |c| c.unlock_ends() >= ends + 2, WAIT);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        rig.drain();
+        if rig.core(d).lock_state() == LockState::Locked && rig.guard(d).ui.page == Page::Lock {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the window did not end locked");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(50));
+    rig.drain();
+    assert!(!main.load(Ordering::SeqCst), "page Main never showed");
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+}
+
+/// R139 (g), the normal ordering: an unlock after a lock reaches page Main once, with its
+/// `Unlocked` event before its completion (the event waits for the attempt's end) and after it
+/// (the event changes nothing more). No event pump: the test plays the event.
+#[test]
+fn r139_an_unlock_reaches_main_once_in_either_order() {
+    let mut rig = TestRig::new();
+    for event_first in [true, false] {
+        let d = add_quiet_unlocked(&mut rig, "Mac A");
+        rig.guard(d).lock();
+        AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+        let deadline = Instant::now() + WAIT;
+        while rig.core(d).lock_state() != LockState::Unlocked {
+            assert!(Instant::now() < deadline, "the unlock did not end");
+            thread::sleep(Duration::from_millis(1));
+        }
+        if event_first {
+            let followups = rig.guard(d).handle_event(CoreEvent::Unlocked);
+            assert_eq!(followups, [], "the event waits for the attempt's end");
+            assert_eq!(rig.guard(d).ui.page, Page::Lock);
+            rig.settle_on(d, |c| !c.ui.busy, WAIT);
+            assert_eq!(rig.guard(d).ui.page, Page::Main, "the attempt ended Ok");
+        } else {
+            rig.settle_on(d, |c| !c.ui.busy, WAIT);
+            assert_eq!(rig.guard(d).ui.page, Page::Main);
+            let followups = rig.guard(d).handle_event(CoreEvent::Unlocked);
+            assert_eq!(followups, [], "page Main once: no second reload");
+            assert_eq!(rig.guard(d).ui.page, Page::Main);
+        }
+        assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+    }
 }
