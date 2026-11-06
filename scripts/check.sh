@@ -9,6 +9,10 @@ cargo clippy -p p2pass-core --all-targets --features mem-transport -- -D warning
 cargo test -p p2pass-core --features mem-transport
 cargo clippy -p p2pass-net-iroh --all-targets --features dev-node -- -D warnings
 cargo test -p p2pass-net-iroh --features dev-node --test two_process
+# The opt-in first-frame measurement of the desktop (Task 13, R169): not in a default build, so it is
+# built and tested here on its own.
+cargo clippy -p p2pass-desktop --features measure-first-frame --lib -- -D warnings
+cargo test -p p2pass-desktop --lib --features measure-first-frame first_frame
 
 # p2pass-desktop never enables the core test features in a non-test build (R6). The tree is
 # read first, so a `cargo tree` failure stops the script instead of passing the guard.
