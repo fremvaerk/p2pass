@@ -10,7 +10,7 @@ built) and the result (pass, or fail with what you saw).
 ## Before the run (read this first)
 
 Added by plan 1D Task 13 and fixed in its fix round 1 (R173). It fixes the order of the whole run
-and the builds. Every item below that needs Mac B points back here.
+and the builds. Every item that needs Mac B points back here.
 
 **Order of the run.**
 
@@ -102,8 +102,9 @@ afterwards if you do not want to keep that store.
 
 1. In the repository root, build the bundle: `apps/desktop/bundle/make-app.sh`. It prints the
    path of `p2pass.app`; open it (`open <path>`). An unsigned build can show a keychain prompt
-   before the window; allow it. (This step is for the first, ad-hoc run of D8a only. The Task 13
-   repeat on the signed app starts from "Before the run", below, and does not build again.)
+   before the window; allow it. (History: this step was the first, ad-hoc run of D8a. For the Task
+   13 run on the signed app skip this step: do not build again, and use the one signed bundle of
+   "Before the run", above; an unsigned `make-app.sh` would replace it.)
 2. If onboarding shows, set a throwaway master password, then click **Lock** on the main window
    (Task 4's placeholder). If the lock screen shows, go on.
 3. On the lock screen, click the field and type `hunter2`. Do not press Return.
@@ -203,7 +204,7 @@ time.
 Caution: the app uses its real data directory, as in D8a; use a throwaway master password.
 
 1. Build and open the bundle: `apps/desktop/bundle/make-app.sh`, then `open <path>`. (For the
-   Task 13 run on the signed app skip the build: use the signed bundle of "Before the run", below.) Unlock (or
+   Task 13 run on the signed app skip the build: use the signed bundle of "Before the run", above.) Unlock (or
    set up) p2pass so that the main window shows.
 2. Open the menu bar's **Vault** menu. It shows **Lock** (⌘L) and **Settings…** (⌘,). The app
    menu (p2pass) still has **Quit p2pass** (⌘Q). There is no Edit menu.
@@ -549,10 +550,12 @@ D5 table.
 2. ⌘C then ⌘V: the text is copied and pasted. ⌘X cuts it. ⌘Z undoes the last change. Record each.
 3. Paste text copied in another app into the field. Record what happens.
 4. In a password field type `hunter2`, click **Show**: the text shows; **Hide**: dots again. The
-   cursor and selection stay sensible (not established by source). Not run yet: ⌘C and ⌘X do
-   nothing in a password field, concealed or shown (`widgets/password_field.slint` ~178, R26);
-   check that nothing reaches the clipboard (paste into a text editor; this is the only clipboard
-   use of the run and the editor shows it).
+   cursor and selection stay sensible (not established by source). Clipboard check, not run yet:
+   ⌘C and ⌘X are refused in a password field, concealed and shown (`widgets/password_field.slint`
+   ~178, R26). First copy a known value (type `known-value` in a text field, select it, ⌘C). Then
+   in the password field select the text (⌘A) and try ⌘C and ⌘X, once concealed and once shown.
+   Paste into a text editor: it must still show `known-value`, and the password field's text must
+   still be there after ⌘X.
 5. In a multiline field (a Secret's text field) press Return. Not run yet: it inserts a new line
    (`widgets/text_area.slint` ~56, `single-line: false`).
 
@@ -663,26 +666,49 @@ Keep the restored account or VM for D11.
 
 > "D11 forked identity: run the restored copy and the original against one vault → the fork banner appears on the third device and nothing loops in "syncing""
 
-A: the original; R: the restored copy of D10 (the same device identity; second account or VM); C:
-a third device, a member of the same vault. **The banner check needs the signed desktop app on
-C** (Mac B, with its own bundle from "Before the run"). `p2pass-node` on C is supplementary
-evidence only: when it sees the fork it prints `p2pass-node: device <short id> is forked in vault
-<vault id>` (`p2pass-node.rs` ~723); that line does not replace the banner.
+A: the original; R: the restored copy; C: a third device, a member of the same vault. **The banner
+check needs the signed desktop app on C** (Mac B, with its own bundle from "Before the run").
+`p2pass-node` on C is supplementary evidence only: when it sees the fork it prints
+`p2pass-node: device <short id> is forked in vault <vault id>` (`p2pass-node.rs` ~723); that line
+does not replace the banner.
 
-1. Make the snapshot first. C must be a member of the vault **before** R is restored (D10 may have
-   made R earlier: then restore R again from the same backup after C has joined, or run D11 with
-   a fresh restore). A and R then hold the same state, and A and C are "In sync". Take A and R
-   off every network (Wi-Fi off, Ethernet unplugged) so they cannot sync with each other or with
-   C (mDNS would connect them on one LAN). If R is a second macOS user or a VM on the **same Mac**
-   as A, a network switch cannot separate them, because they share the Mac's network. Run only
-   one of the two at a time: quit p2pass in the other account (a fast-user-switched account can
-   keep it running; log out of it, or quit the VM).
-2. On A add an entry "from A", then quit p2pass on A. On R add an entry "from R" (each writes with
-   the same device identity, so each record has the same author and a different content). On one
-   Mac, do this one account at a time: A first, then quit; R second.
-3. Put A on the network (or start A, if A and R share a Mac) and wait until A and C show "In
-   sync"; then quit A. Then put R on the network (or start R) and wait for R and C to sync. Do not
-   let R sync before A has.
+How the source detects a fork (read before the steps). Records are named by `(author, seq)`
+(spec §5, "Forked author"). A fork shows only when a record arrives whose `(vault, author, seq)`
+is already held with another hash (`ingest.rs` ~259–266, then `Forked` in `session.rs` ~733–735).
+A session sends a record only in three ways: the checkpoint for a fresh peer (`session.rs` ~572),
+the backfill from the peer's mark **plus one** (`session.rs` ~634), or a live push of a record
+written while the session is open (`session.rs` ~186, `core.rs` ~691 `local_writes`: only local
+writes). The core test `forked_vault` (`session.rs` ~2173–2245) is the pattern: C' (the clone)
+has a **complete session open** with B; B gets X from C in another session; C' then writes Y at
+the same `seq` and pushes it live; B holds X at that `seq`, so B answers `Forked`. Therefore
+**the clone must write while its session with C is open, after C holds the original's record**.
+
+**An ordering that stays undetected (code follow-up, not a fault of the steps).** If A and R each
+write offline at the same next `seq` and then sync with C, the version vectors are equal, so
+nothing is backfilled (`session.rs` ~634) and `on_done` finds the vectors equal (`session.rs`
+~773–777): both sides report "In sync" with different records at one `(author, seq)`. A fork
+stays undetected until a record at an already held `seq` is sent live. Do not use this ordering
+for D11. If you did it by accident, record "no banner" and the statuses; that is the code
+follow-up, not a pass.
+
+1. Make a **new snapshot** after the join and the sync: C is a member of the vault **and** A and C
+   have finished syncing ("In sync" on both). Do not restore an older backup. Take the snapshot of
+   A's account or Mac (D10's method: Migration Assistant or a Time Machine restore) and restore R
+   from it. Neither A nor R writes anything between the snapshot and step 3. Keep R's
+   machine on its own network address: R on another Mac or in a VM with a bridged network. Two
+   macOS users on **one** Mac with one network identity: blocked (not established by source; both
+   would run one endpoint identity on one machine at once, which step 3 needs).
+2. Bring R online with C and wait until R and C show "In sync" (the R–C session is now open). A is
+   online and "In sync" with C too. Leave all three running.
+3. On A add an entry "from A". Wait until it shows on C (A and C "In sync"). Do not touch R and do
+   not restart it: restarting opens a new session and R would receive "from A" and its
+   own-author rule would block its writes instead (`session.rs` ~596–612). If "from A" already
+   shows on R, C forwarded it and no fork can follow: record that.
+   Then, at once, on R add an entry "from R" (R's next `seq` is A's: the same `(author, seq)`).
+   R pushes it live; C holds A's record at that `seq`, so C answers `Forked`.
+   The one-account-at-a-time variant (A quits before R starts) is **blocked**: R either writes
+   offline at the same `seq` (the undetected ordering above) or connects first and receives A's
+   record, after which its own-author rule blocks its writes (`session.rs` ~596–612).
 4. Pass on C: the banner "This device identity is in use on two computers. Remove p2pass data on
    one of them and pair it again." shows above the list of that vault (one banner per vault, with
    the forked device's name; `controller/vaults.rs`), and no device loops in "syncing": record the
@@ -777,8 +803,10 @@ All of them run after D9, on the signed bundle, unless they say otherwise.
     - **Fixture.** `p2pass-node` has `put-login VAULT_ID TITLE USERNAME PW` and no bulk
       command; no fixture fills the app's vault with 10,000 rows in reasonable time (one process
       per row). Pair `p2pass-node` as a member of a throwaway vault (the app's **Invite a device…**,
-      then `"$P" --dir "$D" "${F[@]}" join <code>` as in `docs/testing/net-iroh-manual.md` L1;
-      `$P`, `$D`, `$V` and `F=(--relay default)` as in that manual, in Apple Terminal). `join` ends
+      then `"$P" --dir "$D" "${F[@]}" join <code>`, as in `docs/testing/net-iroh-manual.md` L1, in
+      Apple Terminal; `$P`, `$D` and `$V` as in that manual. L1 uses `F=(--relay disabled)` (mDNS
+      only, one LAN) and L2 uses `F=(--relay default)`; either works here, but use the same `F`
+      in `join`, `put-login` and `serve`). `join` ends
       its node before it returns, and `put-login` only saves to the node's own store, so the rows
       reach the app only through a running `serve`. In order:
       1. Fill the node's store (the loop takes a while; record how long):
@@ -789,9 +817,10 @@ All of them run after D9, on the signed bundle, unless they say otherwise.
       3. Wait until the app's status line of the vault shows "In sync" (it shows "Syncing…"
          while the rows arrive; the node prints `status <vault id> InSync`).
       4. Before recording any result, check the app's real row count: the count in the list's
-         header (the line under the title) reads `{n} items` with no thousands separator
-         (`controller/vaults.rs` ~552–556, ~694): `1000 items` or more, the node's rows on top of
-         the vault's own. If the count is lower, wait for the next
+         header. Select the vault with the folder **All items** and no kind filter (a kind filter
+         shows `Kind · {n} items` and counts only that kind; a folder counts only its rows;
+         `controller/vaults.rs` ~672–696). With those choices it reads `{n} items` with no
+         thousands separator: `1000 items` or more, the node's rows on top of the vault's own. If the count is lower, wait for the next
          sync session and look again.
       5. Stop the node with Ctrl-C when the checks below are done.
     - **By eye, with 1,000 rows:** select rows, scroll, and **Show** / **Copy** / **Hide** a
