@@ -404,6 +404,10 @@ fn main() {
     check("command_k_focuses_search", command_k_focuses_search);
     check("main_state_clears_on_lock", main_state_clears_on_lock);
     check("sheets_close_on_escape", sheets_close_on_escape);
+    check(
+        "create_vault_cancel_waits_for_the_create",
+        create_vault_cancel_waits_for_the_create,
+    );
     check("search_edit_survives_render", search_edit_survives_render);
     check(
         "detail_and_edit_clear_on_lock",
@@ -1071,6 +1075,45 @@ fn main_state_clears_on_lock() -> Result<String, String> {
         ));
     }
     Ok(" (populated, then a lock: every model empty, every string blank)".into())
+}
+
+/// R186 (the R58 shape): while the create of "New vault" runs, its Cancel is disabled (its action
+/// calls nothing) and Create says "Creating…"; the idle dialog's Cancel works. Escape still goes
+/// to the controller, which keeps the dialog while busy (`cancel_create_vault`).
+fn create_vault_cancel_waits_for_the_create() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let main = app.global::<MainState>();
+    let cancels = Rc::new(RefCell::new(0));
+    main.on_cancel_create_vault({
+        let cancels = Rc::clone(&cancels);
+        move || *cancels.borrow_mut() += 1
+    });
+    for busy in [true, false] {
+        bridge::render_main(
+            &app,
+            &MainVm {
+                create_vault: Some(CreateVaultForm { error: None, busy }),
+                ..two_vaults_vm()
+            },
+        );
+        settle();
+        let cancel = one_button(&app, "Cancel")?;
+        let confirm = one_button(&app, if busy { "Creating…" } else { "Create" })?;
+        *cancels.borrow_mut() = 0;
+        cancel.invoke_accessible_default_action();
+        settle();
+        let calls = *cancels.borrow();
+        let (enabled, want) = (cancel.accessible_enabled(), Some(!busy));
+        if enabled != want || confirm.accessible_enabled() != want || calls != usize::from(!busy) {
+            return Err(format!(
+                "busy {busy}: Cancel enabled {enabled:?}, Create enabled {:?} (want {want:?}), \
+                 cancel calls {calls}",
+                confirm.accessible_enabled()
+            ));
+        }
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (busy: Cancel and Create disabled, Cancel calls nothing; idle: Cancel calls once)".into())
 }
 
 /// R42: Escape closes the open sheet, and ⌘K does nothing while one is open (the keys stay in

@@ -932,9 +932,13 @@ impl<T: Transport> AppController<T> {
         self.ui.create_vault = Some(CreateVaultForm::default());
     }
 
-    /// Closes the name dialog. A create that runs still ends; its vault shows in the list.
+    /// Closes the name dialog (Cancel, Escape), but not while its create runs (R186, the R58
+    /// shape): core creates the vault anyway, and its result shows in the dialog (an error) or
+    /// closes it and selects the vault.
     pub fn cancel_create_vault(&mut self) {
-        self.ui.create_vault = None;
+        if self.ui.create_vault.as_ref().is_some_and(|f| !f.busy) {
+            self.ui.create_vault = None;
+        }
     }
 
     /// "Create" in the name dialog: a name of 1 to 512 bytes goes to `vault().create` off the

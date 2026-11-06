@@ -2192,6 +2192,34 @@ fn create_vault_checks_name_and_selects_it() {
     assert_eq!(rig.guard(d).ui.selected_vault, Some(id));
 }
 
+/// R186 (Claude final review M5; the R58 shape): Cancel (and Escape) of "New vault" does nothing
+/// while the create runs: the dialog stays, busy, and the create's result shows as usual (the
+/// dialog closes and the new vault is selected). Before, the dialog closed, and the cancelled
+/// vault still appeared and was selected.
+#[test]
+fn cancel_of_new_vault_waits_for_the_create() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    rig.guard(d).open_create_vault();
+    AppController::create_vault(rig.ctl(d), &rig.handle(), "Work".into());
+    let busy = |c: &Ctl| c.ui.create_vault.as_ref().map(|f| f.busy);
+    assert_eq!(busy(&rig.guard(d)), Some(true));
+    // The create's completion waits on this thread: the cancel comes first.
+    rig.guard(d).cancel_create_vault();
+    assert_eq!(busy(&rig.guard(d)), Some(true), "the dialog stays");
+    rig.settle(
+        |c| c.ui.create_vault.is_none() && vm(c).list_title == "Work",
+        WAIT,
+    );
+    let id = rig.core(d).vault().list().expect("list")[0].id;
+    assert_eq!(rig.guard(d).ui.selected_vault, Some(id));
+
+    // Idle, Cancel closes the dialog.
+    rig.guard(d).open_create_vault();
+    rig.guard(d).cancel_create_vault();
+    assert!(rig.guard(d).ui.create_vault.is_none());
+}
+
 /// Task 3 m9 and R35: a reload that a lock raced ends with `Err(Locked)`; it changes nothing
 /// and shows no toast. This device has no event pump, so its `Locked` event never starts a new
 /// session and the completions apply in the session they started in. The test waits until every

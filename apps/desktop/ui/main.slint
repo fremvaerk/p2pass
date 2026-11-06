@@ -610,9 +610,12 @@ export component MainPage inherits Rectangle {
         }
     }
 
+    // R186 (the R58 shape): while the create runs, Cancel is disabled (Escape does nothing either:
+    // the controller keeps the dialog).
     if MainState.create-vault-open: Sheet {
         title: "New vault";
         cancel-text: "Cancel";
+        cancel-enabled: !MainState.create-vault-busy;
         confirm-text: MainState.create-vault-busy ? "Creating…" : "Create";
         confirm-enabled: !MainState.create-vault-busy;
         dismissed => {
