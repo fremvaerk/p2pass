@@ -58,7 +58,9 @@ pub struct Installed {
 ///   `SyncStatus`) is read again: the followups of the current page;
 /// - the Slint callbacks, one controller method each (Tasks 5–12 add theirs here);
 /// - Task 11: the 15 s idle check (`on_idle_tick` with `platform::idle::system_idle_secs`, R121,
-///   R130) and the will-sleep observer (`on_system_sleep`, R122), both on the UI thread.
+///   R130) and the will-sleep observer (`on_system_sleep`, R122), both on the UI thread;
+/// - Task 12: the first read of the Touch ID status, and the activation observer
+///   (`on_app_activated`, R145), whose work is posted to the event loop.
 ///
 /// The pump, the hook, the callbacks, the timer and the observer hold weak references: the
 /// caller keeps `ctl` while the window runs, and the returned [`Installed`] too.
@@ -81,12 +83,16 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     let camera = scan::AppCamera::new(app, &ctl, &rt);
     AppController::guard(&ctl).set_camera(Arc::new(camera));
     AppController::forward_events(&ctl, &rt);
-    let followups = AppController::guard(&ctl).page_followups();
+    let mut followups = AppController::guard(&ctl).page_followups();
+    // Task 12: the lock screen shows "Unlock with Touch ID" from it.
+    followups.push(Followup::TouchIdStatus);
     AppController::run_followups(&ctl, &rt, followups);
     install_callbacks(app, &ctl, &rt);
     render(app, &AppController::guard(&ctl));
     // R122: one observer for the app's life.
     crate::platform::sleep::on_will_sleep(sleep_hook(app, &ctl));
+    // R145: one observer for the app's life; the launch is an activation too.
+    crate::platform::activation::on_did_become_active(activation_hook(app, &ctl, &rt));
     // R121, R130: the idle check, for the app's life. A lock comes from the completion of its
     // settings read, which renders through the change hook.
     let idle = slint::Timer::default();
@@ -128,6 +134,29 @@ pub fn sleep_hook<T: Transport + 'static>(
                 let mut c = AppController::guard(&ctl);
                 c.on_system_sleep();
                 render(&app, &c);
+            }
+        });
+    }
+}
+
+/// The activation observer's action (R145): on the event loop, `on_app_activated`, its followups
+/// (the guard dropped) and a render. Posted, not run in the observer: nothing needs it before the
+/// event loop runs again.
+fn activation_hook<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+) -> impl Fn() + Send + Sync + 'static {
+    let app = app.as_weak();
+    let ctl = Arc::downgrade(ctl);
+    let rt = rt.clone();
+    move || {
+        let (ctl, rt) = (Weak::clone(&ctl), rt.clone());
+        let _ = app.upgrade_in_event_loop(move |app| {
+            if let Some(ctl) = ctl.upgrade() {
+                let followups = AppController::guard(&ctl).on_app_activated();
+                AppController::run_followups(&ctl, &rt, followups);
+                render(&app, &AppController::guard(&ctl));
             }
         });
     }
@@ -175,6 +204,11 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
             // No core work beyond `core.lock()`, so no followups.
             link.call(|ctl, _| AppController::guard(ctl).lock());
         }
+    });
+    // Task 12: "Unlock with Touch ID".
+    app.on_unlock_touch_id({
+        let link = link.clone();
+        move || link.call(AppController::unlock_touch_id)
     });
     install_main_callbacks(app, &link);
     install_folder_callbacks(app, &link);
@@ -293,6 +327,11 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
                 link.call(|ctl, rt| AppController::set_auto_lock(ctl, rt, minutes));
             }
         }
+    });
+    // Task 12 (R146): the value the Touch ID switch asks for.
+    settings.on_set_touch_id({
+        let link = link.clone();
+        move |on| link.call(|ctl, rt| AppController::set_touch_id(ctl, rt, on))
     });
     settings.on_change_password({
         let link = link.clone();
@@ -933,6 +972,10 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     app.set_busy(ui.busy || ui.setup_in_flight);
     app.set_lock_error(ui.lock_error.as_deref().unwrap_or_default().into());
     app.set_setup_error(ui.setup_error.as_deref().unwrap_or_default().into());
+    // Task 12: the lock screen's Touch ID button; a new session resets its attempt (review N1).
+    let (touch_id, touch_id_busy) = c.touch_id_button();
+    app.set_touch_id(touch_id);
+    app.set_touch_id_busy(touch_id_busy);
     app.set_toast(ui.toast.as_deref().unwrap_or_default().into());
     let main = app.global::<MainState>();
     // The search field: an edit set `ui.query` already, so this changes the text only when the
@@ -1131,6 +1174,11 @@ fn render_general(app: &AppWindow, vm: Option<&GeneralVm>) {
     state.set_password_busy(vm.is_some_and(|g| g.busy));
     // Only a change matters: it wraps into the Slint `int`.
     state.set_password_cleared(vm.map_or(0, |g| (g.cleared & 0x7FFF_FFFF) as i32));
+    // Task 12 (R146): the Touch ID switch.
+    state.set_touch_id_on(vm.is_some_and(|g| g.touch_id_on));
+    state.set_touch_id_enabled(vm.is_some_and(|g| g.touch_id_enabled));
+    state.set_touch_id_line(text(|g| &g.touch_id_line));
+    state.set_touch_id_error(text(|g| &g.touch_id_error));
 }
 
 /// The edit form: `EditState`, and `SecretEditState` for a Secret. Off the main window, none
@@ -1256,6 +1304,7 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
     main.set_confirm_title(confirm.map_or("", |c| c.title.as_str()).into());
     main.set_confirm_text(confirm.map_or("", |c| c.text.as_str()).into());
     main.set_confirm_button(confirm.map_or("", |c| c.confirm.as_str()).into());
+    main.set_confirm_cancel(confirm.map_or("", |c| c.cancel.as_str()).into());
     // Task 8: the folder sheet and the target picker of "Move to vault…".
     let sheet = vm.folder_sheet.as_ref();
     main.set_folder_sheet_open(sheet.is_some());

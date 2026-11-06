@@ -89,9 +89,8 @@ secret_key_type!(
     TopicKey
 );
 
-// Tests build fixed keys with this; no release code path does.
+// The Touch ID unlock builds the cached key with this (`biometric.rs`); tests build fixed keys.
 impl LocalKey {
-    #[allow(dead_code)]
     pub(crate) fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         Self(bytes)
     }

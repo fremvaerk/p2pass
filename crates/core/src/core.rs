@@ -415,6 +415,10 @@ struct Inner {
     /// Bumped by every `lock()` call, also when already locked. `unlock` and `setup` refuse
     /// to install keys if it changed while they derived them.
     lock_requests: AtomicU64,
+    /// Carries `lock_requests`: every `lock()` call changes it, also while locked, so a Touch ID
+    /// unlock that waits on its prompt wakes and cancels the prompt (plan 1D R15,
+    /// `lock_request_watch`).
+    lock_request_tx: watch::Sender<u64>,
     /// Carries `epoch`; async secret calls wait on it (§7 (b)).
     lock_tx: watch::Sender<u64>,
     events: broadcast::Sender<CoreEvent>,
@@ -466,6 +470,7 @@ impl Core {
         let hlc = HlcState::new(store.load_clock()?);
         drop_stale_biometric_cache(&cfg.keystore, setup.as_ref().map(|s| s.key_generation));
         let (lock_tx, _) = watch::channel(0);
+        let (lock_request_tx, _) = watch::channel(0);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (local_writes, _) = broadcast::channel(EVENT_CAPACITY);
         let (member_changes, _) = broadcast::channel(EVENT_CAPACITY);
@@ -479,6 +484,7 @@ impl Core {
                 state: RwLock::new(None),
                 epoch: AtomicU64::new(0),
                 lock_requests: AtomicU64::new(0),
+                lock_request_tx,
                 lock_tx,
                 events,
                 local_writes,
@@ -569,6 +575,19 @@ impl Core {
         if !verify_password_check(&local_key, &setup.password_check) {
             return Err(Error::WrongPassword);
         }
+        self.unlock_with_key(local_key, &setup, requests)
+    }
+
+    /// The rest of an unlock (§7), once `local_key` passed the password check of `setup`: the
+    /// password unlock and the Touch ID unlock (`biometric.rs`) share it. `requests` is the lock
+    /// count the caller read before it began: a `lock()` since then makes this return
+    /// `Error::Locked` and installs nothing. On an unlocked core it does nothing.
+    pub(crate) fn unlock_with_key(
+        &self,
+        local_key: LocalKey,
+        setup: &DeviceSetup,
+        requests: u64,
+    ) -> Result<()> {
         if self.current().is_some() {
             return Ok(());
         }
@@ -648,9 +667,13 @@ impl Core {
         }
     }
 
-    /// Lock (§7). Without unlocked state there is nothing to zeroize and no event.
+    /// Lock (§7). Without unlocked state there is nothing to zeroize and no event. Every call,
+    /// also while locked, cancels a password or Touch ID unlock in progress (the lock count and
+    /// `lock_request_watch`).
     pub fn lock(&self) {
-        self.inner.lock_requests.fetch_add(1, Ordering::SeqCst);
+        let requests = self.inner.lock_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        // R15: wakes a Touch ID unlock that waits on its prompt; no receiver is not an error.
+        self.inner.lock_request_tx.send_replace(requests);
         let mut state = self.state_write();
         let Some(old) = self.end_session(&mut state) else {
             return;
@@ -785,6 +808,14 @@ impl Core {
     /// mutex reads it first and refuses to write (`Error::Locked`) if it changed.
     pub(crate) fn lock_requests(&self) -> u64 {
         self.inner.lock_requests.load(Ordering::SeqCst)
+    }
+
+    /// A receiver that changes on every `lock()` call, also while locked (plan 1D R15): the Touch
+    /// ID unlock waits on it next to its prompt. `lock_watch` changes only when an unlocked
+    /// session ends. Subscribe first, then read `lock_requests`: a lock in between then shows as
+    /// a change.
+    pub(crate) fn lock_request_watch(&self) -> watch::Receiver<u64> {
+        self.inner.lock_request_tx.subscribe()
     }
 
     /// True if `u` is the unlocked state now, not a session a `lock()` ended. Writers call
@@ -1029,7 +1060,7 @@ impl Core {
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
     /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`,
     /// `search_before_mark_lost`, `session_settled`, `session_ingested`,
-    /// `diagnostics_after_ids`).
+    /// `diagnostics_after_ids`, `biometric_after_match`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,
@@ -1071,18 +1102,23 @@ fn load_identity(keys: &KeyStore, stored: Option<PeerId>) -> Result<DeviceIdenti
 
 /// Deletes the biometric cache item unless it holds the local key of `key_generation`
 /// (§7 master-password change). A payload that does not parse is deleted too; before setup
-/// (`None`) every item is stale.
+/// (`None`) every item is stale, so it is deleted without a read.
 ///
 /// Best effort: the item is optional, so a key store error never fails `Core::open`. An item
-/// that cannot be read is left as it is; the next open checks it again, and the biometric
-/// unlock (plan 1D) checks the generation before it uses the key. A failed delete is left
-/// for the next open too.
+/// that cannot be read is left as it is; the next open checks it again, and the Touch ID unlock
+/// (`biometric.rs`) checks the generation before it uses the key. On macOS the item reads only
+/// through the Touch ID prompt (`KeyStore::Keychain`), so a set-up core leaves it to that check.
+/// A failed delete is left for the next open too.
 fn drop_stale_biometric_cache(keys: &KeyStore, key_generation: Option<u64>) {
+    let Some(key_generation) = key_generation else {
+        let _ = keys.delete(BIOMETRIC_LOCAL_KEY);
+        return;
+    };
     let Ok(Some(item)) = keys.get(BIOMETRIC_LOCAL_KEY) else {
         return;
     };
     let current = from_canonical::<BiometricCachePayload>(&item)
-        .is_ok_and(|p| Some(p.generation) == key_generation);
+        .is_ok_and(|p| p.generation == key_generation);
     if !current {
         let _ = keys.delete(BIOMETRIC_LOCAL_KEY);
     }
@@ -1846,6 +1882,43 @@ mod tests {
         assert_eq!(c.peer_id(), peer);
         assert_eq!(c.lock_state(), LockState::Locked);
         c.unlock(PW).unwrap();
+    }
+
+    /// Before setup every item is stale: it is deleted without a read (on macOS the item reads
+    /// only through the Touch ID prompt).
+    #[test]
+    fn unset_biometric_item_deleted_without_a_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, ks, _) = core_in(dir.path());
+        drop(c);
+        let keys = KeyStore::Memory(ks.clone());
+        keys.put(BIOMETRIC_LOCAL_KEY, &biometric_item(0)).unwrap();
+        ks.fail_reads_of(BIOMETRIC_LOCAL_KEY);
+        let reads = ks.reads();
+        let _c = reopen(dir.path(), &ks);
+        ks.heal_reads();
+        assert!(keys.get(BIOMETRIC_LOCAL_KEY).unwrap().is_none());
+        // `reopen` read only the device identity.
+        assert_eq!(ks.reads() - reads, 2, "the identity, then the check above");
+    }
+
+    /// Plan 1D R15: every `lock()` call changes the lock-request watch, also while locked (the
+    /// lock watch changes only when an unlocked session ends).
+    #[test]
+    fn lock_request_watch_changes_on_every_lock() {
+        let (_dir, c, _) = setup_core();
+        let mut requests = c.lock_request_watch();
+        let mut ends = c.lock_watch();
+        c.lock();
+        assert!(requests.has_changed().unwrap());
+        assert!(ends.has_changed().unwrap());
+        requests.mark_unchanged();
+        ends.mark_unchanged();
+        assert_eq!(c.lock_state(), LockState::Locked);
+        c.lock();
+        assert!(requests.has_changed().unwrap(), "a lock while locked");
+        assert!(!ends.has_changed().unwrap(), "no session ended");
+        assert_eq!(*requests.borrow_and_update(), c.lock_requests());
     }
 
     #[test]

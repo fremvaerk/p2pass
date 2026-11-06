@@ -1,11 +1,13 @@
 //! The allowlist of core names (§3). This is the only file of `apps/desktop/src` that names
 //! the core crate: every other file imports from `crate::core_api`. One re-export per line, and
 //! each line must be in the list "Core and net-iroh API as built" of the phase-1D plan;
-//! `scripts/check.sh` checks it. Tasks 4a and 12 add their names.
+//! `scripts/check.sh` checks it. Tasks 4a and 12 added their names.
 //!
 //! `KeyStore` is here only to build `CoreConfig`: `main.rs` writes `KeyStore::Keychain { .. }`
 //! and nothing in the desktop calls its `get`, `put` or `delete`.
 
+pub use p2pass_core::BiometricApi;
+pub use p2pass_core::BiometricStatus;
 pub use p2pass_core::Clock;
 pub use p2pass_core::Core;
 pub use p2pass_core::CoreConfig;

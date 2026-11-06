@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::detail::EntryDetail;
 pub(super) use super::detail::{FieldRow, MASK};
 use super::folders::folder_label;
+use super::lock::{OFFER_BUTTON, OFFER_LATER, OFFER_TITLE};
 use super::{AppController, ConfirmAction, Followup, Modal};
 use crate::core_api::{EntryId, EntrySummary, Error, Kind, Transport, VaultId};
 use crate::runtime::RtHandle;
@@ -21,13 +22,14 @@ pub(super) const DELETED: &str = "This item was deleted on another device.";
 /// R68: core refused the delete of an item that the list still holds.
 pub(super) const DELETE_REFUSED: &str = "This item could not be deleted on this device.";
 
-/// The front dialog when it asks to confirm an action: its title, its text and the button that
-/// confirms.
+/// The front dialog when it asks to confirm an action: its title, its text, the button that
+/// confirms and the one that closes it ("Cancel"; "Not Now" for the Touch ID offer, Task 12).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ConfirmVm {
     pub title: String,
     pub text: String,
     pub confirm: String,
+    pub cancel: String,
 }
 
 /// What the item actions have done so far (tests settle on it, R41): clipboard writes, clear
@@ -220,24 +222,27 @@ impl<T: Transport> AppController<T> {
         let Modal::Confirm { text, action } = self.ui.modals.front()? else {
             return None;
         };
-        let (title, confirm) = match action {
-            ConfirmAction::DeleteEntry { .. } => ("Delete item", "Delete"),
+        let (title, confirm, cancel) = match action {
+            ConfirmAction::DeleteEntry { .. } => ("Delete item", "Delete", "Cancel"),
             // Task 8.
-            ConfirmAction::DeleteFolder { .. } => ("Delete folder", "Delete"),
-            ConfirmAction::MoveToVault { .. } => ("Move to vault", "Move"),
+            ConfirmAction::DeleteFolder { .. } => ("Delete folder", "Delete", "Cancel"),
+            ConfirmAction::MoveToVault { .. } => ("Move to vault", "Move", "Cancel"),
             // Task 9 (R93).
-            ConfirmAction::LeaveVault(_) => ("Leave vault", "Leave"),
+            ConfirmAction::LeaveVault(_) => ("Leave vault", "Leave", "Cancel"),
+            // Task 12 (R4, R145).
+            ConfirmAction::EnrollTouchId => (OFFER_TITLE, OFFER_BUTTON, OFFER_LATER),
         };
         Some(ConfirmVm {
             title: title.into(),
             text: text.clone(),
             confirm: confirm.into(),
+            cancel: cancel.into(),
         })
     }
 
     /// The confirm button of the front confirmation: the delete of an item, (Task 8,
-    /// `folders.rs`) the delete of a folder and the move of an item to another vault, and (Task
-    /// 9, `devices.rs`) the leave of a vault.
+    /// `folders.rs`) the delete of a folder and the move of an item to another vault, (Task 9,
+    /// `devices.rs`) the leave of a vault, and (Task 12, `settings.rs`) the Touch ID enrolment.
     pub fn confirm_modal(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let action = {
             let mut c = Self::guard(this);
@@ -259,6 +264,7 @@ impl<T: Transport> AppController<T> {
                 Self::item_move(this, rt, from, entry, to);
             }
             ConfirmAction::LeaveVault(vault) => Self::leave_vault(this, rt, vault),
+            ConfirmAction::EnrollTouchId => Self::set_touch_id(this, rt, true),
         }
     }
 

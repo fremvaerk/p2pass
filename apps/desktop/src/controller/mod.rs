@@ -17,7 +17,9 @@
 //!   `on_events_lagged`; in `lock.rs`, where [`AppController::lock`] decides on it, R28; in
 //!   `settings.rs`, where the idle tick and the system sleep check it, R16) and `lock()`
 //!   (`AppController::lock_now`, `lock.rs`). They read or swap the core state only; no store
-//!   mutex, no KDF, no keychain.
+//!   mutex, no KDF, no keychain. Task 12 adds the call of `core.biometric().unlock()` in
+//!   `unlock_touch_id` (`lock.rs`): it only subscribes to core's lock-request watch, reads the
+//!   lock count and returns the future, which `dispatch` runs (R15, R24).
 //!
 //! Method shape (review N2), for this module and every later one: a method that starts core
 //! work is an associated function `fn name(this: &Arc<Mutex<Self>>, rt: &RtHandle, ..)`. It
@@ -39,8 +41,8 @@ use tokio::sync::broadcast::error::RecvError;
 use zeroize::Zeroizing;
 
 use crate::core_api::{
-    CoreEvent, Diagnostics, EntryId, EntrySummary, FolderFilter, JoinRequestId, Kind, LockState,
-    Node, Sas, Transport, VaultId,
+    BiometricStatus, CoreEvent, Diagnostics, EntryId, EntrySummary, FolderFilter, JoinRequestId,
+    Kind, LockState, Node, Sas, Transport, VaultId,
 };
 use crate::platform::clipboard::Clipboard;
 use crate::runtime::RtHandle;
@@ -206,8 +208,28 @@ pub struct AppController<T: Transport> {
     /// The calls of `after_password_change` (tests).
     password_changes: u64,
     /// R132: core committed a change of the master password whose result a lock dropped: the next
-    /// `Unlocked` runs `after_password_change`. Not session state, and no secret.
-    reenrol_pending: bool,
+    /// `Unlocked` runs `after_password_change` with this Touch ID status (Task 12: read in the
+    /// change's own call, right after its commit). Not session state, and no secret.
+    reenrol_pending: Option<BiometricStatus>,
+    /// Task 12: the newest Touch ID status that a read gave (`BiometricApi::status`); `None`
+    /// before the first. The lock screen shows "Unlock with Touch ID" and Settings → General
+    /// shows its switch from it. Not session state, and no secret.
+    touch_id: Option<BiometricStatus>,
+    /// R145: the automatic Touch ID attempt of this lock has not started: set by each lock, spent
+    /// by the start of any Touch ID attempt (so a Cancel in the prompt does not start it again).
+    touch_id_auto: bool,
+    /// R145: the app became active, and no automatic attempt has used that yet; each lock
+    /// clears it (the next activation counts).
+    touch_id_activated: bool,
+    /// R145: the onboarding offer waits for page Main after the setup (once).
+    setup_offer: bool,
+    /// R146: a change of Touch ID (the Settings switch, or the offer) runs: one at a time, in any
+    /// session; and the number of the newest (R53).
+    touch_id_setting: bool,
+    touch_id_serial: u64,
+    /// The status reads and the Touch ID attempts that have ended, in any session (tests).
+    touch_id_reads: u64,
+    touch_id_ends: u64,
     /// The reads of the idle tick started and ended (tests).
     idle_reads: u64,
     idle_reads_ended: u64,
@@ -261,6 +283,10 @@ pub enum Followup {
     Devices,
     /// R91: a new join request: the attention hook (the bridge brings the app forward).
     Attention,
+    /// Task 12: a read of the Touch ID status (`BiometricApi::status`), on the blocking pool.
+    TouchIdStatus,
+    /// Task 12 (R145): the automatic Touch ID attempt of the lock screen.
+    TouchIdUnlock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -336,6 +362,9 @@ pub struct UiState {
     /// completion (in any session) or its `Unlocked` event, whichever comes first, clears it.
     /// The bridge shows `busy || setup_in_flight`.
     pub setup_in_flight: bool,
+    /// Task 12: a Touch ID attempt of the lock screen runs (the prompt shows): its button is busy,
+    /// and the password field and Unlock are disabled. A new session resets it (review N1).
+    pub touch_id_busy: bool,
 }
 
 impl UiState {
@@ -372,6 +401,7 @@ impl UiState {
             setup_error: None,
             lock_error: None,
             setup_in_flight: false,
+            touch_id_busy: false,
         }
     }
 
@@ -546,6 +576,9 @@ pub enum ConfirmAction {
     },
     /// Task 9.
     LeaveVault(VaultId),
+    /// Task 12 (R4, R145): the offer to unlock with Touch ID, after the setup or after a change of
+    /// the master password.
+    EnrollTouchId,
 }
 
 /// What reached the UI thread from the event pump.
@@ -631,7 +664,16 @@ impl<T: Transport> AppController<T> {
             idle_read: false,
             password_serial: 0,
             password_changes: 0,
-            reenrol_pending: false,
+            reenrol_pending: None,
+            touch_id: None,
+            // The lock screen at the start is a lock too (R145).
+            touch_id_auto: true,
+            touch_id_activated: false,
+            setup_offer: false,
+            touch_id_setting: false,
+            touch_id_serial: 0,
+            touch_id_reads: 0,
+            touch_id_ends: 0,
             idle_reads: 0,
             idle_reads_ended: 0,
             ui: UiState::new(page),
@@ -661,6 +703,7 @@ impl<T: Transport> AppController<T> {
                 // in progress go.
                 self.new_session();
                 self.ui.page = Page::Lock;
+                self.arm_touch_id();
                 Vec::new()
             }
             CoreEvent::Unlocked => {
@@ -814,7 +857,7 @@ impl<T: Transport> AppController<T> {
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,
     /// `ui.busy = false`, and the lock screen back to idle (field enabled, no error text, no
-    /// unlock or Touch ID attempt shown; Task 12 adds its fields to this reset). The bridge
+    /// unlock or Touch ID attempt shown: Task 12's `touch_id_busy`). The bridge
     /// renders the new epoch, and every mounted `PasswordField` empties and conceals itself
     /// (R25), also when the page stays the same. A setup in flight and a lock kept for its end
     /// stay (R28): they end with the setup. R17: it also clears the clipboard if it still holds
@@ -831,7 +874,9 @@ impl<T: Transport> AppController<T> {
         self.ui.busy = false;
         self.ui.lock_error = None;
         self.ui.setup_error = None;
-        // Task 12: the Touch ID attempt goes back to idle here.
+        // Task 12 (review N1, R145): the Touch ID attempt goes back to idle; a lock has closed its
+        // prompt (`core.lock()`), and its completion is dropped.
+        self.ui.touch_id_busy = false;
         // R17: the clipboard is cleared now if it still holds p2pass's copy (no copy-number
         // check). Directly, not through `dispatch_blocking` or `dispatch`, which an epoch change
         // would drop; a pending clear timer is not epoch-guarded either. R55: one try; after a
@@ -1041,6 +1086,8 @@ impl<T: Transport> AppController<T> {
                     Self::load_joined_name(this, rt, serial, vault);
                 }
                 Followup::Devices => Self::load_devices(this, rt),
+                Followup::TouchIdStatus => Self::read_touch_id(this, rt),
+                Followup::TouchIdUnlock => Self::unlock_touch_id(this, rt),
                 Followup::Attention => {
                     let hook = Self::guard(this).on_attention.clone();
                     if let Some(hook) = hook {

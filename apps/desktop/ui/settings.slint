@@ -7,7 +7,10 @@
 // right. The gear button and the menu's "Settings…" (⌘,) open the sheet on General.
 //
 // General (Task 11, R124, R125): the auto-lock picker (the R82 `ChoiceList` in a popup, as the
-// Folder picker of the edit form), and "Change master password": three `PasswordField`s (R8,
+// Folder picker of the edit form), Task 12's Touch ID switch (R146: it shows the status the
+// controller read; a click asks for the other value and the switch does not flip by itself; with
+// no Touch ID it is disabled, with a line under it), and "Change master password": three
+// `PasswordField`s (R8,
 // R26), each with its message under it, and the button. While a change runs, the fields, the
 // button and Done are disabled, and Escape does not close the sheet (the controller refuses,
 // R58). After a success the controller counts one more `password-cleared`, and the three fields
@@ -24,6 +27,7 @@ import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { Sheet } from "widgets/sheet.slint";
+import { Toggle } from "widgets/toggle.slint";
 
 // One row of Settings → Devices (`controller::DeviceRowVm`): a vault's heading, or a member.
 export struct SettingsRow {
@@ -63,6 +67,13 @@ export global SettingsState {
     in property <string> password-failure;
     // One more after each success: the three fields empty.
     in property <int> password-cleared;
+    // General: Task 12's Touch ID switch (R146). On: Touch ID is set up. Enabled: it can change
+    // now. The line under it ("Touch ID is not available on this Mac.") and the failure ("Could
+    // not change Touch ID. Try again."); empty for none.
+    in property <bool> touch-id-on;
+    in property <bool> touch-id-enabled;
+    in property <string> touch-id-line;
+    in property <string> touch-id-error;
 
     callback close();
     callback select-section(int);
@@ -70,6 +81,8 @@ export global SettingsState {
     callback pick-auto-lock(string);
     // The current, the new and the confirmed password.
     callback change-password(string, string, string);
+    // The value the Touch ID switch asks for.
+    callback set-touch-id(bool);
 }
 
 // The heading of a part of a section.
@@ -246,6 +259,48 @@ component GeneralSection inherits VerticalLayout {
 
     if SettingsState.auto-lock-error != "": Problem {
         text: SettingsState.auto-lock-error;
+    }
+
+    Rectangle {
+        height: 8px;
+    }
+
+    PartTitle {
+        text: "Touch ID";
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+
+        Text {
+            horizontal-stretch: 1;
+            text: "Unlock with Touch ID";
+            color: Theme.text;
+            font-size: 13px;
+            vertical-alignment: center;
+            // The switch carries the same label.
+            accessible-role: none;
+        }
+
+        Toggle {
+            label: "Unlock with Touch ID";
+            checked: SettingsState.touch-id-on;
+            enabled: SettingsState.touch-id-enabled;
+            toggled(on) => {
+                SettingsState.set-touch-id(on);
+            }
+        }
+    }
+
+    if SettingsState.touch-id-line != "": Text {
+        text: SettingsState.touch-id-line;
+        color: Theme.secondary;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    if SettingsState.touch-id-error != "": Problem {
+        text: SettingsState.touch-id-error;
     }
 
     Rectangle {

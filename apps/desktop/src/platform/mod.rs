@@ -2,6 +2,7 @@
 //! call; nothing here knows about the controller. Only `camera` names Slint types: its frames are
 //! Slint pixel buffers (Task 10).
 
+pub mod activation;
 pub mod attention;
 pub mod camera;
 pub mod clipboard;

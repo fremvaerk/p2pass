@@ -1,4 +1,6 @@
-// The lock screen (§7): one password field; Return or "Unlock" unlocks. Task 12 adds Touch ID.
+// The lock screen (§7): one password field; Return or "Unlock" unlocks. Task 12: "Unlock with
+// Touch ID" when Touch ID is set up (the controller decides, R145); while its prompt shows, the
+// button says so and the field and "Unlock" are disabled.
 
 import { Theme } from "theme.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
@@ -13,7 +15,12 @@ export component LockPage inherits Rectangle {
     // A failure that is not about the field ("Something went wrong. Try again."), shown in the
     // same row when there is no `error`; empty for none.
     in property <string> toast;
+    // Task 12: "Unlock with Touch ID" shows; a Touch ID attempt runs (its prompt shows).
+    in property <bool> touch-id;
+    in property <bool> touch-id-busy;
+    property <bool> idle: !root.busy && !root.touch-id-busy;
     callback unlock-password(string);
+    callback unlock-touch-id();
 
     background: Theme.bg;
 
@@ -28,9 +35,9 @@ export component LockPage inherits Rectangle {
         field.focus();
     }
 
-    // The field gets the keyboard back when the attempt ends.
-    changed busy => {
-        if !self.busy {
+    // The field gets the keyboard back when the attempt (a password or a Touch ID one) ends.
+    changed idle => {
+        if self.idle {
             field.focus();
         }
     }
@@ -57,7 +64,7 @@ export component LockPage inherits Rectangle {
             field := PasswordField {
                 width: 280px;
                 label: "Master password";
-                enabled: !root.busy;
+                enabled: root.idle;
                 has-error: root.error != "";
                 accepted => {
                     root.submit();
@@ -82,9 +89,22 @@ export component LockPage inherits Rectangle {
             PrimaryButton {
                 width: 280px;
                 text: root.busy ? "Unlocking…" : "Unlock";
-                enabled: !root.busy;
+                enabled: root.idle;
                 clicked => {
                     root.submit();
+                }
+            }
+        }
+
+        if root.touch-id: HorizontalLayout {
+            alignment: center;
+            PrimaryButton {
+                width: 280px;
+                secondary: true;
+                text: root.touch-id-busy ? "Waiting for Touch ID…" : "Unlock with Touch ID";
+                enabled: root.idle;
+                clicked => {
+                    root.unlock-touch-id();
                 }
             }
         }

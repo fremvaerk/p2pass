@@ -1,13 +1,25 @@
 //! Secret storage for the device identity and per-vault topic keys (§4.5). Accounts are
 //! `"device-identity"`, `"topic-key/<vault hex>"` and `"biometric-local-key"`.
+//!
+//! The `"biometric-local-key"` account (the Touch ID cache of the local key, §4.1, plan 1D Task
+//! 12) is special only in `KeyStore::Keychain`: there it is the biometry-bound item of the
+//! data-protection keychain (`biometric::macos`), which only the Touch ID prompt reads. The other
+//! stores keep it as a plain item, as in 1A.
 
 use std::collections::HashMap;
+#[cfg(any(test, feature = "testutil"))]
+use std::collections::VecDeque;
 #[cfg(feature = "test-keystore")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(any(test, feature = "testutil"))]
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use crate::biometric::{BiometricStatus, Prompt};
+#[cfg(any(test, feature = "testutil", target_os = "macos"))]
+use crate::core::BIOMETRIC_LOCAL_KEY;
 use crate::{Error, Result};
 
 /// An in-process store for tests. Clones share state, so a test can reopen a core with the
@@ -21,6 +33,19 @@ pub struct MemoryKeyStore {
     /// Counts every `get`, a failed one too (unit tests only).
     #[cfg(test)]
     reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// The test double of Touch ID (`testutil`, unit tests): see `open_biometric_prompts`.
+    #[cfg(any(test, feature = "testutil"))]
+    touch_id: Arc<Mutex<TouchIdDouble>>,
+}
+
+/// What the Touch ID double of a `MemoryKeyStore` holds: whether Touch ID is there (not by
+/// default: a memory store keeps the 1A behaviour until a test turns it on), and the prompts that
+/// cores on the store opened, oldest first (a test answers them).
+#[cfg(any(test, feature = "testutil"))]
+#[derive(Default)]
+struct TouchIdDouble {
+    available: bool,
+    prompts: VecDeque<oneshot::Sender<bool>>,
 }
 
 impl MemoryKeyStore {
@@ -49,6 +74,71 @@ impl MemoryKeyStore {
         self.reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Touch ID double (`testutil`): with `true` this store has Touch ID; with `false` (the
+    /// default) it has none, as a Mac without it or an unsigned build: `BiometricApi` answers
+    /// `Unavailable`.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn set_biometric_available(&self, available: bool) {
+        self.touch_id().available = available;
+    }
+
+    /// Touch ID double (`testutil`): the prompts that cores on this store (and its clones) have
+    /// opened and that are still open: not answered, and not closed by a lock or a dropped unlock.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn open_biometric_prompts(&self) -> usize {
+        let mut touch_id = self.touch_id();
+        touch_id.prompts.retain(|p| !p.is_closed());
+        touch_id.prompts.len()
+    }
+
+    /// Touch ID double (`testutil`): answers the oldest open prompt, `true` as a finger that
+    /// matches and `false` as Cancel in the prompt. False when no prompt is open.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn answer_biometric_prompt(&self, matched: bool) -> bool {
+        let mut touch_id = self.touch_id();
+        while let Some(prompt) = touch_id.prompts.pop_front() {
+            if prompt.send(matched).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(any(test, feature = "testutil"))]
+    fn touch_id(&self) -> std::sync::MutexGuard<'_, TouchIdDouble> {
+        self.touch_id.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The status of the double: no item is `NotEnrolled`, as in the keychain. Without the
+    /// double a memory store has no Touch ID.
+    fn biometric_status(&self) -> BiometricStatus {
+        #[cfg(any(test, feature = "testutil"))]
+        if self.touch_id().available {
+            let enrolled = self
+                .items
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(BIOMETRIC_LOCAL_KEY);
+            return if enrolled {
+                BiometricStatus::Enrolled
+            } else {
+                BiometricStatus::NotEnrolled
+            };
+        }
+        BiometricStatus::Unavailable
+    }
+
+    /// A new prompt of the double, open until a test answers it or the unlock drops it.
+    fn open_biometric_prompt(&self) -> Result<Prompt> {
+        #[cfg(any(test, feature = "testutil"))]
+        if self.touch_id().available {
+            let (tx, rx) = oneshot::channel();
+            self.touch_id().prompts.push_back(tx);
+            return Ok(Prompt::Manual(rx));
+        }
+        Err(Error::BiometricUnavailable)
+    }
+
     /// Every stored account name, sorted.
     pub fn accounts(&self) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -74,6 +164,12 @@ pub enum KeyStore {
     /// This is the migratable default (Open decision 2, SQ33). `kSecAttrAccessibleAfterFirstUnlock`
     /// and its `ThisDeviceOnly` variant exist only in the data-protection keychain, which this
     /// variant does not use.
+    ///
+    /// The exception is `"biometric-local-key"` (plan 1D Task 12): a generic password of the
+    /// data-protection keychain under the same service, in the access group
+    /// `"<Team ID>.<service>"`, `kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly`, bound to
+    /// `biometryCurrentSet` (§4.1). `get` refuses it: only the Touch ID prompt reads it
+    /// (`BiometricApi::unlock`), so no other read can show a prompt.
     #[cfg(target_os = "macos")]
     Keychain { service: String },
     /// One file per account under a directory. Dev and test processes only: the secrets are
@@ -114,6 +210,10 @@ impl KeyStore {
                     .cloned())
             }
             #[cfg(target_os = "macos")]
+            KeyStore::Keychain { .. } if account == BIOMETRIC_LOCAL_KEY => Err(Error::KeyStore(
+                "the Touch ID item is read only through the Touch ID prompt".into(),
+            )),
+            #[cfg(target_os = "macos")]
             KeyStore::Keychain { service } => {
                 match security_framework::passwords::get_generic_password(service, account) {
                     Ok(v) => Ok(Some(Zeroizing::new(v))),
@@ -141,6 +241,10 @@ impl KeyStore {
                 Ok(())
             }
             #[cfg(target_os = "macos")]
+            KeyStore::Keychain { service } if account == BIOMETRIC_LOCAL_KEY => {
+                crate::biometric::macos::add(service, secret)
+            }
+            #[cfg(target_os = "macos")]
             KeyStore::Keychain { service } => {
                 security_framework::passwords::set_generic_password(service, account, secret)
                     .map_err(keychain_err)
@@ -161,6 +265,10 @@ impl KeyStore {
                 Ok(())
             }
             #[cfg(target_os = "macos")]
+            KeyStore::Keychain { service } if account == BIOMETRIC_LOCAL_KEY => {
+                crate::biometric::macos::delete(service)
+            }
+            #[cfg(target_os = "macos")]
             KeyStore::Keychain { service } => {
                 match security_framework::passwords::delete_generic_password(service, account) {
                     Ok(()) => Ok(()),
@@ -174,6 +282,35 @@ impl KeyStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(io_err(e)),
             },
+        }
+    }
+}
+
+impl KeyStore {
+    /// Touch ID on this store (`BiometricApi::status`): `Unavailable` without Touch ID or without
+    /// the keychain entitlements, `Enrolled` when the `"biometric-local-key"` item exists, else
+    /// `NotEnrolled`. Shows no prompt.
+    pub(crate) fn biometric_status(&self) -> BiometricStatus {
+        match self {
+            KeyStore::Memory(m) => m.biometric_status(),
+            #[cfg(target_os = "macos")]
+            KeyStore::Keychain { service } => crate::biometric::macos::status(service),
+            #[cfg(feature = "test-keystore")]
+            KeyStore::InsecureFile(_) => BiometricStatus::Unavailable,
+        }
+    }
+
+    /// Opens the Touch ID prompt with `reason` (`BiometricApi::unlock`); the double of a memory
+    /// store has no text.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    pub(crate) fn open_biometric_prompt(&self, reason: &str) -> Result<Prompt> {
+        match self {
+            KeyStore::Memory(m) => m.open_biometric_prompt(),
+            #[cfg(target_os = "macos")]
+            KeyStore::Keychain { service } => crate::biometric::macos::open_prompt(service, reason)
+                .map(Prompt::LocalAuthentication),
+            #[cfg(feature = "test-keystore")]
+            KeyStore::InsecureFile(_) => Err(Error::BiometricUnavailable),
         }
     }
 }

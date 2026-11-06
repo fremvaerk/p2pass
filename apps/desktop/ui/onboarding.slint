@@ -1,5 +1,7 @@
 // First run (§7): the master password and its confirmation, then "Continue". The Rust
-// controller refuses an empty or mismatched pair. Task 12 adds the Touch ID offer.
+// controller refuses an empty or mismatched pair. Task 12 (R145): after the setup, when Touch ID
+// can be set up, the main window offers "Use Touch ID to unlock" once (a confirmation of the main
+// window, `controller::lock`), so this page has no Touch ID control of its own.
 
 import { Theme } from "theme.slint";
 import { PrimaryButton } from "widgets/buttons.slint";

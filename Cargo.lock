@@ -4877,6 +4877,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-local-authentication"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48e0b8b339e0d9d2ed4416b7f93f9d4daadff7d4dd797f89867cde11aeac607"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-metal"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5122,6 +5133,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "blake3",
+ "block2 0.6.2",
  "chacha20poly1305",
  "ciborium",
  "crypto_box",
@@ -5131,6 +5143,12 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-local-authentication",
+ "objc2-security",
  "proptest",
  "rand 0.8.8",
  "rusqlite",

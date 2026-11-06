@@ -28,16 +28,26 @@
 //! master password was changed.", and `after_password_change` runs once. The passwords come as
 //! `Zeroizing<String>` (the bridge copies them out of the Slint strings) and are held only for the
 //! call: no `UiState` field, no log and no `Debug` output has them.
+//!
+//! Touch ID (Task 12, R146). The switch "Unlock with Touch ID" shows the newest status (read when
+//! the sheet opens): `Unavailable` disables it, with "Touch ID is not available on this Mac.". On
+//! enrols (`BiometricApi::enroll`, which needs the unlocked state), off disables; one change at a
+//! time (in any session) on the blocking pool, which reads the status back in the same call; its
+//! result applies in its session (R13) and to the newest change (R53). A failure says "Could not
+//! change Touch ID. Try again." (the reason on stderr only, R85), and the switch shows the status
+//! read back. The offer of the main window (after the setup, after a change of the master
+//! password: R4, R145) enrols through the same call. After a committed change of the master
+//! password (core deleted the Touch ID item), the change's own call reads the status, and
+//! `after_password_change` offers Touch ID again unless it is `Unavailable` (R4).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use zeroize::Zeroizing;
 
 use super::devices::{DeviceRowVm, VaultMembers};
-use super::lock::{SETUP_EMPTY, SETUP_MISMATCH, WRONG_PASSWORD};
+use super::lock::{REENROL_OFFER, SETUP_EMPTY, SETUP_MISMATCH, WRONG_PASSWORD};
 use super::{AppController, Followup, Page};
-use crate::core_api::{Error, LockState, Result, Transport};
+use crate::core_api::{BiometricStatus, Error, LockState, Result, Transport};
 use crate::runtime::RtHandle;
 
 /// The core's default auto-lock, in minutes; also the value after a read error (R121).
@@ -51,6 +61,9 @@ const NEVER: &str = "Never";
 const SAVE_FAILED: &str = "Could not save the setting. Try again.";
 const CHANGE_FAILED: &str = "Could not change the master password. Try again.";
 const CHANGED: &str = "The master password was changed.";
+const TOUCH_ID_UNAVAILABLE: &str = "Touch ID is not available on this Mac.";
+/// R146: also the toast when the offer's enrolment fails with no sheet open.
+pub(super) const TOUCH_ID_CHANGE_FAILED: &str = "Could not change Touch ID. Try again.";
 
 /// True when `idle_secs` of no input reach the auto-lock of `minutes`; 0 minutes is Never.
 pub fn should_lock(idle_secs: u64, minutes: u32) -> bool {
@@ -101,6 +114,8 @@ pub struct GeneralState {
     /// The last set of the auto-lock failed (R124).
     pub save_failed: bool,
     pub password: PasswordState,
+    /// R146: the last change of Touch ID failed.
+    pub touch_id_failed: bool,
 }
 
 /// "Change master password" (R125).
@@ -159,6 +174,14 @@ pub struct GeneralVm {
     pub failure: String,
     /// `PasswordState::cleared`.
     pub cleared: u64,
+    /// R146: the switch "Unlock with Touch ID": on (`Enrolled`), usable (a status that can
+    /// change, no change running), the line under it ("Touch ID is not available on this Mac."
+    /// for `Unavailable`; else empty), and the failure ("Could not change Touch ID. Try again.";
+    /// else empty).
+    pub touch_id_on: bool,
+    pub touch_id_enabled: bool,
+    pub touch_id_line: String,
+    pub touch_id_error: String,
 }
 
 /// The Settings sheet as the window shows it.
@@ -234,6 +257,8 @@ impl<T: Transport> AppController<T> {
         }
         Self::load_devices(this, rt);
         Self::read_auto_lock(this, rt);
+        // R146: the switch shows the status of now.
+        Self::read_touch_id(this, rt);
     }
 
     /// A sheet or a dialog of the main window is open (the "About sync" sheet is the window's
@@ -311,6 +336,23 @@ impl<T: Transport> AppController<T> {
             done: if pw.changed { CHANGED } else { "" }.into(),
             failure: if pw.failed { CHANGE_FAILED } else { "" }.into(),
             cleared: pw.cleared,
+            touch_id_on: self.touch_id == Some(BiometricStatus::Enrolled),
+            touch_id_enabled: matches!(
+                self.touch_id,
+                Some(BiometricStatus::NotEnrolled | BiometricStatus::Enrolled)
+            ) && !self.touch_id_setting,
+            touch_id_line: if self.touch_id == Some(BiometricStatus::Unavailable) {
+                TOUCH_ID_UNAVAILABLE
+            } else {
+                ""
+            }
+            .into(),
+            touch_id_error: if general.touch_id_failed {
+                TOUCH_ID_CHANGE_FAILED
+            } else {
+                ""
+            }
+            .into(),
         }
     }
 
@@ -529,8 +571,9 @@ impl<T: Transport> AppController<T> {
         };
         drop(confirm);
         // R132: core committed the change (it returns `Ok` also when a lock comes after the
-        // commit). Read by the completion's `finish`, which runs in any session.
-        let committed = Arc::new(AtomicBool::new(false));
+        // commit), with the Touch ID status read right after it in the same call (R4: core has
+        // deleted the item). Read by the completion's `finish`, which runs in any session.
+        let committed = Arc::new(Mutex::new(None));
         let done = Arc::clone(&committed);
         Self::dispatch_blocking_finally(
             this,
@@ -538,18 +581,25 @@ impl<T: Transport> AppController<T> {
             // `old` and `new` are wiped when the call ends.
             move || {
                 let result = core.change_password(&old, &new);
-                done.store(result.is_ok(), Ordering::SeqCst);
+                if result.is_ok() {
+                    *done.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(core.biometric().status());
+                }
                 result
             },
             move |c| {
-                if committed.load(Ordering::SeqCst) {
-                    c.reenrol_pending = true;
+                let status = committed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(status) = status {
+                    c.reenrol_pending = Some(status);
                     // R136: in an unlocked session on the main window (this change's own, or one
                     // that an unlock opened before this completion came), the hook runs now.
                     if c.ui.page == Page::Main && c.node.core().lock_state() == LockState::Unlocked
                     {
-                        c.reenrol_pending = false;
-                        c.after_password_change();
+                        c.reenrol_pending = None;
+                        c.after_password_change(status);
                     }
                 }
                 c.password_change_ended(serial)
@@ -604,20 +654,85 @@ impl<T: Transport> AppController<T> {
             .filter(|pw| pw.serial == serial)
     }
 
-    /// The one hook after a successful change of the master password (§7 step 4). Task 12 gives
-    /// it the argument `status: BiometricStatus` and the offer to enrol Touch ID again when
-    /// `status != Unavailable` (R4: `BiometricApi` does not exist before Task 12). Here it only
-    /// counts (tests). It runs once per committed change (R132, R136): in the change's completion
-    /// when that finds an unlocked session on the main window (its own, or one that an unlock
-    /// opened first), else at the top of the next `enter_main` (`reenrol_pending`).
-    pub(super) fn after_password_change(&mut self) {
+    /// The one hook after a successful change of the master password (§7 step 4, R4): `status`
+    /// is the Touch ID status that the change's call read right after its commit (core deleted
+    /// the item). Unless Touch ID is `Unavailable`, the main window offers it again (a
+    /// confirmation in front of the Settings sheet: "Use Touch ID" enrols). It counts its calls
+    /// (tests). It runs once per committed change (R132, R136): in the change's completion when
+    /// that finds an unlocked session on the main window (its own, or one that an unlock opened
+    /// first), else at the top of the next `enter_main` (`reenrol_pending`). Public so that a
+    /// test can give each status.
+    pub fn after_password_change(&mut self, status: BiometricStatus) {
         self.password_changes += 1;
+        self.touch_id = Some(status);
+        if status != BiometricStatus::Unavailable {
+            self.offer_touch_id(REENROL_OFFER);
+        }
     }
 
     /// R132: a change that core committed waits for its `after_password_change` (a lock dropped
     /// its result).
     pub fn reenrol_pending(&self) -> bool {
-        self.reenrol_pending
+        self.reenrol_pending.is_some()
+    }
+
+    // ------------------------------------------------------------------------------ Touch ID
+
+    /// The switch "Unlock with Touch ID" (R146), and "Use Touch ID" of the offer (`on`): on
+    /// enrols, off disables, on the blocking pool with the status read back in the same call.
+    /// Only on the main window (core decides: `enroll` needs the unlocked state) and one change at
+    /// a time; the switch is disabled while it runs. A failure says so in Settings → General when
+    /// the sheet is open, else in the toast; the reason goes to stderr only (R85).
+    pub fn set_touch_id(this: &Arc<Mutex<Self>>, rt: &RtHandle, on: bool) {
+        let (core, serial) = {
+            let mut guard = Self::guard(this);
+            let c = &mut *guard;
+            if c.touch_id_setting || c.ui.page != Page::Main {
+                return;
+            }
+            c.touch_id_setting = true;
+            c.touch_id_serial += 1;
+            if let Some(sheet) = c.ui.settings.as_mut() {
+                sheet.general.touch_id_failed = false;
+            }
+            (c.node.core().clone(), c.touch_id_serial)
+        };
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || {
+                let touch_id = core.biometric();
+                let result = if on {
+                    touch_id.enroll()
+                } else {
+                    touch_id.disable()
+                };
+                (result, touch_id.status())
+            },
+            // R59: the switch is free again in every completion, a stale or a panicked one too.
+            |c| {
+                c.touch_id_setting = false;
+                Vec::new()
+            },
+            move |c, (result, status)| {
+                c.touch_id = Some(status);
+                if let Err(e) = result
+                    && c.touch_id_serial == serial
+                {
+                    eprintln!("p2pass-desktop: could not change Touch ID: {e}");
+                    match c.ui.settings.as_mut() {
+                        Some(sheet) => sheet.general.touch_id_failed = true,
+                        None => c.ui.toast = Some(TOUCH_ID_CHANGE_FAILED.into()),
+                    }
+                }
+                Vec::new()
+            },
+        );
+    }
+
+    /// A change of Touch ID runs (R146).
+    pub fn touch_id_setting(&self) -> bool {
+        self.touch_id_setting
     }
 
     /// The calls of `after_password_change` so far.

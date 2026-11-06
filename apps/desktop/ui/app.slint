@@ -59,9 +59,13 @@ export component AppWindow inherits Window {
     // The toast (a core call that failed with no message of its own); empty for none. The lock
     // and onboarding pages show it in their message row, the main window at its bottom.
     in property <string> toast;
+    // Task 12: the lock screen's "Unlock with Touch ID" shows, and its attempt runs.
+    in property <bool> touch-id;
+    in property <bool> touch-id-busy;
 
     callback setup(string, string);
     callback unlock-password(string);
+    callback unlock-touch-id();
     // The explicit lock: the toolbar's Lock button, and the menu's Lock (⌘L) on every page (the
     // controller decides, R28).
     callback lock();
@@ -123,8 +127,13 @@ export component AppWindow inherits Window {
         busy: root.busy;
         error: root.lock-error;
         toast: root.toast;
+        touch-id: root.touch-id;
+        touch-id-busy: root.touch-id-busy;
         unlock-password(password) => {
             root.unlock-password(password);
+        }
+        unlock-touch-id => {
+            root.unlock-touch-id();
         }
     }
 

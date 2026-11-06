@@ -658,11 +658,11 @@ export component MainPage inherits Rectangle {
     if SettingsState.open: SettingsSheet { }
 
     // Task 6: the confirmation of an action (R12: the delete of an item; Task 8: the delete of a
-    // folder, the move of an item to another vault).
+    // folder, the move of an item to another vault; Task 12: the Touch ID offer).
     // R83: a long name in the text scrolls; the buttons stay in view.
     if MainState.confirm-open: Sheet {
         title: MainState.confirm-title;
-        cancel-text: "Cancel";
+        cancel-text: MainState.confirm-cancel;
         confirm-text: MainState.confirm-button;
         init => {
             self.focus();

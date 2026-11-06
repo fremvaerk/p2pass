@@ -11,6 +11,10 @@
 # hardened runtime and bundle/p2pass.entitlements (Task 12). `keychain-access-groups` is a
 # restricted entitlement on macOS: without an embedded profile that authorizes it, the app does
 # not launch or gets errSecMissingEntitlement (-34018) (Apple TN3125). So --sign needs --profile.
+# The entitlements say `$(TEAM_ID)`: the script puts the Team ID of the profile there, so they
+# match the profile. A profile that has expired stops the script (a free Personal Team profile
+# lasts 7 days: renew it in Xcode). An unsigned build has no entitlements: its Touch ID status is
+# Unavailable (the data-protection keychain answers -34018).
 #
 # Info.plist has no NSBonjourServices (net-iroh does not use the Bonjour APIs), and the app has
 # no multicast entitlement, which macOS does not require (Apple TN3179).
@@ -48,6 +52,13 @@ if [[ -n "$identity" ]]; then
     [[ -f "$entitlements" ]] || { echo "make-app: $entitlements is missing" >&2; exit 2; }
     # Absolute, because the script changes to the repository root below.
     profile="$(cd "$(dirname "$profile")" && pwd)/$(basename "$profile")"
+    profile_plist=$(security cms -D -i "$profile")
+    team=$(plutil -extract TeamIdentifier.0 raw -o - - <<<"$profile_plist")
+    expires=$(plutil -extract ExpirationDate raw -o - - <<<"$profile_plist")
+    [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || { echo "make-app: no Team ID in $profile" >&2; exit 2; }
+    # Both are ISO 8601 UTC times, so they compare as strings.
+    [[ "$expires" > "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ]] \
+        || { echo "make-app: the provisioning profile expired at $expires: renew it in Xcode" >&2; exit 2; }
 elif [[ -n "$profile" ]]; then
     echo "make-app: --profile needs --sign" >&2
     exit 2
@@ -78,7 +89,9 @@ cp "$executable" "$app/Contents/MacOS/p2pass-desktop"
 
 if [[ -n "$identity" ]]; then
     cp "$profile" "$app/Contents/embedded.provisionprofile"
-    codesign --force --options runtime --entitlements "$entitlements" --sign "$identity" "$app"
+    signed_entitlements="$target_dir/p2pass.entitlements"
+    sed "s/\$(TEAM_ID)/$team/g" "$entitlements" >"$signed_entitlements"
+    codesign --force --options runtime --entitlements "$signed_entitlements" --sign "$identity" "$app"
     codesign --verify --strict "$app"
 fi
 echo "make-app: bundled $executable" >&2

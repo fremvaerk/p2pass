@@ -7,10 +7,15 @@
 //! password check with that generation, and deletes every row of another generation; (3)
 //! deletes the biometric cache item; (4) leaves re-enrolment to the UI.
 //!
+//! On macOS the delete of (3) reaches the Touch ID item of the data-protection keychain
+//! (`KeyStore::Keychain`, `biometric.rs`); it needs no Touch ID. The desktop reads the Touch ID
+//! status after the change and offers the enrolment again (plan 1D R4).
+//!
 //! A crash before (2) commits leaves the old generation intact. A crash between (2) and (3)
 //! leaves a stale biometric item, which `Core::open` deletes because its generation is not
-//! `devices.key_generation`. (§4.1 says the item is deleted before the commit; §7 and the plan
-//! delete it after, and the open-time check covers the gap.)
+//! `devices.key_generation` (on macOS, where `Core::open` cannot read the item, the Touch ID
+//! unlock refuses and deletes it: `check_cache`). (§4.1 says the item is deleted before the
+//! commit; §7 and the plan delete it after, and the generation check covers the gap.)
 //!
 //! A wrapped key that does not unwrap with the old key (a vault the session lists as
 //! unreadable) cannot be rewrapped. Its blob moves to the new generation unchanged, so no data

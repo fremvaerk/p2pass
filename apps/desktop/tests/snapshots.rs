@@ -55,9 +55,9 @@ use p2pass_desktop::controller::{
     VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
-    Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
-    Folder, FolderSummary, JoinRequestId, KdfParams, KeyStore, Kind, Login, MemberInfo, Node,
-    PeerId, Sas, Secret, SecretField, SecretValue, VaultId, VaultSummary, code,
+    BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
+    EntryId, EntrySummary, Folder, FolderSummary, JoinRequestId, KdfParams, KeyStore, Kind, Login,
+    MemberInfo, Node, PeerId, Sas, Secret, SecretField, SecretValue, VaultId, VaultSummary, code,
 };
 use p2pass_desktop::platform::camera::{CameraAccess, StartError};
 use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
@@ -151,6 +151,11 @@ fn main() {
         app.set_page(Page::Lock);
         app.set_toast("Something went wrong. Try again.".into());
     });
+    // Task 12: "Unlock with Touch ID" under the Unlock button.
+    snapshot("lock-touch-id", |app| {
+        app.set_page(Page::Lock);
+        app.set_touch_id(true);
+    });
     // The concealment itself (review m2): `hunter2` typed, drawn as seven dots.
     snapshot_with(
         "lock-typed-concealed",
@@ -217,6 +222,7 @@ fn main() {
                            and it cannot be restored."
                         .into(),
                     confirm: "Delete".into(),
+                    cancel: "Cancel".into(),
                 }),
                 ..with_detail(4, login_detail())
             },
@@ -290,6 +296,7 @@ fn main() {
                     title: "Move to vault".into(),
                     text: MOVE_TEXT.into(),
                     confirm: "Move".into(),
+                    cancel: "Cancel".into(),
                 }),
                 ..move_vm()
             },
@@ -334,7 +341,7 @@ fn main() {
         bridge::render_settings(app, Some(&settings_vm()));
     });
     // Task 11: Settings → General, with the message of a failed set under the picker and
-    // "Wrong password" under the current password.
+    // "Wrong password" under the current password. Task 12: the Touch ID switch, on.
     snapshot("settings-general", |app| {
         show_main(app, &two_vaults_vm());
         bridge::render_settings(
@@ -342,9 +349,41 @@ fn main() {
             Some(&general_vm(GeneralVm {
                 save_error: SAVE_FAILED.into(),
                 current_error: "Wrong password".into(),
+                touch_id_on: true,
+                touch_id_enabled: true,
                 ..auto_lock_vm()
             })),
         );
+    });
+    // Task 12 (R146): no Touch ID on this Mac: the switch off and disabled, its line, and the
+    // text of a failed change.
+    snapshot("settings-general-no-touch-id", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_settings(
+            app,
+            Some(&general_vm(GeneralVm {
+                touch_id_line: "Touch ID is not available on this Mac.".into(),
+                touch_id_error: "Could not change Touch ID. Try again.".into(),
+                ..auto_lock_vm()
+            })),
+        );
+    });
+    // Task 12 (R145): the offer after the setup, in front of the main window.
+    snapshot("touch-id-offer", |app| {
+        show_main(
+            app,
+            &MainVm {
+                confirm: Some(ConfirmVm {
+                    title: "Use Touch ID to unlock".into(),
+                    text: "Unlock p2pass with your fingerprint instead of the master password. \
+                           After the Mac restarts, p2pass asks for the master password once."
+                        .into(),
+                    confirm: "Use Touch ID".into(),
+                    cancel: "Not Now".into(),
+                }),
+                ..two_vaults_vm()
+            },
+        )
     });
 
     check("comparison_self_test", comparison_self_test);
@@ -473,6 +512,14 @@ fn main() {
     check(
         "the_sleep_hook_locks_at_once_on_the_main_thread",
         the_sleep_hook_locks_at_once_on_the_main_thread,
+    );
+    check(
+        "touch_id_state_clears_on_lock",
+        touch_id_state_clears_on_lock,
+    );
+    check(
+        "touch_id_controls_reach_their_callbacks",
+        touch_id_controls_reach_their_callbacks,
     );
     finish();
 }
@@ -3733,6 +3780,7 @@ fn long_names_keep_sheet_buttons_in_the_window() -> Result<String, String> {
                     title: title.into(),
                     text: text.clone(),
                     confirm: button.into(),
+                    cancel: "Cancel".into(),
                 }),
                 ..folders_vm()
             },
@@ -6466,4 +6514,114 @@ fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     }
     pixels.truncate(info.buffer_size());
     Ok((info.width, info.height, pixels))
+}
+
+/// R50, review N1 for Task 12: the lock screen's Touch ID attempt (its button busy, the password
+/// field and Unlock disabled) and the Touch ID part of Settings → General (the switch, its line,
+/// its failure text) go with a new session: after a lock, `render` shows the button idle and the
+/// field enabled, and leaves Settings' Touch ID flags off and its strings blank.
+fn touch_id_state_clears_on_lock() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, _rt, _core) = real_controller(dir.path())?;
+    let _ = c.show_touch_id_status(BiometricStatus::Enrolled);
+    c.ui.settings = Some(SettingsSheet {
+        section: SettingsSection::General,
+        devices: None,
+        error: None,
+        read: 0,
+        general: GeneralState {
+            touch_id_failed: true,
+            ..GeneralState::default()
+        },
+    });
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let settings = app.global::<SettingsState>();
+    if !(settings.get_touch_id_on() && settings.get_touch_id_enabled())
+        || settings.get_touch_id_error().is_empty()
+    {
+        return Err("Settings → General does not show the Touch ID switch and its text".into());
+    }
+
+    // The lock screen while a Touch ID attempt runs.
+    c.lock();
+    c.ui.touch_id_busy = true;
+    bridge::render(&app, &c);
+    settle();
+    let busy = one_button(&app, "Waiting for Touch ID…")?;
+    let field = one_field(&app, "Master password")?;
+    if !app.get_touch_id_busy()
+        || busy.accessible_enabled() != Some(false)
+        || field.accessible_enabled() != Some(false)
+    {
+        return Err("the Touch ID attempt does not show, or the field is enabled".into());
+    }
+    if settings.get_touch_id_on()
+        || settings.get_touch_id_enabled()
+        || !settings.get_touch_id_line().is_empty()
+        || !settings.get_touch_id_error().is_empty()
+    {
+        return Err("Settings' Touch ID part kept its state on the lock screen".into());
+    }
+
+    // ⌘L on the lock screen: a new session.
+    c.lock();
+    bridge::render(&app, &c);
+    settle();
+    let idle = one_button(&app, "Unlock with Touch ID")?;
+    let field = one_field(&app, "Master password")?;
+    if app.get_touch_id_busy()
+        || idle.accessible_enabled() != Some(true)
+        || field.accessible_enabled() != Some(true)
+    {
+        return Err("the new session left the Touch ID attempt shown or the field disabled".into());
+    }
+    Ok(
+        " (an attempt, then ⌘L: the button idle, the field enabled; Settings' Touch ID part blank)"
+            .into(),
+    )
+}
+
+/// Task 12: "Unlock with Touch ID" calls `unlock-touch-id`, the Touch ID switch calls
+/// `set-touch-id` with the other value, and a disabled switch calls nothing.
+fn touch_id_controls_reach_their_callbacks() -> Result<String, String> {
+    let calls = Calls::new();
+    let app = shown_window(Page::Lock);
+    app.set_touch_id(true);
+    app.on_unlock_touch_id(calls.mark("unlock-touch-id"));
+    settle();
+    click(&app, &one_button(&app, "Unlock with Touch ID")?);
+    settle();
+
+    show_main(&app, &two_vaults_vm());
+    let settings = app.global::<SettingsState>();
+    let switched = Rc::clone(&calls.0);
+    settings.on_set_touch_id(move |on| switched.borrow_mut().push(format!("set-touch-id {on}")));
+    bridge::render_settings(
+        &app,
+        Some(&general_vm(GeneralVm {
+            touch_id_enabled: true,
+            ..auto_lock_vm()
+        })),
+    );
+    settle();
+    click(&app, &switch(&app, "Unlock with Touch ID")?);
+    settle();
+    bridge::render_settings(
+        &app,
+        Some(&general_vm(GeneralVm {
+            touch_id_on: true,
+            touch_id_enabled: false,
+            ..auto_lock_vm()
+        })),
+    );
+    settle();
+    click(&app, &switch(&app, "Unlock with Touch ID")?);
+    settle();
+    let seen = calls.0.borrow().clone();
+    if seen != ["unlock-touch-id", "set-touch-id true"] {
+        return Err(format!("the calls were {seen:?}"));
+    }
+    Ok(" (Unlock with Touch ID; the switch asks for on; a disabled switch calls nothing)".into())
 }
