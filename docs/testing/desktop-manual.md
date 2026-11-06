@@ -744,8 +744,9 @@ both sides show "In sync"? D11 stays blocked until core changes. Steps 1 and 6 s
 
 ## Carried checks
 
-Every by-hand carry of plan 1D Tasks 1 to 12 that is not in a D-item above. The ledger line is in
-`.superpowers/sdd/2026-10-31-phase-1d-desktop-slint/progress.md`. Record each on the table below.
+Every by-hand carry of plan 1D Tasks 1 to 12 that is not in a D-item above. Each ruling (Rxx) is in
+`docs/superpowers/plans/2026-11-04-phase-1d-execution-notes.md`; the "ledger line" numbers name lines
+of the SDD ledger, which was deleted after the plan finished. Record each on the table below.
 All of them run after D9, on the signed bundle, unless they say otherwise.
 
 1. **R20 — a second app launch (Task 2, ledger line 105).** `main.rs` `single_instance` has three
