@@ -1,11 +1,11 @@
-import { Session } from "../session.slint";
 import { Theme } from "../theme.slint";
+import { SessionReset } from "session_reset.slint";
 
 // A text input of several lines (notes, websites, a public key; Task 6), drawn like `TextField`.
 // Not for secrets: those use `PasswordField` (R8). The inner `TextInput` is the accessible node,
 // labelled `label`. The text scrolls inside the box (the wheel, and the cursor stays in view).
-// A new session (R25, R50) empties it, like `PasswordField` and `TextField`: a Slint-only
-// handler. `edited` comes only from the user's typing (Task 7: a Secret form sends each edit to
+// A new session (R25, R50) empties it and drops its undo and redo history (R177), like
+// `PasswordField` and `TextField`: a Slint-only handler (`SessionReset`). `edited` comes only from the user's typing (Task 7: a Secret form sends each edit to
 // the controller); a property set from Rust does not call it.
 export component TextArea inherits Rectangle {
     // The accessible label, also the placeholder.
@@ -17,10 +17,9 @@ export component TextArea inherits Rectangle {
     in-out property <string> text <=> input.text;
     callback edited(string);
 
-    property <int> session: Session.epoch;
-
-    changed session => {
-        input.text = "";
+    // R25, R50, R177: a new session empties the input, with its history.
+    SessionReset {
+        text <=> input.text;
     }
 
     forward-focus: input;

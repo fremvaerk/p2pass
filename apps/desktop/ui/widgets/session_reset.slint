@@ -1,0 +1,47 @@
+import { Session } from "../session.slint";
+
+// The clear of a text input on a new session (R25, R50; R177): `PasswordField`, `TextField` and
+// `TextArea` bind `text <=> input.text` to it. A new session (a lock, also when the page stays)
+// empties the input and drops its undo and redo history, so ⌘Z and ⌘⇧Z cannot bring back text
+// from before the lock. A Slint-only handler, no Rust callback (Task 3 review m7).
+//
+// Slint 1.18.1 drops the history of a `TextInput` only when an outside set gives a text other
+// than the input's own: a change handler of the input compares the new text with a mirror of its
+// last own edit (`i-slint-core` `items/text.rs` `align_to_text`). A field that was typed in and
+// then erased already holds "", so a plain `text = ""` kept the history. Here the clear takes
+// three rounds of change handlers:
+// 1. `changed session` sets one marker character: the input's handler, in the next round, sees a
+//    text other than its own and empties both stacks;
+// 2. `changed step` waits that round (two handlers of one round run in no fixed order);
+// 3. `changed step` empties the text (the input's handler runs again: still no history).
+// Slint runs the change handlers until none is left before it draws a frame or builds the
+// accessibility tree (`WindowInner::ensure_tree_instantiated`, called by `draw_contents` and the
+// accesskit adapter), so the marker is never drawn and never read aloud (R8). `edited` comes only
+// from the user's typing, so the marker is never sent there either. Not a `Timer`: a timer fires
+// on a later turn of the event loop, after a frame that could show the marker.
+export component SessionReset {
+    in-out property <string> text;
+    // The clear has begun (`PasswordField` conceals itself again).
+    callback reset();
+
+    property <int> session: Session.epoch;
+    property <int> step: 0;
+
+    width: 0px;
+    height: 0px;
+
+    changed session => {
+        root.text = " ";
+        root.step = 1;
+        root.reset();
+    }
+
+    changed step => {
+        if root.step == 1 {
+            root.step = 2;
+        } else if root.step == 2 {
+            root.text = "";
+            root.step = 0;
+        }
+    }
+}

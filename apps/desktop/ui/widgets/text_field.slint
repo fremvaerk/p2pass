@@ -1,5 +1,5 @@
-import { Session } from "../session.slint";
 import { Theme } from "../theme.slint";
+import { SessionReset } from "session_reset.slint";
 import { SheetFocus } from "sheet.slint";
 
 // A one-line text input: the search field, the vault name and the plain fields of the edit
@@ -8,7 +8,8 @@ import { SheetFocus } from "sheet.slint";
 //
 // `edited` and `accepted` come only from the user's typing; a property set from Rust (the
 // bridge renders `text`) calls neither (Task 3 review m7). A new session (R25, R50: a lock, also
-// when the page stays) empties the field, like `PasswordField`: a Slint-only handler.
+// when the page stays) empties the field and drops its undo and redo history, like
+// `PasswordField`: a Slint-only handler (`SessionReset`, R177).
 export component TextField inherits Rectangle {
     // The accessible label, also the placeholder.
     in property <string> label;
@@ -25,10 +26,9 @@ export component TextField inherits Rectangle {
     // no-ack message closes over the form (`SheetFocus.form-restore`).
     in property <bool> first-of-form: false;
 
-    property <int> session: Session.epoch;
-
-    changed session => {
-        input.text = "";
+    // R25, R50, R177: a new session empties the input, with its history.
+    SessionReset {
+        text <=> input.text;
     }
 
     property <int> form-restore: SheetFocus.form-restore;

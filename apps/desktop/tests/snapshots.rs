@@ -397,6 +397,10 @@ fn main() {
         "password_field_clears_on_new_session",
         password_field_clears_on_new_session,
     );
+    check(
+        "text_inputs_forget_their_history_on_new_session",
+        text_inputs_forget_their_history_on_new_session,
+    );
     check("command_k_focuses_search", command_k_focuses_search);
     check("main_state_clears_on_lock", main_state_clears_on_lock);
     check("sheets_close_on_escape", sheets_close_on_escape);
@@ -2546,9 +2550,17 @@ fn secret_rows_clear_on_new_session() -> Result<String, String> {
     if typed.as_deref() != Some(&format!("text 1 {SECRET}")) {
         return Err(format!("the typing gave {:?}", edits.borrow()));
     }
+    let before = edits.borrow().len();
     let session = app.global::<Session>();
     session.set_epoch(session.get_epoch() + 1);
     settle();
+    // R177: the clear of the new session (and its marker text) sends no edit.
+    if edits.borrow().len() != before {
+        return Err(format!(
+            "the new session sent edits: {:?}",
+            &edits.borrow()[before..]
+        ));
+    }
     edits.borrow_mut().clear();
     for label in fields {
         click(&app, &one_field(&app, label)?);
@@ -2788,6 +2800,149 @@ fn password_field_clears_on_new_session() -> Result<String, String> {
     Ok(" (typed and revealed, then a new session: empty and concealed)".into())
 }
 
+/// One edit of the R177 histories.
+#[derive(Clone, Copy, Debug)]
+enum Edit {
+    /// `SECRET`, typed.
+    Type,
+    /// ⌘A, then Backspace.
+    Erase,
+    /// ⌘Z.
+    Undo,
+    /// ⌘⇧Z.
+    Redo,
+}
+
+fn edit(app: &AppWindow, step: Edit) {
+    match step {
+        Edit::Type => type_text(app, SECRET),
+        Edit::Erase => {
+            command(app, "a");
+            press(app, Key::Backspace);
+        }
+        Edit::Undo => command(app, "z"),
+        Edit::Redo => command_shift(app, "z"),
+    }
+}
+
+/// The R177 histories: the edits before the new session, then the keys after it. The field is
+/// empty before the new session in the first two (erased; undone, so the typing waits on the redo
+/// stack), which is the case Slint's own clear misses; the third holds the typed text.
+const HISTORIES: [(&[Edit], [Edit; 2]); 3] = [
+    (&[Edit::Type, Edit::Erase], [Edit::Undo, Edit::Redo]),
+    (&[Edit::Type, Edit::Undo], [Edit::Redo, Edit::Undo]),
+    (&[Edit::Type], [Edit::Undo, Edit::Redo]),
+];
+
+/// R177 (Codex final review 1): no undo or redo history survives a new session in a text input
+/// that the session empties. Slint 1.18.1 drops a `TextInput`'s undo and redo stacks only when an
+/// outside set gives a text other than the input's own (`i-slint-core` `items/text.rs`
+/// `align_to_text`), so the old clear (`input.text = ""`) of a field that was typed in and then
+/// erased kept its history: ⌘Z after a lock gave the typed text back. For each history
+/// (`HISTORIES`), the keys after the new session leave the field empty: the lock screen's
+/// `PasswordField` (then Show and Return: Return sends the text), and in an edit form a
+/// `TextField`, a concealed `PasswordField` and a `TextArea` (read through the globals they are
+/// bound to, after each key). The frame drawn right after the new session is the frame of the
+/// empty field: the wipe's marker text is never drawn.
+fn text_inputs_forget_their_history_on_new_session() -> Result<String, String> {
+    let app = shown_window(Page::Lock);
+    let unlocks = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.on_unlock_password({
+        let unlocks = Rc::clone(&unlocks);
+        move |password| unlocks.borrow_mut().push(password.into())
+    });
+    let field = one_field(&app, "Master password")?;
+    click(&app, &field);
+    let empty = app
+        .window()
+        .take_snapshot()
+        .map_err(|e| format!("take_snapshot failed: {e}"))?;
+    let session = app.global::<Session>();
+    // Return empties the field, so each key after the new session has a run of its own.
+    for (before, after) in HISTORIES {
+        for step in after {
+            for done in before {
+                edit(&app, *done);
+            }
+            session.set_epoch(session.get_epoch() + 1);
+            // Drawn before any settle: the change handlers of the new session run first.
+            let drawn = app
+                .window()
+                .take_snapshot()
+                .map_err(|e| format!("take_snapshot failed: {e}"))?;
+            let differ = differing_pixels(empty.as_bytes(), drawn.as_bytes());
+            if differ != 0 {
+                return Err(format!(
+                    "lock screen, {before:?}: the frame after the new session differs from the \
+                     empty field in {differ} pixels"
+                ));
+            }
+            settle();
+            edit(&app, step);
+            reveal(&app, &field)?;
+            press(&app, Key::Return);
+            let sent = unlocks.borrow_mut().pop();
+            if sent.as_deref() != Some("") {
+                return Err(format!(
+                    "lock screen, {before:?}, then a new session and {step:?}: Return sent {sent:?}"
+                ));
+            }
+        }
+    }
+    app.hide().map_err(|e| e.to_string())?;
+
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &with_detail(2, card_detail()));
+    bridge::render_edit(
+        &app,
+        Some(&EditForm::new(
+            vault_id(1),
+            Some(entry_id(2)),
+            None,
+            KindForm::Card(Default::default()),
+        )),
+        None,
+        None,
+    );
+    settle();
+    let edit_state = app.global::<EditState>();
+    type Read = fn(&EditState<'_>) -> SharedString;
+    let fields: [(&str, Read); 3] = [
+        ("Title", |e| e.get_title()),
+        ("Number", |e| e.get_number()),
+        ("Notes", |e| e.get_notes()),
+    ];
+    let session = app.global::<Session>();
+    for (label, read) in fields {
+        let field = one_field(&app, label)?;
+        for (before, after) in HISTORIES {
+            click(&app, &field);
+            for step in before {
+                edit(&app, *step);
+            }
+            session.set_epoch(session.get_epoch() + 1);
+            settle();
+            for step in after {
+                edit(&app, step);
+                let left = read(&edit_state);
+                if !left.is_empty() {
+                    app.hide().map_err(|e| e.to_string())?;
+                    return Err(format!(
+                        "{label}, {before:?}, then a new session and {step:?}: the field holds \
+                         {left:?}"
+                    ));
+                }
+            }
+        }
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(
+        " (lock screen; Title, Number, Notes: typed, erased or undone, then a new session: ⌘Z and \
+        ⌘⇧Z leave each empty; nothing drawn)"
+            .into(),
+    )
+}
+
 /// A new window whose drawn menu bar is hidden (Task 11): this platform has no native menu bar,
 /// so Slint would draw one at the top of the window; on macOS the menu is in the system menu bar
 /// and the window's content starts at its top. The menu's shortcuts still work.
@@ -2996,6 +3151,19 @@ fn command(app: &AppWindow, letter: &str) {
     key(app, letter);
     window.dispatch_event(WindowEvent::KeyReleased {
         text: Key::Control.into(),
+    });
+    settle();
+}
+
+/// ⌘⇧ + `letter` (⌘⇧Z: Redo).
+fn command_shift(app: &AppWindow, letter: &str) {
+    let window = app.window();
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    command(app, letter);
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
     });
     settle();
 }
