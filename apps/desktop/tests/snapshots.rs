@@ -5528,11 +5528,13 @@ fn change_password_fields_reach_the_callback_and_clear() -> Result<String, Strin
         error: None,
         read: 0,
         general: GeneralState {
+            stored: Some(15),
             save_failed: true,
             password: PasswordState {
                 problem: Some(PasswordProblem::Mismatch),
                 ..PasswordState::default()
             },
+            ..GeneralState::default()
         },
     });
     let app = shown_window(Page::Main);

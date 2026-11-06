@@ -4,18 +4,20 @@
 //! "Settings…" open the sheet on it) and "Devices" (`devices.rs`). It opens only on the main
 //! window with no other sheet and no dialog open (R123), and a new session empties it (R50).
 //!
-//! Auto-lock (R121, R122). The minutes are cached here: read once after each `Unlocked` (and when
-//! the main window comes back after an event lag, `page_followups`) on the blocking pool, and
-//! updated by a successful set. A read error gives 15, the core default, and a stderr line (R85).
-//! The 15 s idle tick (`on_idle_tick`) and the system sleep (`on_system_sleep`) make no core call:
-//! they lock through [`AppController::lock`] only on the main window and only while core is
-//! unlocked. While locked they do nothing (R16): a `lock()` then would cancel an unlock in
-//! progress; only an explicit lock (the menu's Lock, ⌘L) does that.
+//! Auto-lock (R121, R130). There is no cached value: the 15 s tick (`on_idle_tick`), only on the
+//! main window while core is unlocked, reads the stored minutes on the blocking pool, and its
+//! completion locks through [`AppController::lock`] when `should_lock` holds, core is still
+//! unlocked and the session is the same (R13). A read error gives 15, the core default, and a
+//! stderr line (R85). Below 60 s of idle time no stored value can lock, so the tick reads nothing
+//! then. One read at a time. While locked the tick does nothing (R16): a `lock()` then would
+//! cancel an unlock in progress; only an explicit lock (the menu's Lock, ⌘L) does that. The
+//! system sleep: `on_system_sleep` (R122, R129).
 //!
 //! General (R124, R125). The auto-lock picker offers 1, 5, 15, 30 and 60 minutes and Never (0); a
 //! stored value outside that list is one more choice, "{n} minutes", so the picker never shows a
-//! value that is not stored. A pick sets the value on the blocking pool, one set at a time; a
-//! failed set says "Could not save the setting. Try again.", and the picker shows the stored value.
+//! value that is not stored. The sheet reads the stored value when it opens (R130). A pick sets
+//! the value and reads it back in one call on the blocking pool, one set at a time; a failed set
+//! says "Could not save the setting. Try again.", and the picker shows the stored value.
 //! "Change master password": the current, the new and the confirmed password. An empty new
 //! password, a confirmation that differs and an empty current password are refused here, with the
 //! texts of the lock and onboarding screens, before core is called. Otherwise
@@ -89,6 +91,12 @@ pub struct SettingsSheet {
 /// The state of Settings → General. It holds no password.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct GeneralState {
+    /// The stored auto-lock minutes as the last read gave them (R130: read when the sheet opens
+    /// and after a set); `None` until the first read ends.
+    pub stored: Option<u32>,
+    /// The number of the newest read of `stored` (`AppController::auto_lock_reads`): an older one
+    /// that ends later is dropped.
+    pub read: u64,
     /// The last set of the auto-lock failed (R124).
     pub save_failed: bool,
     pub password: PasswordState,
@@ -166,6 +174,18 @@ pub struct SettingsVm {
     pub general: GeneralVm,
 }
 
+/// The stored auto-lock minutes, or 15 (the core default) with a stderr line when they do not read
+/// (R121, R85).
+fn stored_or_default(result: Result<u32>) -> u32 {
+    result.unwrap_or_else(|e| {
+        eprintln!(
+            "p2pass-desktop: could not read the auto-lock setting ({e}); {AUTO_LOCK_DEFAULT} \
+             minutes apply"
+        );
+        AUTO_LOCK_DEFAULT
+    })
+}
+
 /// The picker's choices for the stored value `stored`, and the index of `stored` among them.
 fn auto_lock_choices(stored: Option<u32>) -> (Vec<AutoLockChoice>, Option<usize>) {
     let mut minutes = AUTO_LOCK_CHOICES.to_vec();
@@ -212,6 +232,7 @@ impl<T: Transport> AppController<T> {
             });
         }
         Self::load_devices(this, rt);
+        Self::read_auto_lock(this, rt);
     }
 
     /// A sheet or a dialog of the main window is open (the "About sync" sheet is the window's
@@ -272,7 +293,7 @@ impl<T: Transport> AppController<T> {
     }
 
     fn general_vm(&self, general: &GeneralState) -> GeneralVm {
-        let (choices, chosen) = auto_lock_choices(self.auto_lock);
+        let (choices, chosen) = auto_lock_choices(general.stored);
         let pw = &general.password;
         let problem = |p: PasswordProblem, text: &str| {
             if pw.problem == Some(p) { text } else { "" }.to_owned()
@@ -280,7 +301,7 @@ impl<T: Transport> AppController<T> {
         GeneralVm {
             choices,
             chosen,
-            saving: self.auto_lock_saving || self.auto_lock.is_none(),
+            saving: self.auto_lock_saving || general.stored.is_none(),
             save_error: if general.save_failed { SAVE_FAILED } else { "" }.into(),
             current_error: problem(PasswordProblem::WrongPassword, WRONG_PASSWORD),
             new_error: problem(PasswordProblem::EmptyNew, SETUP_EMPTY),
@@ -294,12 +315,50 @@ impl<T: Transport> AppController<T> {
 
     // -------------------------------------------------------------------------- auto-lock
 
-    /// The 15 s tick (R121): `idle_secs` since the last input of the user (macOS). It locks when
-    /// the cached auto-lock is reached, only on the main window and only while core is unlocked;
-    /// it makes no core call besides `lock_state()`. True when it locked.
-    pub fn on_idle_tick(&mut self, idle_secs: u64) -> bool {
-        let minutes = self.auto_lock.unwrap_or(AUTO_LOCK_DEFAULT);
-        self.lock_when_unlocked(|| should_lock(idle_secs, minutes))
+    /// The 15 s tick (R121, R130): `idle_secs` since the last input of the user (macOS). Only on
+    /// the main window while core is unlocked, and from 60 s of idle time (no setting locks
+    /// sooner), it reads the stored minutes on the blocking pool, one read at a time; the read's
+    /// completion locks through `lock()` when `should_lock` holds, the page is still the main
+    /// window and core is still unlocked (and, `dispatch_blocking`, the session is the same).
+    pub fn on_idle_tick(this: &Arc<Mutex<Self>>, rt: &RtHandle, idle_secs: u64) {
+        let core = {
+            let mut c = Self::guard(this);
+            if c.idle_read
+                || idle_secs < 60
+                || c.ui.page != Page::Main
+                || c.node.core().lock_state() != LockState::Unlocked
+            {
+                return;
+            }
+            c.idle_read = true;
+            c.idle_reads += 1;
+            c.node.core().clone()
+        };
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || core.settings().auto_lock_minutes(),
+            |c| {
+                c.idle_read = false;
+                c.idle_reads_ended += 1;
+                Vec::new()
+            },
+            move |c, result| {
+                let minutes = stored_or_default(result);
+                c.lock_when_unlocked(|| should_lock(idle_secs, minutes));
+                Vec::new()
+            },
+        );
+    }
+
+    /// The reads of the idle tick started so far (tests).
+    pub fn idle_reads(&self) -> u64 {
+        self.idle_reads
+    }
+
+    /// The reads of the idle tick that have ended, in any session (tests settle on them).
+    pub fn idle_reads_ended(&self) -> u64 {
+        self.idle_reads_ended
     }
 
     /// The Mac goes to sleep (R122): a lock, with the guard of the idle tick. True when it locked.
@@ -320,83 +379,95 @@ impl<T: Transport> AppController<T> {
         true
     }
 
-    /// The cached auto-lock minutes: `None` before the first read (the idle tick uses 15 then).
-    pub fn auto_lock(&self) -> Option<u32> {
-        self.auto_lock
-    }
-
-    /// The reads of the auto-lock that have ended, in any session (tests settle on them).
-    pub fn auto_lock_reads(&self) -> u64 {
-        self.auto_lock_reads
-    }
-
     /// A set of the auto-lock runs.
     pub fn auto_lock_saving(&self) -> bool {
         self.auto_lock_saving
     }
 
-    /// `Followup::AutoLock`: the stored minutes into the cache, on the blocking pool.
-    pub(super) fn load_auto_lock(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let core = Self::guard(this).node.core().clone();
-        Self::dispatch_blocking_finally(
+    /// The picker's read of the stored minutes (R130), when the sheet opens: on the blocking
+    /// pool; the newest read applies.
+    fn read_auto_lock(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        let (core, token) = {
+            let mut c = Self::guard(this);
+            c.auto_lock_reads += 1;
+            let token = c.auto_lock_reads;
+            let Some(sheet) = c.ui.settings.as_mut() else {
+                return;
+            };
+            sheet.general.read = token;
+            (c.node.core().clone(), token)
+        };
+        Self::dispatch_blocking(
             this,
             rt,
             move || core.settings().auto_lock_minutes(),
-            |c| {
-                c.auto_lock_reads += 1;
-                Vec::new()
-            },
-            |c, result| {
-                c.auto_lock = Some(result.unwrap_or_else(|e| {
-                    eprintln!(
-                        "p2pass-desktop: could not read the auto-lock setting ({e}); \
-                         {AUTO_LOCK_DEFAULT} minutes apply"
-                    );
-                    AUTO_LOCK_DEFAULT
-                }));
+            move |c, result| {
+                c.show_stored_auto_lock(token, result);
                 Vec::new()
             },
         );
     }
 
-    /// A pick of the auto-lock picker (R124): `minutes` (0 is Never) into the store, on the
-    /// blocking pool, one set at a time. The cache follows a success; a failure says so, and the
-    /// picker keeps the stored value.
+    /// The stored minutes of read `token` into the picker, if it is still the newest read.
+    fn show_stored_auto_lock(&mut self, token: u64, result: Result<u32>) {
+        let minutes = stored_or_default(result);
+        if let Some(sheet) = self
+            .ui
+            .settings
+            .as_mut()
+            .filter(|s| s.general.read == token)
+        {
+            sheet.general.stored = Some(minutes);
+        }
+    }
+
+    /// A pick of the auto-lock picker (R124): `minutes` (0 is Never) into the store and read
+    /// back, in one call on the blocking pool, one set at a time (also across sessions). A
+    /// failure says so; the picker shows the value read back, which is the stored one.
     pub fn set_auto_lock(this: &Arc<Mutex<Self>>, rt: &RtHandle, minutes: u32) {
-        let core = {
-            let mut c = Self::guard(this);
-            if c.auto_lock_saving || c.auto_lock.is_none() {
+        let (core, token) = {
+            let mut guard = Self::guard(this);
+            let c = &mut *guard;
+            if c.auto_lock_saving {
                 return;
             }
-            let unchanged = c.auto_lock == Some(minutes);
-            let Some(sheet) = c.ui.settings.as_mut() else {
+            let Some(general) = c.ui.settings.as_mut().map(|s| &mut s.general) else {
                 return;
             };
-            sheet.general.save_failed = false;
-            if unchanged {
-                return;
+            general.save_failed = false;
+            match general.stored {
+                // Before the first read nothing is shown to pick from; the same value is a no-op.
+                None => return,
+                Some(stored) if stored == minutes => return,
+                Some(_) => {}
             }
+            c.auto_lock_reads += 1;
+            general.read = c.auto_lock_reads;
             c.auto_lock_saving = true;
-            c.node.core().clone()
+            (c.node.core().clone(), c.auto_lock_reads)
         };
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || core.settings().set_auto_lock_minutes(minutes),
+            move || {
+                let settings = core.settings();
+                (
+                    settings.set_auto_lock_minutes(minutes),
+                    settings.auto_lock_minutes(),
+                )
+            },
             |c| {
                 c.auto_lock_saving = false;
                 Vec::new()
             },
-            move |c, result| {
-                match result {
-                    Ok(()) => c.auto_lock = Some(minutes),
-                    Err(e) => {
-                        eprintln!("p2pass-desktop: could not save the auto-lock setting: {e}");
-                        if let Some(sheet) = c.ui.settings.as_mut() {
-                            sheet.general.save_failed = true;
-                        }
+            move |c, (set, stored)| {
+                if let Err(e) = set {
+                    eprintln!("p2pass-desktop: could not save the auto-lock setting: {e}");
+                    if let Some(sheet) = c.ui.settings.as_mut() {
+                        sheet.general.save_failed = true;
                     }
                 }
+                c.show_stored_auto_lock(token, stored);
                 Vec::new()
             },
         );

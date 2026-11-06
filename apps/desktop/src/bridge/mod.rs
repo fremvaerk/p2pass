@@ -57,8 +57,8 @@ pub struct Installed {
 /// - the state that events sent before the subscription announced (`LanBlocked`,
 ///   `SyncStatus`) is read again: the followups of the current page;
 /// - the Slint callbacks, one controller method each (Tasks 5–12 add theirs here);
-/// - Task 11: the 15 s idle check (`on_idle_tick` with `platform::idle::system_idle_secs`, R121)
-///   and the will-sleep observer (`on_system_sleep`, R122), both on the UI thread.
+/// - Task 11: the 15 s idle check (`on_idle_tick` with `platform::idle::system_idle_secs`, R121,
+///   R130) and the will-sleep observer (`on_system_sleep`, R122), both on the UI thread.
 ///
 /// The pump, the hook, the callbacks, the timer and the observer hold weak references: the
 /// caller keeps `ctl` while the window runs, and the returned [`Installed`] too.
@@ -96,23 +96,23 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
             }
         });
     });
-    // R121: the idle check, for the app's life.
+    // R121, R130: the idle check, for the app's life. A lock comes from the completion of its
+    // settings read, which renders through the change hook.
     let idle = slint::Timer::default();
     idle.start(slint::TimerMode::Repeated, IDLE_CHECK, {
-        let app = app.as_weak();
         let ctl = Arc::downgrade(&ctl);
+        let rt = rt.clone();
         move || {
-            if let (Some(app), Some(ctl)) = (app.upgrade(), ctl.upgrade()) {
+            if let Some(ctl) = ctl.upgrade() {
                 let idle_secs = crate::platform::idle::system_idle_secs();
-                lock_if(&app, &ctl, |c| c.on_idle_tick(idle_secs));
+                AppController::on_idle_tick(&ctl, &rt, idle_secs);
             }
         }
     });
     Installed { _idle: idle }
 }
 
-/// Runs `check` (the idle tick or the system sleep) on the controller; a render only when it
-/// locked: the tick changes nothing else, and a full render every 15 s is not free.
+/// Runs `check` (the system sleep) on the controller; a render only when it locked.
 fn lock_if(app: &AppWindow, ctl: &Mutex<Ctl>, check: impl FnOnce(&mut Ctl) -> bool) {
     let mut c = AppController::guard(ctl);
     if check(&mut c) {

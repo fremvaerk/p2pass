@@ -176,17 +176,20 @@ pub struct AppController<T: Transport> {
     /// Task 10: the number of the last scan started. Never reset, also not by a new session: what
     /// an older scan sends never matches a newer one.
     scan_serial: u64,
-    /// Task 11 (R121): the auto-lock minutes as last read or set; `None` before the first read.
-    /// Not session state (a device setting): each `Unlocked` reads it again.
-    auto_lock: Option<u32>,
-    /// The reads of the auto-lock that have ended (tests settle on them).
+    /// Task 11 (R130): the reads of the auto-lock minutes for the picker (and its sets) so far;
+    /// the newest applies. Never reset.
     auto_lock_reads: u64,
     /// R124: a set of the auto-lock runs (one at a time, in any session).
     auto_lock_saving: bool,
+    /// R130: a read of the idle tick runs (one at a time, in any session).
+    idle_read: bool,
     /// R125: the number of the last change of the master password started. Never reset.
     password_serial: u64,
     /// The calls of `after_password_change` (tests).
     password_changes: u64,
+    /// The reads of the idle tick started and ended (tests).
+    idle_reads: u64,
+    idle_reads_ended: u64,
     pub ui: UiState,
 }
 
@@ -237,8 +240,6 @@ pub enum Followup {
     Devices,
     /// R91: a new join request: the attention hook (the bridge brings the app forward).
     Attention,
-    /// Task 11 (R121): the auto-lock minutes into the controller's cache.
-    AutoLock,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -597,11 +598,13 @@ impl<T: Transport> AppController<T> {
             read_fence: 0,
             camera: None,
             scan_serial: 0,
-            auto_lock: None,
             auto_lock_reads: 0,
             auto_lock_saving: false,
+            idle_read: false,
             password_serial: 0,
             password_changes: 0,
+            idle_reads: 0,
+            idle_reads_ended: 0,
             ui: UiState::new(page),
         }
     }
@@ -641,13 +644,8 @@ impl<T: Transport> AppController<T> {
                 }
                 // The `VaultsChanged` / `QuarantineChanged` of unlock processing came before
                 // this event; the full reload covers them. R7: the diagnostics of the unlock.
-                // R121: the auto-lock of this session.
                 self.ui.page = Page::Main;
-                vec![
-                    Followup::ReloadAll,
-                    Followup::Diagnostics,
-                    Followup::AutoLock,
-                ]
+                vec![Followup::ReloadAll, Followup::Diagnostics]
             }
             CoreEvent::EntriesChanged { vault } | CoreEvent::QuarantineChanged { vault, .. } => {
                 if main {
@@ -812,15 +810,11 @@ impl<T: Transport> AppController<T> {
     }
 
     /// What a page loads when it comes back without its events (start, R14): `ReloadStatus`
-    /// always, `ReloadAll`, the diagnostics (R7) and the auto-lock (R121) only on the main window.
+    /// always, `ReloadAll` and the diagnostics (R7) only on the main window.
     pub(crate) fn page_followups(&self) -> Vec<Followup> {
         let mut followups = vec![Followup::ReloadStatus];
         if self.ui.page == Page::Main {
-            followups.extend([
-                Followup::ReloadAll,
-                Followup::Diagnostics,
-                Followup::AutoLock,
-            ]);
+            followups.extend([Followup::ReloadAll, Followup::Diagnostics]);
         }
         followups
     }
@@ -1002,7 +996,6 @@ impl<T: Transport> AppController<T> {
                     Self::load_joined_name(this, rt, serial, vault);
                 }
                 Followup::Devices => Self::load_devices(this, rt),
-                Followup::AutoLock => Self::load_auto_lock(this, rt),
                 Followup::Attention => {
                     let hook = Self::guard(this).on_attention.clone();
                     if let Some(hook) = hook {

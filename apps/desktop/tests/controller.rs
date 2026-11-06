@@ -446,11 +446,13 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
         read: 0,
         // Task 11: a change of the master password that failed, with its texts.
         general: GeneralState {
+            stored: Some(5),
             save_failed: true,
             password: PasswordState {
                 failed: true,
                 ..PasswordState::default()
             },
+            ..GeneralState::default()
         },
     });
 }
@@ -730,7 +732,6 @@ fn lagged_events_recover_lock_state() {
             Followup::ReloadStatus,
             Followup::ReloadAll,
             Followup::Diagnostics,
-            Followup::AutoLock,
             Followup::CancelInvites
         ]
     );
@@ -890,14 +891,9 @@ fn handle_event_rules() {
     );
 
     let epoch: Epoch = c.epoch();
-    // R121: the auto-lock of the session too.
     assert_eq!(
         c.handle_event(CoreEvent::Unlocked),
-        [
-            Followup::ReloadAll,
-            Followup::Diagnostics,
-            Followup::AutoLock
-        ]
+        [Followup::ReloadAll, Followup::Diagnostics]
     );
     assert_eq!(c.ui.page, Page::Main);
     assert_eq!(c.epoch(), epoch, "an unlock keeps the session");
@@ -8101,19 +8097,31 @@ fn picker(c: &Ctl) -> (Vec<String>, Option<String>) {
     (g.choices.into_iter().map(|c| c.label).collect(), shown)
 }
 
-/// A new device, set up with `PASSWORD`, on the main window, with the auto-lock of its session
-/// read (R121).
+/// A new device, set up with `PASSWORD`, settled on the main window.
 fn add_settled_unlocked(rig: &mut TestRig, name: &str) -> usize {
-    let d = rig.add_unlocked(name);
-    rig.settle_on(d, |c| c.auto_lock_reads() > 0, WAIT);
-    d
+    rig.add_unlocked(name)
 }
 
-/// Settings opened on device `d`, on its "General" section.
+/// The 15 s tick of device `d` with `idle_secs` of idle time (R130). When it starts a read of the
+/// auto-lock minutes, it waits until that read has ended (and its lock, if any, has run). True
+/// when it started a read.
+fn tick(rig: &TestRig, d: usize, idle_secs: u64) -> bool {
+    let before = rig.guard(d).idle_reads();
+    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), idle_secs);
+    let started = rig.guard(d).idle_reads() > before;
+    if started {
+        rig.settle_on(d, |c| c.idle_reads_ended() == c.idle_reads(), WAIT);
+    }
+    started
+}
+
+/// Settings opened on device `d`, on its "General" section, with the picker's read ended (R130:
+/// the sheet reads the stored minutes when it opens).
 fn open_general(rig: &TestRig, d: usize) {
     AppController::open_settings(rig.ctl(d), &rig.handle());
     let vm = rig.guard(d).settings_vm().expect("Settings opens");
     assert_eq!(vm.sections[vm.section], "General");
+    rig.settle_on(d, |c| general(c).chosen.is_some(), WAIT);
 }
 
 /// The change of the master password of device `d`, from its three fields.
@@ -8147,13 +8155,13 @@ fn should_lock_table() {
     assert!(should_lock(u64::MAX, 1440));
 }
 
-/// R121, R124: a pick goes to the store and into the cache; it is still there after a lock and an
-/// unlock (each session reads it again); one set runs at a time; Never turns the idle lock off.
+/// R124, R130: a pick goes to the store, and the picker shows what is stored; it is still there
+/// after a lock and an unlock; one set runs at a time; the tick reads the stored value; Never turns
+/// the idle lock off.
 #[test]
 fn auto_lock_setting_persists() {
     let mut rig = TestRig::new();
     let d = add_settled_unlocked(&mut rig, "Mac A");
-    assert_eq!(rig.guard(d).auto_lock(), Some(15), "the core default");
     open_general(&rig, d);
     let labels = |extra: &[&str]| -> Vec<String> {
         let mut out: Vec<String> = ["1 minute", "5 minutes"]
@@ -8167,7 +8175,8 @@ fn auto_lock_setting_persists() {
     };
     assert_eq!(
         picker(&rig.guard(d)),
-        (labels(&[]), Some("15 minutes".into()))
+        (labels(&[]), Some("15 minutes".into())),
+        "the core default"
     );
 
     AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 5);
@@ -8178,23 +8187,21 @@ fn auto_lock_setting_persists() {
     rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
     rig.drain();
     assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 5);
-    assert_eq!(rig.guard(d).auto_lock(), Some(5));
     assert_eq!(
         picker(&rig.guard(d)),
         (labels(&[]), Some("5 minutes".into()))
     );
 
-    // The next session reads the stored value again.
-    let reads = rig.guard(d).auto_lock_reads();
+    // After a lock and an unlock the sheet reads the stored value again.
     relock_and_unlock(&rig, d, PASSWORD);
-    rig.settle_on(
-        d,
-        |c| c.ui.page == Page::Main && c.auto_lock_reads() > reads,
-        WAIT,
-    );
-    assert_eq!(rig.guard(d).auto_lock(), Some(5));
-    assert!(!rig.guard(d).on_idle_tick(299));
-    assert!(rig.guard(d).on_idle_tick(300), "5 minutes idle locks");
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    open_general(&rig, d);
+    assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("5 minutes"));
+    rig.guard(d).close_settings();
+    assert!(tick(&rig, d, 299));
+    assert_eq!(rig.guard(d).ui.page, Page::Main);
+    assert!(tick(&rig, d, 300));
+    assert_eq!(rig.guard(d).ui.page, Page::Lock, "5 minutes idle locks");
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
     // Never: no idle lock at all.
@@ -8205,9 +8212,11 @@ fn auto_lock_setting_persists() {
     open_general(&rig, d);
     AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 0);
     rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    rig.drain();
     assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 0);
     assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("Never"));
-    assert!(!rig.guard(d).on_idle_tick(u64::MAX), "Never");
+    assert!(tick(&rig, d, u64::MAX));
+    assert_eq!(rig.guard(d).ui.page, Page::Main, "Never");
     assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
 }
 
@@ -8218,9 +8227,6 @@ fn auto_lock_picker_shows_the_stored_value() {
     let mut rig = TestRig::new();
     let d = add_settled_unlocked(&mut rig, "Mac A");
     rig.core(d).settings().set_auto_lock_minutes(10).unwrap();
-    let reads = rig.guard(d).auto_lock_reads();
-    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::AutoLock]);
-    rig.settle_on(d, |c| c.auto_lock_reads() > reads, WAIT);
     open_general(&rig, d);
     let ten: Vec<String> = [
         "1 minute",
@@ -8245,7 +8251,6 @@ fn auto_lock_picker_shows_the_stored_value() {
     rig.drain();
     assert_eq!(general(&rig.guard(d)).save_error, SAVE_FAILED);
     assert_eq!(picker(&rig.guard(d)), (ten, Some("10 minutes".into())));
-    assert_eq!(rig.guard(d).auto_lock(), Some(10));
     assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 10);
 
     AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 60);
@@ -8264,48 +8269,100 @@ fn auto_lock_picker_shows_the_stored_value() {
     );
 }
 
-/// R121: a stored value that does not read (`Err(Storage)`) gives the core default, 15 minutes.
+/// R130: a stored value that does not read (`Err(Storage)`) gives the core default, 15 minutes,
+/// at the tick (and in the picker).
 #[test]
 fn auto_lock_read_error_gives_15_minutes() {
     let mut rig = TestRig::new();
     let d = add_settled_unlocked(&mut rig, "Mac A");
     rig.core(d).settings().set_auto_lock_minutes(5).unwrap();
-    let reads = rig.guard(d).auto_lock_reads();
-    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::AutoLock]);
-    rig.settle_on(d, |c| c.auto_lock_reads() > reads, WAIT);
-    rig.drain();
-    assert_eq!(rig.guard(d).auto_lock(), Some(5));
-
     let mut store = Store::open(&rig.db_path(d)).expect("open the store");
     store
         .tx(|tx| Store::set_setting(tx, "auto_lock_minutes", "soon"))
         .expect("write a malformed value");
     assert!(rig.core(d).settings().auto_lock_minutes().is_err());
-    let reads = rig.guard(d).auto_lock_reads();
-    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::AutoLock]);
-    rig.settle_on(d, |c| c.auto_lock_reads() > reads, WAIT);
-    rig.drain();
-    assert_eq!(rig.guard(d).auto_lock(), Some(15));
-    assert!(!rig.guard(d).on_idle_tick(899));
-    assert!(rig.guard(d).on_idle_tick(900));
+    open_general(&rig, d);
+    assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("15 minutes"));
+    rig.guard(d).close_settings();
+    assert!(tick(&rig, d, 899));
+    assert_eq!(rig.guard(d).ui.page, Page::Main);
+    assert!(tick(&rig, d, 900));
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 }
 
-/// R121, R122, R16: the idle tick and the system sleep lock only on the main window while core is
-/// unlocked: at the threshold (15 minutes by default), through `lock()` (a new session). On
-/// onboarding, on the lock screen, and on a main window whose core is locked (no `Locked` event
-/// yet), they do nothing.
+/// R130 (Codex 1): no cache. Each tick reads the stored minutes, so a value that another writer
+/// stored applies at the next tick; a tick reads only while core is unlocked on the main window
+/// (and not below 60 s of idle time, where no setting can lock); a read that ends after core
+/// locked does not lock again.
+#[test]
+fn idle_tick_reads_the_stored_minutes_each_time() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(1).unwrap();
+    assert!(
+        !tick(&rig, d, 59),
+        "below 60 s no setting can lock: no read"
+    );
+    assert!(tick(&rig, d, 60));
+    assert_eq!(
+        rig.guard(d).ui.page,
+        Page::Lock,
+        "1 minute, read at the tick"
+    );
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // While locked: no read.
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    assert!(!tick(&rig, d, u64::MAX), "no read while locked");
+
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    rig.core(d).settings().set_auto_lock_minutes(0).unwrap();
+    assert!(tick(&rig, d, u64::MAX));
+    assert_eq!(rig.guard(d).ui.page, Page::Main, "Never, read at the tick");
+
+    // A set through the picker applies at the next tick.
+    open_general(&rig, d);
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 1);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    rig.guard(d).close_settings();
+    assert!(tick(&rig, d, 60));
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
+
+    // A read that ends after core locked (no `Locked` event delivered: no pump) does not lock.
+    let quiet = add_quiet_unlocked(&mut rig, "Mac B");
+    rig.core(quiet).settings().set_auto_lock_minutes(1).unwrap();
+    let epoch = rig.guard(quiet).epoch();
+    AppController::on_idle_tick(rig.ctl(quiet), &rig.handle(), 60);
+    assert_eq!(rig.guard(quiet).idle_reads(), 1, "the read started");
+    rig.core(quiet).lock();
+    rig.settle_on(quiet, |c| c.idle_reads_ended() == 1, WAIT);
+    let c = rig.guard(quiet);
+    assert_eq!(
+        c.epoch(),
+        epoch,
+        "no lock() from a read that ended after core locked"
+    );
+    assert_eq!(c.ui.page, Page::Main);
+}
+
+/// R121, R122, R16, R130: the idle tick locks only on the main window while core is unlocked: at
+/// the threshold (15 minutes by default), through `lock()` (a new session). On onboarding, on the
+/// lock screen, and on a main window whose core is locked (no `Locked` event yet), it does not
+/// even read. The system sleep with nothing in flight: the same.
 #[test]
 fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     let mut rig = TestRig::new();
 
     // Onboarding.
     let fresh = rig.add_device("Mac B");
+    let epoch = rig.guard(fresh).epoch();
+    assert!(!tick(&rig, fresh, u64::MAX));
+    assert!(!rig.guard(fresh).on_system_sleep());
     {
-        let mut c = rig.guard(fresh);
-        let epoch = c.epoch();
-        assert!(!c.on_idle_tick(u64::MAX));
-        assert!(!c.on_system_sleep());
+        let c = rig.guard(fresh);
         assert_eq!((c.ui.page, c.epoch()), (Page::Onboarding, epoch));
     }
     assert_eq!(rig.core(fresh).lock_state(), LockState::NeedsSetup);
@@ -8313,9 +8370,9 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     // The main window: 15 minutes by default.
     let d = add_settled_unlocked(&mut rig, "Mac A");
     let epoch = rig.guard(d).epoch();
-    assert!(!rig.guard(d).on_idle_tick(899));
+    assert!(tick(&rig, d, 899));
     assert_eq!(rig.guard(d).epoch(), epoch, "below the threshold: nothing");
-    assert!(rig.guard(d).on_idle_tick(900));
+    assert!(tick(&rig, d, 900));
     {
         let c = rig.guard(d);
         assert_eq!(c.ui.page, Page::Lock);
@@ -8329,10 +8386,10 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
 
     // The lock screen.
     rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
+    assert!(!tick(&rig, d, u64::MAX));
+    assert!(!rig.guard(d).on_system_sleep());
     {
-        let mut c = rig.guard(d);
-        assert!(!c.on_idle_tick(u64::MAX));
-        assert!(!c.on_system_sleep());
+        let c = rig.guard(d);
         assert_eq!((c.ui.page, c.epoch()), (Page::Lock, Epoch(epoch.0 + 2)));
     }
 
@@ -8346,10 +8403,10 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     // The main window, but core is locked (its `Locked` event has not come yet): nothing.
     let quiet = add_quiet_unlocked(&mut rig, "Mac C");
     rig.core(quiet).lock();
-    let mut c = rig.guard(quiet);
-    let epoch = c.epoch();
-    assert!(!c.on_idle_tick(u64::MAX));
-    assert!(!c.on_system_sleep());
+    let epoch = rig.guard(quiet).epoch();
+    assert!(!tick(&rig, quiet, u64::MAX));
+    assert!(!rig.guard(quiet).on_system_sleep());
+    let c = rig.guard(quiet);
     assert_eq!((c.ui.page, c.epoch()), (Page::Main, epoch));
 }
 
@@ -8385,7 +8442,7 @@ fn idle_and_sleep_never_lock_while_locked() {
     // takes at least 1 s, which keeps the window wide.
     thread::sleep(Duration::from_millis(300));
     assert!(!rig.guard(d).on_system_sleep());
-    assert!(!rig.guard(d).on_idle_tick(u64::MAX));
+    assert!(!tick(&rig, d, u64::MAX), "no read, no lock while locked");
     let unlocked = rig.rt.block_on(unlock).expect("the unlock task");
     assert!(
         unlocked.is_ok(),
@@ -8562,11 +8619,7 @@ fn change_password_texts() {
 fn change_password_busy_and_generation() {
     let mut rig = TestRig::new();
     let (d, _) = add_slow_device(&mut rig, "Mac A", Duration::from_millis(500));
-    rig.settle_on(
-        d,
-        |c| c.ui.page == Page::Main && c.auto_lock_reads() > 0,
-        SLOW,
-    );
+    rig.settle_on(d, |c| c.ui.page == Page::Main, SLOW);
     open_general(&rig, d);
     change_master(&rig, d, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
     let serial = {
