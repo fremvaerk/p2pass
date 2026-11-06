@@ -38,6 +38,8 @@ const NETWORK_STOP_WAIT: Duration = Duration::from_secs(5);
 const RUNTIME_STOP_WAIT: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
+    #[cfg(feature = "measure-first-frame")]
+    p2pass_desktop::first_frame::start();
     if TEST_FEATURES_ENABLED {
         eprintln!(
             "p2pass-desktop was built with p2pass-core test features (test-keystore, \
@@ -72,6 +74,8 @@ fn run() -> Result<(), String> {
     })
     .map_err(|e| format!("cannot open the vault store: {e}"))?;
     let app = AppWindow::new().map_err(|e| format!("cannot create the window: {e}"))?;
+    #[cfg(feature = "measure-first-frame")]
+    p2pass_desktop::first_frame::install(&app);
     // After `AppWindow::new()`: `SlintPost` needs the Slint backend.
     let rt = Rt::start(Arc::new(SlintPost));
     // Phase 1 has no offline mode: without a transport the app does not start.

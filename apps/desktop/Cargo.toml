@@ -6,6 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Task 13 (R169): prints the time to the first frame once to stderr (`first_frame.rs`). Off by
+# default; `make-app.sh` and `scripts/check.sh` do not use it.
+measure-first-frame = []
+
 [dependencies]
 p2pass-core = { path = "../../crates/core" }
 # The iroh transport (plan 1C). Its normal dependency on p2pass-core has no features.
