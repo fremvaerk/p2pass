@@ -14,8 +14,9 @@
 # Default: `keychain_probe_add_status_delete` (the add succeeds, not -34018; the status sees the
 # item without a prompt; the delete removes it). --read: `keychain_probe_read_shows_the_prompt`
 # (shows the Touch ID prompt and waits for a finger). --cleanup: deletes the app's item only.
-# The only Keychain item they create is the app's `biometric-local-key` item; they delete it, and
-# refuse to run when it exists already.
+# The only Keychain item they create is the app's `biometric-local-key` item; they delete it (also
+# on a failure), and they refuse to run unless Touch ID can evaluate and the app has no item. The
+# signed p2pass-probe.app is removed at the end of every run.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -73,13 +74,15 @@ executable=""
 target_dir=$(cargo metadata --format-version 1 --no-deps | plutil -extract target_directory raw -o - -)
 
 app="$target_dir/p2pass-probe.app"
+signed_entitlements="$target_dir/p2pass-probe.entitlements"
 rm -rf "$app"
+# R154: the signed bundle carries the app's access group; it goes at the end of every run.
+trap 'rm -rf "$app" "$signed_entitlements"' EXIT
 mkdir -p "$app/Contents/MacOS"
 cp "$here/Info.plist" "$app/Contents/Info.plist"
 plutil -replace CFBundleExecutable -string p2pass-probe "$app/Contents/Info.plist"
 cp "$executable" "$app/Contents/MacOS/p2pass-probe"
 cp "$profile" "$app/Contents/embedded.provisionprofile"
-signed_entitlements="$target_dir/p2pass-probe.entitlements"
 sed "s/\$(TEAM_ID)/$team/g" "$here/p2pass.entitlements" >"$signed_entitlements"
 codesign --force --options runtime --entitlements "$signed_entitlements" --sign "$identity" "$app"
 codesign --verify --strict "$app"

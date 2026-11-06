@@ -45,10 +45,10 @@ tokio = { version = "1.54.1", features = ["test-util", "macros", "rt"] }
 security-framework = "3.7.0"
 # Touch ID (plan 1D Task 12, ADR 0010, SQ8; `biometric.rs`): one `LAContext` per prompt (its reply
 # block), the biometry-bound item of the data-protection keychain, the Team ID entitlement of the
-# running app, and the boot session (`sysctl kern.boottime`).
-block2 = "0.6.2"
+# running app, and the boot session (`sysctl kern.bootsessionuuid`, R151).
+block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 libc = { version = "0.2.191", default-features = false }
-objc2 = "0.6.5"
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFBase", "CFData", "CFDictionary", "CFError", "CFNumber", "CFString"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
 objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "block2", "LAContext", "LAError"] }

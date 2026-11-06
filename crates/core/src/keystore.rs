@@ -45,6 +45,8 @@ pub struct MemoryKeyStore {
 #[derive(Default)]
 struct TouchIdDouble {
     available: bool,
+    /// The OS has locked Touch ID out (too many failed matches, R149).
+    lockout: bool,
     prompts: VecDeque<oneshot::Sender<bool>>,
 }
 
@@ -82,6 +84,13 @@ impl MemoryKeyStore {
         self.touch_id().available = available;
     }
 
+    /// Touch ID double (`testutil`): with `true` the OS has locked Touch ID out (too many failed
+    /// matches, R149); `false` is the OS enabling it again (the device password).
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn set_biometric_lockout(&self, lockout: bool) {
+        self.touch_id().lockout = lockout;
+    }
+
     /// Touch ID double (`testutil`): the prompts that cores on this store (and its clones) have
     /// opened and that are still open: not answered, and not closed by a lock or a dropped unlock.
     #[cfg(any(test, feature = "testutil"))]
@@ -109,32 +118,67 @@ impl MemoryKeyStore {
         self.touch_id.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The status of the double: no item is `NotEnrolled`, as in the keychain. Without the
-    /// double a memory store has no Touch ID.
+    /// The status of the double: no item is `NotEnrolled`, as in the keychain; a lockout
+    /// deletes the item (`LockedOut` when there was one, R149), as the macOS backend does.
+    /// Without the double a memory store has no Touch ID.
     fn biometric_status(&self) -> BiometricStatus {
         #[cfg(any(test, feature = "testutil"))]
-        if self.touch_id().available {
-            let enrolled = self
-                .items
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(BIOMETRIC_LOCAL_KEY);
-            return if enrolled {
-                BiometricStatus::Enrolled
-            } else {
-                BiometricStatus::NotEnrolled
+        {
+            let (available, lockout) = {
+                let touch_id = self.touch_id();
+                (touch_id.available, touch_id.lockout)
             };
+            if available && lockout {
+                return if self.remove_biometric_item() {
+                    BiometricStatus::LockedOut
+                } else {
+                    BiometricStatus::Unavailable
+                };
+            }
+            if available {
+                let enrolled = self
+                    .items
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains_key(BIOMETRIC_LOCAL_KEY);
+                return if enrolled {
+                    BiometricStatus::Enrolled
+                } else {
+                    BiometricStatus::NotEnrolled
+                };
+            }
         }
         BiometricStatus::Unavailable
     }
 
-    /// A new prompt of the double, open until a test answers it or the unlock drops it.
+    /// The double's item is deleted: `true` when there was one.
+    #[cfg(any(test, feature = "testutil"))]
+    fn remove_biometric_item(&self) -> bool {
+        self.items
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(BIOMETRIC_LOCAL_KEY)
+            .is_some()
+    }
+
+    /// A new prompt of the double, open until a test answers it or the unlock drops it. During a
+    /// lockout LocalAuthentication answers at once with the lockout: the item goes (R149).
     fn open_biometric_prompt(&self) -> Result<Prompt> {
         #[cfg(any(test, feature = "testutil"))]
-        if self.touch_id().available {
-            let (tx, rx) = oneshot::channel();
-            self.touch_id().prompts.push_back(tx);
-            return Ok(Prompt::Manual(rx));
+        {
+            let (available, lockout) = {
+                let touch_id = self.touch_id();
+                (touch_id.available, touch_id.lockout)
+            };
+            if available && lockout {
+                self.remove_biometric_item();
+                return Err(Error::BiometricInvalidated);
+            }
+            if available {
+                let (tx, rx) = oneshot::channel();
+                self.touch_id().prompts.push_back(tx);
+                return Ok(Prompt::Manual(rx));
+            }
         }
         Err(Error::BiometricUnavailable)
     }
@@ -289,7 +333,8 @@ impl KeyStore {
 impl KeyStore {
     /// Touch ID on this store (`BiometricApi::status`): `Unavailable` without Touch ID or without
     /// the keychain entitlements, `Enrolled` when the `"biometric-local-key"` item exists, else
-    /// `NotEnrolled`. Shows no prompt.
+    /// `NotEnrolled`; during the OS lockout it deletes the item (`LockedOut` when there was one,
+    /// R149). Shows no prompt.
     pub(crate) fn biometric_status(&self) -> BiometricStatus {
         match self {
             KeyStore::Memory(m) => m.biometric_status(),

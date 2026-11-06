@@ -210,7 +210,8 @@ it accepts at most 4 in-flight inbound connections per source address.
   `setUserAuthenticationRequired` + biometric-only). Failure lockout is the
   OS's own (LAContext / BiometricPrompt lock after repeated failures) — the app
   does not count attempts. Reboot invalidation: the cache item records the
-  boot session (`kern.boottime`); on unlock, a mismatch discards it and
+  boot session (`kern.bootsessionuuid`; amended 2026-11-06, R151: `kern.boottime`
+  moves when the calendar clock is stepped); on unlock, a mismatch discards it and
   requires the password. A master-password change deletes the item after the
   new generation is committed (§7; amended 2026-11-02, SQ38). Deleting first
   and then failing the commit would lose the cache for nothing, and the

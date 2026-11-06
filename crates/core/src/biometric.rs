@@ -7,7 +7,9 @@
 //! needed after a reboot (the boot session differs), after a master-password change (the
 //! generation differs; `change_password` also deletes the item), after a change of the enrolled
 //! fingers (the keychain refuses the item) and after the OS lockout (failure counting is the
-//! OS's own: LocalAuthentication, ADR 0010).
+//! OS's own: LocalAuthentication, ADR 0010; a lockout that an attempt or a status read sees
+//! deletes the item, R149, so the device password that ends the lockout does not bring Touch ID
+//! back without the master password).
 //!
 //! An unlock is one prompt (SQ8: one `LAContext` per attempt, which shows the prompt, reads the
 //! item and is the one `invalidate()` reaches). `LAContext` is not `Send`
@@ -39,6 +41,10 @@ pub enum BiometricStatus {
     /// The item exists. It can still be refused at unlock: a reboot, another key generation, a
     /// changed set of fingers.
     Enrolled,
+    /// This read found Touch ID locked out by the OS (too many failed matches) and deleted the
+    /// item (R149): the master password is needed, and Touch ID must be set up again once the OS
+    /// enables it. Show it as `Unavailable`; the next reads say `Unavailable` until then.
+    LockedOut,
 }
 
 /// Touch ID unlock (`Core::biometric`).
@@ -63,11 +69,14 @@ impl BiometricApi<'_> {
 
     /// Stores the local key for Touch ID (§4.1): deletes any old item, then adds one with the
     /// current key generation and boot session. Needs the unlocked state (`Error::Locked`);
-    /// `Error::BiometricUnavailable` when the status is `Unavailable` or the boot session does
-    /// not read.
+    /// `Error::BiometricUnavailable` when the status is `Unavailable` or `LockedOut`, or the boot
+    /// session does not read.
     pub fn enroll(&self) -> Result<()> {
         let keys = self.core.keystore();
-        if keys.biometric_status() == BiometricStatus::Unavailable {
+        if !matches!(
+            keys.biometric_status(),
+            BiometricStatus::NotEnrolled | BiometricStatus::Enrolled
+        ) {
             return Err(Error::BiometricUnavailable);
         }
         let boot_session = boot_session();
@@ -98,25 +107,28 @@ impl BiometricApi<'_> {
     }
 
     /// Shows the Touch ID prompt; on a match the core unlocks with the cached local key (and
-    /// broadcasts `Unlocked`, as the password unlock does).
+    /// broadcasts `Unlocked`, as the password unlock does). `Ok` only after a match in this
+    /// attempt (R148): a caller may treat `Ok` as "the user authenticated now".
     ///
     /// The attempt counts from this call, not from the first poll of the future: a `lock()`
     /// after the call (also while locked; in the desktop only ⌘L / menu Lock and the sleep lock
     /// call it then) closes the prompt and makes the future return
     /// `Error::BiometricCancelled`, or `Error::Locked` when the match came first. Cancel in the
     /// prompt is `BiometricCancelled`. `BiometricInvalidated`: a reboot, another key
-    /// generation, a cached key that fails the password check or a changed set of fingers
-    /// (the item is deleted then), or the OS lockout (the item stays); the password is needed.
-    /// `BiometricUnavailable`: no Touch ID, or the match failed. On an unlocked core it shows no
-    /// prompt and returns `Ok`.
+    /// generation, a cached key that fails the password check, a changed set of fingers or the
+    /// OS lockout (the item is deleted each time, R149); the password is needed.
+    /// `BiometricUnavailable`: no Touch ID, or the match failed. On a core that is unlocked when
+    /// the future runs, it shows no prompt and returns `BiometricCancelled` (no match, so no
+    /// `Ok`); a core that another unlock opens while the prompt waits still needs the match.
     pub fn unlock(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         // R15: subscribe first, then read the count; a lock in between shows as a change.
         let mut watch = self.core.lock_request_watch();
         let requests = self.core.lock_requests();
         let core = self.core.clone();
         async move {
+            // R148: nothing to unlock, and no match: never `Ok`.
             if core.current().is_some() {
-                return Ok(());
+                return Err(Error::BiometricCancelled);
             }
             // A lock since the call: no prompt at all.
             if watch.has_changed().unwrap_or(true) {
@@ -187,36 +199,50 @@ pub(crate) fn check_cache(
     }
 }
 
-/// The boot session of this Mac (§4.1): `sysctl kern.boottime` as `tv_sec * 1_000_000 +
-/// tv_usec`; 0 when it does not read.
+/// The boot session of this Mac (§4.1, amended by R151): `sysctl kern.bootsessionuuid`, a UUID
+/// that changes only when the Mac boots, folded to a u64 (`boot_uuid_session`); 0 when it does
+/// not read. Not `kern.boottime`: the kernel moves that when the calendar clock is stepped
+/// (settimeofday, an NTP step), which would end the enrolment without a boot.
 #[cfg(target_os = "macos")]
 pub(crate) fn boot_session() -> u64 {
-    let mut boot = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut size = std::mem::size_of::<libc::timeval>();
-    let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-    // SAFETY: `name` is a two-element MIB that the call only reads; `boot` and `size` are
-    // valid for writes, and `size` holds the size of `boot`, so the kernel writes at most that
-    // many bytes; no new value is set (null, 0).
+    let mut text = [0u8; 64];
+    let mut size = text.len();
+    // SAFETY: the name is a NUL-terminated C string; `text` and `size` are valid for writes, and
+    // `size` holds the length of `text`, so the kernel writes at most that many bytes (it fails
+    // with ENOMEM instead of a longer write); no new value is set (null, 0).
     let rc = unsafe {
-        libc::sysctl(
-            name.as_mut_ptr(),
-            2,
-            (&raw mut boot).cast(),
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            text.as_mut_ptr().cast(),
             &mut size,
             std::ptr::null_mut(),
             0,
         )
     };
-    if rc != 0 || size != std::mem::size_of::<libc::timeval>() {
+    if rc != 0 || size > text.len() {
         return 0;
     }
-    let (Ok(secs), Ok(micros)) = (u64::try_from(boot.tv_sec), u64::try_from(boot.tv_usec)) else {
+    std::str::from_utf8(&text[..size]).map_or(0, boot_uuid_session)
+}
+
+/// A UUID's 128 bits (32 hex digits; dashes, a trailing NUL and white space are ignored) folded
+/// to the payload's u64: the two halves XORed. Anything else, and a fold that gives 0, is 0
+/// (never a match, `check_cache`).
+pub(crate) fn boot_uuid_session(text: &str) -> u64 {
+    let digits: String = text
+        .trim_end_matches(['\0', '\n', ' '])
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return 0;
+    }
+    let Ok(bits) = u128::from_str_radix(&digits, 16) else {
         return 0;
     };
-    secs.saturating_mul(1_000_000).saturating_add(micros)
+    // The two halves of the 128 bits.
+    let (high, low) = ((bits >> 64) as u64, bits as u64);
+    high ^ low
 }
 
 /// Off macOS there is no Touch ID backend; the memory store's test double uses one fixed
@@ -445,25 +471,44 @@ pub(crate) mod macos {
         NonNull::new(result.cast_mut()).map(|p| unsafe { CFRetained::from_raw(p) })
     }
 
-    /// Touch ID can evaluate on this Mac now (enrolled, not locked out). No UI.
-    fn can_evaluate() -> bool {
+    /// Whether Touch ID can evaluate on this Mac now (`can_evaluate`).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Evaluate {
+        Yes,
+        /// `LAErrorBiometryLockout`: the OS locked Touch ID out (R149).
+        LockedOut,
+        /// Any other reason (no sensor, the lid closed, no finger enrolled).
+        No,
+    }
+
+    /// Whether Touch ID can evaluate on this Mac now. No UI.
+    fn can_evaluate() -> Evaluate {
         autoreleasepool(|_| {
             // SAFETY: a new context; `canEvaluatePolicy:error:` only reads the policy value.
-            unsafe {
+            let answer = unsafe {
                 LAContext::new()
                     .canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthenticationWithBiometrics)
-                    .is_ok()
+            };
+            match answer {
+                Ok(()) => Evaluate::Yes,
+                Err(e) if e.code() == LAError::BiometryLockout.0 => Evaluate::LockedOut,
+                Err(_) => Evaluate::No,
             }
         })
     }
 
-    /// `BiometricApi::status` for the keychain of `service`; no UI.
+    /// `BiometricApi::status` for the keychain of `service`; no UI. A lockout deletes the item
+    /// (R149; the delete needs no Touch ID): `LockedOut` when there was one.
     pub(crate) fn status(service: &str) -> BiometricStatus {
         let Some(item) = Item::new(service) else {
             return BiometricStatus::Unavailable;
         };
-        if !can_evaluate() {
-            return BiometricStatus::Unavailable;
+        match can_evaluate() {
+            Evaluate::Yes => {}
+            Evaluate::LockedOut if matches!(delete_item(&item), Ok(true)) => {
+                return BiometricStatus::LockedOut;
+            }
+            Evaluate::LockedOut | Evaluate::No => return BiometricStatus::Unavailable,
         }
         autoreleasepool(|_| {
             let ctx = quiet_context();
@@ -531,17 +576,19 @@ pub(crate) mod macos {
     /// entitlement has none. Needs no Touch ID.
     pub(crate) fn delete(service: &str) -> Result<()> {
         match Item::new(service) {
-            Some(item) => delete_item(&item),
+            Some(item) => delete_item(&item).map(drop),
             None => Ok(()),
         }
     }
 
-    fn delete_item(item: &Item) -> Result<()> {
+    /// Deletes the item: `true` when there was one.
+    fn delete_item(item: &Item) -> Result<bool> {
         let query = item.query(&[]);
         // SAFETY: a dictionary of CF keys and values.
         let status = unsafe { SecItemDelete(query.as_ref()) };
         match status {
-            SUCCESS | ITEM_NOT_FOUND => Ok(()),
+            SUCCESS => Ok(true),
+            ITEM_NOT_FOUND => Ok(false),
             status => Err(keychain_error(status)),
         }
     }
@@ -618,7 +665,14 @@ pub(crate) mod macos {
                 Ok(OwnerMsg::Reply {
                     ok: false,
                     la_error,
-                }) => return Err(la_error_of(la_error)),
+                }) => {
+                    // R149: after the OS lockout the master password is needed, also once the
+                    // device password has ended the lockout: the item goes.
+                    if la_error == Some(LAError::BiometryLockout.0) {
+                        let _ = delete_item(&item);
+                    }
+                    return Err(la_error_of(la_error));
+                }
                 // Every sender is gone: no reply can come.
                 Err(_) => return Err(Error::BiometricCancelled),
             }
@@ -627,7 +681,7 @@ pub(crate) mod macos {
 
     /// The error of a failed evaluation: Cancel (the user's, the system's, ours, or the hidden
     /// fallback) is `BiometricCancelled`; the OS lockout `BiometricInvalidated` (the password is
-    /// needed; the item stays); anything else `BiometricUnavailable`.
+    /// needed; `owner` has deleted the item, R149); anything else `BiometricUnavailable`.
     fn la_error_of(code: Option<isize>) -> Error {
         let code = code.map(LAError);
         let cancels = [
@@ -689,7 +743,8 @@ pub(crate) mod macos {
     /// build signed with the profile that authorizes the access group, so they are ignored here:
     /// `apps/desktop/bundle/keychain-probe.sh` bundles this test binary, signs it as the app is
     /// signed and runs them. The only item they create is the app's own `biometric-local-key`
-    /// item (R142), and they delete it again; they refuse to run when that item exists already.
+    /// item (R142), and they delete it again (a drop guard); they refuse to run unless the status
+    /// is exactly `NotEnrolled` (R154).
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -698,71 +753,94 @@ pub(crate) mod macos {
         /// The app's Keychain service (`apps/desktop/src/main.rs`).
         const SERVICE: &str = "dk.fremvaerk.p2pass.desktop";
 
-        /// The app's item does not exist now: the probe never touches a real enrolment.
-        fn no_item_yet() {
-            assert_ne!(
-                status(SERVICE),
-                BiometricStatus::Enrolled,
-                "the app's Touch ID item exists: the probe does not touch it"
+        /// The probe may create its item only from a signed build (the Team ID), with Touch ID
+        /// that can evaluate now, and with no item of the app: exactly `NotEnrolled`
+        /// (`Unavailable` cannot tell whether an item exists, R154). Else it stops here and
+        /// touches nothing.
+        fn require_no_item() {
+            let team = team_id().expect("a signed build has the Team ID entitlement");
+            let evaluate = can_evaluate();
+            eprintln!("keychain probe: Team ID {team}, Touch ID {evaluate:?}");
+            assert_eq!(
+                evaluate,
+                Evaluate::Yes,
+                "Touch ID cannot evaluate now: the probe stops and touches nothing"
             );
+            assert_eq!(
+                status(SERVICE),
+                BiometricStatus::NotEnrolled,
+                "the app's Touch ID item exists: the probe stops and touches nothing"
+            );
+        }
+
+        /// The probe's item: added by `add`, deleted when it drops, also on a panic (R142).
+        struct ProbeItem;
+
+        impl ProbeItem {
+            fn add(secret: &[u8]) -> ProbeItem {
+                add(SERVICE, secret).expect("the add succeeds (not -34018)");
+                ProbeItem
+            }
+        }
+
+        impl Drop for ProbeItem {
+            fn drop(&mut self) {
+                let deleted = delete(SERVICE);
+                eprintln!("keychain probe: the item is deleted: {deleted:?}");
+            }
         }
 
         /// No finger needed: the add succeeds from the signed bundle (not -34018), the status
         /// sees the item without a prompt, `KeyStore::get` refuses it without a keychain call,
-        /// and the delete removes it.
+        /// a second add replaces it, and the delete removes it.
         #[test]
         #[ignore = "needs the signed bundle of apps/desktop/bundle/keychain-probe.sh"]
         fn keychain_probe_add_status_delete() {
-            let team = team_id().expect("a signed build has the Team ID entitlement");
-            eprintln!(
-                "keychain probe: Team ID {team}, Touch ID {}",
-                can_evaluate()
-            );
-            assert!(can_evaluate(), "Touch ID can evaluate on this Mac");
-            no_item_yet();
-            assert_eq!(status(SERVICE), BiometricStatus::NotEnrolled);
-            add(SERVICE, b"keychain probe").expect("the add succeeds (not -34018)");
+            require_no_item();
+            let item = ProbeItem::add(b"keychain probe");
             eprintln!("keychain probe: the add succeeded");
-            let checks = std::panic::catch_unwind(|| {
-                assert_eq!(status(SERVICE), BiometricStatus::Enrolled, "no prompt");
-                let keys = KeyStore::Keychain {
-                    service: SERVICE.into(),
-                };
-                assert!(
-                    keys.get(BIOMETRIC_LOCAL_KEY).is_err(),
-                    "only the prompt reads it"
-                );
-                // A second add replaces the item.
-                add(SERVICE, b"keychain probe 2").expect("the second add succeeds");
-            });
-            delete(SERVICE).expect("the delete succeeds");
+            assert_eq!(status(SERVICE), BiometricStatus::Enrolled, "no prompt");
+            let keys = KeyStore::Keychain {
+                service: SERVICE.into(),
+            };
+            assert!(
+                keys.get(BIOMETRIC_LOCAL_KEY).is_err(),
+                "only the prompt reads it"
+            );
+            add(SERVICE, b"keychain probe 2").expect("the second add succeeds");
+            drop(item);
             delete(SERVICE).expect("a second delete is no error");
             assert_eq!(status(SERVICE), BiometricStatus::NotEnrolled, "deleted");
-            eprintln!("keychain probe: the item is deleted");
-            if let Err(panic) = checks {
-                std::panic::resume_unwind(panic);
-            }
         }
 
         /// By hand (it waits for a finger): the read through the Touch ID prompt returns the
-        /// payload, and a second prompt does not show.
+        /// payload, with one prompt only. It prints the answer: `Err(KeyStore(.. OSStatus
+        /// -25308))` means the keychain did not take the matched context without UI (the item
+        /// stays); `Err(BiometricInvalidated)` after a real match means the read was refused with
+        /// -25293 or -25300, so every attempt would delete the enrolment (report it).
         #[test]
         #[ignore = "by hand: shows the Touch ID prompt and waits for a finger"]
         fn keychain_probe_read_shows_the_prompt() {
-            no_item_yet();
-            add(SERVICE, b"keychain probe").expect("the add succeeds");
+            require_no_item();
+            let item = ProbeItem::add(b"keychain probe");
             let mut handle =
                 open_prompt(SERVICE, "test the Touch ID item of p2pass").expect("the prompt opens");
             let answer = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("a runtime")
                 .block_on(&mut handle.result);
-            delete(SERVICE).expect("the delete succeeds");
-            let payload = answer.expect("the owner thread answers").expect("a match");
-            assert_eq!(&payload[..], b"keychain probe");
+            drop(handle);
+            drop(item);
+            let answer = answer.expect("the owner thread answers");
+            eprintln!(
+                "keychain probe: the read answered {:?}",
+                answer.as_ref().map(|payload| payload.len())
+            );
+            assert_eq!(&answer.expect("a match and a read")[..], b"keychain probe");
         }
 
-        /// Deletes the app's item only: the clean-up after a probe that did not end.
+        /// Deletes the app's item only: the clean-up after a probe that did not end. Caution: it
+        /// also deletes a real enrolment of the app.
         #[test]
         #[ignore = "deletes the app's Touch ID item"]
         fn keychain_probe_cleanup() {
@@ -809,6 +887,28 @@ mod tests {
             check_cache(&p(3, 0), 3, 0),
             Verdict::DeleteAndRequirePassword
         ));
+    }
+
+    /// R151: the boot session folds the 128 bits of `kern.bootsessionuuid` into a u64 (the two
+    /// halves XORed); anything that is not a UUID is 0, which never matches.
+    #[test]
+    fn boot_uuid_folds_to_a_session() {
+        assert_eq!(
+            boot_uuid_session("00112233-4455-6677-8899-AABBCCDDEEFF"),
+            0x0011_2233_4455_6677 ^ 0x8899_aabb_ccdd_eeff
+        );
+        assert_eq!(
+            boot_uuid_session("31d86b01-4582-4bb3-89d2-6906112e197e\n"),
+            0x31d8_6b01_4582_4bb3 ^ 0x89d2_6906_112e_197e
+        );
+        for bad in [
+            "",
+            "not a uuid",
+            "00112233-4455-6677-8899-AABBCCDDEEF",
+            "0011223344556677",
+        ] {
+            assert_eq!(boot_uuid_session(bad), 0, "{bad:?}");
+        }
     }
 
     #[test]
@@ -926,8 +1026,11 @@ mod tests {
         }
         assert!(unlocked, "Unlocked is broadcast");
 
-        // On an unlocked core: no prompt.
-        c.biometric().unlock().await.unwrap();
+        // On an unlocked core: no prompt, and no `Ok` (R148).
+        assert!(matches!(
+            c.biometric().unlock().await,
+            Err(Error::BiometricCancelled)
+        ));
         assert_eq!(ks.open_biometric_prompts(), 0);
 
         // Cancel in the prompt: still locked, the item stays, the password works.
@@ -1038,6 +1141,75 @@ mod tests {
         let _ = unlock.await;
         assert_eq!(ks.open_biometric_prompts(), 0, "the prompt closed");
         assert_eq!(c.lock_state(), LockState::Locked);
+    }
+
+    /// R148: an attempt is Ok only after a match in this attempt. On an unlocked core there is no
+    /// prompt and no `Ok`; an attempt whose core a password unlock opened while its prompt waits
+    /// is still not `Ok` without a match.
+    #[tokio::test]
+    async fn no_ok_without_a_match() {
+        let (_dir, c, ks) = enrolled();
+        c.unlock(PW).unwrap();
+        let result = ended(tokio::spawn(c.biometric().unlock())).await;
+        assert!(
+            matches!(result, Err(Error::BiometricCancelled)),
+            "{result:?}"
+        );
+        assert_eq!(ks.open_biometric_prompts(), 0, "no prompt");
+
+        c.lock();
+        let unlock = tokio::spawn(c.biometric().unlock());
+        prompt_open(&ks).await;
+        c.unlock(PW).unwrap();
+        assert!(ks.answer_biometric_prompt(false));
+        let result = ended(unlock).await;
+        assert!(
+            matches!(result, Err(Error::BiometricCancelled)),
+            "{result:?}"
+        );
+    }
+
+    /// R149 (spec §2, ADR 0010: the password after the OS biometric lockout): a lockout deletes
+    /// the item, whether a status read or an attempt sees it; when the OS enables Touch ID again,
+    /// it is `NotEnrolled`, and no attempt unlocks without a new enrolment.
+    #[tokio::test]
+    async fn lockout_deletes_the_item_and_needs_a_new_enrolment() {
+        let (_dir, c, ks) = enrolled();
+        ks.set_biometric_lockout(true);
+        assert_eq!(c.biometric().status(), BiometricStatus::LockedOut);
+        assert!(item(&ks).is_none(), "the status read deleted the item");
+        assert_eq!(c.biometric().status(), BiometricStatus::Unavailable);
+        ks.set_biometric_lockout(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::NotEnrolled);
+        let unlock = tokio::spawn(c.biometric().unlock());
+        prompt_open(&ks).await;
+        assert!(ks.answer_biometric_prompt(true));
+        let result = ended(unlock).await;
+        assert!(
+            matches!(result, Err(Error::BiometricInvalidated)),
+            "{result:?}"
+        );
+        assert_eq!(c.lock_state(), LockState::Locked);
+
+        // An attempt sees the lockout: the item goes, the password is needed.
+        c.unlock(PW).unwrap();
+        c.biometric().enroll().unwrap();
+        c.lock();
+        ks.set_biometric_lockout(true);
+        let result = ended(tokio::spawn(c.biometric().unlock())).await;
+        assert!(
+            matches!(result, Err(Error::BiometricInvalidated)),
+            "{result:?}"
+        );
+        assert!(item(&ks).is_none(), "the attempt deleted the item");
+        assert!(matches!(
+            c.biometric().enroll(),
+            Err(Error::BiometricUnavailable | Error::Locked)
+        ));
+        ks.set_biometric_lockout(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::NotEnrolled);
+        assert_eq!(c.lock_state(), LockState::Locked);
+        c.unlock(PW).unwrap();
     }
 
     #[tokio::test]
