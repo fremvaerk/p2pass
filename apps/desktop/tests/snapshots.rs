@@ -2774,13 +2774,31 @@ fn one_field(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
     Ok(field.clone())
 }
 
-/// No element of `app` exposes `SECRET`; each of `fields` has a value without it. Returns a
-/// note: the value of each field, and what the inner `TextInput`s expose.
+/// No element of `app` exposes `SECRET`; each of `fields` has a value without it; and every
+/// `TextInput` of the window is the inner input of one of `fields` (the lock and onboarding pages
+/// have no other input). Returns a note: the value of each field, and what the inner `TextInput`s
+/// expose.
 fn assert_hidden(app: &AppWindow, fields: &[&ElementHandle]) -> Result<String, String> {
+    let note = assert_fields_hidden(app, fields)?;
+    let inputs = ElementHandle::find_by_element_type_name(app, "TextInput").count();
+    if inputs != fields.len() {
+        return Err(format!(
+            "{inputs} TextInput elements for {} fields",
+            fields.len()
+        ));
+    }
+    Ok(note)
+}
+
+/// `assert_hidden` for password fields on a page with other inputs (Task 11 review M6: the three
+/// fields of "Change master password" over the main window): no element exposes `SECRET`, each
+/// field's value is without it, and each field has exactly one inner `TextInput`, with the role
+/// `none` and no value (the field is the accessible node).
+fn assert_fields_hidden(app: &AppWindow, fields: &[&ElementHandle]) -> Result<String, String> {
     let mut values = Vec::new();
     for field in fields {
         let value = field.accessible_value();
-        if value.as_deref() == Some(SECRET) || value.as_ref().is_some_and(|v| v.contains(SECRET)) {
+        if value.as_ref().is_some_and(|v| v.contains(SECRET)) {
             return Err(format!(
                 "the accessible value of {:?} is {value:?}",
                 field.accessible_label()
@@ -2806,15 +2824,19 @@ fn assert_hidden(app: &AppWindow, fields: &[&ElementHandle]) -> Result<String, S
             }
         }
     }
-    let inputs: Vec<_> = ElementHandle::find_by_element_type_name(app, "TextInput").collect();
-    if inputs.len() != fields.len() {
-        return Err(format!(
-            "{} TextInput elements for {} fields",
-            inputs.len(),
-            fields.len()
-        ));
-    }
-    for input in &inputs {
+    let mut inner = 0;
+    for field in fields {
+        let inputs = field
+            .query_descendants()
+            .match_type_name("TextInput")
+            .find_all();
+        let [input] = inputs.as_slice() else {
+            return Err(format!(
+                "{} inner TextInput elements in {:?}",
+                inputs.len(),
+                field.accessible_label()
+            ));
+        };
         if input.accessible_role() != Some(AccessibleRole::None)
             || input.accessible_value().is_some()
         {
@@ -2824,13 +2846,13 @@ fn assert_hidden(app: &AppWindow, fields: &[&ElementHandle]) -> Result<String, S
                 input.accessible_value()
             ));
         }
+        inner += 1;
     }
     Ok(format!(
-        "field values {}, {} elements without the text, {} inner TextInput with role none and \
+        "field values {}, {} elements without the text, {inner} inner TextInput with role none and \
          no value",
         values.join(" "),
-        elements.len(),
-        inputs.len()
+        elements.len()
     ))
 }
 
@@ -5567,10 +5589,13 @@ fn change_password_fields_reach_the_callback_and_clear() -> Result<String, Strin
         type_text(&app, "hunter2-new");
         press(&app, Key::Return);
         type_text(&app, "hunter2-again");
-        let exposed = exposing(&app, &["hunter2"]);
-        if exposed > 0 {
-            return Err(format!("{exposed} elements expose a typed password"));
-        }
+        // R8 (review M6): the full check of the three fields.
+        let fields = [
+            current.clone(),
+            one_field(&app, "New master password")?,
+            one_field(&app, "Confirm new master password")?,
+        ];
+        assert_fields_hidden(&app, &fields.iter().collect::<Vec<_>>())?;
         press(&app, Key::Return);
         one_button(&app, "Change password")?.invoke_accessible_default_action();
         settle();

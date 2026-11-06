@@ -78,6 +78,8 @@ export component Sheet inherits Rectangle {
         root.end-reached = true;
         end-stop.focus();
     }
+    // The sheet itself has the keyboard: its own scope, or the end stop that a walk reached.
+    property <bool> on-sheet: keys.has-focus || (end-stop.has-focus && !root.end-reached);
     // The card's focus ring: a wrap stop has the keyboard.
     property <bool> ring: card.has-focus || (end-stop.has-focus && root.end-reached);
 
@@ -94,7 +96,7 @@ export component Sheet inherits Rectangle {
             }
             // R131: the sheet itself has the keyboard: the chain starts at a wrap stop, never in
             // the window behind.
-            if (self.has-focus || (end-stop.has-focus && !root.end-reached)) && (event.text == Key.Tab || event.text == Key.Backtab) {
+            if root.on-sheet && (event.text == Key.Tab || event.text == Key.Backtab) {
                 if event.modifiers.shift || event.text == Key.Backtab {
                     root.focus-end();
                 } else {

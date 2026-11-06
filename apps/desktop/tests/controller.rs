@@ -6567,7 +6567,9 @@ fn invite_and_join_by_string_end_to_end() {
         |c| vault_ids(c) == [work] && c.ui.selected_vault == Some(work),
         WAIT,
     );
-    // A's Settings → Devices shows the new member (its `VaultsChanged`).
+    // A's Settings → Devices (opened after Allow: R123 refuses it under the invite sheet) lists the
+    // new member. The reload on `VaultsChanged` while the sheet is open is the subject of
+    // `devices_reload_only_while_open`.
     let member = |text: &str, detail: &str| DeviceRowVm {
         text: text.into(),
         detail: detail.into(),
