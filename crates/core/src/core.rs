@@ -409,6 +409,10 @@ struct Inner {
     identity: DeviceIdentity,
     /// True once the devices row has a salt. Cached so `lock_state` never reads SQLite.
     set_up: AtomicBool,
+    /// The "Touch ID lockout pending" marker of the `settings` table (R179, `biometric.rs`),
+    /// cached so a Touch ID attempt checks it without a store read. Set and cleared only with
+    /// the stored marker.
+    lockout_pending: AtomicBool,
     state: RwLock<Option<Arc<Unlocked>>>,
     /// Bumped by every `lock()` that ends an unlocked session.
     epoch: AtomicU64,
@@ -467,6 +471,7 @@ impl Core {
             store.tx(|tx| Store::set_peer_id(tx, identity.peer_id()))?;
         }
         let setup = store.device_setup()?;
+        let lockout_pending = crate::biometric::lockout_marker_set(&store);
         let hlc = HlcState::new(store.load_clock()?);
         drop_stale_biometric_cache(&cfg.keystore, setup.as_ref().map(|s| s.key_generation));
         let (lock_tx, _) = watch::channel(0);
@@ -481,6 +486,7 @@ impl Core {
                 hlc: Mutex::new(hlc),
                 identity,
                 set_up: AtomicBool::new(setup.is_some()),
+                lockout_pending: AtomicBool::new(lockout_pending),
                 state: RwLock::new(None),
                 epoch: AtomicU64::new(0),
                 lock_requests: AtomicU64::new(0),
@@ -888,6 +894,11 @@ impl Core {
 
     pub(crate) fn keystore(&self) -> &KeyStore {
         &self.inner.cfg.keystore
+    }
+
+    /// The cached "Touch ID lockout pending" marker (R179, `biometric.rs`).
+    pub(crate) fn lockout_pending_flag(&self) -> &AtomicBool {
+        &self.inner.lockout_pending
     }
 
     pub(crate) fn identity(&self) -> &DeviceIdentity {

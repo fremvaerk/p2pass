@@ -688,6 +688,12 @@ impl Store {
         Ok(())
     }
 
+    /// Removes the device setting `key`; a missing one is not an error.
+    pub fn delete_setting(tx: &Transaction, key: &str) -> Result<()> {
+        tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     // --- clock ---
 
     /// The last stored hybrid logical clock value; zero if none was saved.

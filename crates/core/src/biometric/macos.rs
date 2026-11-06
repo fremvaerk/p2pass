@@ -20,7 +20,7 @@ use objc2_security::{
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::{BiometricStatus, OwnerMsg, PromptHandle};
+use super::{BiometricStatus, LockoutDelete, LockoutReport, OwnerMsg, PromptHandle, StatusRead};
 use crate::core::BIOMETRIC_LOCAL_KEY;
 use crate::{Error, Result};
 
@@ -157,27 +157,47 @@ fn can_evaluate() -> Evaluate {
     })
 }
 
-/// `BiometricApi::status` for the keychain of `service`; no UI. A lockout deletes the item
-/// (R149; the delete needs no Touch ID): `LockedOut` when there was one.
-pub(crate) fn status(service: &str) -> BiometricStatus {
+/// The status read of the keychain of `service` (`KeyStore::biometric_status`); no UI. A lockout
+/// deletes the item (R149; the delete needs no Touch ID) and reports what the delete found
+/// (R179).
+pub(crate) fn status(service: &str) -> StatusRead {
     let Some(item) = Item::new(service) else {
-        return BiometricStatus::Unavailable;
+        return StatusRead::Status(BiometricStatus::Unavailable);
     };
     match can_evaluate() {
         Evaluate::Yes => {}
-        Evaluate::LockedOut => {
-            return match delete_item(&item) {
-                Ok(true) => BiometricStatus::LockedOut,
-                Ok(false) => BiometricStatus::Unavailable,
-                Err(e) => {
-                    // R158: no user text (R85); a manual run can see it.
-                    eprintln!("p2pass: the Touch ID item did not delete in a lockout: {e}");
-                    BiometricStatus::Unavailable
-                }
-            };
-        }
-        Evaluate::No => return BiometricStatus::Unavailable,
+        Evaluate::LockedOut => return StatusRead::LockedOut(lockout_delete(&item)),
+        Evaluate::No => return StatusRead::Status(BiometricStatus::Unavailable),
     }
+    StatusRead::Status(match item_exists(&item) {
+        Some(true) => BiometricStatus::Enrolled,
+        Some(false) => BiometricStatus::NotEnrolled,
+        None => BiometricStatus::Unavailable,
+    })
+}
+
+/// The delete of the OS lockout (R149) and what it found (R179). A failed delete asks whether the
+/// item exists; when the query cannot tell, it counts as an item (the safe side: the core keeps
+/// its marker, and the master password is needed).
+fn lockout_delete(item: &Item) -> LockoutDelete {
+    match delete_item(item) {
+        Ok(true) => LockoutDelete::Deleted,
+        Ok(false) => LockoutDelete::NoItem,
+        Err(e) => {
+            // R158: no user text (R85); a manual run can see it.
+            eprintln!("p2pass: the Touch ID item did not delete in a lockout: {e}");
+            if item_exists(item) == Some(false) {
+                LockoutDelete::NoItem
+            } else {
+                LockoutDelete::Failed
+            }
+        }
+    }
+}
+
+/// Whether the item exists: an attributes query with a context that allows no UI, so no prompt.
+/// `None` when the query fails (`errSecMissingEntitlement`, -34018, and every other failure).
+fn item_exists(item: &Item) -> Option<bool> {
     autoreleasepool(|_| {
         let ctx = quiet_context();
         // SAFETY: Security constants (immutable statics).
@@ -200,10 +220,10 @@ pub(crate) fn status(service: &str) -> BiometricStatus {
         drop(owned(result));
         match status {
             // The item exists; reading its data would need Touch ID.
-            SUCCESS | INTERACTION_NOT_ALLOWED => BiometricStatus::Enrolled,
-            ITEM_NOT_FOUND => BiometricStatus::NotEnrolled,
+            SUCCESS | INTERACTION_NOT_ALLOWED => Some(true),
+            ITEM_NOT_FOUND => Some(false),
             // errSecMissingEntitlement (-34018) and every other failure.
-            _ => BiometricStatus::Unavailable,
+            _ => None,
         }
     })
 }
@@ -261,8 +281,13 @@ fn delete_item(item: &Item) -> Result<bool> {
     }
 }
 
-/// Opens the prompt of one attempt: a new owner thread that owns its `LAContext` (R15).
-pub(crate) fn open_prompt(service: &str, reason: &str) -> Result<PromptHandle> {
+/// Opens the prompt of one attempt: a new owner thread that owns its `LAContext` (R15). A lockout
+/// reply calls `report` on that thread (R179).
+pub(crate) fn open_prompt(
+    service: &str,
+    reason: &str,
+    report: LockoutReport,
+) -> Result<PromptHandle> {
     // No entitlement: no prompt for an item that cannot exist.
     team_id().ok_or(Error::BiometricUnavailable)?;
     let (result_tx, result) = oneshot::channel();
@@ -272,7 +297,7 @@ pub(crate) fn open_prompt(service: &str, reason: &str) -> Result<PromptHandle> {
     std::thread::Builder::new()
         .name("p2pass-touch-id".into())
         .spawn(move || {
-            let answer = autoreleasepool(|_| owner(&service, &reason, reply, &inbox));
+            let answer = autoreleasepool(|_| owner(&service, &reason, reply, &inbox, report));
             // The future has gone when the send fails (a lock came first).
             let _ = result_tx.send(answer);
         })
@@ -283,12 +308,14 @@ pub(crate) fn open_prompt(service: &str, reason: &str) -> Result<PromptHandle> {
 /// The owner thread: it creates the context, starts the evaluation and waits on its one
 /// channel. `Cancel` invalidates the context (the prompt closes; the reply then comes with
 /// `LAErrorAppCancel`); a match reads the item with the same context; any other reply is
-/// the mapped error. It returns once it has an answer; the context is released with it.
+/// the mapped error; the lockout deletes the item and gives `report` what the delete found
+/// (R179), before the answer. It returns once it has an answer; the context is released with it.
 fn owner(
     service: &str,
     reason: &str,
     reply: mpsc::Sender<OwnerMsg>,
     inbox: &mpsc::Receiver<OwnerMsg>,
+    report: LockoutReport,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let item = Item::new(service).ok_or(Error::BiometricUnavailable)?;
     // SAFETY: a new context, used on this thread only.
@@ -321,24 +348,21 @@ fn owner(
         inbox,
         // SAFETY: `ctx` is this thread's; invalidate ends its evaluation.
         || unsafe { ctx.invalidate() },
-        || {
-            if let Err(e) = delete_item(&item) {
-                eprintln!("p2pass: the Touch ID item did not delete after a lockout: {e}");
-            }
-        },
+        || report(lockout_delete(&item)),
         || read(&item, &ctx),
     )
 }
 
 /// The owner's wait on its one channel (R158: no `LAContext` here, so a test drives it).
-/// `Cancel` calls `invalidate` once; a reply ends the wait. The OS lockout calls `delete` first,
-/// also after a `Cancel` (R149, R158: a cancelled attempt must not keep an item that the device
-/// password could bring back); then a cancelled attempt ends `BiometricCancelled` and never uses a
-/// match; else a match calls `read`, and any other reply is the mapped error.
+/// `Cancel` calls `invalidate` once; a reply ends the wait. The OS lockout calls `delete` first
+/// (the delete and its report to the core, R179), also after a `Cancel` (R149, R158: a cancelled
+/// attempt must not keep an item that the device password could bring back); then a cancelled
+/// attempt ends `BiometricCancelled` and never uses a match; else a match calls `read`, and any
+/// other reply is the mapped error.
 fn wait_for_answer(
     inbox: &mpsc::Receiver<OwnerMsg>,
     invalidate: impl Fn(),
-    delete: impl Fn(),
+    delete: impl FnOnce(),
     read: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let mut cancelled = false;
@@ -463,7 +487,7 @@ mod tests {
         );
         assert_eq!(
             status(SERVICE),
-            BiometricStatus::NotEnrolled,
+            StatusRead::Status(BiometricStatus::NotEnrolled),
             "the app's Touch ID item exists: the probe stops and touches nothing"
         );
     }
@@ -494,7 +518,11 @@ mod tests {
         require_no_item();
         let item = ProbeItem::add(b"keychain probe");
         eprintln!("keychain probe: the add succeeded");
-        assert_eq!(status(SERVICE), BiometricStatus::Enrolled, "no prompt");
+        assert_eq!(
+            status(SERVICE),
+            StatusRead::Status(BiometricStatus::Enrolled),
+            "no prompt"
+        );
         let keys = KeyStore::Keychain {
             service: SERVICE.into(),
         };
@@ -505,7 +533,11 @@ mod tests {
         add(SERVICE, b"keychain probe 2").expect("the second add succeeds");
         drop(item);
         delete(SERVICE).expect("a second delete is no error");
-        assert_eq!(status(SERVICE), BiometricStatus::NotEnrolled, "deleted");
+        assert_eq!(
+            status(SERVICE),
+            StatusRead::Status(BiometricStatus::NotEnrolled),
+            "deleted"
+        );
     }
 
     /// By hand (it waits for a finger): the read through the Touch ID prompt returns the
@@ -518,8 +550,12 @@ mod tests {
     fn keychain_probe_read_shows_the_prompt() {
         require_no_item();
         let item = ProbeItem::add(b"keychain probe");
-        let mut handle =
-            open_prompt(SERVICE, "test the Touch ID item of p2pass").expect("the prompt opens");
+        let mut handle = open_prompt(
+            SERVICE,
+            "test the Touch ID item of p2pass",
+            Box::new(|found| eprintln!("keychain probe: a lockout, the delete found {found:?}")),
+        )
+        .expect("the prompt opens");
         let answer = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("a runtime")
@@ -540,7 +576,10 @@ mod tests {
     #[ignore = "deletes the app's Touch ID item"]
     fn keychain_probe_cleanup() {
         delete(SERVICE).expect("the delete succeeds");
-        assert_ne!(status(SERVICE), BiometricStatus::Enrolled);
+        assert_ne!(
+            status(SERVICE),
+            StatusRead::Status(BiometricStatus::Enrolled)
+        );
     }
 
     /// The owner's wait (R158) with its message order, and what it called.

@@ -11,6 +11,14 @@
 //! deletes the item, R149, so the device password that ends the lockout does not bring Touch ID
 //! back without the master password).
 //!
+//! R179: a lockout that finds an item of p2pass sets a persistent "Touch ID lockout pending"
+//! marker in the `settings` table (plaintext, written while locked like the auto-lock setting),
+//! also when the delete fails. The backend has no store, so it reports what its delete found
+//! (`LockoutDelete`: the status read returns it, a prompt calls its `LockoutReport`), and the
+//! core writes the marker before it returns its result. While the marker is set, no attempt
+//! shows a prompt (it deletes again and refuses), the status is never `Enrolled`, and `enroll`
+//! refuses; the status read that finds the item gone says `LockedOut` once and clears it.
+//!
 //! An unlock is one prompt (SQ8: one `LAContext` per attempt, which shows the prompt, reads the
 //! item and is the one `invalidate()` reaches). `LAContext` is not `Send`
 //! (objc2-local-authentication-0.3.2 `src/generated/LAContext.rs:198` declares no `Send` or
@@ -24,10 +32,13 @@ use std::future::Future;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
+use std::sync::atomic::Ordering;
+
 use crate::codec::{from_canonical, to_canonical_zeroizing};
 use crate::core::{BIOMETRIC_LOCAL_KEY, BiometricCachePayload, Core};
 use crate::crypto::{LocalKey, verify_password_check};
 use crate::keystore::KeyStore;
+use crate::store::Store;
 use crate::{Error, Result};
 
 /// Whether Touch ID can unlock this device (`BiometricApi::status`).
@@ -42,9 +53,48 @@ pub enum BiometricStatus {
     /// changed set of fingers.
     Enrolled,
     /// This read found Touch ID locked out by the OS (too many failed matches) and deleted the
-    /// item (R149): the master password is needed, and Touch ID must be set up again once the OS
-    /// enables it. Show it as `Unavailable`; the next reads say `Unavailable` until then.
+    /// item (R149), or found gone the item of an earlier lockout (the marker of R179: a delete
+    /// that failed, or an attempt's lockout): the master password is needed, and Touch ID must be
+    /// set up again once the OS enables it. Show it as `Unavailable`; the next reads say
+    /// `Unavailable` until then. One read says it per lockout.
     LockedOut,
+}
+
+/// What the delete of an OS lockout found (R149, R179): the backend reports it to the core.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LockoutDelete {
+    /// The delete removed the item.
+    Deleted,
+    /// There was no item of p2pass: nothing to protect (the lockout is system-wide; another
+    /// app's prompt can cause it).
+    NoItem,
+    /// The delete failed, and the item exists (or a query could not tell: the safe side).
+    Failed,
+}
+
+/// The status read of a backend (`KeyStore::biometric_status`); the core maps it to a
+/// `BiometricStatus` (`Core::read_biometric_status`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StatusRead {
+    /// No lockout: `Unavailable`, `NotEnrolled` or `Enrolled`.
+    Status(BiometricStatus),
+    /// The OS lockout, and what its delete found.
+    LockedOut(LockoutDelete),
+}
+
+/// How a prompt reports the OS lockout to the core (R179): called at most once, with what the
+/// delete found, before the attempt's answer, also when a lock cancelled the attempt first (the
+/// reply to the cancel is the lockout, R158). The macOS backend calls it on the prompt's owner
+/// thread, which is neither the UI thread nor an async worker.
+pub(crate) type LockoutReport = Box<dyn FnOnce(LockoutDelete) + Send + 'static>;
+
+/// The `settings` key of the "Touch ID lockout pending" marker (R179). Present: set.
+const LOCKOUT_PENDING: &str = "touch_id_lockout_pending";
+
+/// Whether the store holds the marker (`Core::open`). A read that fails counts as set: Touch ID
+/// then needs the password (the safe side).
+pub(crate) fn lockout_marker_set(store: &Store) -> bool {
+    !matches!(store.setting(LOCKOUT_PENDING), Ok(None))
 }
 
 /// Touch ID unlock (`Core::biometric`).
@@ -63,20 +113,30 @@ impl Core {
 
 impl BiometricApi<'_> {
     /// Whether Touch ID can unlock (no prompt; a keychain query). Call it off the UI thread.
+    ///
+    /// R179: while the lockout marker is set, it deletes the item again: `Unavailable` while the
+    /// delete fails; once the item is gone, `LockedOut`, and only this read clears the marker (so
+    /// the desktop's re-enrol obligation, R150, always gets its `LockedOut`, R164).
     pub fn status(&self) -> BiometricStatus {
-        self.core.keystore().biometric_status()
+        if self.core.lockout_pending() {
+            return self.core.retry_lockout_delete();
+        }
+        self.core.read_biometric_status()
     }
 
     /// Stores the local key for Touch ID (§4.1): deletes any old item, then adds one with the
     /// current key generation and boot session. Needs the unlocked state (`Error::Locked`);
     /// `Error::BiometricUnavailable` when the status is `Unavailable` or `LockedOut`, or the boot
-    /// session does not read.
+    /// session does not read. R179: also while the lockout marker is set (an item may survive;
+    /// and the next status read would delete a new one).
     pub fn enroll(&self) -> Result<()> {
         let keys = self.core.keystore();
-        if !matches!(
-            keys.biometric_status(),
-            BiometricStatus::NotEnrolled | BiometricStatus::Enrolled
-        ) {
+        if self.core.lockout_pending()
+            || !matches!(
+                self.core.read_biometric_status(),
+                BiometricStatus::NotEnrolled | BiometricStatus::Enrolled
+            )
+        {
             return Err(Error::BiometricUnavailable);
         }
         let boot_session = boot_session();
@@ -116,7 +176,9 @@ impl BiometricApi<'_> {
     /// `Error::BiometricCancelled`, or `Error::Locked` when the match came first. Cancel in the
     /// prompt is `BiometricCancelled`. `BiometricInvalidated`: a reboot, another key
     /// generation, a cached key that fails the password check, a changed set of fingers or the
-    /// OS lockout (the item is deleted each time, R149); the password is needed.
+    /// OS lockout (the item is deleted each time, R149); the password is needed. R179: while the
+    /// lockout marker is set, it shows no prompt: it deletes the item again (the blocking pool)
+    /// and returns `BiometricInvalidated`, whatever the delete gives.
     /// `BiometricUnavailable`: no Touch ID, or the match failed. On a core that is unlocked when
     /// the future runs, it shows no prompt and returns `BiometricCancelled` (no match, so no
     /// `Ok`); a core that another unlock opens while the prompt waits still needs the match.
@@ -134,7 +196,18 @@ impl BiometricApi<'_> {
             if watch.has_changed().unwrap_or(true) {
                 return Err(Error::BiometricCancelled);
             }
-            let prompt = core.keystore().open_biometric_prompt(REASON)?;
+            // R179: an item of an earlier lockout may survive: no prompt, the password.
+            if core.lockout_pending() {
+                let retry = core.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    retry.keystore().delete(BIOMETRIC_LOCAL_KEY)
+                })
+                .await;
+                return Err(Error::BiometricInvalidated);
+            }
+            let reporter = core.clone();
+            let report: LockoutReport = Box::new(move |found| reporter.note_lockout(found));
+            let prompt = core.keystore().open_biometric_prompt(REASON, report)?;
             let item = prompt.answer(&mut watch, core.keystore()).await?;
             // The key install reads the store and decrypts the index: the blocking pool, not
             // the async worker that polls this future.
@@ -151,6 +224,66 @@ impl BiometricApi<'_> {
 }
 
 impl Core {
+    /// R179: the "Touch ID lockout pending" marker is set.
+    pub(crate) fn lockout_pending(&self) -> bool {
+        self.lockout_pending_flag().load(Ordering::SeqCst)
+    }
+
+    /// R179: a backend found the OS lockout, and its delete found `found`. An item of p2pass
+    /// (deleted now, or still there) sets the marker; no item sets nothing. A marker that does
+    /// not save is still kept in memory: this process refuses Touch ID until a status read finds
+    /// the item gone.
+    pub(crate) fn note_lockout(&self, found: LockoutDelete) {
+        if found == LockoutDelete::NoItem {
+            return;
+        }
+        self.lockout_pending_flag().store(true, Ordering::SeqCst);
+        if let Err(e) = self
+            .store()
+            .tx(|tx| Store::set_setting(tx, LOCKOUT_PENDING, "1"))
+        {
+            eprintln!("p2pass: the Touch ID lockout marker did not save: {e}");
+        }
+    }
+
+    /// The backend's status read, with its lockout mapped (R149, R179): a lockout that deleted
+    /// the item is `LockedOut` (this read learns of it and ends it: no marker to keep); one with
+    /// no item is `Unavailable`; one whose delete failed sets the marker and is `Unavailable`.
+    pub(crate) fn read_biometric_status(&self) -> BiometricStatus {
+        match self.keystore().biometric_status() {
+            StatusRead::Status(status) => status,
+            StatusRead::LockedOut(LockoutDelete::Deleted) => BiometricStatus::LockedOut,
+            StatusRead::LockedOut(LockoutDelete::NoItem) => BiometricStatus::Unavailable,
+            StatusRead::LockedOut(found @ LockoutDelete::Failed) => {
+                self.note_lockout(found);
+                BiometricStatus::Unavailable
+            }
+        }
+    }
+
+    /// R179: the status while the marker is set. The item is deleted again: `Unavailable` while
+    /// that fails; once it is gone, the marker is cleared (stored first, then the cache) and the
+    /// read says `LockedOut`. A clear that does not save keeps the marker for the next read.
+    fn retry_lockout_delete(&self) -> BiometricStatus {
+        if let Err(e) = self.keystore().delete(BIOMETRIC_LOCAL_KEY) {
+            eprintln!("p2pass: the Touch ID item of a lockout did not delete: {e}");
+            return BiometricStatus::Unavailable;
+        }
+        match self
+            .store()
+            .tx(|tx| Store::delete_setting(tx, LOCKOUT_PENDING))
+        {
+            Ok(()) => {
+                self.lockout_pending_flag().store(false, Ordering::SeqCst);
+                BiometricStatus::LockedOut
+            }
+            Err(e) => {
+                eprintln!("p2pass: the Touch ID lockout marker did not clear: {e}");
+                BiometricStatus::Unavailable
+            }
+        }
+    }
+
     /// After a match: the item's payload `item` unlocks when `check_cache` says `Use` and its key
     /// passes the stored password check; otherwise the item is deleted (best effort) and the
     /// password is needed. `requests` is the lock count read when the unlock was called.
@@ -258,9 +391,14 @@ pub(crate) enum Prompt {
     #[cfg(target_os = "macos")]
     LocalAuthentication(PromptHandle),
     /// The test double of `MemoryKeyStore` (`testutil`): `true` is a matching finger, `false`
-    /// (or a dropped sender) Cancel in the prompt.
+    /// (or a dropped sender) Cancel in the prompt. `report` is the core's (R179): a lock while
+    /// the double has Touch ID locked out gets the lockout as the reply to its cancel, as on
+    /// macOS (R158).
     #[cfg(any(test, feature = "testutil"))]
-    Manual(tokio::sync::oneshot::Receiver<bool>),
+    Manual {
+        answer: tokio::sync::oneshot::Receiver<bool>,
+        report: LockoutReport,
+    },
 }
 
 impl Prompt {
@@ -287,9 +425,16 @@ impl Prompt {
                 answer = &mut handle.result => answer.unwrap_or(Err(Error::BiometricUnavailable)),
             },
             #[cfg(any(test, feature = "testutil"))]
-            Prompt::Manual(answer) => tokio::select! {
+            Prompt::Manual { answer, report } => tokio::select! {
                 biased;
-                _ = watch.changed() => Err(Error::BiometricCancelled),
+                _ = watch.changed() => {
+                    if let KeyStore::Memory(double) = keys
+                        && let Some(found) = double.lockout_reply()
+                    {
+                        report(found);
+                    }
+                    Err(Error::BiometricCancelled)
+                }
                 matched = answer => match matched {
                     Ok(true) => keys
                         .get(BIOMETRIC_LOCAL_KEY)?
@@ -341,7 +486,7 @@ mod tests {
 
     use super::*;
     use crate::keystore::MemoryKeyStore;
-    use crate::testutil::core_in;
+    use crate::testutil::{core_in, reopen};
     use crate::{CoreEvent, LockState};
 
     const PW: &str = "correct horse";
@@ -692,9 +837,134 @@ mod tests {
             Err(Error::BiometricUnavailable | Error::Locked)
         ));
         ks.set_biometric_lockout(false);
+        // R179, R164: the attempt's lockout set the marker: one `LockedOut`, then `NotEnrolled`.
+        assert_eq!(c.biometric().status(), BiometricStatus::LockedOut);
         assert_eq!(c.biometric().status(), BiometricStatus::NotEnrolled);
         assert_eq!(c.lock_state(), LockState::Locked);
         c.unlock(PW).unwrap();
+    }
+
+    /// R179 (Codex final review 3): a lockout whose delete fails leaves a persistent marker in
+    /// core. Once the OS ends the lockout, the surviving item does not make the status `Enrolled`,
+    /// and no attempt can unlock with it: the attempt retries the delete and refuses with no
+    /// prompt; `enroll` refuses. The marker survives a reopen. When the delete works again, one
+    /// read says `LockedOut` (and clears the marker), then `NotEnrolled`.
+    #[tokio::test]
+    async fn a_lockout_whose_delete_fails_needs_the_password_until_the_item_is_gone() {
+        let (dir, c, ks) = enrolled();
+        ks.set_biometric_delete_fails(true);
+        ks.set_biometric_lockout(true);
+        assert_eq!(c.biometric().status(), BiometricStatus::Unavailable);
+        assert!(item(&ks).is_some(), "the delete failed");
+        // The device password ends the lockout; the item is still there.
+        ks.set_biometric_lockout(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::Unavailable);
+        let result = ended(tokio::spawn(c.biometric().unlock())).await;
+        assert!(
+            matches!(result, Err(Error::BiometricInvalidated)),
+            "{result:?}"
+        );
+        assert_eq!(ks.open_biometric_prompts(), 0, "no prompt");
+        assert_eq!(c.lock_state(), LockState::Locked);
+        c.unlock(PW).unwrap();
+        assert!(matches!(
+            c.biometric().enroll(),
+            Err(Error::BiometricUnavailable)
+        ));
+        c.lock();
+
+        // A restart keeps the marker.
+        drop(c);
+        let c = reopen(dir.path(), &ks);
+        assert_eq!(c.biometric().status(), BiometricStatus::Unavailable);
+        let result = ended(tokio::spawn(c.biometric().unlock())).await;
+        assert!(
+            matches!(result, Err(Error::BiometricInvalidated)),
+            "{result:?}"
+        );
+        assert_eq!(ks.open_biometric_prompts(), 0, "no prompt");
+
+        // The delete works again.
+        ks.set_biometric_delete_fails(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::LockedOut);
+        assert!(item(&ks).is_none());
+        assert_eq!(c.biometric().status(), BiometricStatus::NotEnrolled);
+        c.unlock(PW).unwrap();
+        c.biometric().enroll().unwrap();
+        assert_eq!(c.biometric().status(), BiometricStatus::Enrolled);
+    }
+
+    /// R179: an attempt that meets the lockout, whose delete fails, sets the marker too: after
+    /// the lockout the status is not `Enrolled` and the next attempt refuses with no prompt.
+    #[tokio::test]
+    async fn an_attempt_in_a_lockout_whose_delete_fails_sets_the_marker() {
+        let (_dir, c, ks) = enrolled();
+        ks.set_biometric_delete_fails(true);
+        ks.set_biometric_lockout(true);
+        let result = ended(tokio::spawn(c.biometric().unlock())).await;
+        assert!(
+            matches!(result, Err(Error::BiometricInvalidated)),
+            "{result:?}"
+        );
+        assert!(item(&ks).is_some(), "the delete failed");
+        ks.set_biometric_lockout(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::Unavailable);
+        let result = ended(tokio::spawn(c.biometric().unlock())).await;
+        assert!(
+            matches!(result, Err(Error::BiometricInvalidated)),
+            "{result:?}"
+        );
+        assert_eq!(ks.open_biometric_prompts(), 0, "no prompt");
+        ks.set_biometric_delete_fails(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::LockedOut);
+        assert_eq!(c.biometric().status(), BiometricStatus::NotEnrolled);
+        assert_eq!(c.lock_state(), LockState::Locked);
+        c.unlock(PW).unwrap();
+    }
+
+    /// R179, R164: a lock cancels the prompt, and the reply that comes is the lockout (it deletes
+    /// the item, R158): the attempt ends `BiometricCancelled`, and the next status read says
+    /// `LockedOut` once, so the desktop gets its re-enrol obligation (R150).
+    #[tokio::test]
+    async fn a_cancel_then_a_lockout_reply_gives_one_locked_out() {
+        let (_dir, c, ks) = enrolled();
+        let unlock = tokio::spawn(c.biometric().unlock());
+        prompt_open(&ks).await;
+        ks.set_biometric_lockout(true);
+        c.lock();
+        let result = ended(unlock).await;
+        assert!(
+            matches!(result, Err(Error::BiometricCancelled)),
+            "{result:?}"
+        );
+        assert!(item(&ks).is_none(), "the lockout reply deleted the item");
+        ks.set_biometric_lockout(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::LockedOut);
+        assert_eq!(c.biometric().status(), BiometricStatus::NotEnrolled);
+    }
+
+    /// R179: the OS lockout is system-wide (another app's prompt can cause it). With no item of
+    /// p2pass there is nothing to delete: no marker, `Unavailable` during the lockout and
+    /// `NotEnrolled` after it, never `LockedOut`.
+    #[tokio::test]
+    async fn a_lockout_with_no_item_sets_no_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, ks, _) = core_in(dir.path());
+        ks.set_biometric_available(true);
+        c.setup(PW).unwrap();
+        c.lock();
+        ks.set_biometric_lockout(true);
+        assert_eq!(c.biometric().status(), BiometricStatus::Unavailable);
+        let result = ended(tokio::spawn(c.biometric().unlock())).await;
+        assert!(
+            matches!(result, Err(Error::BiometricInvalidated)),
+            "{result:?}"
+        );
+        ks.set_biometric_lockout(false);
+        assert_eq!(c.biometric().status(), BiometricStatus::NotEnrolled);
+        c.unlock(PW).unwrap();
+        c.biometric().enroll().unwrap();
+        assert_eq!(c.biometric().status(), BiometricStatus::Enrolled);
     }
 
     #[tokio::test]

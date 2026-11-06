@@ -9987,6 +9987,53 @@ fn a_lockout_offers_touch_id_again_after_the_password() {
     assert!(!rig.guard(d).touch_id_offer_pending());
 }
 
+/// R179, R150 (Codex final review 3): a lockout whose delete fails keeps the item, and core's
+/// marker keeps Touch ID off. Once the OS ends the lockout, the status stays `Unavailable` (no
+/// button, no automatic prompt) while the delete fails; once it works, one read says `LockedOut`
+/// (the obligation), and after the password the next page Main offers Touch ID again.
+#[test]
+fn a_lockout_whose_delete_fails_offers_touch_id_once_the_item_is_gone() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    rig.keystore(d).set_biometric_delete_fails(true);
+    rig.keystore(d).set_biometric_lockout(true);
+    activate(&rig, d);
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::Unavailable)
+    );
+    rig.keystore(d).set_biometric_lockout(false);
+    activate(&rig, d);
+    {
+        let c = rig.guard(d);
+        assert_eq!(
+            c.touch_id_status(),
+            Some(BiometricStatus::Unavailable),
+            "the item survives, and Touch ID stays off"
+        );
+        assert_eq!(c.touch_id_button(), (false, false));
+        assert_eq!(c.touch_id_attempt(), None, "no automatic attempt");
+    }
+    assert_eq!(rig.keystore(d).open_biometric_prompts(), 0);
+    rig.keystore(d).set_biometric_delete_fails(false);
+    activate(&rig, d);
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::LockedOut)
+    );
+    assert!(
+        rig.guard(d).touch_id_offer_pending(),
+        "R150: the obligation"
+    );
+    activate(&rig, d);
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::NotEnrolled)
+    );
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+}
+
 /// R150, R162: a committed password change whose result a lock dropped and an invalidated attempt
 /// give one offer at the next page Main (the password change's text); it spends both, so no offer
 /// comes at the next unlock.
@@ -10231,7 +10278,8 @@ fn an_invalidation_after_a_delayed_locked_event_offers_touch_id_again() {
 
 /// R159, T7: an attempt that meets the OS lockout deletes the item; the password unlock while the
 /// lockout lasts shows no offer and keeps the obligation; once the lockout ends (a read says
-/// `NotEnrolled`), the next unlock offers Touch ID again.
+/// `NotEnrolled`), the next unlock offers Touch ID again. R179: the attempt's lockout leaves
+/// core's marker, so the status read after the attempt says `LockedOut` (once).
 #[test]
 fn the_lockout_obligation_waits_for_touch_id() {
     let mut rig = TestRig::new();
@@ -10240,7 +10288,7 @@ fn the_lockout_obligation_waits_for_touch_id() {
     AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
     rig.settle_on(
         d,
-        |c| c.touch_id_ends() == 1 && c.touch_id_status() == Some(BiometricStatus::Unavailable),
+        |c| c.touch_id_ends() == 1 && c.touch_id_status() == Some(BiometricStatus::LockedOut),
         WAIT,
     );
     assert_eq!(

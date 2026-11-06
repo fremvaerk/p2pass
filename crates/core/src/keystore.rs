@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use crate::biometric::{BiometricStatus, Prompt};
+#[cfg(any(test, feature = "testutil"))]
+use crate::biometric::LockoutDelete;
+use crate::biometric::{BiometricStatus, LockoutReport, Prompt, StatusRead};
 #[cfg(any(test, feature = "testutil", target_os = "macos"))]
 use crate::core::BIOMETRIC_LOCAL_KEY;
 use crate::{Error, Result};
@@ -47,6 +49,8 @@ struct TouchIdDouble {
     available: bool,
     /// The OS has locked Touch ID out (too many failed matches, R149).
     lockout: bool,
+    /// Every delete of the Touch ID item fails (R179), as a keychain delete can.
+    delete_fails: bool,
     prompts: VecDeque<oneshot::Sender<bool>>,
 }
 
@@ -91,6 +95,14 @@ impl MemoryKeyStore {
         self.touch_id().lockout = lockout;
     }
 
+    /// Touch ID double (`testutil`): with `true` every delete of the Touch ID item fails with
+    /// `Error::KeyStore` and leaves the item (R179), as a keychain delete can fail; `false` heals
+    /// it.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn set_biometric_delete_fails(&self, fails: bool) {
+        self.touch_id().delete_fails = fails;
+    }
+
     /// Touch ID double (`testutil`): the prompts that cores on this store (and its clones) have
     /// opened and that are still open: not answered, and not closed by a lock or a dropped unlock.
     #[cfg(any(test, feature = "testutil"))]
@@ -118,10 +130,10 @@ impl MemoryKeyStore {
         self.touch_id.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The status of the double: no item is `NotEnrolled`, as in the keychain; a lockout
-    /// deletes the item (`LockedOut` when there was one, R149), as the macOS backend does.
-    /// Without the double a memory store has no Touch ID.
-    fn biometric_status(&self) -> BiometricStatus {
+    /// The status read of the double: no item is `NotEnrolled`, as in the keychain; a lockout
+    /// deletes the item and reports what the delete found (R149, R179), as the macOS backend
+    /// does. Without the double a memory store has no Touch ID.
+    fn biometric_status(&self) -> StatusRead {
         #[cfg(any(test, feature = "testutil"))]
         {
             let (available, lockout) = {
@@ -129,41 +141,66 @@ impl MemoryKeyStore {
                 (touch_id.available, touch_id.lockout)
             };
             if available && lockout {
-                return if self.remove_biometric_item() {
-                    BiometricStatus::LockedOut
-                } else {
-                    BiometricStatus::Unavailable
-                };
+                return StatusRead::LockedOut(self.lockout_delete());
             }
             if available {
-                let enrolled = self
-                    .items
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .contains_key(BIOMETRIC_LOCAL_KEY);
-                return if enrolled {
+                return StatusRead::Status(if self.has_biometric_item() {
                     BiometricStatus::Enrolled
                 } else {
                     BiometricStatus::NotEnrolled
-                };
+                });
             }
         }
-        BiometricStatus::Unavailable
+        StatusRead::Status(BiometricStatus::Unavailable)
     }
 
-    /// The double's item is deleted: `true` when there was one.
     #[cfg(any(test, feature = "testutil"))]
-    fn remove_biometric_item(&self) -> bool {
+    fn has_biometric_item(&self) -> bool {
         self.items
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(BIOMETRIC_LOCAL_KEY)
-            .is_some()
+            .contains_key(BIOMETRIC_LOCAL_KEY)
+    }
+
+    /// The delete of a lockout in the double (R149, R179): what it found. A failing delete
+    /// (`set_biometric_delete_fails`) leaves the item.
+    #[cfg(any(test, feature = "testutil"))]
+    fn lockout_delete(&self) -> LockoutDelete {
+        if !self.has_biometric_item() {
+            LockoutDelete::NoItem
+        } else if self.touch_id().delete_fails {
+            LockoutDelete::Failed
+        } else {
+            self.items
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(BIOMETRIC_LOCAL_KEY);
+            LockoutDelete::Deleted
+        }
+    }
+
+    /// The reply to the cancel of a prompt of the double (a lock, R158): during a lockout it is
+    /// the lockout, whose delete runs (`lockout_delete`); else Cancel (`None`).
+    #[cfg(any(test, feature = "testutil"))]
+    pub(crate) fn lockout_reply(&self) -> Option<LockoutDelete> {
+        let (available, lockout) = {
+            let touch_id = self.touch_id();
+            (touch_id.available, touch_id.lockout)
+        };
+        (available && lockout).then(|| self.lockout_delete())
+    }
+
+    /// The double's delete of the Touch ID item fails (`set_biometric_delete_fails`).
+    #[cfg(any(test, feature = "testutil"))]
+    fn biometric_delete_fails(&self, account: &str) -> bool {
+        account == BIOMETRIC_LOCAL_KEY && self.touch_id().delete_fails
     }
 
     /// A new prompt of the double, open until a test answers it or the unlock drops it. During a
-    /// lockout LocalAuthentication answers at once with the lockout: the item goes (R149).
-    fn open_biometric_prompt(&self) -> Result<Prompt> {
+    /// lockout LocalAuthentication answers at once with the lockout: the item goes (R149), and
+    /// `report` hears what the delete found (R179).
+    #[cfg_attr(not(any(test, feature = "testutil")), allow(unused_variables))]
+    fn open_biometric_prompt(&self, report: LockoutReport) -> Result<Prompt> {
         #[cfg(any(test, feature = "testutil"))]
         {
             let (available, lockout) = {
@@ -171,13 +208,13 @@ impl MemoryKeyStore {
                 (touch_id.available, touch_id.lockout)
             };
             if available && lockout {
-                self.remove_biometric_item();
+                report(self.lockout_delete());
                 return Err(Error::BiometricInvalidated);
             }
             if available {
                 let (tx, rx) = oneshot::channel();
                 self.touch_id().prompts.push_back(tx);
-                return Ok(Prompt::Manual(rx));
+                return Ok(Prompt::Manual { answer: rx, report });
             }
         }
         Err(Error::BiometricUnavailable)
@@ -302,6 +339,10 @@ impl KeyStore {
     pub fn delete(&self, account: &str) -> Result<()> {
         match self {
             KeyStore::Memory(m) => {
+                #[cfg(any(test, feature = "testutil"))]
+                if m.biometric_delete_fails(account) {
+                    return Err(Error::KeyStore("injected delete failure".into()));
+                }
                 m.items
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -331,29 +372,36 @@ impl KeyStore {
 }
 
 impl KeyStore {
-    /// Touch ID on this store (`BiometricApi::status`): `Unavailable` without Touch ID or without
-    /// the keychain entitlements, `Enrolled` when the `"biometric-local-key"` item exists, else
-    /// `NotEnrolled`; during the OS lockout it deletes the item (`LockedOut` when there was one,
-    /// R149). Shows no prompt.
-    pub(crate) fn biometric_status(&self) -> BiometricStatus {
+    /// Touch ID on this store (the core maps it, `BiometricApi::status`): `Unavailable` without
+    /// Touch ID or without the keychain entitlements, `Enrolled` when the `"biometric-local-key"`
+    /// item exists, else `NotEnrolled`; during the OS lockout it deletes the item and reports
+    /// what the delete found (R149, R179). Shows no prompt.
+    pub(crate) fn biometric_status(&self) -> StatusRead {
         match self {
             KeyStore::Memory(m) => m.biometric_status(),
             #[cfg(target_os = "macos")]
             KeyStore::Keychain { service } => crate::biometric::macos::status(service),
             #[cfg(feature = "test-keystore")]
-            KeyStore::InsecureFile(_) => BiometricStatus::Unavailable,
+            KeyStore::InsecureFile(_) => StatusRead::Status(BiometricStatus::Unavailable),
         }
     }
 
     /// Opens the Touch ID prompt with `reason` (`BiometricApi::unlock`); the double of a memory
-    /// store has no text.
+    /// store has no text. A lockout reply deletes the item and calls `report` with what the
+    /// delete found, before the answer (R179).
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-    pub(crate) fn open_biometric_prompt(&self, reason: &str) -> Result<Prompt> {
+    pub(crate) fn open_biometric_prompt(
+        &self,
+        reason: &str,
+        report: LockoutReport,
+    ) -> Result<Prompt> {
         match self {
-            KeyStore::Memory(m) => m.open_biometric_prompt(),
+            KeyStore::Memory(m) => m.open_biometric_prompt(report),
             #[cfg(target_os = "macos")]
-            KeyStore::Keychain { service } => crate::biometric::macos::open_prompt(service, reason)
-                .map(Prompt::LocalAuthentication),
+            KeyStore::Keychain { service } => {
+                crate::biometric::macos::open_prompt(service, reason, report)
+                    .map(Prompt::LocalAuthentication)
+            }
             #[cfg(feature = "test-keystore")]
             KeyStore::InsecureFile(_) => Err(Error::BiometricUnavailable),
         }
