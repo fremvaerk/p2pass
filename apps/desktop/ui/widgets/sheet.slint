@@ -104,6 +104,18 @@ export component Sheet inherits Rectangle {
                 }
                 return accept;
             }
+            // R138: a reversal at a wrap stop. The stop moves the keyboard to the other stop here,
+            // in the handler, and rejects the key: Slint's own walk then starts from that stop
+            // (it takes the focus item after this handler returns), so Shift+Tab from the card
+            // reaches the last enabled item and Tab from the end stop reaches the first.
+            if card.has-focus && (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                root.focus-end();
+                return reject;
+            }
+            if end-stop.has-focus && root.end-reached && event.text == Key.Tab && !event.modifiers.shift {
+                card.focus();
+                return reject;
+            }
             reject
         }
 

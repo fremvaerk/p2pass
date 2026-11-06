@@ -463,6 +463,10 @@ fn main() {
     );
     check("sheets_keep_tab_inside", sheets_keep_tab_inside);
     check(
+        "tab_reversals_stay_in_the_sheet",
+        tab_reversals_stay_in_the_sheet,
+    );
+    check(
         "the_form_takes_the_keyboard_after_a_join_request",
         the_form_takes_the_keyboard_after_a_join_request,
     );
@@ -5908,6 +5912,168 @@ fn the_form_takes_the_keyboard_after_a_join_request() -> Result<String, String> 
     result?;
     Ok(
         " (a join request, then the no-ack message, over a Login form: the Title takes the typing)"
+            .into(),
+    )
+}
+
+/// R138 (Claude N1): a reversal at a wrap stop stays in the sheet. Tab to the ring (the card),
+/// then Shift+Tab, reaches the last enabled item; Shift+Tab to the end stop (the ring), then Tab,
+/// reaches the first item. Escape reaches the sheet after each step. With an enabled footer (the
+/// name dialog), a disabled one (Settings during a password change), and in a join request over
+/// the Settings sheet (a front dialog).
+fn tab_reversals_stay_in_the_sheet() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let calls = Calls::new();
+    let main = app.global::<MainState>();
+    main.on_cancel_create_vault(calls.mark("cancel"));
+    main.on_create_vault(calls.log("create"));
+    main.on_search_edited(calls.log("search"));
+    let settings = app.global::<SettingsState>();
+    settings.on_close(calls.mark("close"));
+    let sections = Rc::new(RefCell::new(Vec::<i32>::new()));
+    settings.on_select_section({
+        let sections = Rc::clone(&sections);
+        move |i| sections.borrow_mut().push(i)
+    });
+    let confirm = app.global::<JoinConfirmState>();
+    confirm.on_allow(calls.log("allow"));
+    confirm.on_decline(calls.log("decline"));
+    let escape = |what: &'static str| -> Result<(), String> {
+        press(&app, Key::Escape);
+        let got = calls.take();
+        if got.len() != 1 {
+            return Err(format!(
+                "{what}: Escape gave {got:?}, not one call of the sheet"
+            ));
+        }
+        Ok(())
+    };
+    let result = (|| {
+        // The name dialog: the field has the keyboard.
+        bridge::render_main(
+            &app,
+            &MainVm {
+                create_vault: Some(CreateVaultForm::default()),
+                ..two_vaults_vm()
+            },
+        );
+        settle();
+        sheet_card(&app, "New vault")?;
+        // Tab, Tab, Tab: Cancel, Create, the ring. Then Shift+Tab: Create (Space creates).
+        for _ in 0..3 {
+            press(&app, Key::Tab);
+        }
+        if !ring_shows(&app, "New vault")? {
+            return Err("name dialog: no ring after three Tab".into());
+        }
+        back_tab(&app);
+        escape("name dialog, Shift+Tab after the ring")?;
+        key(&app, " ");
+        settle();
+        if calls.take() != ["create "] {
+            return Err("name dialog: Shift+Tab after the ring did not reach Create".into());
+        }
+        // Shift+Tab, Shift+Tab, Shift+Tab: Cancel, the field, the ring. Then Tab: the field.
+        for _ in 0..3 {
+            back_tab(&app);
+        }
+        if !ring_shows(&app, "New vault")? {
+            return Err("name dialog: no ring after Shift+Tab from the field".into());
+        }
+        press(&app, Key::Tab);
+        escape("name dialog, Tab after the ring")?;
+        type_text(&app, "z");
+        if one_field(&app, "Vault name")?.accessible_value().as_deref() != Some("z") {
+            return Err("name dialog: Tab after the ring did not reach the field".into());
+        }
+        if !calls.take().is_empty() {
+            return Err("name dialog: a key reached the window behind".into());
+        }
+
+        // Settings → General during a password change: the footer is disabled.
+        bridge::render_main(&app, &two_vaults_vm());
+        settle();
+        bridge::render_settings(
+            &app,
+            Some(&general_vm(GeneralVm {
+                busy: true,
+                ..auto_lock_vm()
+            })),
+        );
+        settle();
+        sheet_card(&app, "Settings")?;
+        // Tab: the ring (the card). Shift+Tab: the last enabled item, the auto-lock picker.
+        press(&app, Key::Tab);
+        if !ring_shows(&app, "Settings")? {
+            return Err("busy Settings: no ring after Tab from the sheet".into());
+        }
+        back_tab(&app);
+        escape("busy Settings, Shift+Tab after the ring")?;
+        key(&app, " ");
+        settle();
+        let picker_open = ElementHandle::find_by_accessible_label(&app, "30 minutes")
+            .any(|e| e.accessible_role() == Some(AccessibleRole::RadioButton));
+        if !picker_open {
+            return Err("busy Settings: Shift+Tab after the ring did not reach the picker".into());
+        }
+        press(&app, Key::Escape);
+        // Shift+Tab (the picker is the last enabled item): the ring at the end. Then Tab: the
+        // first item, the section list.
+        back_tab(&app);
+        back_tab(&app);
+        if !ring_shows(&app, "Settings")? {
+            return Err("busy Settings: no ring after Shift+Tab from the picker".into());
+        }
+        press(&app, Key::Tab);
+        escape("busy Settings, Tab after the ring")?;
+        press(&app, Key::DownArrow);
+        press(&app, Key::Return);
+        if *sections.borrow() != [1] {
+            return Err(format!(
+                "busy Settings: Tab after the ring did not reach the section list ({:?})",
+                sections.borrow()
+            ));
+        }
+
+        // A join request over the Settings sheet: the dialog has the keyboard.
+        bridge::render_join_confirm(&app, Some(&join_confirm_vm()), None);
+        settle();
+        sheet_card(&app, JOIN_TEXT)?;
+        // The dialog's own scope has the keyboard: Tab gives the ring; Shift+Tab then reaches its
+        // last enabled item, Allow.
+        press(&app, Key::Tab);
+        if !ring_shows(&app, JOIN_TEXT)? {
+            return Err("join request: no ring after Tab".into());
+        }
+        back_tab(&app);
+        escape("join request, Shift+Tab after the ring")?;
+        key(&app, " ");
+        settle();
+        if calls.take() != ["allow 7"] {
+            return Err("join request: Shift+Tab after the ring did not reach Allow".into());
+        }
+        // Shift+Tab, Shift+Tab: Decline, then the ring at the end; then Tab: the first item,
+        // Decline.
+        back_tab(&app);
+        back_tab(&app);
+        if !ring_shows(&app, JOIN_TEXT)? {
+            return Err("join request: no ring after Shift+Tab from Decline".into());
+        }
+        press(&app, Key::Tab);
+        escape("join request, Tab after the ring")?;
+        key(&app, " ");
+        settle();
+        if calls.take() != ["decline 7"] {
+            return Err("join request: Tab after the ring did not reach Decline".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+    Ok(
+        " (name dialog, busy Settings, a join request over Settings: Tab to the ring then \
+        Shift+Tab reaches the last enabled item; Shift+Tab to the ring then Tab reaches the \
+        first; Escape reaches the sheet after each)"
             .into(),
     )
 }
