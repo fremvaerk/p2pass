@@ -15,7 +15,7 @@ pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use p2pass_net_iroh::IrohTransport;
@@ -85,17 +85,8 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     AppController::run_followups(&ctl, &rt, followups);
     install_callbacks(app, &ctl, &rt);
     render(app, &AppController::guard(&ctl));
-    // R122: one observer for the app's life. AppKit posts the notification on the main thread;
-    // the lock runs on the UI thread through the event loop (`invoke_from_event_loop`).
-    let weak = (app.as_weak(), Arc::downgrade(&ctl));
-    crate::platform::sleep::on_will_sleep(move || {
-        let ctl = Weak::clone(&weak.1);
-        let _ = weak.0.upgrade_in_event_loop(move |app| {
-            if let Some(ctl) = ctl.upgrade() {
-                lock_if(&app, &ctl, AppController::on_system_sleep);
-            }
-        });
-    });
+    // R122: one observer for the app's life.
+    crate::platform::sleep::on_will_sleep(sleep_hook(app, &ctl));
     // R121, R130: the idle check, for the app's life. A lock comes from the completion of its
     // settings read, which renders through the change hook.
     let idle = slint::Timer::default();
@@ -112,12 +103,49 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     Installed { _idle: idle }
 }
 
-/// Runs `check` (the system sleep) on the controller; a render only when it locked.
-fn lock_if(app: &AppWindow, ctl: &Mutex<Ctl>, check: impl FnOnce(&mut Ctl) -> bool) {
-    let mut c = AppController::guard(ctl);
-    if check(&mut c) {
+/// The will-sleep observer's action (R122, R128): `on_system_sleep`, then a render when it locked.
+/// AppKit posts the notification on the main thread (the UI thread) and the observer has no
+/// queue, so the lock runs at once, before the Mac sleeps. Only when the hook runs on another
+/// thread, or the controller's guard is held further up this thread's stack (a nested run loop),
+/// does it post the lock to the event loop (`invoke_from_event_loop`). Public for the snapshot
+/// harness, which calls it as AppKit would.
+pub fn sleep_hook<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+) -> impl Fn() + Send + Sync + 'static {
+    let app = app.as_weak();
+    let ctl = Arc::downgrade(ctl);
+    move || {
+        if objc2::MainThreadMarker::new().is_some()
+            && let (Some(window), Some(controller)) = (app.upgrade(), ctl.upgrade())
+            && sleep_lock_now(&window, &controller)
+        {
+            return;
+        }
+        let ctl = Weak::clone(&ctl);
+        let _ = app.upgrade_in_event_loop(move |app| {
+            if let Some(ctl) = ctl.upgrade() {
+                let mut c = AppController::guard(&ctl);
+                if c.on_system_sleep() {
+                    render(&app, &c);
+                }
+            }
+        });
+    }
+}
+
+/// `on_system_sleep` now, with a render when it locked; false when the guard is held further up
+/// this thread (a `try_lock`: the std `Mutex` is not reentrant), and nothing ran.
+fn sleep_lock_now<T: Transport>(app: &AppWindow, ctl: &Mutex<AppController<T>>) -> bool {
+    let mut c = match ctl.try_lock() {
+        Ok(c) => c,
+        Err(TryLockError::Poisoned(c)) => c.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+    if c.on_system_sleep() {
         render(app, &c);
     }
+    true
 }
 
 /// The Slint callbacks of Tasks 4 and 5. Each calls its controller method without holding the

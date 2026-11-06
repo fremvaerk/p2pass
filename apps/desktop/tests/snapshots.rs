@@ -466,6 +466,10 @@ fn main() {
         "the_form_takes_the_keyboard_after_a_join_request",
         the_form_takes_the_keyboard_after_a_join_request,
     );
+    check(
+        "the_sleep_hook_locks_at_once_on_the_main_thread",
+        the_sleep_hook_locks_at_once_on_the_main_thread,
+    );
     finish();
 }
 
@@ -5759,6 +5763,39 @@ fn the_form_takes_the_keyboard_after_a_join_request() -> Result<String, String> 
         " (a join request, then the no-ack message, over a Login form: the Title takes the typing)"
             .into(),
     )
+}
+
+/// R128: AppKit posts `NSWorkspaceWillSleepNotification` on the main thread, and the observer
+/// has no queue: the hook locks at once there (the Mac may sleep before a posted closure runs).
+/// Called here as AppKit would, on this harness's main thread, with no event loop: when it
+/// returns, core is locked and the window shows the lock screen.
+fn the_sleep_hook_locks_at_once_on_the_main_thread() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (c, rt, core) = real_controller(dir.path())?;
+    let ctl = Arc::new(Mutex::new(c));
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &lock(&ctl));
+    settle();
+    let hook = bridge::sleep_hook(&app, &ctl);
+    hook();
+    let result = (|| {
+        let state = core.lock_state();
+        if state != p2pass_desktop::core_api::LockState::Locked {
+            return Err(format!("after the hook core is {state:?}"));
+        }
+        if lock(&ctl).ui.page != CtlPage::Lock {
+            return Err("after the hook the controller is not on the lock screen".into());
+        }
+        if app.get_page() != Page::Lock {
+            return Err("after the hook the window does not show the lock screen".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(" (core locked, page Lock rendered, before the hook returned)".into())
 }
 
 static OPTIONS: OnceLock<Options> = OnceLock::new();

@@ -11,21 +11,21 @@ use objc2_foundation::NSNotification;
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Runs `f` each time macOS posts `NSWorkspaceWillSleepNotification` (on the notification center
-/// of `NSWorkspace.sharedWorkspace`). `f` runs on the thread that posts it (AppKit posts it on the
-/// main thread); the bridge's `f` only posts the lock to the UI thread
-/// (`slint::invoke_from_event_loop`).
+/// of `NSWorkspace.sharedWorkspace`). `f` runs on the thread that posts it, synchronously: AppKit
+/// posts it on the main thread, where the bridge's `f` locks at once (R128).
 ///
 /// One observer for the life of the process: the first call registers it and returns true; a
 /// later call registers nothing and returns false. The observer is never removed, so its token is
 /// kept (leaked once), not dropped.
-pub fn on_will_sleep(f: impl Fn() + Send + 'static) -> bool {
+pub fn on_will_sleep(f: impl Fn() + Send + Sync + 'static) -> bool {
     if REGISTERED.swap(true, Ordering::SeqCst) {
         return false;
     }
     let block = RcBlock::new(move |_: NonNull<NSNotification>| f());
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
     // SAFETY: the name is AppKit's constant, there is no object filter, and with no queue the
-    // block runs on the posting thread; it calls `f`, which is `Send`.
+    // block runs on the posting thread. Two threads that post at once call `f` through a shared
+    // reference at the same time: `f` is `Sync` (and `Send`: the center keeps the block).
     let observer = unsafe {
         center.addObserverForName_object_queue_usingBlock(
             Some(NSWorkspaceWillSleepNotification),
