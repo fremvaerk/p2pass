@@ -30,13 +30,13 @@
 //! the master password, and after an attempt that ended `BiometricInvalidated` or a status read
 //! that saw the lockout (R150), at the next page Main after an unlock.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zeroize::Zeroizing;
 
 use super::{AppController, ConfirmAction, Followup, Modal, Page, page_for};
-use crate::core_api::{BiometricStatus, Error, LockState, Result, Transport};
+use crate::core_api::{BiometricStatus, Core, Error, LockState, Result, Transport};
 use crate::runtime::RtHandle;
 
 /// Onboarding: the message under the fields for an empty password (also Settings → General, for
@@ -94,11 +94,14 @@ impl<T: Transport> AppController<T> {
             c.ui.toast = None;
             c.ui.busy = true;
             c.ui.setup_in_flight = true;
-            // R135: the attempt's stamp, now (on the UI thread, at dispatch). R153: the stamp of
-            // the status it reads.
-            (c.node.core().clone(), c.stamp_attempt(), c.status_stamp())
+            // R135: the attempt's stamp, now (on the UI thread, at dispatch).
+            (
+                c.node.core().clone(),
+                c.stamp_attempt(),
+                Arc::clone(&c.touch_id_clock),
+            )
         };
-        let (core, stamp, status_stamp) = core;
+        let (core, stamp, clock) = core;
         drop(confirm);
         // R139: the setup ended Ok; read by its `finish`, which runs in any session. R145: with
         // the Touch ID status, read in the same call right after the setup.
@@ -111,13 +114,13 @@ impl<T: Transport> AppController<T> {
                 let result = core.setup(&password);
                 if result.is_ok() {
                     *done.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(core.biometric().status());
+                        Some(stamped_status(&core, &clock));
                 }
                 result
             },
             move |c| {
                 let status = ok.lock().unwrap_or_else(PoisonError::into_inner).take();
-                c.end_setup(stamp, status_stamp, status)
+                c.end_setup(stamp, status)
             },
             |c, result| {
                 c.ui.busy = false;
@@ -324,29 +327,22 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The offers of page Main after an unlock, from the newest status (R153), one at a time: the
-    /// change of the master password (R132, R136, R4); else Touch ID turned off (R150) unless the
-    /// status is `Unavailable` (or `LockedOut`) or `Enrolled`; the setup's (R145). Each obligation
-    /// is spent here.
+    /// change of the master password (R132, R136, R4: spent here); else Touch ID turned off
+    /// (R150, R159: only with the status `NotEnrolled`, and only then spent; else it waits for a
+    /// later page Main); else the setup's (R145, spent here).
     fn offer_after_unlock(&mut self) {
         let status = self.touch_id;
         let changed = std::mem::take(&mut self.reenrol_pending);
-        let reset = std::mem::take(&mut self.reset_offer);
         let setup = std::mem::take(&mut self.setup_offer);
         if changed {
             self.after_password_change(status.unwrap_or(BiometricStatus::Unavailable));
-        } else if reset
-            && !matches!(
-                status,
-                Some(
-                    BiometricStatus::Unavailable
-                        | BiometricStatus::LockedOut
-                        | BiometricStatus::Enrolled
-                )
-            )
-        {
-            self.offer_touch_id(RESET_OFFER);
+        } else if self.reset_offer && status == Some(BiometricStatus::NotEnrolled) {
+            // R159: spent only when its offer shows (not when another offer still waits).
+            if self.offer_touch_id(RESET_OFFER) {
+                self.reset_offer = false;
+            }
         } else if setup {
-            self.offer_touch_id(SETUP_OFFER);
+            let _ = self.offer_touch_id(SETUP_OFFER);
         }
     }
 
@@ -355,14 +351,9 @@ impl<T: Transport> AppController<T> {
     /// a lock kept for its end runs now, unless the setup stored nothing (core still needs setup:
     /// the onboarding form shows the setup's error); else the end of an attempt (R139). R145: when
     /// Touch ID can be set up, page Main offers it once (`enter_main`).
-    fn end_setup(
-        &mut self,
-        stamp: u64,
-        status_stamp: u64,
-        status: Option<BiometricStatus>,
-    ) -> Vec<Followup> {
+    fn end_setup(&mut self, stamp: u64, status: Option<(u64, BiometricStatus)>) -> Vec<Followup> {
         let ok = status.is_some();
-        if let Some(status) = status {
+        if let Some((status_stamp, status)) = status {
             self.store_touch_id(status_stamp, status);
             self.setup_offer = status == BiometricStatus::NotEnrolled;
         }
@@ -449,11 +440,13 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// The `finish` of Touch ID attempt `stamp` (R139, R150, R152): it runs in every completion of
-    /// the attempt, in any session, also after a panic (then `ok` and `invalidated` are false).
-    /// The attempt is no longer the one that runs (unless a newer one is); `BiometricInvalidated`
-    /// (core deleted the item) leaves the re-enrol obligation; then the end of an attempt
-    /// (`attempt_ended`). Public so that a test can end an attempt with no result: core has no
+    /// The `finish` of Touch ID attempt `stamp` (R139, R150, R152, R159): it runs in every
+    /// completion of the attempt, in any session, also after a panic (then `ok` and `invalidated`
+    /// are false). The attempt is no longer the one that runs (unless a newer one is);
+    /// `BiometricInvalidated` (core deleted the item) leaves the re-enrol obligation; then the end
+    /// of an attempt (`attempt_ended`); an attempt that did not end Ok reads the status again
+    /// (here, not in the session-guarded `apply`, so a lag or a late `Locked` event cannot keep a
+    /// stale `Enrolled`). Public so that a test can end an attempt with no result: core has no
     /// panic to inject.
     pub fn touch_id_attempt_ended(
         &mut self,
@@ -468,7 +461,11 @@ impl<T: Transport> AppController<T> {
         if invalidated {
             self.reset_offer = true;
         }
-        self.attempt_ended(stamp, ok)
+        let mut followups = self.attempt_ended(stamp, ok);
+        if !ok {
+            followups.push(Followup::TouchIdStatus);
+        }
+        followups
     }
 
     /// R152: a lock with the fence stamp `lock` frees a Touch ID attempt that started before it
@@ -497,12 +494,12 @@ impl<T: Transport> AppController<T> {
             }
             Err(Error::BiometricInvalidated) => {
                 self.ui.lock_error = Some(TOUCH_ID_RESET.into());
-                vec![Followup::TouchIdStatus]
+                Vec::new()
             }
             Err(e) => {
                 eprintln!("p2pass-desktop: Touch ID did not unlock: {e}");
                 self.ui.lock_error = Some(TOUCH_ID_FAILED.into());
-                vec![Followup::TouchIdStatus]
+                Vec::new()
             }
         }
     }
@@ -522,9 +519,10 @@ impl<T: Transport> AppController<T> {
     /// A read of the Touch ID status (a keychain query and an `LAContext` check: the blocking
     /// pool, R23); the result applies in its session (R13).
     pub(super) fn read_touch_id(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (core, stamp) = {
+        let (core, clock) = {
             let mut c = Self::guard(this);
-            (c.node.core().clone(), c.status_stamp())
+            c.touch_id_reads_started += 1;
+            (c.node.core().clone(), Arc::clone(&c.touch_id_clock))
         };
         // R153: the status goes to the `finish`, which stores it in any session.
         let read = Arc::new(Mutex::new(None));
@@ -534,24 +532,18 @@ impl<T: Transport> AppController<T> {
             rt,
             move || {
                 *done.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(core.biometric().status());
+                    Some(stamped_status(&core, &clock));
             },
             move |c| {
                 c.touch_id_reads += 1;
-                if let Some(status) = read.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                let read = read.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some((stamp, status)) = read {
                     c.store_touch_id(stamp, status);
                 }
                 Vec::new()
             },
             |c, ()| c.maybe_start_touch_id(),
         );
-    }
-
-    /// R153: a stamp for a status read, or for a change that reads the status back, taken at its
-    /// dispatch.
-    pub(super) fn status_stamp(&mut self) -> u64 {
-        self.touch_id_stamps += 1;
-        self.touch_id_stamps
     }
 
     /// R153: the status that the read or change `stamp` gave becomes the newest, unless a newer
@@ -571,7 +563,7 @@ impl<T: Transport> AppController<T> {
     /// automatic attempt if it is due (`maybe_start_touch_id`). Public so that a test can give a
     /// status that core's double does not have.
     pub fn show_touch_id_status(&mut self, status: BiometricStatus) -> Vec<Followup> {
-        let stamp = self.status_stamp();
+        let stamp = self.touch_id_clock.fetch_add(1, Ordering::SeqCst) + 1;
         self.store_touch_id(stamp, status);
         self.maybe_start_touch_id()
     }
@@ -601,7 +593,8 @@ impl<T: Transport> AppController<T> {
 
     /// R4, R145: the offer to unlock with Touch ID, as a confirmation of the main window ("Use
     /// Touch ID" enrols, "Not Now" closes it); an offer that waits already is not added again.
-    pub(super) fn offer_touch_id(&mut self, text: &str) {
+    /// True when this offer was added.
+    pub(super) fn offer_touch_id(&mut self, text: &str) -> bool {
         let offered = self.ui.modals.iter().any(|m| {
             matches!(
                 m,
@@ -617,6 +610,7 @@ impl<T: Transport> AppController<T> {
                 action: ConfirmAction::EnrollTouchId,
             });
         }
+        !offered
     }
 
     /// The lock screen's Touch ID button: shown (on the lock screen, the newest status says
@@ -626,6 +620,11 @@ impl<T: Transport> AppController<T> {
         let shown = self.ui.page == Page::Lock
             && (busy || self.touch_id == Some(BiometricStatus::Enrolled));
         (shown, shown && busy)
+    }
+
+    /// R150, R159: the re-enrol obligation waits for its offer (tests).
+    pub fn touch_id_offer_pending(&self) -> bool {
+        self.reset_offer
     }
 
     /// The lock-fence stamp of the Touch ID attempt that runs (R152).
@@ -644,7 +643,20 @@ impl<T: Transport> AppController<T> {
         self.touch_id_reads
     }
 
+    /// The status reads started so far (tests: all have ended when this equals `touch_id_reads`).
+    pub fn touch_id_reads_started(&self) -> u64 {
+        self.touch_id_reads_started
+    }
+
     pub fn touch_id_ends(&self) -> u64 {
         self.touch_id_ends
     }
+}
+
+/// R160: the Touch ID status of `core` with its stamp, taken from `clock` in the worker right
+/// before the read: statuses are ordered by when they were read, not by when their call was
+/// dispatched. One clock for every read (`AppController::touch_id_clock`).
+pub(super) fn stamped_status(core: &Core, clock: &AtomicU64) -> (u64, BiometricStatus) {
+    let stamp = clock.fetch_add(1, Ordering::SeqCst) + 1;
+    (stamp, core.biometric().status())
 }

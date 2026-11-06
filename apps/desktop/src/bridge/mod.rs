@@ -972,7 +972,8 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     app.set_busy(ui.busy || ui.setup_in_flight);
     app.set_lock_error(ui.lock_error.as_deref().unwrap_or_default().into());
     app.set_setup_error(ui.setup_error.as_deref().unwrap_or_default().into());
-    // Task 12: the lock screen's Touch ID button; a new session resets its attempt (review N1).
+    // Task 12: the lock screen's Touch ID button. R152: a lock frees the attempt (its `core.lock()`
+    // closes the prompt); an event lag keeps it, busy, until its own end.
     let (touch_id, touch_id_busy) = c.touch_id_button();
     app.set_touch_id(touch_id);
     app.set_touch_id_busy(touch_id_busy);

@@ -9292,23 +9292,27 @@ fn offer(text: &str) -> Option<ConfirmVm> {
     })
 }
 
+/// Waits until every status read of device `d` that has started has ended.
+fn reads_ended(rig: &TestRig, d: usize) {
+    rig.settle_on(
+        d,
+        |c| c.touch_id_reads() == c.touch_id_reads_started(),
+        WAIT,
+    );
+}
+
 /// Reads the Touch ID status of device `d` (as the bridge does at the start) and waits for it.
 fn read_touch_id(rig: &TestRig, d: usize) {
-    let reads = rig.guard(d).touch_id_reads();
     AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::TouchIdStatus]);
-    rig.settle_on(d, |c| c.touch_id_reads() > reads, WAIT);
+    reads_ended(rig, d);
 }
 
 /// The app becomes active on device `d` (the bridge's activation observer); waits for the status
-/// read that it starts on the lock screen.
+/// read that it starts on the lock screen (and for any other read still running).
 fn activate(rig: &TestRig, d: usize) {
-    let reads = rig.guard(d).touch_id_reads();
     let followups = rig.guard(d).on_app_activated();
-    let reading = !followups.is_empty();
     AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
-    if reading {
-        rig.settle_on(d, |c| c.touch_id_reads() > reads, WAIT);
-    }
+    reads_ended(rig, d);
 }
 
 /// The window's lock of device `d`, and its `Locked` event.
@@ -9799,7 +9803,7 @@ fn setup_offers_touch_id_once() {
     );
     rig.settle_on(
         d,
-        |c| c.ui.page == Page::Main && !c.ui.setup_in_flight,
+        |c| c.ui.page == Page::Main && !c.ui.setup_in_flight && !c.ui.busy,
         SLOW,
     );
     assert_eq!(rig.guard(d).confirm_vm(), offer(SETUP_OFFER));
@@ -9824,7 +9828,7 @@ fn setup_offers_touch_id_once() {
     );
     rig.settle_on(
         e,
-        |c| c.ui.page == Page::Main && !c.ui.setup_in_flight,
+        |c| c.ui.page == Page::Main && !c.ui.setup_in_flight && !c.ui.busy,
         SLOW,
     );
     assert_eq!(rig.guard(e).confirm_vm(), offer(SETUP_OFFER));
@@ -9843,7 +9847,7 @@ fn setup_offers_touch_id_once() {
     );
     rig.settle_on(
         f,
-        |c| c.ui.page == Page::Main && !c.ui.setup_in_flight,
+        |c| c.ui.page == Page::Main && !c.ui.setup_in_flight && !c.ui.busy,
         SLOW,
     );
     assert_eq!(rig.guard(f).confirm_vm(), None);
@@ -9933,10 +9937,10 @@ fn an_invalidated_touch_id_offers_it_again_once() {
     assert_eq!(rig.guard(d).confirm_vm(), None, "once");
 }
 
-/// R149, R150: a lockout that a status read sees deletes the item (core) and leaves the
+/// R149, R150, R159: a lockout that a status read sees deletes the item (core) and leaves the
 /// obligation; once the OS enables Touch ID again (a read says `NotEnrolled`), the next page Main
-/// offers it again. While the newest status is `Unavailable`, the obligation is spent with no
-/// offer.
+/// offers it again. While the newest status is `Unavailable`, there is no offer and the obligation
+/// stays.
 #[test]
 fn a_lockout_offers_touch_id_again_after_the_password() {
     let mut rig = TestRig::new();
@@ -9970,15 +9974,22 @@ fn a_lockout_offers_touch_id_again_after_the_password() {
     activate(&rig, d);
     ui_unlock(&rig, d, PASSWORD);
     assert_eq!(rig.guard(d).confirm_vm(), None, "Unavailable: no offer");
+    assert!(rig.guard(d).touch_id_offer_pending(), "R159: kept");
     rig.keystore(d).set_biometric_lockout(false);
     window_lock(&rig, d);
     activate(&rig, d);
     ui_unlock(&rig, d, PASSWORD);
-    assert_eq!(rig.guard(d).confirm_vm(), None, "spent");
+    assert_eq!(
+        rig.guard(d).confirm_vm(),
+        offer(RESET_OFFER),
+        "offered once available"
+    );
+    assert!(!rig.guard(d).touch_id_offer_pending());
 }
 
-/// R150: a committed password change whose result a lock dropped and an invalidated attempt
-/// give one offer at the next page Main: the password change's text; both are spent.
+/// R150, R159: a committed password change whose result a lock dropped and an invalidated attempt
+/// give one offer at a page Main: the password change's first (it is spent); the reset offer at
+/// the next page Main (spent by its own offer).
 #[test]
 fn both_reenrol_obligations_give_one_offer() {
     let mut rig = TestRig::new();
@@ -10011,6 +10022,16 @@ fn both_reenrol_obligations_give_one_offer() {
         assert_eq!(c.ui.modals.len(), 1, "one offer");
     }
     rig.guard(d).dismiss_modal();
+    // R159: the reset obligation is spent only by its own offer (or an enrolment).
+    assert!(rig.guard(d).touch_id_offer_pending());
+    window_lock(&rig, d);
+    ui_unlock(&rig, d, NEW_PASSWORD);
+    assert_eq!(
+        rig.guard(d).confirm_vm(),
+        offer(RESET_OFFER),
+        "the reset offer next"
+    );
+    rig.guard(d).dismiss_modal();
     window_lock(&rig, d);
     ui_unlock(&rig, d, NEW_PASSWORD);
     assert_eq!(rig.guard(d).confirm_vm(), None, "both spent");
@@ -10031,9 +10052,11 @@ fn a_delayed_locked_event_keeps_the_touch_id_attempt() {
     read_touch_id(&rig, d);
     // ⌘L: its `Locked` event waits in the channel.
     rig.guard(d).lock();
+    let before = rig.guard(d).epoch();
     AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
     prompts_open(&rig, d, 1);
-    rig.drain();
+    // R161: the `Locked` event's new session runs now (the test fails if it does not come).
+    rig.settle_on(d, |c| c.epoch() != before, WAIT);
     {
         let c = rig.guard(d);
         assert_eq!(c.ui.page, Page::Lock);
@@ -10164,4 +10187,149 @@ fn a_dropped_switch_result_still_updates_the_lock_screen() {
     let c = rig.guard(d);
     assert_eq!(c.ui.page, Page::Lock);
     assert_eq!(c.touch_id_button(), (true, false));
+}
+
+/// R159 (Codex new 2, Claude M2): an attempt that ends `BiometricInvalidated` after an event lag
+/// (its `apply` is dropped) still reads the status in its `finish`: the lock screen loses the
+/// button, and the next page Main offers Touch ID again.
+#[test]
+fn an_invalidation_after_a_lag_offers_touch_id_again() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    prompts_open(&rig, d, 1);
+    let _ = rig.guard(d).on_events_lagged();
+    rig.core(d).biometric().disable().expect("disable");
+    assert!(rig.keystore(d).answer_biometric_prompt(true));
+    rig.settle_on(
+        d,
+        |c| c.touch_id_ends() == 1 && c.touch_id_status() == Some(BiometricStatus::NotEnrolled),
+        WAIT,
+    );
+    assert_eq!(rig.guard(d).touch_id_button(), (false, false));
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+}
+
+/// R159: the same after a delayed `Locked` event of a lock that came before the attempt started.
+#[test]
+fn an_invalidation_after_a_delayed_locked_event_offers_touch_id_again() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device("Mac A");
+    rig.keystore(d).set_biometric_available(true);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    rig.core(d).biometric().enroll().expect("enrol");
+    read_touch_id(&rig, d);
+    rig.guard(d).lock();
+    let before = rig.guard(d).epoch();
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    prompts_open(&rig, d, 1);
+    rig.settle_on(d, |c| c.epoch() != before, WAIT);
+    rig.core(d).biometric().disable().expect("disable");
+    assert!(rig.keystore(d).answer_biometric_prompt(true));
+    rig.settle_on(
+        d,
+        |c| c.touch_id_ends() == 1 && c.touch_id_status() == Some(BiometricStatus::NotEnrolled),
+        WAIT,
+    );
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+}
+
+/// R159, T7: an attempt that meets the OS lockout deletes the item; the password unlock while the
+/// lockout lasts shows no offer and keeps the obligation; once the lockout ends (a read says
+/// `NotEnrolled`), the next unlock offers Touch ID again.
+#[test]
+fn the_lockout_obligation_waits_for_touch_id() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    rig.keystore(d).set_biometric_lockout(true);
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    rig.settle_on(
+        d,
+        |c| c.touch_id_ends() == 1 && c.touch_id_status() == Some(BiometricStatus::Unavailable),
+        WAIT,
+    );
+    assert_eq!(
+        rig.core(d).biometric().status(),
+        BiometricStatus::Unavailable
+    );
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(
+        rig.guard(d).confirm_vm(),
+        None,
+        "no offer during the lockout"
+    );
+    assert!(rig.guard(d).touch_id_offer_pending(), "kept");
+    window_lock(&rig, d);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), None, "still locked out");
+    rig.keystore(d).set_biometric_lockout(false);
+    window_lock(&rig, d);
+    activate(&rig, d);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+    assert!(!rig.guard(d).touch_id_offer_pending(), "spent by the offer");
+}
+
+/// R159: an enrolment through the Settings switch spends the obligation: no offer later.
+#[test]
+fn an_enrolment_spends_the_reset_obligation() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    rig.keystore(d).set_biometric_lockout(true);
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| c.touch_id_ends() == 1, WAIT);
+    ui_unlock(&rig, d, PASSWORD);
+    assert!(rig.guard(d).touch_id_offer_pending());
+    rig.keystore(d).set_biometric_lockout(false);
+    open_general(&rig, d);
+    rig.settle_on(d, |c| general(c).touch_id_enabled, WAIT);
+    AppController::set_touch_id(rig.ctl(d), &rig.handle(), true);
+    rig.settle_on(d, |c| !c.touch_id_setting(), WAIT);
+    assert_eq!(rig.core(d).biometric().status(), BiometricStatus::Enrolled);
+    assert!(
+        !rig.guard(d).touch_id_offer_pending(),
+        "spent by the enrolment"
+    );
+    rig.guard(d).close_settings();
+    window_lock(&rig, d);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), None);
+}
+
+/// R160 (Claude M5): statuses are ordered by the read itself, not by the dispatch. During a
+/// change of the master password (two slow Argon2id runs), a status read that runs before the
+/// change deletes the item reads `Enrolled`; held back, it completes after the change's read-back
+/// (`NotEnrolled`) and must not overwrite it.
+#[test]
+fn a_read_before_a_change_write_does_not_win() {
+    let mut rig = TestRig::new();
+    let (d, _) = add_slow_device(&mut rig, "Mac A", Duration::from_millis(300));
+    rig.keystore(d).set_biometric_available(true);
+    rig.settle_on(d, |c| c.ui.page == Page::Main, SLOW);
+    rig.core(d).biometric().enroll().expect("enrol");
+    open_general(&rig, d);
+    rig.settle_on(
+        d,
+        |c| general(c).touch_id_on && c.ui.settings.as_ref().is_some_and(|s| s.devices.is_some()),
+        WAIT,
+    );
+    rig.drain();
+    change_master(&rig, d, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::TouchIdStatus]);
+    let older = hold_next_completion(&rig);
+    rig.settle_on(d, |c| !general(c).busy, SLOW);
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::NotEnrolled),
+        "the change's read-back"
+    );
+    older();
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::NotEnrolled),
+        "the earlier read does not win"
+    );
 }

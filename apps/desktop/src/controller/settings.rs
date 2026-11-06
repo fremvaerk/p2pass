@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zeroize::Zeroizing;
 
 use super::devices::{DeviceRowVm, VaultMembers};
-use super::lock::{REENROL_OFFER, SETUP_EMPTY, SETUP_MISMATCH, WRONG_PASSWORD};
+use super::lock::{REENROL_OFFER, SETUP_EMPTY, SETUP_MISMATCH, WRONG_PASSWORD, stamped_status};
 use super::{AppController, Followup, Page};
 use crate::core_api::{BiometricStatus, Error, LockState, Result, Transport};
 use crate::runtime::RtHandle;
@@ -543,7 +543,7 @@ impl<T: Transport> AppController<T> {
         new: Zeroizing<String>,
         confirm: Zeroizing<String>,
     ) {
-        let (core, serial, status_stamp) = {
+        let (core, serial, clock) = {
             let mut guard = Self::guard(this);
             let c = &mut *guard;
             let Some(pw) = c.ui.settings.as_mut().map(|s| &mut s.general.password) else {
@@ -572,7 +572,11 @@ impl<T: Transport> AppController<T> {
             c.password_serial += 1;
             pw.busy = true;
             pw.serial = c.password_serial;
-            (c.node.core().clone(), c.password_serial, c.status_stamp())
+            (
+                c.node.core().clone(),
+                c.password_serial,
+                Arc::clone(&c.touch_id_clock),
+            )
         };
         drop(confirm);
         // R132: core committed the change (it returns `Ok` also when a lock comes after the
@@ -588,7 +592,7 @@ impl<T: Transport> AppController<T> {
                 let result = core.change_password(&old, &new);
                 if result.is_ok() {
                     *done.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(core.biometric().status());
+                        Some(stamped_status(&core, &clock));
                 }
                 result
             },
@@ -597,8 +601,8 @@ impl<T: Transport> AppController<T> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                if let Some(status) = status {
-                    // R153: the status read back, kept when it is the newest.
+                if let Some((status_stamp, status)) = status {
+                    // R153, R160: the status read back, kept when it is the newest.
                     c.store_touch_id(status_stamp, status);
                     c.reenrol_pending = true;
                     // R136: in an unlocked session on the main window (this change's own, or one
@@ -676,7 +680,7 @@ impl<T: Transport> AppController<T> {
             status,
             BiometricStatus::Unavailable | BiometricStatus::LockedOut
         ) {
-            self.offer_touch_id(REENROL_OFFER);
+            let _ = self.offer_touch_id(REENROL_OFFER);
         }
     }
 
@@ -694,7 +698,7 @@ impl<T: Transport> AppController<T> {
     /// a time; the switch is disabled while it runs. A failure says so in Settings → General when
     /// the sheet is open, else in the toast; the reason goes to stderr only (R85).
     pub fn set_touch_id(this: &Arc<Mutex<Self>>, rt: &RtHandle, on: bool) {
-        let (core, serial, status_stamp) = {
+        let (core, serial, clock) = {
             let mut guard = Self::guard(this);
             let c = &mut *guard;
             if c.touch_id_setting || c.ui.page != Page::Main {
@@ -705,9 +709,14 @@ impl<T: Transport> AppController<T> {
             if let Some(sheet) = c.ui.settings.as_mut() {
                 sheet.general.touch_id_failed = false;
             }
-            (c.node.core().clone(), c.touch_id_serial, c.status_stamp())
+            (
+                c.node.core().clone(),
+                c.touch_id_serial,
+                Arc::clone(&c.touch_id_clock),
+            )
         };
-        // R153: the status read back goes to the `finish`, which keeps it in any session.
+        // R153, R160: the status read back goes to the `finish`, which keeps it in any session;
+        // R159: so does a successful enrolment, which spends the re-enrol obligation.
         let read_back = Arc::new(Mutex::new(None));
         let done = Arc::clone(&read_back);
         Self::dispatch_blocking_finally(
@@ -720,18 +729,23 @@ impl<T: Transport> AppController<T> {
                 } else {
                     touch_id.disable()
                 };
-                *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(touch_id.status());
+                let enrolled = on && result.is_ok();
+                *done.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((enrolled, stamped_status(&core, &clock)));
                 result
             },
             // R59: the switch is free again in every completion, a stale or a panicked one too.
             move |c| {
                 c.touch_id_setting = false;
-                let status = read_back
+                let read = read_back
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                if let Some(status) = status {
+                if let Some((enrolled, (status_stamp, status))) = read {
                     c.store_touch_id(status_stamp, status);
+                    if enrolled {
+                        c.reset_offer = false;
+                    }
                 }
                 Vec::new()
             },

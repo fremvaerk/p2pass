@@ -34,6 +34,7 @@ use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::hash::RandomState;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -211,19 +212,20 @@ pub struct AppController<T: Transport> {
     /// `Unlocked` runs `after_password_change` with the newest Touch ID status (R153). Not session
     /// state, and no secret.
     reenrol_pending: bool,
-    /// R150: a Touch ID attempt ended `BiometricInvalidated`, or a status read saw `LockedOut`
-    /// (core deleted the item): the next page Main after an unlock offers Touch ID again, once.
-    /// Not session state.
+    /// R150, R159: a Touch ID attempt ended `BiometricInvalidated`, or a status read saw
+    /// `LockedOut` (core deleted the item): a page Main after an unlock offers Touch ID again,
+    /// once the newest status is `NotEnrolled`. Spent only by that offer or by an enrolment. Not
+    /// session state.
     reset_offer: bool,
-    /// Task 12, R153: the newest Touch ID status (`BiometricApi::status`), and the stamp of the
-    /// read or the change that gave it; `None` before the first. Each read and each change that
-    /// reads the status back takes a stamp at dispatch (`touch_id_stamps`); its `finish` (in any
-    /// session) stores the status only when its stamp is newer. The lock screen shows "Unlock
-    /// with Touch ID" and Settings → General shows its switch from it. Not session state, no
-    /// secret.
+    /// Task 12, R153, R160: the newest Touch ID status (`BiometricApi::status`), and the stamp of
+    /// the read that gave it; `None` before the first. Every status read (a read of its own, or
+    /// the read-back of an enrolment, a disable, a password change or a setup) takes its stamp
+    /// from `touch_id_clock` in the worker, right before it reads; its `finish` (in any session)
+    /// stores the status only when its stamp is newer. The lock screen shows "Unlock with Touch
+    /// ID" and Settings → General shows its switch from it. Not session state, no secret.
     touch_id: Option<BiometricStatus>,
     touch_id_stamp: u64,
-    touch_id_stamps: u64,
+    touch_id_clock: Arc<AtomicU64>,
     /// R152: the lock-fence stamp of the Touch ID attempt that runs (its prompt can show). Not
     /// session state: an event lag keeps it; a lock (`lock_now`) frees it at once, as its
     /// `core.lock()` closes the prompt; else only the attempt's own `finish` (a stamp match).
@@ -241,7 +243,9 @@ pub struct AppController<T: Transport> {
     /// session; and the number of the newest (R53).
     touch_id_setting: bool,
     touch_id_serial: u64,
-    /// The status reads and the Touch ID attempts that have ended, in any session (tests).
+    /// The status reads started, and those that have ended, and the Touch ID attempts that have
+    /// ended, in any session (tests).
+    touch_id_reads_started: u64,
     touch_id_reads: u64,
     touch_id_ends: u64,
     /// The reads of the idle tick started and ended (tests).
@@ -678,7 +682,7 @@ impl<T: Transport> AppController<T> {
             reset_offer: false,
             touch_id: None,
             touch_id_stamp: 0,
-            touch_id_stamps: 0,
+            touch_id_clock: Arc::new(AtomicU64::new(0)),
             touch_id_attempt: None,
             // The lock screen at the start is a lock too (R145).
             touch_id_auto: true,
@@ -686,6 +690,7 @@ impl<T: Transport> AppController<T> {
             setup_offer: false,
             touch_id_setting: false,
             touch_id_serial: 0,
+            touch_id_reads_started: 0,
             touch_id_reads: 0,
             touch_id_ends: 0,
             idle_reads: 0,
