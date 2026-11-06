@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Touch ID Keychain probe (plan 1D Task 12, Step 3) and the tests of the macOS backend of
-# `crates/core/src/biometric.rs`. They need signed code that the provisioning profile authorizes
+# `crates/core/src/biometric/macos.rs`. They need signed code that the provisioning profile authorizes
 # for the access group (TN3125), so this script bundles the core's unit-test binary as
 # <cargo target directory>/p2pass-probe.app with the app's Info.plist (bundle id
 # dk.fremvaerk.p2pass.desktop), embeds the profile, signs it as `make-app.sh --sign` signs the app
