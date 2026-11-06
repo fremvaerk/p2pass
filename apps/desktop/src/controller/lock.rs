@@ -84,8 +84,10 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The lock screen (§7): `core.unlock(password)` with `busy` on. "Wrong password" on
-    /// `WrongPassword`; on success the main window (the `Unlocked` event reloads it). An empty
-    /// field is ignored: core would only answer `WrongPassword`, after a full Argon2id run.
+    /// `WrongPassword`; on success the main window (the `Unlocked` event reloads it), unless the Mac
+    /// went to sleep during the unlock (R129: then the lock path runs, at the completion or the
+    /// `Unlocked` event, whichever comes first). An empty field is ignored:
+    /// core would only answer `WrongPassword`, after a full Argon2id run.
     pub fn unlock_password(this: &Arc<Mutex<Self>>, rt: &RtHandle, password: Zeroizing<String>) {
         let core = {
             let mut c = Self::guard(this);
@@ -95,15 +97,27 @@ impl<T: Transport> AppController<T> {
             c.ui.lock_error = None;
             c.ui.toast = None;
             c.ui.busy = true;
+            c.unlock_in_flight = true;
             c.node.core().clone()
         };
-        Self::dispatch_blocking(
+        Self::dispatch_blocking_finally(
             this,
             rt,
             move || core.unlock(&password),
+            |c| {
+                c.unlock_in_flight = false;
+                Vec::new()
+            },
             |c, result| {
                 c.ui.busy = false;
+                if result.is_err() {
+                    // R129: a sleep kept for this attempt goes with it.
+                    c.lock_after_unlock = false;
+                }
                 match result {
+                    // R129: the Mac went to sleep during it: the normal lock path now (its late
+                    // `Unlocked` event then finds core locked and shows nothing).
+                    Ok(()) if std::mem::take(&mut c.lock_after_unlock) => c.lock_now(),
                     Ok(()) => c.ui.page = Page::Main,
                     Err(Error::WrongPassword) => c.ui.lock_error = Some(WRONG_PASSWORD.into()),
                     // A lock in this session: no text (1A carry-forward). Every lock of the

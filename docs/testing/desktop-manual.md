@@ -142,8 +142,9 @@ Caution: the app uses its real data directory, as in D8a; use a throwaway master
 9. On the lock screen, type a few characters into the password field, do not press Return, and
    put the Mac to sleep (Apple menu → **Sleep**); wake it. Pass: the lock screen shows, with no
    error text. Then type the password and press Return, and while it unlocks (the field is
-   disabled), put the Mac to sleep again at once and wake it. Pass: the unlock completes and
-   the main window shows (a sleep never cancels an unlock in progress, R16).
+   disabled), put the Mac to sleep again at once and wake it. Pass: after the wake the lock
+   screen shows with no error text, and the same password unlocks (the sleep did not cancel the
+   unlock, R16, and its lock ran when the unlock ended, R129).
 10. On the main window, press ⌘L. Pass: the lock screen shows at once. Press ⌘L on the lock
     screen while an unlock runs: the unlock is cancelled and the field is empty and enabled again
     (only an explicit lock does that).

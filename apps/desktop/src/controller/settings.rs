@@ -11,7 +11,8 @@
 //! stderr line (R85). Below 60 s of idle time no stored value can lock, so the tick reads nothing
 //! then. One read at a time. While locked the tick does nothing (R16): a `lock()` then would
 //! cancel an unlock in progress; only an explicit lock (the menu's Lock, ⌘L) does that. The
-//! system sleep: `on_system_sleep` (R122, R129).
+//! system sleep (`on_system_sleep`, R122, R129) locks an unlocked core on any page, and keeps its
+//! lock for the end of an unlock or a setup in flight.
 //!
 //! General (R124, R125). The auto-lock picker offers 1, 5, 15, 30 and 60 minutes and Never (0); a
 //! stored value outside that list is one more choice, "{n} minutes", so the picker never shows a
@@ -361,13 +362,34 @@ impl<T: Transport> AppController<T> {
         self.idle_reads_ended
     }
 
-    /// The Mac goes to sleep (R122): a lock, with the guard of the idle tick. True when it locked.
+    /// The Mac goes to sleep (R122, R129; spec §7: auto-lock on system sleep). True when it
+    /// locked now.
+    ///
+    /// - Core unlocked: `lock()`, on any page (also before the `Unlocked` event reached the page;
+    ///   R28 decides).
+    /// - A setup in flight: `lock()`, which keeps the lock for the end of the setup (R28).
+    /// - An unlock in flight: the lock is kept for its end (`lock_after_unlock`): when it ends
+    ///   with `Unlocked`, the window locks instead of showing page Main. The unlock itself is not
+    ///   cancelled (R16: no `lock()` while core is locked); the flag goes with an attempt that ends
+    ///   without `Unlocked`, with a new session and with an explicit lock.
+    /// - Nothing in flight, core locked: nothing.
     pub fn on_system_sleep(&mut self) -> bool {
-        self.lock_when_unlocked(|| true)
+        if self.node.core().lock_state() == LockState::Unlocked {
+            self.lock();
+            true
+        } else if self.ui.setup_in_flight {
+            self.lock();
+            false
+        } else {
+            if self.unlock_in_flight {
+                self.lock_after_unlock = true;
+            }
+            false
+        }
     }
 
-    /// R16: never a `lock()` while core is not unlocked (it would cancel an unlock in progress),
-    /// and none off the main window.
+    /// The idle lock's guard (R16, R121): never a `lock()` while core is not unlocked (it would
+    /// cancel an unlock in progress), and none off the main window.
     fn lock_when_unlocked(&mut self, due: impl FnOnce() -> bool) -> bool {
         if self.ui.page != Page::Main
             || self.node.core().lock_state() != LockState::Unlocked

@@ -108,6 +108,12 @@ pub struct AppController<T: Transport> {
     /// A `lock()` came while a setup ran (R28): the lock runs when the setup ends. It survives
     /// `new_session()`.
     lock_after_setup: bool,
+    /// R129: an unlock runs (`unlock_password`, until its completion, in any session).
+    unlock_in_flight: bool,
+    /// R129: the Mac went to sleep while an unlock ran: when it ends with `Unlocked`, the window
+    /// locks instead of showing page Main. A new session and an attempt that ends without
+    /// `Unlocked` drop it.
+    lock_after_unlock: bool,
     /// The timers of the main window (R33, R34): `Timing::DEFAULT`; tests make them short.
     timing: Timing,
     /// The reads of the list models, one at a time each (`vaults.rs`). They end in any session.
@@ -568,6 +574,8 @@ impl<T: Transport> AppController<T> {
             epoch: Epoch(0),
             on_change: None,
             lock_after_setup: false,
+            unlock_in_flight: false,
+            lock_after_unlock: false,
             timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),
             status_events: 0,
@@ -636,10 +644,16 @@ impl<T: Transport> AppController<T> {
             }
             CoreEvent::Unlocked => {
                 // R28: a setup that runs has ended with this event; a lock that came during it
-                // runs now, instead of the main window.
+                // runs now, instead of the main window. R129: so does a sleep during an unlock.
                 self.ui.setup_in_flight = false;
-                if std::mem::take(&mut self.lock_after_setup) {
+                let after_setup = std::mem::take(&mut self.lock_after_setup);
+                if std::mem::take(&mut self.lock_after_unlock) || after_setup {
                     self.lock_now();
+                    return Vec::new();
+                }
+                // A late event of a session that a lock has ended (its `Locked` event follows):
+                // no main window over a locked core (Task 4 review minor).
+                if self.node.core().lock_state() == LockState::Locked {
                     return Vec::new();
                 }
                 // The `VaultsChanged` / `QuarantineChanged` of unlock processing came before
@@ -724,11 +738,16 @@ impl<T: Transport> AppController<T> {
             Vec::new()
         };
         let front = self.front_request;
+        // R129: a sleep kept for an unlock that has ended with `Unlocked` (its event lost).
+        let sleep_lock = std::mem::take(&mut self.lock_after_unlock);
         self.new_session();
         self.ui.modals.extend(requests);
         self.front_request = front;
         self.note_front(Instant::now());
         self.ui.page = page_for(self.node.core().lock_state());
+        if sleep_lock && self.ui.page == Page::Main {
+            self.lock_now();
+        }
         let mut followups = self.page_followups();
         if let Some(code) = invite {
             self.late_invites.push(code);
@@ -795,6 +814,8 @@ impl<T: Transport> AppController<T> {
         self.ui.busy = false;
         self.ui.lock_error = None;
         self.ui.setup_error = None;
+        // R129: a sleep kept for an unlock goes with the session.
+        self.lock_after_unlock = false;
         // Task 12: the Touch ID attempt goes back to idle here.
         // R17: the clipboard is cleared now if it still holds p2pass's copy (no copy-number
         // check). Directly, not through `dispatch_blocking` or `dispatch`, which an epoch change

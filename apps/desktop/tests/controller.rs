@@ -8410,16 +8410,20 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     assert_eq!((c.ui.page, c.epoch()), (Page::Main, epoch));
 }
 
-/// R16 (1A carry-forward): an unlock in progress is not cancelled by the system sleep or the idle
-/// tick: neither calls `lock()` while core is locked.
+/// R16 (1A carry-forward), R129: an unlock in progress is not cancelled by the idle tick or the
+/// system sleep: neither calls `lock()` while core is locked. Idle half (the brief): the unlock
+/// ends Ok and the window shows page Main. Sleep half (R129, spec §7 "auto-lock … on system
+/// sleep"): the sleep is kept for the end of the unlock; the unlock still ends Ok (core sends
+/// `Unlocked`), and then the window locks: page Lock, core locked.
 #[test]
 fn idle_and_sleep_never_lock_while_locked() {
     let mut rig = TestRig::new();
-    // The brief's 16 MiB with t = 2 derives in about 0.2 s in this build (measured 2026-11-06):
-    // t raised to 16.
+    // R133: 16 MiB with t = 32 derives in about 3.0 s in this test build (5 runs in a row,
+    // 2026-11-06: 2.998 to 3.042 s; t = 2 took about 0.2 s): three times the 1 s that the 300 ms
+    // sleep below needs.
     let kdf = KdfParams {
         m_kib: 16_384,
-        t: 16,
+        t: 32,
         p: 1,
     };
     let started = Instant::now();
@@ -8436,12 +8440,12 @@ fn idle_and_sleep_never_lock_while_locked() {
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
+    // Idle half.
     let core = rig.core(d).clone();
     let unlock = rig.rt.tokio().spawn_blocking(move || core.unlock(PASSWORD));
     // Accepted limit (brief): this does not prove that the worker reached the derive; the derive
-    // takes at least 1 s, which keeps the window wide.
+    // takes about 3 s, which keeps the window wide.
     thread::sleep(Duration::from_millis(300));
-    assert!(!rig.guard(d).on_system_sleep());
     assert!(!tick(&rig, d, u64::MAX), "no read, no lock while locked");
     let unlocked = rig.rt.block_on(unlock).expect("the unlock task");
     assert!(
@@ -8451,6 +8455,133 @@ fn idle_and_sleep_never_lock_while_locked() {
     assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
     let _ = rig.guard(d).handle_event(CoreEvent::Unlocked);
     assert_eq!(rig.guard(d).ui.page, Page::Main);
+
+    // Sleep half: the controller's own unlock.
+    rig.guard(d).lock();
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+    let mut events = rig.core(d).events();
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    let epoch = rig.guard(d).epoch();
+    thread::sleep(Duration::from_millis(300));
+    assert!(!rig.guard(d).on_system_sleep(), "no lock now");
+    {
+        let c = rig.guard(d);
+        assert!(c.ui.busy, "the unlock runs on");
+        assert_eq!(c.epoch(), epoch, "no new session: nothing cancelled");
+    }
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+    rig.settle_on(d, |c| !c.ui.busy, SLOW);
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, CoreEvent::Unlocked)),
+        "the unlock ended Ok: core sent `Unlocked`"
+    );
+    let _ = rig.guard(d).handle_event(CoreEvent::Unlocked);
+    {
+        let c = rig.guard(d);
+        assert_eq!(
+            c.ui.page,
+            Page::Lock,
+            "the sleep's lock ran after the unlock"
+        );
+        assert_eq!(c.ui.lock_error, None);
+    }
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+}
+
+/// R129: a sleep with nothing in flight on the lock screen does nothing, and the next unlock
+/// shows page Main; a sleep during an unlock that fails (wrong password) is dropped with it, and
+/// the next unlock shows page Main.
+#[test]
+fn a_sleep_lock_is_kept_only_for_an_unlock_in_flight() {
+    let mut rig = TestRig::new();
+    let (d, _) = add_slow_device(&mut rig, "Mac A", Duration::from_millis(600));
+    rig.settle_on(d, |c| c.ui.page == Page::Main, SLOW);
+    relock_and_unlock(&rig, d, "not the password");
+    assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
+
+    // Nothing in flight.
+    assert!(!rig.guard(d).on_system_sleep());
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+
+    // During an unlock that fails.
+    rig.guard(d).lock();
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret("not the password"));
+    assert!(!rig.guard(d).on_system_sleep());
+    rig.settle_on(d, |c| !c.ui.busy, SLOW);
+    assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
+    assert_eq!(
+        rig.core(d).lock_state(),
+        LockState::Unlocked,
+        "no lock was kept"
+    );
+}
+
+/// R129: a sleep while core is unlocked locks, also before the `Unlocked` event reached the page
+/// (page Lock, or page Onboarding after a setup); a sleep during a setup locks when the setup
+/// ends (R28); a sleep kept for an unlock survives an event lag that comes after the unlock.
+#[test]
+fn a_sleep_locks_an_unlocked_core_on_any_page() {
+    let mut rig = TestRig::new();
+    // Core unlocked, the page still Lock (no pump: its `Unlocked` event never came).
+    let quiet = add_quiet_unlocked(&mut rig, "Mac A");
+    rig.guard(quiet).ui.page = Page::Lock;
+    let epoch = rig.guard(quiet).epoch();
+    assert!(rig.guard(quiet).on_system_sleep());
+    assert_eq!(rig.core(quiet).lock_state(), LockState::Locked);
+    {
+        let c = rig.guard(quiet);
+        assert_eq!((c.ui.page, c.epoch()), (Page::Lock, Epoch(epoch.0 + 1)));
+    }
+
+    // A setup just done, the page still Onboarding.
+    let fresh = rig.add_device_with("Mac B", KdfParams::TEST, always_online(), false);
+    rig.core(fresh).setup(PASSWORD).expect("setup");
+    assert_eq!(rig.guard(fresh).ui.page, Page::Onboarding);
+    assert!(rig.guard(fresh).on_system_sleep());
+    assert_eq!(rig.core(fresh).lock_state(), LockState::Locked);
+    assert_eq!(rig.guard(fresh).ui.page, Page::Lock);
+
+    // During a setup: kept until it ends (R28).
+    let slow = rig.add_device_with_kdf("Mac C", slow_kdf(Duration::from_millis(1500)));
+    let before = start_slow_setup(&rig, slow);
+    assert!(
+        !rig.guard(slow).on_system_sleep(),
+        "no lock during the setup"
+    );
+    assert_eq!(rig.guard(slow).epoch(), before);
+    rig.settle_on(
+        slow,
+        |c| c.ui.page == Page::Lock && !c.ui.setup_in_flight,
+        SLOW,
+    );
+    assert_eq!(rig.core(slow).lock_state(), LockState::Locked);
+
+    // Kept for an unlock, then an event lag after the unlock: the lag locks (not page Main).
+    let (lagged, derive) = add_slow_device(&mut rig, "Mac D", Duration::from_millis(600));
+    rig.settle_on(lagged, |c| c.ui.page == Page::Main, SLOW);
+    relock_and_unlock(&rig, lagged, "not the password");
+    AppController::unlock_password(rig.ctl(lagged), &rig.handle(), secret(PASSWORD));
+    assert!(!rig.guard(lagged).on_system_sleep());
+    let deadline = Instant::now() + derive * 4 + SLOW;
+    while rig.core(lagged).lock_state() != LockState::Unlocked {
+        assert!(Instant::now() < deadline, "the unlock did not end");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = rig.guard(lagged).on_events_lagged();
+    assert_eq!(rig.guard(lagged).ui.page, Page::Lock);
+    assert_eq!(rig.core(lagged).lock_state(), LockState::Locked);
+    rig.drain();
+    assert_eq!(
+        rig.guard(lagged).ui.page,
+        Page::Lock,
+        "the late completion changes nothing"
+    );
 }
 
 /// R123: the gear button and the menu's "Settings…" open the sheet on "General", only on the main
