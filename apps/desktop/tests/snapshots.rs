@@ -5652,17 +5652,69 @@ fn change_password_fields_reach_the_callback_and_clear() -> Result<String, Strin
     )
 }
 
-/// R126 (R43): Tab and Shift+Tab stay in the open sheet. Escape after each step reaches the sheet
-/// (the keyboard never went to the window behind). In the name dialog the chain is its field,
-/// Cancel, Create and the sheet itself (Tab), and Create, Cancel and the field (Shift+Tab): typing
-/// lands in the field again after a full turn each way. Settings → General: 12 steps each way.
+/// The sheet card labelled `title` (its accessible group): the one element with the role groupbox
+/// and that label.
+fn sheet_card(app: &AppWindow, title: &str) -> Result<ElementHandle, String> {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, title)
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+        .collect();
+    match found.as_slice() {
+        [card] => Ok(card.clone()),
+        _ => Err(format!(
+            "{} sheet cards are labelled {title:?}",
+            found.len()
+        )),
+    }
+}
+
+/// The card of the sheet `title` draws its focus ring (R131): the pixel 1.5 logical px inside its
+/// left edge, at half its height, has the accent colour (the ring is 2 px; the plain border is 1 px
+/// of `border-strong`, with the card's own colour inside it). Light mode.
+fn ring_shows(app: &AppWindow, title: &str) -> Result<bool, String> {
+    let card = sheet_card(app, title)?;
+    let at = card.absolute_position();
+    let shot = app
+        .window()
+        .take_snapshot()
+        .map_err(|e| format!("take_snapshot: {e}"))?;
+    let x = ((at.x + 1.5) * SCALE) as usize;
+    let y = ((at.y + card.size().height / 2.0) * SCALE) as usize;
+    let pixel = shot.as_slice()[y * shot.width() as usize + x];
+    // `Theme.accent` in light mode: #0E7C66.
+    let accent = [0x0E_u8, 0x7C, 0x66];
+    let near = [pixel.r, pixel.g, pixel.b]
+        .iter()
+        .zip(accent)
+        .all(|(a, b)| a.abs_diff(b) <= 24);
+    Ok(near)
+}
+
+/// R126, R131 (R43): Tab and Shift+Tab stay in the open sheet, and the wrap stop is usable. The
+/// stop is the card itself: an accessible group labelled with the sheet's title (a `FocusScope`),
+/// which draws a focus ring while it (or the end stop after the last item) has the keyboard.
+///
+/// - The name dialog (enabled footer): Tab goes field, Cancel, Create, the card (ring), field;
+///   Shift+Tab goes field, the card (ring), Create, Cancel, field. Escape reaches the sheet after
+///   every step; typing lands in the field after a full turn each way.
+/// - Settings → General with its footer disabled (a password change runs: Done, the button and
+///   the fields are disabled): from the sheet's own focus, Shift+Tab gives the ring, the next
+///   Shift+Tab reaches the last enabled item (the auto-lock picker: Space opens it); Tab from
+///   there gives the ring, the next Tab reaches the section list (Down, Return choose Devices).
+/// - Settings with Done enabled: Shift+Tab, Shift+Tab reach Done (Space closes).
 fn sheets_keep_tab_inside() -> Result<String, String> {
     let app = shown_window(Page::Main);
     let calls = Calls::new();
     let main = app.global::<MainState>();
     main.on_cancel_create_vault(calls.mark("cancel"));
+    main.on_create_vault(calls.log("create"));
     main.on_search_edited(calls.log("search"));
-    app.global::<SettingsState>().on_close(calls.mark("close"));
+    let settings = app.global::<SettingsState>();
+    settings.on_close(calls.mark("close"));
+    let sections = Rc::new(RefCell::new(Vec::<i32>::new()));
+    settings.on_select_section({
+        let sections = Rc::clone(&sections);
+        move |i| sections.borrow_mut().push(i)
+    });
     let result = (|| {
         bridge::render_main(
             &app,
@@ -5672,21 +5724,33 @@ fn sheets_keep_tab_inside() -> Result<String, String> {
             },
         );
         settle();
+        let card = sheet_card(&app, "New vault")?;
+        if card.type_name().as_deref() != Some("FocusScope") {
+            return Err(format!(
+                "the labelled card is a {:?}, not the focus stop",
+                card.type_name()
+            ));
+        }
         let field = || one_field(&app, "Vault name");
-        let steps = |n: usize, back: bool| {
-            for _ in 0..n {
+        let mut rings = Vec::new();
+        for back in [false, true] {
+            for _ in 0..4 {
                 if back {
                     back_tab(&app);
                 } else {
                     press(&app, Key::Tab);
                 }
+                rings.push(ring_shows(&app, "New vault")?);
                 press(&app, Key::Escape);
             }
-        };
-        steps(4, false);
-        type_text(&app, "x");
-        steps(3, true);
-        type_text(&app, "y");
+            type_text(&app, if back { "y" } else { "x" });
+        }
+        let expected = [false, false, true, false, true, false, false, false];
+        if rings != expected {
+            return Err(format!(
+                "name dialog rings {rings:?}, expected {expected:?}"
+            ));
+        }
         let value = field()?.accessible_value();
         if value.as_deref() != Some("xy") {
             return Err(format!(
@@ -5694,26 +5758,84 @@ fn sheets_keep_tab_inside() -> Result<String, String> {
             ));
         }
         let cancels = calls.take();
-        if cancels != vec!["cancel"; 7] {
-            return Err(format!("name dialog: {cancels:?}, expected 7 cancels"));
+        if cancels != vec!["cancel"; 8] {
+            return Err(format!("name dialog: {cancels:?}, expected 8 cancels"));
         }
 
+        // Settings → General while a password change runs: the footer is disabled.
         bridge::render_main(&app, &two_vaults_vm());
+        bridge::render_settings(
+            &app,
+            Some(&general_vm(GeneralVm {
+                busy: true,
+                ..auto_lock_vm()
+            })),
+        );
+        settle();
+        if sheet_card(&app, "Settings")?.type_name().as_deref() != Some("FocusScope") {
+            return Err("the Settings card is not the focus stop".into());
+        }
+        back_tab(&app);
+        if !ring_shows(&app, "Settings")? {
+            return Err("busy Settings: Shift+Tab from the sheet shows no ring".into());
+        }
+        back_tab(&app);
+        key(&app, " ");
+        settle();
+        let picker_open = ElementHandle::find_by_accessible_label(&app, "30 minutes")
+            .any(|e| e.accessible_role() == Some(AccessibleRole::RadioButton));
+        if !picker_open {
+            return Err(
+                "busy Settings: the second Shift+Tab did not reach the auto-lock picker".into(),
+            );
+        }
+        press(&app, Key::Escape);
+        press(&app, Key::Tab);
+        if !ring_shows(&app, "Settings")? {
+            return Err("busy Settings: Tab from the picker shows no ring".into());
+        }
+        press(&app, Key::Tab);
+        press(&app, Key::DownArrow);
+        press(&app, Key::Return);
+        if *sections.borrow() != [1] {
+            return Err(format!(
+                "busy Settings: the Tab after the ring did not reach the section list ({:?})",
+                sections.borrow()
+            ));
+        }
+
+        // Done enabled: the second Shift+Tab reaches it. (Each search makes the window's items
+        // follow the model, as a drawn frame does in the app: the sheet goes, then a new one.)
+        bridge::render_settings(&app, None);
+        settle();
+        if sheet_card(&app, "Settings").is_ok() {
+            return Err("the Settings sheet did not close".into());
+        }
         bridge::render_settings(&app, Some(&general_vm(auto_lock_vm())));
         settle();
-        steps(12, false);
-        steps(12, true);
+        // The new sheet exists (the search makes its items, as a drawn frame does in the app).
+        sheet_card(&app, "Settings")?;
+        back_tab(&app);
+        if !ring_shows(&app, "Settings")? {
+            return Err("Settings: Shift+Tab from the sheet shows no ring".into());
+        }
+        back_tab(&app);
+        key(&app, " ");
+        settle();
         let closes = calls.take();
-        if closes != vec!["close"; 24] {
-            return Err(format!("Settings: {closes:?}, expected 24 closes"));
+        if closes != ["close"] {
+            return Err(format!(
+                "Settings: Shift+Tab twice and Space gave {closes:?}, expected one close"
+            ));
         }
         Ok(())
     })();
     app.hide().map_err(|e| e.to_string())?;
     result?;
     Ok(
-        " (name dialog: a turn of 4 Tab and of 3 Shift+Tab back to the field; Settings → General: \
-        12 Tab and 12 Shift+Tab; Escape reached the sheet after each)"
+        " (the card, a labelled FocusScope, is the wrap stop and shows its ring; name dialog: a \
+        turn of 4 Tab and 4 Shift+Tab, Escape after each; Settings busy: Shift+Tab reaches the \
+        picker, Tab reaches the section list; Done enabled: Shift+Tab twice reaches Done)"
             .into(),
     )
 }

@@ -23,15 +23,17 @@ export global SheetFocus {
 // of lines. The action row: `cancel-text` (outlined) and `confirm-text` (filled), each shown when
 // it is not empty.
 //
-// Task 11 (R126, R43): Tab and Shift+Tab stay in the sheet. Slint 1.18.1 moves the focus in the
-// order of the whole window's items and has no focus scope, so two empty focus stops mark the ends
-// of the sheet's chain: `head` before its items, `tail` after its action row. Shift+Tab from the
-// first item reaches `head`, which gives the focus to the last enabled button of the action row
-// (the sheet's own focus scope when there is none). Tab from the last item reaches `tail`, which
-// gives the focus to the sheet's own focus scope (`keys`, the start of the chain; it takes no Tab
-// stop itself), and the next Tab goes to the first item. So one Tab after the last item lands on
-// the sheet itself: the keyboard stays in the sheet (Escape works there), nothing in it shows the
-// focus.
+// Task 11 (R126, R131, R43): Tab and Shift+Tab stay in the sheet. Slint 1.18.1 moves the focus in
+// the order of the whole window's items and has no focus scope, so the sheet has two wrap stops:
+// the card itself (`card`, a `FocusScope` before every item of the card: the accessible group,
+// labelled with the title) and `end-stop` (after the action row). Tab from the last enabled item
+// reaches `end-stop`, which hands the keyboard to `card`; the next Tab goes to the first item.
+// Shift+Tab from the first item reaches `card`, which hands it to `end-stop`; the next Shift+Tab
+// goes to the last enabled item (also when the action row is disabled). While a wrap stop has the
+// keyboard, the card draws a focus ring, and the focused accessible node is the card's group. When
+// the sheet's own scope (`keys`) has the keyboard (a sheet that opens with no field, R101), Tab
+// goes to `card` and Shift+Tab to `end-stop`. The hand-overs run in `changed` handlers (after the
+// focus event).
 export component Sheet inherits Rectangle {
     // Shown over the children; no title line when empty.
     in property <string> title;
@@ -58,26 +60,26 @@ export component Sheet inherits Rectangle {
         keys.focus();
     }
 
-    // R126: the last enabled button of the action row takes the focus when this changes.
-    property <int> focus-last;
-    property <bool> confirm-shown: root.confirm-text != "" && root.confirm-enabled;
-    property <bool> cancel-shown: root.cancel-text != "" && root.cancel-enabled;
-
-    // R126: the start of the sheet's focus chain (Shift+Tab from its first item comes here).
-    head := FocusScope {
-        width: 0;
-        height: 0;
-        focus-on-click: false;
-        changed has-focus => {
-            if self.has-focus {
-                if root.confirm-shown || root.cancel-shown {
-                    root.focus-last += 1;
-                } else {
-                    keys.focus();
-                }
-            }
-        }
+    // R131: the wrap stops hand the keyboard over (after the focus event that started it).
+    property <int> to-card;
+    property <int> to-end;
+    changed to-card => {
+        card.focus();
     }
+    changed to-end => {
+        root.focus-end();
+    }
+    // `end-stop` is a wrap stop (with the ring) only when Shift+Tab or a Tab brought the keyboard
+    // there. A `focus()` of a disabled field can walk on to it (in an `init`, before the action
+    // row exists): then it is like the sheet's own scope (no ring; Tab and Shift+Tab go to a wrap
+    // stop, `keys`).
+    property <bool> end-reached;
+    function focus-end() {
+        root.end-reached = true;
+        end-stop.focus();
+    }
+    // The card's focus ring: a wrap stop has the keyboard.
+    property <bool> ring: card.has-focus || (end-stop.has-focus && root.end-reached);
 
     // Takes the clicks meant for the window behind.
     TouchArea { }
@@ -90,20 +92,41 @@ export component Sheet inherits Rectangle {
                 root.dismissed();
                 return accept;
             }
+            // R131: the sheet itself has the keyboard: the chain starts at a wrap stop, never in
+            // the window behind.
+            if (self.has-focus || (end-stop.has-focus && !root.end-reached)) && (event.text == Key.Tab || event.text == Key.Backtab) {
+                if event.modifiers.shift || event.text == Key.Backtab {
+                    root.focus-end();
+                } else {
+                    card.focus();
+                }
+                return accept;
+            }
             reject
         }
 
-        Rectangle {
+        card := FocusScope {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(root.card-width, parent.width - 48px);
             height: min(column.preferred-height, parent.height - 48px);
-            border-radius: 12px;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            background: Theme.card;
+            focus-on-click: false;
             accessible-role: groupbox;
             accessible-label: root.accessible-text != "" ? root.accessible-text : root.title;
+            // Shift+Tab from the first item: on to `end-stop`, so that the next Shift+Tab reaches
+            // the last enabled item.
+            focus-gained(reason) => {
+                if reason == FocusReason.tab-navigation {
+                    root.to-end += 1;
+                }
+            }
+
+            Rectangle {
+                border-radius: 12px;
+                border-width: root.ring ? 2px : 1px;
+                border-color: root.ring ? Theme.accent : Theme.border-strong;
+                background: Theme.card;
+            }
 
             column := VerticalLayout {
                 padding: 20px;
@@ -136,47 +159,41 @@ export component Sheet inherits Rectangle {
                     spacing: 8px;
 
                     if root.cancel-text != "": PrimaryButton {
-                        property <int> pull: root.focus-last;
                         width: 96px;
                         text: root.cancel-text;
                         secondary: true;
                         enabled: root.cancel-enabled;
-                        changed pull => {
-                            if !root.confirm-shown {
-                                self.focus();
-                            }
-                        }
                         clicked => {
                             root.cancel();
                         }
                     }
 
                     if root.confirm-text != "": PrimaryButton {
-                        property <int> pull: root.focus-last;
                         width: 96px;
                         text: root.confirm-text;
                         enabled: root.confirm-enabled;
-                        changed pull => {
-                            if root.confirm-shown {
-                                self.focus();
-                            }
-                        }
                         clicked => {
                             root.confirm();
                         }
                     }
                 }
             }
-        }
 
-        // R126: the end of the sheet's focus chain (Tab from its last item comes here).
-        tail := FocusScope {
-            width: 0;
-            height: 0;
-            focus-on-click: false;
-            changed has-focus => {
-                if self.has-focus {
-                    keys.focus();
+            // R131: the end stop (Tab from the last enabled item comes here): on to the card, so
+            // that the next Tab reaches the first item. In the card, so that the focused
+            // accessible node is the card's group.
+            end-stop := FocusScope {
+                width: 0;
+                height: 0;
+                focus-on-click: false;
+                focus-gained(reason) => {
+                    if reason == FocusReason.tab-navigation {
+                        root.end-reached = true;
+                        root.to-card += 1;
+                    }
+                }
+                focus-lost(reason) => {
+                    root.end-reached = false;
                 }
             }
         }
