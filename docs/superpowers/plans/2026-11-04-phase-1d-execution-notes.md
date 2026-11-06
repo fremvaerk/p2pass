@@ -259,7 +259,7 @@ Each line: what was decided — why — cost if wrong. Copied verbatim from the 
 
 ## Manual checks for the user (before the acceptance record)
 
-- **The cargo target and the signed `p2pass.app` vanished on 2026-11-06 at about 14:52** (cause unknown; no command of this session deleted them). The next build is a full rebuild (~20 GiB; the disk had 3.9 GiB free after the fix wave). Build the signed bundle again with `apps/desktop/bundle/make-app.sh`.
+- **The cargo target and the signed `p2pass.app` vanished on 2026-11-06 at about 14:52** (cause unknown; no command of this session deleted them). The fix wave rebuilt the debug target (`/Users/ala/.tmp/cargo/debug`, 16 GiB); the signed bundle needs a new release build, which does not fit in the 4 GiB that were free after the wave. Free disk space first (for example, delete `/Users/ala/.tmp/cargo/debug`; the next `scripts/check.sh` builds it again), then build the signed bundle with `apps/desktop/bundle/make-app.sh`.
 - **The provisioning profile expires on 2026-11-08 at 07:55:21 UTC.** K0, S and T1–T7 need a signed build with the Keychain access group; renew the profile in Xcode before then. Mac B needs its own profile (R172).
 - Run the default `apps/desktop/bundle/keychain-probe.sh` once with the Mac unlocked (its Task 12 re-run stopped at -25308 because the screen was locked); then K0.
 - Run `docs/testing/desktop-manual.md`: "Before the run" first, D9 first, then the D items, S, T1–T7. D3 (real camera, the 220 pt invite QR), D5 (idle lock with 1 minute, lid close, the native ⌘L menu path, VoiceOver at the wrap stop), D11 steps 1 and 6 (steps 2–5 are blocked in the app, R176). Keep the Mac awake during long steps (`caffeinate`).
