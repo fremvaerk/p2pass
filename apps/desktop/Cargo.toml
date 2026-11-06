@@ -10,6 +10,10 @@ publish = false
 # Task 13 (R169): prints the time to the first frame once to stderr (`first_frame.rs`). Off by
 # default; `make-app.sh` and `scripts/check.sh` do not use it.
 measure-first-frame = []
+# R183: the test seams of `AppController` (`set_unlock_gate`, `allow_join_at`). Only the self
+# dev-dependency below turns it on, so only test builds have them; `main` refuses to start when
+# it is on (like R6), and `scripts/check.sh` checks that the normal build does not enable it.
+test-seams = []
 
 [dependencies]
 p2pass-core = { path = "../../crates/core" }
@@ -58,6 +62,8 @@ slint = { version = "1.18", default-features = false, features = ["std", "render
 # `main` refuses to start (R6). `scripts/check.sh` checks that the normal build has none.
 # `testutil` (Task 5): the fixtures that make a quarantine and a fork in tests/controller.rs.
 p2pass-core = { path = "../../crates/core", features = ["mem-transport", "testutil"] }
+# R183: the tests of this crate get its test seams; a normal build never does.
+p2pass-desktop = { path = ".", features = ["test-seams"] }
 # The element search of the `PasswordField` checks in tests/snapshots.rs (R8). Pinned to the
 # Slint version: it uses Slint internals. It needs the debug info that build.rs turns on in
 # debug builds.

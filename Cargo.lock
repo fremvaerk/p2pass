@@ -5181,6 +5181,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "p2pass-core",
+ "p2pass-desktop",
  "p2pass-net-iroh",
  "png",
  "qrcode",

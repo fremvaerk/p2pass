@@ -445,10 +445,12 @@ impl<T: Transport> AppController<T> {
     /// "Allow" on the dialog of `request` (R98: refused within `Timing::allow_delay` of the
     /// request becoming the front one).
     pub fn allow_join(this: &Arc<Mutex<Self>>, rt: &RtHandle, request: JoinRequestId) {
-        Self::allow_join_at(this, rt, request, Instant::now());
+        Self::answer_join(this, rt, request, Some(Instant::now()));
     }
 
-    /// `allow_join` at `now` (the clock seam of the tests).
+    /// `allow_join` at `now` (the clock seam of the tests). Only in test builds (the
+    /// `test-seams` feature, R183): any `now` can skip the R98 delay.
+    #[cfg(feature = "test-seams")]
     pub fn allow_join_at(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,

@@ -123,7 +123,8 @@ pub struct AppController<T: Transport> {
     /// The unlock attempts that have ended (tests).
     unlock_ends: u64,
     /// R140 test seam (`set_unlock_gate`): runs in each unlock attempt's worker before core reads
-    /// its lock count. `None` in the app.
+    /// its lock count. Only in test builds (R183).
+    #[cfg(feature = "test-seams")]
     unlock_gate: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     /// R137, R140: the completion that sets it (an idle tick's `finish`, which `apply` clears when
     /// the tick locks) changed nothing that shows: `complete` skips the change hook (the render)
@@ -642,6 +643,7 @@ impl<T: Transport> AppController<T> {
             ok_stamp: 0,
             newest_lock: 0,
             unlock_ends: 0,
+            #[cfg(feature = "test-seams")]
             unlock_gate: None,
             no_render: false,
             timing: Timing::DEFAULT,

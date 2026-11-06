@@ -1,6 +1,7 @@
 //! p2pass desktop: start-up. A thin binary over the `p2pass_desktop` library.
 //!
-//! Order: refuse a build with core test features (R6), the data directory, the single-instance
+//! Order: refuse a build with core test features (R6) or the desktop's test seams (R183), the
+//! data directory, the single-instance
 //! lock (R20), the core, the window, the runtime, the transport, the `Node`, the controller and
 //! the bridge, the relay poll; then the event loop and the quit sequence (1C carry-forward).
 
@@ -26,7 +27,7 @@ use p2pass_desktop::core_api::{
 use p2pass_desktop::instance::{InstanceLock, LOCK_RETRY};
 use p2pass_desktop::platform::{self, Activation};
 use p2pass_desktop::runtime::{Rt, SlintPost};
-use p2pass_desktop::{AppWindow, BUNDLE_ID};
+use p2pass_desktop::{AppWindow, BUNDLE_ID, TEST_SEAMS_ENABLED};
 use p2pass_net_iroh::{IrohConfig, IrohTransport};
 use slint::ComponentHandle;
 
@@ -44,6 +45,13 @@ fn main() -> ExitCode {
         eprintln!(
             "p2pass-desktop was built with p2pass-core test features (test-keystore, \
              mem-transport or testutil). Build it with `cargo build -p p2pass-desktop`."
+        );
+        return ExitCode::from(2);
+    }
+    if TEST_SEAMS_ENABLED {
+        eprintln!(
+            "p2pass-desktop was built with its test seams (the `test-seams` feature). Build it \
+             with `cargo build -p p2pass-desktop`."
         );
         return ExitCode::from(2);
     }

@@ -14,11 +14,14 @@ cargo test -p p2pass-net-iroh --features dev-node --test two_process
 cargo clippy -p p2pass-desktop --features measure-first-frame --lib -- -D warnings
 cargo test -p p2pass-desktop --lib --features measure-first-frame first_frame
 
-# p2pass-desktop never enables the core test features in a non-test build (R6). The tree is
-# read first, so a `cargo tree` failure stops the script instead of passing the guard.
+# p2pass-desktop never enables the core test features (R6) or its own test seams (R183) in a
+# non-test build. The tree is read first, so a `cargo tree` failure stops the script instead of
+# passing the guard.
 desktop_tree=$(cargo tree -p p2pass-desktop -e features --edges normal)
 grep -E 'test-keystore|mem-transport|testutil' <<<"$desktop_tree" \
     && { echo "check: p2pass-desktop enables a core test feature in a normal build" >&2; exit 1; } || true
+grep -E 'test-seams' <<<"$desktop_tree" \
+    && { echo "check: p2pass-desktop enables its test seams in a normal build" >&2; exit 1; } || true
 
 # The core allowlist of the desktop (§3; plan 1D "Core and net-iroh API as built").
 [[ -f apps/desktop/src/core_api.rs ]] \

@@ -9,6 +9,10 @@
 /// The bundle id (SQ16).
 pub const BUNDLE_ID: &str = "dk.fremvaerk.p2pass.desktop";
 
+/// R183: this build has the test seams of `AppController` (the `test-seams` feature, which only
+/// the tests' self dev-dependency turns on); `main` refuses to start then.
+pub const TEST_SEAMS_ENABLED: bool = cfg!(feature = "test-seams");
+
 pub mod bridge;
 pub mod controller;
 pub mod core_api;

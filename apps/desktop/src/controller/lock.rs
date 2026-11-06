@@ -158,11 +158,11 @@ impl<T: Transport> AppController<T> {
             c.ui.lock_error = None;
             c.ui.toast = None;
             c.ui.busy = true;
-            (
-                c.node.core().clone(),
-                c.stamp_attempt(),
-                c.unlock_gate.clone(),
-            )
+            #[cfg(feature = "test-seams")]
+            let gate = c.unlock_gate.clone();
+            #[cfg(not(feature = "test-seams"))]
+            let gate: Option<Arc<dyn Fn(u64) + Send + Sync>> = None;
+            (c.node.core().clone(), c.stamp_attempt(), gate)
         };
         let (core, stamp, gate) = core;
         // R139: the attempt ended Ok; read by its `finish`, which runs in any session.
@@ -172,7 +172,7 @@ impl<T: Transport> AppController<T> {
             this,
             rt,
             move || {
-                // R140 test seam: none in the app.
+                // R140 test seam: only in test builds (R183).
                 if let Some(gate) = gate {
                     gate(stamp);
                 }
@@ -369,8 +369,9 @@ impl<T: Transport> AppController<T> {
     }
 
     /// R140 test seam: `gate` runs in each unlock attempt's worker, with the attempt's stamp,
-    /// before core reads its lock count; a test holds the attempt there until it lets it go. The
-    /// app sets none.
+    /// before core reads its lock count; a test holds the attempt there until it lets it go. Only
+    /// in test builds (the `test-seams` feature, R183).
+    #[cfg(feature = "test-seams")]
     pub fn set_unlock_gate(&mut self, gate: impl Fn(u64) + Send + Sync + 'static) {
         self.unlock_gate = Some(Arc::new(gate));
     }
