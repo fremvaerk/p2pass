@@ -31,12 +31,12 @@ use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, CardForm, ConfirmAction, ConfirmVm, DetailVm, DeviceRowVm,
     EditForm, EntryDetail, EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget, FolderChoice,
-    FolderSheet, FolderSheetVm, Followup, GeneratorOptions, IdentityForm, InviteSheet, InviteState,
-    JoinEnd, JoinStage, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet,
-    MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PasskeyForm, RowKey,
-    ScanCamera, ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet,
-    SidebarRow, SlowTimerProbe, SshKeyForm, Timing, VaultMembers, VaultStatusVm, VaultView,
-    join_text,
+    FolderSheet, FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions, IdentityForm,
+    InviteSheet, InviteState, JoinEnd, JoinStage, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm,
+    MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, NoAckNotice, OnlineCheck,
+    Page, PasskeyForm, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState, SecretFieldForm,
+    SecretForm, SettingsSection, SettingsSheet, SidebarRow, SlowTimerProbe, SshKeyForm, Timing,
+    VaultMembers, VaultStatusVm, VaultView, join_text, should_lock,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
@@ -444,6 +444,14 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
         }]),
         error: None,
         read: 0,
+        // Task 11: a change of the master password that failed, with its texts.
+        general: GeneralState {
+            save_failed: true,
+            password: PasswordState {
+                failed: true,
+                ..PasswordState::default()
+            },
+        },
     });
 }
 
@@ -722,6 +730,7 @@ fn lagged_events_recover_lock_state() {
             Followup::ReloadStatus,
             Followup::ReloadAll,
             Followup::Diagnostics,
+            Followup::AutoLock,
             Followup::CancelInvites
         ]
     );
@@ -881,9 +890,14 @@ fn handle_event_rules() {
     );
 
     let epoch: Epoch = c.epoch();
+    // R121: the auto-lock of the session too.
     assert_eq!(
         c.handle_event(CoreEvent::Unlocked),
-        [Followup::ReloadAll, Followup::Diagnostics]
+        [
+            Followup::ReloadAll,
+            Followup::Diagnostics,
+            Followup::AutoLock
+        ]
     );
     assert_eq!(c.ui.page, Page::Main);
     assert_eq!(c.epoch(), epoch, "an unlock keeps the session");
@@ -6500,7 +6514,6 @@ fn invite_and_join_by_string_end_to_end() {
         assert!(vm.countdown.starts_with("Expires in "), "{}", vm.countdown);
         assert_eq!(vm.message, "");
     }
-    AppController::open_settings(rig.ctl(a), &rig.handle());
 
     start_join(&rig, b, &format!("  {code}\n"));
     let sas = waiting_code(&rig, b);
@@ -6541,6 +6554,9 @@ fn invite_and_join_by_string_end_to_end() {
             "R88: the claimed invite's sheet closes"
         );
     }
+    // Task 11 (R123): Settings opens only when no other sheet shows, so now.
+    AppController::open_settings(rig.ctl(a), &rig.handle());
+    assert!(rig.guard(a).ui.settings.is_some());
     rig.settle_on(
         b,
         |c| stage(c) == Some(JoinStage::Joined("Work".into())),
@@ -7167,8 +7183,12 @@ fn devices_reload_only_while_open() {
         },
         WAIT,
     );
+    // Task 11: "General" first, and the sheet opens on it; the member lists load all the same.
     let vm = rig.guard(a).settings_vm().expect("Settings");
-    assert_eq!((vm.sections, vm.section), (vec!["Devices".to_owned()], 0));
+    assert_eq!(
+        (vm.sections, vm.section),
+        (vec!["General".to_owned(), "Devices".to_owned()], 0)
+    );
     assert_eq!(
         rig.guard(a).handle_event(CoreEvent::VaultsChanged),
         [
@@ -7533,6 +7553,7 @@ fn a_devices_read_with_no_result_says_so() {
         devices: None,
         error: None,
         read: 5,
+        general: GeneralState::default(),
     });
     assert_eq!(c.settings_vm().expect("Settings").message, "Loading…");
     assert_eq!(c.devices_read_ended(4), []);
@@ -8058,4 +8079,539 @@ fn a_started_camera_in_a_queued_completion_stops() {
         );
         assert_eq!(camera.stops(), 1, "{way}: one stop");
     }
+}
+
+// ------------------------------------------------- Task 11: auto-lock, sleep, Settings → General
+
+/// The texts of Settings → General (R124, R125).
+const SAVE_FAILED: &str = "Could not save the setting. Try again.";
+const CHANGE_FAILED: &str = "Could not change the master password. Try again.";
+const CHANGED: &str = "The master password was changed.";
+const NEW_PASSWORD: &str = "a new master password";
+
+/// Settings → General as the window shows it.
+fn general(c: &Ctl) -> GeneralVm {
+    c.settings_vm().expect("Settings").general
+}
+
+/// The labels of the auto-lock picker and the one it shows.
+fn picker(c: &Ctl) -> (Vec<String>, Option<String>) {
+    let g = general(c);
+    let shown = g.chosen.map(|i| g.choices[i].label.clone());
+    (g.choices.into_iter().map(|c| c.label).collect(), shown)
+}
+
+/// A new device, set up with `PASSWORD`, on the main window, with the auto-lock of its session
+/// read (R121).
+fn add_settled_unlocked(rig: &mut TestRig, name: &str) -> usize {
+    let d = rig.add_unlocked(name);
+    rig.settle_on(d, |c| c.auto_lock_reads() > 0, WAIT);
+    d
+}
+
+/// Settings opened on device `d`, on its "General" section.
+fn open_general(rig: &TestRig, d: usize) {
+    AppController::open_settings(rig.ctl(d), &rig.handle());
+    let vm = rig.guard(d).settings_vm().expect("Settings opens");
+    assert_eq!(vm.sections[vm.section], "General");
+}
+
+/// The change of the master password of device `d`, from its three fields.
+fn change_master(rig: &TestRig, d: usize, old: &str, new: &str, confirm: &str) {
+    AppController::change_password(
+        rig.ctl(d),
+        &rig.handle(),
+        secret(old),
+        secret(new),
+        secret(confirm),
+    );
+}
+
+/// Locks device `d`, waits for the lock screen, and unlocks it with `password`.
+fn relock_and_unlock(rig: &TestRig, d: usize, password: &str) {
+    rig.guard(d).lock();
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(password));
+    rig.settle_on(d, |c| !c.ui.busy, SLOW);
+}
+
+#[test]
+fn should_lock_table() {
+    assert!(!should_lock(899, 15));
+    assert!(should_lock(900, 15));
+    assert!(!should_lock(u64::MAX, 0));
+    assert!(!should_lock(59, 1));
+    assert!(should_lock(60, 1));
+    assert!(!should_lock(86_399, 1440));
+    assert!(should_lock(u64::MAX, 1440));
+}
+
+/// R121, R124: a pick goes to the store and into the cache; it is still there after a lock and an
+/// unlock (each session reads it again); one set runs at a time; Never turns the idle lock off.
+#[test]
+fn auto_lock_setting_persists() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    assert_eq!(rig.guard(d).auto_lock(), Some(15), "the core default");
+    open_general(&rig, d);
+    let labels = |extra: &[&str]| -> Vec<String> {
+        let mut out: Vec<String> = ["1 minute", "5 minutes"]
+            .iter()
+            .chain(extra)
+            .chain(&["15 minutes", "30 minutes", "60 minutes", "Never"])
+            .map(|l| (*l).to_owned())
+            .collect();
+        out.dedup();
+        out
+    };
+    assert_eq!(
+        picker(&rig.guard(d)),
+        (labels(&[]), Some("15 minutes".into()))
+    );
+
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 5);
+    assert!(rig.guard(d).auto_lock_saving(), "the set runs");
+    assert!(general(&rig.guard(d)).saving, "the picker is disabled");
+    // One set at a time: a pick while it runs is refused.
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 30);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    rig.drain();
+    assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 5);
+    assert_eq!(rig.guard(d).auto_lock(), Some(5));
+    assert_eq!(
+        picker(&rig.guard(d)),
+        (labels(&[]), Some("5 minutes".into()))
+    );
+
+    // The next session reads the stored value again.
+    let reads = rig.guard(d).auto_lock_reads();
+    relock_and_unlock(&rig, d, PASSWORD);
+    rig.settle_on(
+        d,
+        |c| c.ui.page == Page::Main && c.auto_lock_reads() > reads,
+        WAIT,
+    );
+    assert_eq!(rig.guard(d).auto_lock(), Some(5));
+    assert!(!rig.guard(d).on_idle_tick(299));
+    assert!(rig.guard(d).on_idle_tick(300), "5 minutes idle locks");
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // Never: no idle lock at all.
+    let locked = rig.guard(d).epoch();
+    rig.settle_on(d, |c| c.epoch() != locked, WAIT);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    open_general(&rig, d);
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 0);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 0);
+    assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("Never"));
+    assert!(!rig.guard(d).on_idle_tick(u64::MAX), "Never");
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+}
+
+/// R124: a stored value outside the list is one more choice, so the picker shows what is stored;
+/// a failed set says so and the picker keeps the stored value; the next set clears the message.
+#[test]
+fn auto_lock_picker_shows_the_stored_value() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(10).unwrap();
+    let reads = rig.guard(d).auto_lock_reads();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::AutoLock]);
+    rig.settle_on(d, |c| c.auto_lock_reads() > reads, WAIT);
+    open_general(&rig, d);
+    let ten: Vec<String> = [
+        "1 minute",
+        "5 minutes",
+        "10 minutes",
+        "15 minutes",
+        "30 minutes",
+        "60 minutes",
+        "Never",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(
+        picker(&rig.guard(d)),
+        (ten.clone(), Some("10 minutes".into()))
+    );
+    assert_eq!(general(&rig.guard(d)).choices[2].minutes, 10);
+
+    // Core refuses more than a day: the message, and the stored value stays chosen.
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 1441);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    rig.drain();
+    assert_eq!(general(&rig.guard(d)).save_error, SAVE_FAILED);
+    assert_eq!(picker(&rig.guard(d)), (ten, Some("10 minutes".into())));
+    assert_eq!(rig.guard(d).auto_lock(), Some(10));
+    assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 10);
+
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 60);
+    assert_eq!(
+        general(&rig.guard(d)).save_error,
+        "",
+        "a new pick clears it"
+    );
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    rig.drain();
+    assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("60 minutes"));
+    assert_eq!(
+        picker(&rig.guard(d)).0.len(),
+        6,
+        "10 is no longer stored: no extra choice"
+    );
+}
+
+/// R121: a stored value that does not read (`Err(Storage)`) gives the core default, 15 minutes.
+#[test]
+fn auto_lock_read_error_gives_15_minutes() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(5).unwrap();
+    let reads = rig.guard(d).auto_lock_reads();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::AutoLock]);
+    rig.settle_on(d, |c| c.auto_lock_reads() > reads, WAIT);
+    rig.drain();
+    assert_eq!(rig.guard(d).auto_lock(), Some(5));
+
+    let mut store = Store::open(&rig.db_path(d)).expect("open the store");
+    store
+        .tx(|tx| Store::set_setting(tx, "auto_lock_minutes", "soon"))
+        .expect("write a malformed value");
+    assert!(rig.core(d).settings().auto_lock_minutes().is_err());
+    let reads = rig.guard(d).auto_lock_reads();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::AutoLock]);
+    rig.settle_on(d, |c| c.auto_lock_reads() > reads, WAIT);
+    rig.drain();
+    assert_eq!(rig.guard(d).auto_lock(), Some(15));
+    assert!(!rig.guard(d).on_idle_tick(899));
+    assert!(rig.guard(d).on_idle_tick(900));
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+}
+
+/// R121, R122, R16: the idle tick and the system sleep lock only on the main window while core is
+/// unlocked: at the threshold (15 minutes by default), through `lock()` (a new session). On
+/// onboarding, on the lock screen, and on a main window whose core is locked (no `Locked` event
+/// yet), they do nothing.
+#[test]
+fn idle_and_sleep_lock_only_the_unlocked_main_window() {
+    let mut rig = TestRig::new();
+
+    // Onboarding.
+    let fresh = rig.add_device("Mac B");
+    {
+        let mut c = rig.guard(fresh);
+        let epoch = c.epoch();
+        assert!(!c.on_idle_tick(u64::MAX));
+        assert!(!c.on_system_sleep());
+        assert_eq!((c.ui.page, c.epoch()), (Page::Onboarding, epoch));
+    }
+    assert_eq!(rig.core(fresh).lock_state(), LockState::NeedsSetup);
+
+    // The main window: 15 minutes by default.
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    let epoch = rig.guard(d).epoch();
+    assert!(!rig.guard(d).on_idle_tick(899));
+    assert_eq!(rig.guard(d).epoch(), epoch, "below the threshold: nothing");
+    assert!(rig.guard(d).on_idle_tick(900));
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.page, Page::Lock);
+        assert_eq!(
+            c.epoch(),
+            Epoch(epoch.0 + 1),
+            "through lock(): a new session"
+        );
+    }
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // The lock screen.
+    rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
+    {
+        let mut c = rig.guard(d);
+        assert!(!c.on_idle_tick(u64::MAX));
+        assert!(!c.on_system_sleep());
+        assert_eq!((c.ui.page, c.epoch()), (Page::Lock, Epoch(epoch.0 + 2)));
+    }
+
+    // Sleep on the main window locks.
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    assert!(rig.guard(d).on_system_sleep());
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // The main window, but core is locked (its `Locked` event has not come yet): nothing.
+    let quiet = add_quiet_unlocked(&mut rig, "Mac C");
+    rig.core(quiet).lock();
+    let mut c = rig.guard(quiet);
+    let epoch = c.epoch();
+    assert!(!c.on_idle_tick(u64::MAX));
+    assert!(!c.on_system_sleep());
+    assert_eq!((c.ui.page, c.epoch()), (Page::Main, epoch));
+}
+
+/// R16 (1A carry-forward): an unlock in progress is not cancelled by the system sleep or the idle
+/// tick: neither calls `lock()` while core is locked.
+#[test]
+fn idle_and_sleep_never_lock_while_locked() {
+    let mut rig = TestRig::new();
+    // The brief's 16 MiB with t = 2 derives in about 0.2 s in this build (measured 2026-11-06):
+    // t raised to 16.
+    let kdf = KdfParams {
+        m_kib: 16_384,
+        t: 16,
+        p: 1,
+    };
+    let started = Instant::now();
+    p2pass_core::crypto::derive_local_key("probe", &[0; 16], &kdf).expect("the probe derives");
+    let derive = started.elapsed();
+    assert!(
+        derive >= Duration::from_secs(1),
+        "the derive takes {derive:?} in this build: raise t"
+    );
+    // No event pump: the test plays the `Unlocked` event.
+    let d = rig.add_device_with("Mac A", kdf, always_online(), false);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.guard(d).lock();
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    let core = rig.core(d).clone();
+    let unlock = rig.rt.tokio().spawn_blocking(move || core.unlock(PASSWORD));
+    // Accepted limit (brief): this does not prove that the worker reached the derive; the derive
+    // takes at least 1 s, which keeps the window wide.
+    thread::sleep(Duration::from_millis(300));
+    assert!(!rig.guard(d).on_system_sleep());
+    assert!(!rig.guard(d).on_idle_tick(u64::MAX));
+    let unlocked = rig.rt.block_on(unlock).expect("the unlock task");
+    assert!(
+        unlocked.is_ok(),
+        "the unlock ends Ok: no lock cancelled it ({unlocked:?})"
+    );
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+    let _ = rig.guard(d).handle_event(CoreEvent::Unlocked);
+    assert_eq!(rig.guard(d).ui.page, Page::Main);
+}
+
+/// R123: the gear button and the menu's "Settings…" open the sheet on "General", only on the main
+/// window with no other sheet and no dialog open; the section list switches sections.
+#[test]
+fn settings_open_on_general_only_when_nothing_covers_the_window() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    open_general(&rig, d);
+    rig.guard(d).select_settings_section(1);
+    assert_eq!(rig.guard(d).settings_vm().expect("Settings").section, 1);
+    rig.guard(d).select_settings_section(7);
+    assert_eq!(rig.guard(d).settings_vm().expect("Settings").section, 1);
+    rig.guard(d).select_settings_section(0);
+    assert_eq!(rig.guard(d).settings_vm().expect("Settings").section, 0);
+    rig.guard(d).close_settings();
+
+    let refused = |rig: &TestRig, what: &str| {
+        AppController::open_settings(rig.ctl(d), &rig.handle());
+        assert!(rig.guard(d).ui.settings.is_none(), "{what}");
+    };
+    rig.guard(d).open_create_vault();
+    refused(&rig, "under the name dialog");
+    rig.guard(d).ui.create_vault = None;
+    rig.guard(d).ui.modals.push_back(Modal::JoinConfirm {
+        request: JoinRequestId(3),
+        device_name: "Mac B".into(),
+        vault_name: "Work".into(),
+        sas: Sas(123_456),
+        invite: None,
+    });
+    refused(&rig, "under a join request");
+    rig.guard(d).ui.modals.clear();
+    rig.guard(d).ui.notices.push_back(NoAckNotice {
+        device_name: "Mac B".into(),
+        vault_name: "Work".into(),
+    });
+    refused(&rig, "under the no-ack message");
+    rig.guard(d).ui.notices.clear();
+    rig.guard(d).open_join();
+    refused(&rig, "under the join sheet");
+    rig.guard(d).ui.join = None;
+    rig.guard(d).lock();
+    refused(&rig, "on the lock screen");
+}
+
+/// §7, R125: the change; then the old password fails and the new one unlocks. After a success the
+/// three fields empty (`cleared`), the section says so, and `after_password_change` runs once.
+#[test]
+fn change_password_then_old_fails() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    open_general(&rig, d);
+    change_master(&rig, d, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    assert!(
+        general(&rig.guard(d)).busy,
+        "busy during the two Argon2id runs"
+    );
+    rig.settle_on(d, |c| !general(c).busy, SLOW);
+    {
+        let c = rig.guard(d);
+        let g = general(&c);
+        assert_eq!(g.done, CHANGED);
+        assert_eq!(
+            (g.failure, g.current_error, g.new_error, g.confirm_error),
+            Default::default()
+        );
+        assert_eq!(g.cleared, 1, "the window empties its fields");
+        assert_eq!(c.password_changes(), 1, "after_password_change runs once");
+    }
+    // R4: the re-enrol assertion is in Task 12.
+
+    // A second change: one more call of the hook.
+    change_master(&rig, d, NEW_PASSWORD, "a third one", "a third one");
+    rig.settle_on(d, |c| !general(c).busy, SLOW);
+    assert_eq!(general(&rig.guard(d)).cleared, 2);
+    assert_eq!(rig.guard(d).password_changes(), 2);
+    change_master(&rig, d, "a third one", NEW_PASSWORD, NEW_PASSWORD);
+    rig.settle_on(d, |c| !general(c).busy, SLOW);
+    assert_eq!(rig.guard(d).password_changes(), 3);
+
+    relock_and_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(NEW_PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, SLOW);
+    assert_eq!(rig.guard(d).ui.lock_error, None);
+}
+
+/// R125: the texts under the fields. An empty new password, a confirmation that differs and an
+/// empty current password are refused before core is called; a wrong current password comes from
+/// core. `Err(Locked)` shows no text; any other error the generic text (no core reason, R85).
+#[test]
+fn change_password_texts() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    open_general(&rig, d);
+    let errors = |rig: &TestRig| {
+        let g = general(&rig.guard(d));
+        (g.current_error, g.new_error, g.confirm_error, g.failure)
+    };
+    let none = String::new;
+
+    change_master(&rig, d, PASSWORD, "", "");
+    assert!(!general(&rig.guard(d)).busy, "no core call");
+    assert_eq!(errors(&rig), (none(), SETUP_EMPTY.into(), none(), none()));
+    change_master(&rig, d, PASSWORD, NEW_PASSWORD, "another");
+    assert!(!general(&rig.guard(d)).busy, "no core call");
+    assert_eq!(
+        errors(&rig),
+        (none(), none(), SETUP_MISMATCH.into(), none())
+    );
+    change_master(&rig, d, "", NEW_PASSWORD, NEW_PASSWORD);
+    assert!(!general(&rig.guard(d)).busy, "no core call");
+    assert_eq!(
+        errors(&rig),
+        (WRONG_PASSWORD.into(), none(), none(), none())
+    );
+
+    change_master(&rig, d, "not the password", NEW_PASSWORD, NEW_PASSWORD);
+    assert!(general(&rig.guard(d)).busy);
+    assert_eq!(errors(&rig), (none(), none(), none(), none()), "cleared");
+    rig.settle_on(d, |c| !general(c).busy, SLOW);
+    assert_eq!(
+        errors(&rig),
+        (WRONG_PASSWORD.into(), none(), none(), none())
+    );
+    assert_eq!(general(&rig.guard(d)).done, "");
+    assert_eq!(rig.guard(d).password_changes(), 0);
+    rig.core(d)
+        .unlock(PASSWORD)
+        .expect("the password is unchanged");
+
+    // The results that core does not make on demand.
+    let mut c = rig.guard(d);
+    for (result, failure) in [
+        (Err(Error::Locked), ""),
+        (Err(Error::Storage("disk full".into())), CHANGE_FAILED),
+    ] {
+        c.ui.settings.as_mut().expect("Settings").general.password = PasswordState {
+            busy: true,
+            serial: 99,
+            ..PasswordState::default()
+        };
+        assert_eq!(c.apply_password_change(99, result), []);
+        let g = general(&c);
+        assert!(!g.busy);
+        assert_eq!(
+            (
+                g.current_error,
+                g.new_error,
+                g.confirm_error,
+                g.failure,
+                g.done
+            ),
+            (none(), none(), none(), failure.into(), none())
+        );
+    }
+    assert_eq!(c.password_changes(), 0);
+}
+
+/// R125, R58, R53, R59: while a change runs, the sheet does not close and a second change does not
+/// start; a result or an end of another change number changes nothing; the change's own end frees
+/// the section, and with no result (a panic) it says that the change failed.
+#[test]
+fn change_password_busy_and_generation() {
+    let mut rig = TestRig::new();
+    let (d, _) = add_slow_device(&mut rig, "Mac A", Duration::from_millis(500));
+    rig.settle_on(
+        d,
+        |c| c.ui.page == Page::Main && c.auto_lock_reads() > 0,
+        SLOW,
+    );
+    open_general(&rig, d);
+    change_master(&rig, d, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    let serial = {
+        let mut c = rig.guard(d);
+        let pw =
+            c.ui.settings
+                .as_ref()
+                .expect("Settings")
+                .general
+                .password
+                .clone();
+        assert!(pw.busy);
+        c.close_settings();
+        assert!(c.ui.settings.is_some(), "R58: no close while busy");
+        pw.serial
+    };
+    change_master(&rig, d, PASSWORD, "other", "other");
+    {
+        let mut c = rig.guard(d);
+        let pw = &c.ui.settings.as_ref().expect("Settings").general.password;
+        assert_eq!((pw.busy, pw.serial), (true, serial), "no second change");
+        // R53: the end and the result of another change number change nothing.
+        assert_eq!(c.password_change_ended(serial - 1), []);
+        assert_eq!(c.apply_password_change(serial - 1, Ok(())), []);
+        let g = general(&c);
+        assert!(g.busy);
+        assert_eq!((g.done.as_str(), g.failure.as_str()), ("", ""));
+        assert_eq!(c.password_changes(), 0);
+    }
+    rig.settle_on(d, |c| !general(c).busy, SLOW);
+    assert_eq!(general(&rig.guard(d)).done, CHANGED);
+    assert_eq!(rig.guard(d).password_changes(), 1);
+    rig.guard(d).close_settings();
+    assert!(rig.guard(d).ui.settings.is_none(), "free again: it closes");
+
+    // R59: the change's end with no result frees the section and says that it failed.
+    open_general(&rig, d);
+    let mut c = rig.guard(d);
+    c.ui.settings.as_mut().expect("Settings").general.password = PasswordState {
+        busy: true,
+        serial: 42,
+        ..PasswordState::default()
+    };
+    assert_eq!(c.password_change_ended(42), []);
+    let g = general(&c);
+    assert!(!g.busy);
+    assert_eq!(g.failure, CHANGE_FAILED);
 }

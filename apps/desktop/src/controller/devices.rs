@@ -12,8 +12,8 @@
 //! sessions or burned its invite) says so in a toast; `NotFound` reloads the vault list; `Locked`
 //! does nothing; any other error says it could not leave.
 //!
-//! Settings → Devices (R94, §8: read-only). The sheet has a list of sections (Task 9: "Devices";
-//! Task 11 adds "General"). Per vault in sidebar order (`vault().list()`), its member devices
+//! Settings → Devices (R94, §8: read-only), a section of the Settings sheet (`settings.rs`). Per
+//! vault in sidebar order (`vault().list()`), its member devices
 //! (`vault().members`), all in one call on the blocking pool when the sheet opens, and again on
 //! each `VaultsChanged` (also sent on a member change and on `set_allow_relay`) while it is open
 //! (`Followup::Devices`). A member shows its name, or the first 8 hex characters of its id when
@@ -22,6 +22,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::settings::SettingsSheet;
 use super::vaults::{device_label, vault_label};
 use super::{AppController, ConfirmAction, Followup, Modal};
 use crate::core_api::{
@@ -31,16 +32,9 @@ use crate::runtime::RtHandle;
 
 /// The secondary label of this device in a member list.
 const THIS_MAC: &str = "This Mac";
-const DEVICES: &str = "Devices";
 const LOADING: &str = "Loading…";
 const NO_VAULTS: &str = "No vault on this Mac yet.";
 const DEVICES_FAILED: &str = "Could not load the devices.";
-
-/// A section of the Settings sheet (Task 11 adds "General").
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SettingsSection {
-    Devices,
-}
 
 /// One vault of Settings → Devices: its name as the sidebar shows it, and its members as core
 /// lists them.
@@ -51,18 +45,6 @@ pub struct VaultMembers {
     pub members: Vec<MemberInfo>,
 }
 
-/// The open Settings sheet (R94).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SettingsSheet {
-    pub section: SettingsSection,
-    /// The member lists of the last read; `None` until the first ends.
-    pub devices: Option<Vec<VaultMembers>>,
-    /// The last read failed.
-    pub error: Option<&'static str>,
-    /// The number of the newest read (`AppController::devices_token`).
-    pub read: u64,
-}
-
 /// One row of Settings → Devices: a vault's heading, or a member (`detail`: "This Mac" for this
 /// device).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -70,17 +52,6 @@ pub struct DeviceRowVm {
     pub text: String,
     pub detail: String,
     pub heading: bool,
-}
-
-/// The Settings sheet as the window shows it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SettingsVm {
-    pub sections: Vec<String>,
-    /// The shown section, an index into `sections`.
-    pub section: usize,
-    pub rows: Vec<DeviceRowVm>,
-    /// While loading, with no vault, or after a failed read; else empty.
-    pub message: String,
 }
 
 /// The member lists of every vault this session can read, in sidebar order. A vault that goes
@@ -229,29 +200,6 @@ impl<T: Transport> AppController<T> {
 
     // ------------------------------------------------------------- Settings → Devices
 
-    /// The gear button of the sidebar: the Settings sheet on "Devices", and its read. Nothing
-    /// while it is open.
-    pub fn open_settings(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        {
-            let mut c = Self::guard(this);
-            if c.ui.settings.is_some() {
-                return;
-            }
-            c.ui.settings = Some(SettingsSheet {
-                section: SettingsSection::Devices,
-                devices: None,
-                error: None,
-                read: 0,
-            });
-        }
-        Self::load_devices(this, rt);
-    }
-
-    /// Done, or Escape.
-    pub fn close_settings(&mut self) {
-        self.ui.settings = None;
-    }
-
     /// `Followup::Devices`: the member lists of every vault, in one call on the blocking pool,
     /// while the sheet is open. The newest read applies; an older one that ends later is dropped.
     pub(super) fn load_devices(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
@@ -309,9 +257,9 @@ impl<T: Transport> AppController<T> {
         self.devices_reads
     }
 
-    /// The Settings sheet as the window shows it.
-    pub fn settings_vm(&self) -> Option<SettingsVm> {
-        let sheet = self.ui.settings.as_ref()?;
+    /// Settings → Devices as the window shows it: the rows, and the message (while loading, with
+    /// no vault, or after a failed read; else empty).
+    pub(super) fn devices_vm(sheet: &SettingsSheet) -> (Vec<DeviceRowVm>, &'static str) {
         let mut rows = Vec::new();
         for group in sheet.devices.iter().flatten() {
             rows.push(DeviceRowVm {
@@ -331,15 +279,7 @@ impl<T: Transport> AppController<T> {
             (None, Some(devices)) if devices.is_empty() => NO_VAULTS,
             (None, Some(_)) => "",
         };
-        let section = match sheet.section {
-            SettingsSection::Devices => 0,
-        };
-        Some(SettingsVm {
-            sections: vec![DEVICES.into()],
-            section,
-            rows,
-            message: message.into(),
-        })
+        (rows, message)
     }
 }
 

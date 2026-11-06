@@ -16,7 +16,7 @@ pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use p2pass_net_iroh::IrohTransport;
 use slint::{ComponentHandle, DataTransfer, Model, ModelRc, SharedString, VecModel};
@@ -24,10 +24,10 @@ use zeroize::Zeroizing;
 
 use crate::controller::{
     AppController, Banner, BannerAction, CONFIRM_LINE, CardForm, DetailVm, EditForm, EntryRow,
-    FieldRow, FieldValueForm, FileTarget, FolderChoice, Followup, GeneratorOptions, IdentityForm,
-    InviteVm, JoinConfirmVm, JoinVm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm,
-    NEW_ITEM_KINDS, NoticeVm, Page, PasskeyForm, RowKey, SecretFieldForm, SettingsVm, SidebarRow,
-    SshKeyForm, TotpVm, unix_now, unix_now_ms,
+    FieldRow, FieldValueForm, FileTarget, FolderChoice, Followup, GeneralVm, GeneratorOptions,
+    IdentityForm, InviteVm, JoinConfirmVm, JoinVm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm,
+    MainVm, NEW_ITEM_KINDS, NoticeVm, Page, PasskeyForm, RowKey, SecretFieldForm, SettingsSection,
+    SettingsVm, SidebarRow, SshKeyForm, TotpVm, unix_now, unix_now_ms,
 };
 use crate::core_api::{EntryId, JoinRequestId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
@@ -39,6 +39,16 @@ use crate::{
 
 type Ctl = AppController<IrohTransport>;
 
+/// The period of the idle check (R121).
+const IDLE_CHECK: Duration = Duration::from_secs(15);
+
+/// What `install` starts that lives as long as the window: the 15 s idle check (R121). Keep it
+/// until the event loop ends; dropping it stops the check.
+#[must_use = "dropping it stops the idle check"]
+pub struct Installed {
+    _idle: slint::Timer,
+}
+
 /// Connects `ctl` to `app`, on the UI thread before `app.run()`:
 ///
 /// - the change hook: after each applied completion and each core event, `render`;
@@ -46,11 +56,13 @@ type Ctl = AppController<IrohTransport>;
 ///   UI thread, then, without the guard, `run_followups`;
 /// - the state that events sent before the subscription announced (`LanBlocked`,
 ///   `SyncStatus`) is read again: the followups of the current page;
-/// - the Slint callbacks, one controller method each (Tasks 5–12 add theirs here).
+/// - the Slint callbacks, one controller method each (Tasks 5–12 add theirs here);
+/// - Task 11: the 15 s idle check (`on_idle_tick` with `platform::idle::system_idle_secs`, R121)
+///   and the will-sleep observer (`on_system_sleep`, R122), both on the UI thread.
 ///
-/// The pump, the hook and the callbacks hold weak references: the caller keeps `ctl` while the
-/// window runs.
-pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) {
+/// The pump, the hook, the callbacks, the timer and the observer hold weak references: the
+/// caller keeps `ctl` while the window runs, and the returned [`Installed`] too.
+pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     let rt = rt.handle();
     {
         let app = app.as_weak();
@@ -73,6 +85,39 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) {
     AppController::run_followups(&ctl, &rt, followups);
     install_callbacks(app, &ctl, &rt);
     render(app, &AppController::guard(&ctl));
+    // R122: one observer for the app's life. AppKit posts the notification on the main thread;
+    // the lock runs on the UI thread through the event loop (`invoke_from_event_loop`).
+    let weak = (app.as_weak(), Arc::downgrade(&ctl));
+    crate::platform::sleep::on_will_sleep(move || {
+        let ctl = Weak::clone(&weak.1);
+        let _ = weak.0.upgrade_in_event_loop(move |app| {
+            if let Some(ctl) = ctl.upgrade() {
+                lock_if(&app, &ctl, AppController::on_system_sleep);
+            }
+        });
+    });
+    // R121: the idle check, for the app's life.
+    let idle = slint::Timer::default();
+    idle.start(slint::TimerMode::Repeated, IDLE_CHECK, {
+        let app = app.as_weak();
+        let ctl = Arc::downgrade(&ctl);
+        move || {
+            if let (Some(app), Some(ctl)) = (app.upgrade(), ctl.upgrade()) {
+                let idle_secs = crate::platform::idle::system_idle_secs();
+                lock_if(&app, &ctl, |c| c.on_idle_tick(idle_secs));
+            }
+        }
+    });
+    Installed { _idle: idle }
+}
+
+/// Runs `check` (the idle tick or the system sleep) on the controller; a render only when it
+/// locked: the tick changes nothing else, and a full render every 15 s is not free.
+fn lock_if(app: &AppWindow, ctl: &Mutex<Ctl>, check: impl FnOnce(&mut Ctl) -> bool) {
+    let mut c = AppController::guard(ctl);
+    if check(&mut c) {
+        render(app, &c);
+    }
 }
 
 /// The Slint callbacks of Tasks 4 and 5. Each calls its controller method without holding the
@@ -199,9 +244,43 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
         move || link.call(|ctl, _| AppController::guard(ctl).cancel_join())
     });
 
-    app.global::<SettingsState>().on_close({
+    let settings = app.global::<SettingsState>();
+    settings.on_close({
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).close_settings())
+    });
+    // Task 11: the section list, the auto-lock picker (the minutes in the choice's key; a key that
+    // does not parse does nothing) and "Change password" (the three fields' texts go into
+    // `Zeroizing<String>`s at once).
+    settings.on_select_section({
+        let link = link.clone();
+        move |index| {
+            if let Ok(index) = usize::try_from(index) {
+                link.call(|ctl, _| AppController::guard(ctl).select_settings_section(index));
+            }
+        }
+    });
+    settings.on_pick_auto_lock({
+        let link = link.clone();
+        move |key| {
+            if let Ok(minutes) = key.parse::<u32>() {
+                link.call(|ctl, rt| AppController::set_auto_lock(ctl, rt, minutes));
+            }
+        }
+    });
+    settings.on_change_password({
+        let link = link.clone();
+        move |old, new, confirm| {
+            link.call(|ctl, rt| {
+                AppController::change_password(
+                    ctl,
+                    rt,
+                    secret(&old),
+                    secret(&new),
+                    secret(&confirm),
+                );
+            });
+        }
     });
 }
 
@@ -955,10 +1034,13 @@ pub fn render_join_confirm(
     state.set_notice_label(notice.map_or("", |n| n.label.as_str()).into());
 }
 
-/// The Settings sheet (R94); `None` empties it. Public for the snapshot tests.
+/// The Settings sheet (R94, Task 11); `None` empties it. Public for the snapshot tests.
 pub fn render_settings(app: &AppWindow, vm: Option<&SettingsVm>) {
     let state = app.global::<SettingsState>();
     state.set_open(vm.is_some());
+    state.set_general_shown(vm.is_some_and(|v| v.shown == SettingsSection::General));
+    state.set_devices_shown(vm.is_some_and(|v| v.shown == SettingsSection::Devices));
+    render_general(app, vm.map(|v| &v.general));
     let sections = vm.map_or_else(Vec::new, |v| {
         v.sections
             .iter()
@@ -987,6 +1069,42 @@ pub fn render_settings(app: &AppWindow, vm: Option<&SettingsVm>) {
         state.set_rows(rows);
     }
     state.set_message(vm.map_or("", |v| v.message.as_str()).into());
+}
+
+/// Settings → General (R124, R125); `None` empties it. It holds no password: the three fields
+/// are the user's, and they empty themselves when `password-cleared` changes (R125), on a new
+/// session (R25) and when the sheet closes.
+fn render_general(app: &AppWindow, vm: Option<&GeneralVm>) {
+    let state = app.global::<SettingsState>();
+    let choices = vm.map_or_else(Vec::new, |g| {
+        g.choices
+            .iter()
+            .map(|c| ChoiceItem {
+                key: c.minutes.to_string().into(),
+                label: c.label.as_str().into(),
+                disabled: false,
+            })
+            .collect()
+    });
+    if let Some(rows) = changed(&state.get_auto_lock_choices(), choices) {
+        state.set_auto_lock_choices(rows);
+    }
+    state.set_auto_lock_index(
+        vm.and_then(|g| g.chosen)
+            .and_then(|i| i32::try_from(i).ok())
+            .unwrap_or(-1),
+    );
+    state.set_auto_lock_saving(vm.is_none_or(|g| g.saving));
+    let text = |f: fn(&GeneralVm) -> &str| -> SharedString { vm.map_or("", f).into() };
+    state.set_auto_lock_error(text(|g| &g.save_error));
+    state.set_current_error(text(|g| &g.current_error));
+    state.set_new_error(text(|g| &g.new_error));
+    state.set_confirm_error(text(|g| &g.confirm_error));
+    state.set_password_done(text(|g| &g.done));
+    state.set_password_failure(text(|g| &g.failure));
+    state.set_password_busy(vm.is_some_and(|g| g.busy));
+    // Only a change matters: it wraps into the Slint `int`.
+    state.set_password_cleared(vm.map_or(0, |g| (g.cleared & 0x7FFF_FFFF) as i32));
 }
 
 /// The edit form: `EditState`, and `SecretEditState` for a Secret. Off the main window, none

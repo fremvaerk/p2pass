@@ -100,6 +100,10 @@ export global MainState {
     in property <string> move-text;
     // Each: `key` is the vault's hex id, `label` its name (plain text that elides).
     in property <[ChoiceItem]> move-targets;
+    // The "About sync" sheet (static text): the window's own state, not the controller's. The
+    // bridge never writes it; the main page closes it when it is created. Task 11: the menu's
+    // "Settings…" does nothing while it shows (R123).
+    in-out property <bool> about-open;
 
     callback select-row(string);
     callback search-edited(string);
@@ -125,7 +129,7 @@ export global MainState {
     callback cancel-move();
     // Task 9 (R87): "Join a vault…" (the "+" menu of the sidebar, the no-vault window), the
     // vault row's "Invite a device…" and "Leave vault…" (the key of the vault row), and the gear
-    // button (Settings).
+    // button (Settings; Task 11: also the menu's "Settings…").
     callback open-join();
     callback invite-device(string);
     callback leave-vault(string);

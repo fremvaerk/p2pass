@@ -38,11 +38,11 @@ component SectionTitle inherits Text {
 export component MainPage inherits Rectangle {
     // The toast (a failure with no message of its own); empty for none.
     in property <string> toast;
-    // The explicit lock (the toolbar's Lock button; Task 11 adds ⌘L and the menu item).
+    // The explicit lock (the toolbar's Lock button; the menu's Lock and ⌘L are the window's).
     callback lock();
 
-    // The "About sync" sheet: static text, so its open state lives here.
-    property <bool> about-open: false;
+    // The "About sync" sheet: static text, so its open state lives in the window (`MainState`).
+    property <bool> about-open: MainState.about-open;
     property <bool> naming: MainState.create-vault-open;
     property <bool> confirming: MainState.confirm-open;
     property <bool> folder-naming: MainState.folder-sheet-open;
@@ -58,6 +58,8 @@ export component MainPage inherits Rectangle {
     background: Theme.bg;
 
     init => {
+        // A page made again after a lock shows no "About sync" of the session before.
+        MainState.about-open = false;
         keys.focus();
     }
 
@@ -121,7 +123,8 @@ export component MainPage inherits Rectangle {
         }
     }
     // A join request or the no-ack message closed: the sheet under it takes the keyboard back
-    // (`SheetFocus`), else the page. R113: when one comes, the popup menus of the page close.
+    // (`SheetFocus`), else an open edit form (its first field, R126), else the page. R113: when
+    // one comes, the popup menus of the page close.
     changed front-dialog => {
         if self.front-dialog {
             add-menu.close();
@@ -130,6 +133,8 @@ export component MainPage inherits Rectangle {
         if !self.front-dialog {
             if self.sheet-open {
                 SheetFocus.restore += 1;
+            } else if EditState.open {
+                SheetFocus.form-restore += 1;
             } else {
                 keys.focus();
             }
@@ -397,7 +402,7 @@ export component MainPage inherits Rectangle {
                     if MainState.status.shown: StatusLine {
                         status: MainState.status;
                         help => {
-                            root.about-open = true;
+                            MainState.about-open = true;
                         }
                         set-allow-relay(on) => {
                             MainState.set-allow-relay(on);
@@ -688,10 +693,10 @@ export component MainPage inherits Rectangle {
             self.focus();
         }
         dismissed => {
-            root.about-open = false;
+            MainState.about-open = false;
         }
         confirm => {
-            root.about-open = false;
+            MainState.about-open = false;
         }
 
         for paragraph in [

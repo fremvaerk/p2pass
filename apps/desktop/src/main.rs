@@ -91,7 +91,8 @@ fn run() -> Result<(), String> {
         node.clone(),
         online_check(&transport),
     )));
-    bridge::install(&app, Arc::clone(&ctl), &rt);
+    // Held until the event loop ends: it runs the idle check (R121).
+    let _installed = bridge::install(&app, Arc::clone(&ctl), &rt);
     // R33: the relay check, 5 s once, then 2 s every 60 s; it ends at the runtime shutdown.
     AppController::start_relay_poll(&ctl, &rt.handle());
 

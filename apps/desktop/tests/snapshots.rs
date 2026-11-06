@@ -45,13 +45,14 @@ use p2pass_core::transport::mem::MemNetwork;
 use p2pass_core::transport::mem::MemTransport;
 use p2pass_desktop::bridge;
 use p2pass_desktop::controller::{
-    AppController, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm, DeviceRowVm,
-    EditForm, EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice, FolderSheetVm,
-    Followup, GeneratorOptions, GeneratorState, InviteSheet, InviteState as Invite, InviteVm,
-    JoinConfirmVm, JoinVm, KindForm, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget,
-    NoticeVm, OnlineCheck, Page as CtlPage, RowKey, ScanCamera, ScanHandle, ScanState,
-    SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow, TotpVm,
-    VaultMembers, VaultStatusVm, VaultView,
+    AppController, AutoLockChoice, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm,
+    DeviceRowVm, EditForm, EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice,
+    FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions, GeneratorState,
+    InviteSheet, InviteState as Invite, InviteVm, JoinConfirmVm, JoinVm, KindForm, LoginForm,
+    MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NoticeVm, OnlineCheck, Page as CtlPage,
+    PasswordProblem, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState, SecretFieldForm,
+    SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow, TotpVm, VaultMembers,
+    VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody, EntryId, EntrySummary,
@@ -332,6 +333,19 @@ fn main() {
         show_main(app, &two_vaults_vm());
         bridge::render_settings(app, Some(&settings_vm()));
     });
+    // Task 11: Settings → General, with the message of a failed set under the picker and
+    // "Wrong password" under the current password.
+    snapshot("settings-general", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_settings(
+            app,
+            Some(&general_vm(GeneralVm {
+                save_error: SAVE_FAILED.into(),
+                current_error: "Wrong password".into(),
+                ..auto_lock_vm()
+            })),
+        );
+    });
 
     check("comparison_self_test", comparison_self_test);
     check(
@@ -434,6 +448,23 @@ fn main() {
     check(
         "escape_cancels_a_scanned_join",
         escape_cancels_a_scanned_join,
+    );
+    check(
+        "menu_actions_reach_their_callbacks",
+        menu_actions_reach_their_callbacks,
+    );
+    check(
+        "auto_lock_picker_works_with_the_keyboard",
+        auto_lock_picker_works_with_the_keyboard,
+    );
+    check(
+        "change_password_fields_reach_the_callback_and_clear",
+        change_password_fields_reach_the_callback_and_clear,
+    );
+    check("sheets_keep_tab_inside", sheets_keep_tab_inside);
+    check(
+        "the_form_takes_the_keyboard_after_a_join_request",
+        the_form_takes_the_keyboard_after_a_join_request,
     );
     finish();
 }
@@ -2692,9 +2723,18 @@ fn password_field_clears_on_new_session() -> Result<String, String> {
     Ok(" (typed and revealed, then a new session: empty and concealed)".into())
 }
 
+/// A new window whose drawn menu bar is hidden (Task 11): this platform has no native menu bar,
+/// so Slint would draw one at the top of the window; on macOS the menu is in the system menu bar
+/// and the window's content starts at its top. The menu's shortcuts still work.
+fn new_window() -> AppWindow {
+    let app = AppWindow::new().expect("AppWindow::new");
+    app.set_menu_bar_visible(false);
+    app
+}
+
 /// A shown window of the snapshot size on `page`, in light mode, settled.
 fn shown_window(page: Page) -> AppWindow {
-    let app = AppWindow::new().expect("AppWindow::new");
+    let app = new_window();
     app.window()
         .dispatch_event(WindowEvent::ScaleFactorChanged {
             scale_factor: SCALE,
@@ -3855,8 +3895,9 @@ fn settings_vm() -> SettingsVm {
         heading,
     };
     SettingsVm {
-        sections: vec!["Devices".into()],
-        section: 0,
+        sections: vec!["General".into(), "Devices".into()],
+        section: 1,
+        shown: SettingsSection::Devices,
         rows: vec![
             row("Personal", "", true),
             row("Mac A", "This Mac", false),
@@ -3866,6 +3907,7 @@ fn settings_vm() -> SettingsVm {
             row("Mac A", "This Mac", false),
         ],
         message: String::new(),
+        general: GeneralVm::default(),
     }
 }
 
@@ -3900,6 +3942,7 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         }]),
         error: None,
         read: 0,
+        general: GeneralState::default(),
     });
     let app = shown_window(Page::Main);
     bridge::render(&app, &c);
@@ -5259,6 +5302,463 @@ fn quit_stops_a_camera_that_starts_late() -> Result<String, String> {
 
 // ---------------------------------------------------------------------------------- harness
 
+// ------------------------------------------------- Task 11: menu bar, Settings → General, Tab
+
+const SAVE_FAILED: &str = "Could not save the setting. Try again.";
+
+/// Settings → General with the picker on 15 minutes, nothing else.
+fn auto_lock_vm() -> GeneralVm {
+    let choice = |minutes: u32, label: &str| AutoLockChoice {
+        minutes,
+        label: label.into(),
+    };
+    GeneralVm {
+        choices: vec![
+            choice(1, "1 minute"),
+            choice(5, "5 minutes"),
+            choice(15, "15 minutes"),
+            choice(30, "30 minutes"),
+            choice(60, "60 minutes"),
+            choice(0, "Never"),
+        ],
+        chosen: Some(2),
+        ..GeneralVm::default()
+    }
+}
+
+/// The Settings sheet on "General", showing `general`.
+fn general_vm(general: GeneralVm) -> SettingsVm {
+    SettingsVm {
+        sections: vec!["General".into(), "Devices".into()],
+        section: 0,
+        shown: SettingsSection::General,
+        rows: Vec::new(),
+        message: String::new(),
+        general,
+    }
+}
+
+/// A recorder of callback calls, and makers of its handlers.
+struct Calls(Rc<RefCell<Vec<String>>>);
+
+impl Calls {
+    fn new() -> Calls {
+        Calls(Rc::new(RefCell::new(Vec::new())))
+    }
+
+    fn mark(&self, what: &'static str) -> impl Fn() + 'static {
+        let calls = Rc::clone(&self.0);
+        move || calls.borrow_mut().push(what.to_owned())
+    }
+
+    fn log(&self, prefix: &'static str) -> impl Fn(SharedString) + 'static {
+        let calls = Rc::clone(&self.0);
+        move |arg| calls.borrow_mut().push(format!("{prefix} {arg}"))
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.borrow_mut())
+    }
+}
+
+/// Shift+Tab.
+fn back_tab(app: &AppWindow) {
+    let window = app.window();
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    key(app, Key::Tab);
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
+    });
+    settle();
+}
+
+/// R123: the "Vault" menu's shortcuts reach the window's callbacks once per press, through the
+/// menu bar (hidden here, as on macOS where it is the system's): ⌘L is the window's `lock` (also
+/// from a focused field, which then gets no "l"; also on the lock screen: the controller decides,
+/// R28), and ⌘, is `open-settings` on the main window only, not while "About sync" shows.
+fn menu_actions_reach_their_callbacks() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &two_vaults_vm());
+    settle();
+    let calls = Calls::new();
+    app.on_lock(calls.mark("lock"));
+    app.on_unlock_password(calls.log("unlock"));
+    let main = app.global::<MainState>();
+    main.on_open_settings(calls.mark("settings"));
+    main.on_search_edited(calls.log("search"));
+
+    let result = (|| {
+        command(&app, "l");
+        command(&app, ",");
+        // The search field has the keyboard: the menu takes ⌘L first.
+        command(&app, "k");
+        type_text(&app, "a");
+        command(&app, "l");
+        // "About sync" (the window's own sheet): ⌘, does nothing, ⌘L still locks.
+        let help: Vec<_> = ElementHandle::find_by_accessible_label(&app, "About sync")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Button))
+            .collect();
+        let [help] = help.as_slice() else {
+            return Err(format!("{} \"About sync\" buttons", help.len()));
+        };
+        help.invoke_accessible_default_action();
+        settle();
+        command(&app, ",");
+        command(&app, "l");
+        press(&app, Key::Escape);
+        command(&app, ",");
+        // The lock screen: ⌘L reaches `lock`, ⌘, nothing; the field gets no "l".
+        app.set_page(Page::Lock);
+        settle();
+        click(&app, &one_field(&app, "Master password")?);
+        type_text(&app, "pw");
+        command(&app, "l");
+        command(&app, ",");
+        press(&app, Key::Return);
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+    let got = calls.take();
+    let expected = [
+        "lock",
+        "settings",
+        "search a",
+        "lock",
+        "lock",
+        "settings",
+        "lock",
+        "unlock pw",
+    ];
+    if got != expected {
+        return Err(format!("calls {got:?}, expected {expected:?}"));
+    }
+    Ok(" (⌘L ×4 = lock ×4, from the search field and the lock screen field too; ⌘, on the main window \
+        only, not over About sync)"
+        .into())
+}
+
+/// R124, R82: the auto-lock picker with the keyboard and the pointer: a click opens its menu,
+/// Escape closes it, Space opens it again on the stored value, Down and Return choose the next
+/// one (its key, the minutes, goes to `pick-auto-lock`); then Escape reaches the sheet. While a
+/// set runs it does not open.
+fn auto_lock_picker_works_with_the_keyboard() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    bridge::render_main(&app, &two_vaults_vm());
+    bridge::render_settings(&app, Some(&general_vm(auto_lock_vm())));
+    settle();
+    let calls = Calls::new();
+    let settings = app.global::<SettingsState>();
+    settings.on_pick_auto_lock(calls.log("pick"));
+    settings.on_close(calls.mark("close"));
+    let result = (|| {
+        let pickers: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Lock after")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Combobox))
+            .collect();
+        let [picker] = pickers.as_slice() else {
+            return Err(format!("{} auto-lock pickers", pickers.len()));
+        };
+        if picker.accessible_value().as_deref() != Some("15 minutes") {
+            return Err(format!("the picker shows {:?}", picker.accessible_value()));
+        }
+        let open = || {
+            ElementHandle::find_by_accessible_label(&app, "30 minutes")
+                .any(|e| e.accessible_role() == Some(AccessibleRole::RadioButton))
+        };
+        click(&app, picker);
+        if !open() {
+            return Err("a click did not open the menu".into());
+        }
+        press(&app, Key::Escape);
+        if open() {
+            return Err("Escape did not close the menu".into());
+        }
+        key(&app, " ");
+        settle();
+        if !open() {
+            return Err("Space on the picker did not open the menu again".into());
+        }
+        press(&app, Key::DownArrow);
+        press(&app, Key::Return);
+        if open() {
+            return Err("Return did not close the menu".into());
+        }
+        // The keyboard is back on the picker: Escape goes to the sheet.
+        press(&app, Key::Escape);
+        // A set runs: the picker is disabled.
+        bridge::render_settings(
+            &app,
+            Some(&general_vm(GeneralVm {
+                saving: true,
+                ..auto_lock_vm()
+            })),
+        );
+        settle();
+        click(&app, picker);
+        if open() {
+            return Err("the picker opened while a set runs".into());
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+    let got = calls.take();
+    if got != ["pick 30", "close"] {
+        return Err(format!("calls {got:?}, expected [\"pick 30\", \"close\"]"));
+    }
+    Ok(
+        " (click, Escape, Space, Down, Return → pick 30; Escape → close; disabled while saving)"
+            .into(),
+    )
+}
+
+/// R125, R8, R50: the three password fields of "Change master password". Return moves from the
+/// current to the new to the confirmation, and there submits; the button submits too; each field
+/// is concealed (no element exposes the typed text). A success (`password-cleared` + 1) empties
+/// all three; a lock (a real controller: a new session, page Lock) empties the section and closes
+/// the sheet, and no element exposes a typed password or a message.
+fn change_password_fields_reach_the_callback_and_clear() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (mut c, rt, _core) = real_controller(dir.path())?;
+    c.ui.settings = Some(SettingsSheet {
+        section: SettingsSection::General,
+        devices: None,
+        error: None,
+        read: 0,
+        general: GeneralState {
+            save_failed: true,
+            password: PasswordState {
+                problem: Some(PasswordProblem::Mismatch),
+                ..PasswordState::default()
+            },
+        },
+    });
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &c);
+    settle();
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.global::<SettingsState>().on_change_password({
+        let calls = Rc::clone(&calls);
+        move |old, new, confirm| {
+            calls
+                .borrow_mut()
+                .push(format!("change {old}|{new}|{confirm}"));
+        }
+    });
+    let result = (|| {
+        let settings = app.global::<SettingsState>();
+        if settings.get_auto_lock_error() != SAVE_FAILED
+            || settings.get_confirm_error() != "The passwords do not match."
+        {
+            return Err("the section does not show its messages".into());
+        }
+        let current = one_field(&app, "Current master password")?;
+        click(&app, &current);
+        type_text(&app, "hunter2-old");
+        press(&app, Key::Return);
+        type_text(&app, "hunter2-new");
+        press(&app, Key::Return);
+        type_text(&app, "hunter2-again");
+        let exposed = exposing(&app, &["hunter2"]);
+        if exposed > 0 {
+            return Err(format!("{exposed} elements expose a typed password"));
+        }
+        press(&app, Key::Return);
+        one_button(&app, "Change password")?.invoke_accessible_default_action();
+        settle();
+
+        // A success: the fields empty.
+        if let Some(sheet) = c.ui.settings.as_mut() {
+            sheet.general.password = PasswordState {
+                changed: true,
+                cleared: 1,
+                ..PasswordState::default()
+            };
+        }
+        bridge::render(&app, &c);
+        settle();
+        if settings.get_password_done() != "The master password was changed." {
+            return Err("no success text".into());
+        }
+        one_button(&app, "Change password")?.invoke_accessible_default_action();
+        settle();
+
+        // Typed again, then a lock.
+        click(&app, &one_field(&app, "Current master password")?);
+        type_text(&app, "hunter2-late");
+        c.lock();
+        bridge::render(&app, &c);
+        settle();
+        let mut left: Vec<String> = [
+            ("auto-lock error", settings.get_auto_lock_error()),
+            ("current error", settings.get_current_error()),
+            ("new error", settings.get_new_error()),
+            ("confirm error", settings.get_confirm_error()),
+            ("done", settings.get_password_done()),
+            ("failure", settings.get_password_failure()),
+        ]
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(what, text)| format!("{what} {text:?}"))
+        .collect();
+        if settings.get_open() || settings.get_general_shown() {
+            left.push("an open General section".into());
+        }
+        let choices = settings.get_auto_lock_choices().row_count();
+        if choices > 0 {
+            left.push(format!("{choices} auto-lock choices"));
+        }
+        let exposed = exposing(&app, &["hunter2"]);
+        if exposed > 0 {
+            left.push(format!("{exposed} elements that expose a typed password"));
+        }
+        if one_field(&app, "Current master password").is_ok() {
+            left.push("the password field".into());
+        }
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "after the lock the window still holds: {}",
+                left.join(", ")
+            ))
+        }
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    drop(c);
+    drop(rt);
+    result?;
+    let got = calls.borrow().clone();
+    let expected = [
+        "change hunter2-old|hunter2-new|hunter2-again",
+        "change hunter2-old|hunter2-new|hunter2-again",
+        "change ||",
+    ];
+    if got != expected {
+        return Err(format!("calls {got:?}, expected {expected:?}"));
+    }
+    Ok(
+        " (Return, Return, Return and the button send the three texts, concealed; a success \
+        empties them; a lock empties the section)"
+            .into(),
+    )
+}
+
+/// R126 (R43): Tab and Shift+Tab stay in the open sheet. Escape after each step reaches the sheet
+/// (the keyboard never went to the window behind). In the name dialog the chain is its field,
+/// Cancel, Create and the sheet itself (Tab), and Create, Cancel and the field (Shift+Tab): typing
+/// lands in the field again after a full turn each way. Settings → General: 12 steps each way.
+fn sheets_keep_tab_inside() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let calls = Calls::new();
+    let main = app.global::<MainState>();
+    main.on_cancel_create_vault(calls.mark("cancel"));
+    main.on_search_edited(calls.log("search"));
+    app.global::<SettingsState>().on_close(calls.mark("close"));
+    let result = (|| {
+        bridge::render_main(
+            &app,
+            &MainVm {
+                create_vault: Some(CreateVaultForm::default()),
+                ..two_vaults_vm()
+            },
+        );
+        settle();
+        let field = || one_field(&app, "Vault name");
+        let steps = |n: usize, back: bool| {
+            for _ in 0..n {
+                if back {
+                    back_tab(&app);
+                } else {
+                    press(&app, Key::Tab);
+                }
+                press(&app, Key::Escape);
+            }
+        };
+        steps(4, false);
+        type_text(&app, "x");
+        steps(3, true);
+        type_text(&app, "y");
+        let value = field()?.accessible_value();
+        if value.as_deref() != Some("xy") {
+            return Err(format!(
+                "the name field holds {value:?} after a turn each way, not \"xy\""
+            ));
+        }
+        let cancels = calls.take();
+        if cancels != vec!["cancel"; 7] {
+            return Err(format!("name dialog: {cancels:?}, expected 7 cancels"));
+        }
+
+        bridge::render_main(&app, &two_vaults_vm());
+        bridge::render_settings(&app, Some(&general_vm(auto_lock_vm())));
+        settle();
+        steps(12, false);
+        steps(12, true);
+        let closes = calls.take();
+        if closes != vec!["close"; 24] {
+            return Err(format!("Settings: {closes:?}, expected 24 closes"));
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+    Ok(
+        " (name dialog: a turn of 4 Tab and of 3 Shift+Tab back to the field; Settings → General: \
+        12 Tab and 12 Shift+Tab; Escape reached the sheet after each)"
+            .into(),
+    )
+}
+
+/// R126 (Task 9 carry): when a join request or the no-ack message leaves and an edit form is open
+/// (no sheet), the form's first field takes the keyboard, not the page.
+fn the_form_takes_the_keyboard_after_a_join_request() -> Result<String, String> {
+    let app = shown_window(Page::Main);
+    let result = (|| {
+        bridge::render_main(&app, &with_detail(4, login_detail()));
+        bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
+        settle();
+        // The form's fields exist (the search visits, and so makes, the items of the form, as a
+        // drawn frame does in the app).
+        one_field(&app, "Title")?;
+        let edit = app.global::<EditState>();
+        for (what, confirm, notice) in [
+            ("a join request", Some(join_confirm_vm()), None),
+            (
+                "the no-ack message",
+                None,
+                Some(NoticeVm {
+                    device: "Mac B".into(),
+                    vault: "Personal".into(),
+                    label: "Mac B was added to Personal but may not have received the key.".into(),
+                }),
+            ),
+        ] {
+            let before = edit.get_title();
+            bridge::render_join_confirm(&app, confirm.as_ref(), notice.as_ref());
+            settle();
+            bridge::render_join_confirm(&app, None, None);
+            settle();
+            type_text(&app, "x");
+            let after = edit.get_title();
+            if after.len() != before.len() + 1 || !after.contains('x') {
+                return Err(format!(
+                    "after {what} left, typing gave the title {after:?} (was {before:?})"
+                ));
+            }
+        }
+        Ok(())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result?;
+    Ok(
+        " (a join request, then the no-ack message, over a Login form: the Title takes the typing)"
+            .into(),
+    )
+}
+
 static OPTIONS: OnceLock<Options> = OnceLock::new();
 
 thread_local! {
@@ -5415,7 +5915,7 @@ fn snapshot_checked(
     if !select(name) {
         return;
     }
-    let app = AppWindow::new().expect("AppWindow::new");
+    let app = new_window();
     // The scale factor first: `set_size` turns the logical size into pixels with it.
     app.window()
         .dispatch_event(WindowEvent::ScaleFactorChanged {

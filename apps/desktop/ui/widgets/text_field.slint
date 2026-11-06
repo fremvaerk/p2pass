@@ -1,5 +1,6 @@
 import { Session } from "../session.slint";
 import { Theme } from "../theme.slint";
+import { SheetFocus } from "sheet.slint";
 
 // A one-line text input: the search field, the vault name and the plain fields of the edit
 // forms. Not for passwords: those use `PasswordField` (R8). The inner `TextInput` is the
@@ -20,10 +21,21 @@ export component TextField inherits Rectangle {
     callback edited(string);
     callback accepted(string);
 
+    // R126: the first field of the edit form: it takes the keyboard when a join request or the
+    // no-ack message closes over the form (`SheetFocus.form-restore`).
+    in property <bool> first-of-form: false;
+
     property <int> session: Session.epoch;
 
     changed session => {
         input.text = "";
+    }
+
+    property <int> form-restore: SheetFocus.form-restore;
+    changed form-restore => {
+        if root.first-of-form {
+            input.focus();
+        }
     }
 
     forward-focus: input;

@@ -108,3 +108,50 @@ and record the result; if none exists, record that the scan is untested on macOS
 
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
+
+## D5 — auto-lock after idle time, and lock on sleep (to run by hand)
+
+Added by plan 1D Task 11; Task 13 repeats it on the signed app (§12 D5). Not run yet: the
+implementer could not leave the Mac idle or close its lid.
+
+What it checks: the automated tests call the controller's idle tick and sleep handler directly
+(`apps/desktop/tests/controller.rs`) and test the will-sleep observer with a notification posted
+in the test process (`platform::sleep`). They cannot see the real idle time of macOS
+(`CGEventSourceSecondsSinceLastEventType`), the 15 s timer of the running app, a real sleep, or
+the native "Vault" menu. Idle time counts keyboard, mouse and trackpad input anywhere on the Mac,
+not only in p2pass. The idle check runs every 15 s, so a lock can come up to 15 s after the set
+time.
+
+Caution: the app uses its real data directory, as in D8a; use a throwaway master password.
+
+1. Build and open the bundle: `apps/desktop/bundle/make-app.sh`, then `open <path>`. Unlock (or
+   set up) p2pass so that the main window shows.
+2. Open the menu bar's **Vault** menu. It shows **Lock** (⌘L) and **Settings…** (⌘,). The app
+   menu (p2pass) still has **Quit p2pass** (⌘Q). There is no Edit menu.
+3. Press ⌘, (or choose **Settings…**). The Settings sheet opens on **General**. Press ⌘, again:
+   nothing changes (no second sheet).
+4. In **Lock after**, choose **1 minute**. Click **Done**. Do not touch the keyboard, the mouse or
+   the trackpad. Pass: the lock screen shows between 60 and 75 seconds later. Record the time.
+5. Unlock. Open Settings again: **Lock after** still shows **1 minute**. Quit with ⌘Q, open the app
+   again, and unlock: it still shows **1 minute**.
+6. With **1 minute** set, keep moving the mouse slowly (or type in another app) for 2 minutes.
+   Pass: p2pass does not lock (input anywhere on the Mac counts).
+7. Choose **Never**. Leave the Mac idle for 2 minutes (with the display awake). Pass: no lock.
+8. Set **15 minutes**. Close the lid of the MacBook (or choose Apple menu → **Sleep**), wait
+   10 seconds, and wake the Mac. Pass: p2pass shows the lock screen after the wake.
+9. On the lock screen, type a few characters into the password field, do not press Return, and
+   put the Mac to sleep (Apple menu → **Sleep**); wake it. Pass: the lock screen shows, with no
+   error text. Then type the password and press Return, and while it unlocks (the field is
+   disabled), put the Mac to sleep again at once and wake it. Pass: the unlock completes and
+   the main window shows (a sleep never cancels an unlock in progress, R16).
+10. On the main window, press ⌘L. Pass: the lock screen shows at once. Press ⌘L on the lock
+    screen while an unlock runs: the unlock is cancelled and the field is empty and enabled again
+    (only an explicit lock does that).
+11. Settings → General → **Change master password**: type the current password, a new one twice,
+    and click **Change password**. Pass: "The master password was changed." shows, the three
+    fields are empty, and after ⌘L only the new password unlocks. Change it back the same way.
+
+Pass: steps 2 to 11 as described.
+
+| Date | macOS | Build | Result |
+|------|-------|-------|--------|

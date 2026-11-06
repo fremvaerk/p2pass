@@ -1,16 +1,28 @@
-// The Settings sheet (Task 9; §8 "Settings → Devices: per-vault read-only list of member
-// devices"). Layout, styling and bindings only: the bridge maps the controller's `SettingsVm`
-// into `SettingsState` (`bridge::render_settings`), and no `changed` handler here calls back into
-// Rust (Task 3 m7).
+// The Settings sheet (Task 9; Task 11; §7, §8 "Settings → Devices: per-vault read-only list of
+// member devices"). Layout, styling and bindings only: the bridge maps the controller's
+// `SettingsVm` into `SettingsState` (`bridge::render_settings`), and no `changed` handler here
+// calls back into Rust (Task 3 m7).
 //
-// R94: a list of sections on the left (Task 9: "Devices"; Task 11 adds "General" and ⌘,), the
-// shown section on the right. Devices: per vault, in sidebar order, its name, then its member
-// devices; this Mac has the label "This Mac". Names come from other devices: plain text that
-// elides. Read only.
+// A list of sections on the left ("General", then "Devices"; R94), the shown section on the
+// right. The gear button and the menu's "Settings…" (⌘,) open the sheet on General.
+//
+// General (Task 11, R124, R125): the auto-lock picker (the R82 `ChoiceList` in a popup, as the
+// Folder picker of the edit form), and "Change master password": three `PasswordField`s (R8,
+// R26), each with its message under it, and the button. While a change runs, the fields, the
+// button and Done are disabled, and Escape does not close the sheet (the controller refuses,
+// R58). After a success the controller counts one more `password-cleared`, and the three fields
+// empty themselves (a Slint-only handler); a new session empties them too (R25), and closes the
+// sheet (R50).
+//
+// Devices: per vault, in sidebar order, its name, then its member devices; this Mac has the label
+// "This Mac". Names come from other devices: plain text that elides. Read only.
 
 import { Theme } from "theme.slint";
+import { FrontDialog } from "join_confirm.slint";
+import { PrimaryButton } from "widgets/buttons.slint";
 import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
+import { PasswordField } from "widgets/password_field.slint";
 import { Sheet } from "widgets/sheet.slint";
 
 // One row of Settings → Devices (`controller::DeviceRowVm`): a vault's heading, or a member.
@@ -23,19 +35,336 @@ export struct SettingsRow {
 export global SettingsState {
     in property <bool> open;
     in property <[ChoiceItem]> sections;
-    // The shown section: an index into `sections`.
+    // The shown section: an index into `sections`, and which one it is.
     in property <int> section;
+    in property <bool> general-shown;
+    in property <bool> devices-shown;
+
+    // Devices.
     in property <[SettingsRow]> rows;
     // While loading, with no vault, or after a failed read; else empty.
     in property <string> message;
 
+    // General: the auto-lock picker. Each choice: `key` the minutes ("0" is Never), `label` what
+    // shows. `auto-lock-index`: the stored value among them; -1 before the first read.
+    in property <[ChoiceItem]> auto-lock-choices;
+    in property <int> auto-lock-index;
+    // A set runs (or no value is read yet): the picker is disabled.
+    in property <bool> auto-lock-saving;
+    in property <string> auto-lock-error;
+    // General: "Change master password". The message under each field; empty for none.
+    in property <string> current-error;
+    in property <string> new-error;
+    in property <string> confirm-error;
+    in property <bool> password-busy;
+    // "The master password was changed."; empty for none.
+    in property <string> password-done;
+    // "Could not change the master password. Try again."; empty for none.
+    in property <string> password-failure;
+    // One more after each success: the three fields empty.
+    in property <int> password-cleared;
+
     callback close();
+    callback select-section(int);
+    // The `key` of the chosen auto-lock choice.
+    callback pick-auto-lock(string);
+    // The current, the new and the confirmed password.
+    callback change-password(string, string, string);
+}
+
+// The heading of a part of a section.
+component PartTitle inherits Text {
+    color: Theme.text;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+// A message under a field or a picker.
+component Problem inherits Text {
+    color: Theme.danger;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+// The auto-lock picker: the stored value, and a menu of the choices (R82, the look and the keys
+// of the Folder picker in `edit.slint`). Space or Return opens the menu; a choice goes to the
+// controller. A click gives it the keyboard focus too: the menu gives the focus back to it.
+component AutoLockPicker inherits Rectangle {
+    property <string> current: SettingsState.auto-lock-index >= 0 && SettingsState.auto-lock-index < SettingsState.auto-lock-choices.length ? SettingsState.auto-lock-choices[SettingsState.auto-lock-index].label : "";
+    property <bool> enabled: !SettingsState.auto-lock-saving;
+
+    height: 32px;
+    border-radius: 8px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Theme.accent : Theme.border-strong;
+    background: Theme.card;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-label: "Lock after";
+    accessible-value: root.current;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            menu.show();
+        }
+    }
+    forward-focus: keys;
+
+    // R113: a join request or the no-ack message comes: the menu closes, and the focus that it
+    // gives back here goes to the dialog.
+    property <bool> front: FrontDialog.shown;
+    changed front => {
+        if self.front {
+            menu.close();
+        }
+    }
+    property <bool> focused: keys.has-focus;
+    changed focused => {
+        if self.focused && FrontDialog.shown {
+            FrontDialog.take-keyboard();
+        }
+    }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                menu.show();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            keys.focus();
+            menu.show();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        ClippedText {
+            horizontal-stretch: 1;
+            min-width: 24px;
+            text: root.current;
+            text-color: Theme.text;
+            font-size: 13px;
+        }
+
+        Text {
+            text: "▾";
+            color: Theme.secondary;
+            font-size: 15px;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    // R82: the keyboard works in it (`ChoiceList`); it starts on the stored value.
+    menu := PopupWindow {
+        x: 0;
+        y: root.height + 2px;
+        width: root.width;
+        height: choices.preferred-height;
+        forward-focus: choices;
+
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+
+            choices := ChoiceList {
+                items: SettingsState.auto-lock-choices;
+                radio: true;
+                checked: SettingsState.auto-lock-index;
+                scroll-after: 280px;
+                chosen(i) => {
+                    menu.close();
+                    SettingsState.pick-auto-lock(SettingsState.auto-lock-choices[i].key);
+                }
+                cancelled => {
+                    menu.close();
+                }
+            }
+        }
+    }
+}
+
+// Settings → General.
+component GeneralSection inherits VerticalLayout {
+    property <bool> busy: SettingsState.password-busy;
+    // R125: a success empties the three fields.
+    property <int> cleared: SettingsState.password-cleared;
+    changed cleared => {
+        current.clear();
+        new-password.clear();
+        confirm.clear();
+    }
+
+    function submit() {
+        SettingsState.change-password(current.text, new-password.text, confirm.text);
+    }
+
+    spacing: 8px;
+
+    PartTitle {
+        text: "Auto-lock";
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+
+        Text {
+            text: "Lock after";
+            color: Theme.text;
+            font-size: 13px;
+            vertical-alignment: center;
+            // The picker carries the same label.
+            accessible-role: none;
+        }
+
+        AutoLockPicker {
+            width: 180px;
+        }
+    }
+
+    Text {
+        text: "p2pass also locks when the Mac goes to sleep.";
+        color: Theme.secondary;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    if SettingsState.auto-lock-error != "": Problem {
+        text: SettingsState.auto-lock-error;
+    }
+
+    Rectangle {
+        height: 8px;
+    }
+
+    PartTitle {
+        text: "Change master password";
+    }
+
+    current := PasswordField {
+        label: "Current master password";
+        enabled: !root.busy;
+        has-error: SettingsState.current-error != "";
+        accepted => {
+            new-password.focus();
+        }
+    }
+
+    if SettingsState.current-error != "": Problem {
+        text: SettingsState.current-error;
+    }
+
+    new-password := PasswordField {
+        label: "New master password";
+        enabled: !root.busy;
+        has-error: SettingsState.new-error != "";
+        accepted => {
+            confirm.focus();
+        }
+    }
+
+    if SettingsState.new-error != "": Problem {
+        text: SettingsState.new-error;
+    }
+
+    confirm := PasswordField {
+        label: "Confirm new master password";
+        enabled: !root.busy;
+        has-error: SettingsState.confirm-error != "";
+        accepted => {
+            root.submit();
+        }
+    }
+
+    if SettingsState.confirm-error != "": Problem {
+        text: SettingsState.confirm-error;
+    }
+
+    if SettingsState.password-done != "": Text {
+        text: SettingsState.password-done;
+        color: Theme.accent-text;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+
+    if SettingsState.password-failure != "": Problem {
+        text: SettingsState.password-failure;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+
+        PrimaryButton {
+            width: 160px;
+            text: root.busy ? "Changing…" : "Change password";
+            secondary: true;
+            enabled: !root.busy;
+            clicked => {
+                root.submit();
+            }
+        }
+    }
+}
+
+// Settings → Devices.
+component DevicesSection inherits VerticalLayout {
+    spacing: 2px;
+
+    if SettingsState.message != "": Text {
+        text: SettingsState.message;
+        color: Theme.secondary;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+
+    for row in SettingsState.rows: Rectangle {
+        height: row.heading ? 30px : 26px;
+
+        HorizontalLayout {
+            padding-left: row.heading ? 0px : 12px;
+            spacing: 8px;
+
+            ClippedText {
+                horizontal-stretch: 1;
+                min-width: 24px;
+                text: row.text;
+                text-color: row.heading ? Theme.secondary : Theme.text;
+                font-size: row.heading ? 12px : 13px;
+                font-weight: row.heading ? 600 : 400;
+            }
+
+            if row.detail != "": Text {
+                text: row.detail;
+                color: Theme.secondary;
+                font-size: 12px;
+                vertical-alignment: center;
+                min-width: self.preferred-width;
+            }
+        }
+    }
 }
 
 export component SettingsSheet inherits Sheet {
     title: "Settings";
     card-width: 620px;
     confirm-text: "Done";
+    // R58: no close while the master password changes.
+    confirm-enabled: !SettingsState.password-busy;
     init => {
         self.focus();
     }
@@ -61,6 +390,9 @@ export component SettingsSheet inherits Sheet {
                     items: SettingsState.sections;
                     radio: true;
                     checked: SettingsState.section;
+                    chosen(i) => {
+                        SettingsState.select-section(i);
+                    }
                     cancelled => {
                         SettingsState.close();
                     }
@@ -71,40 +403,10 @@ export component SettingsSheet inherits Sheet {
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: start;
-            spacing: 2px;
 
-            if SettingsState.message != "": Text {
-                text: SettingsState.message;
-                color: Theme.secondary;
-                font-size: 13px;
-                wrap: word-wrap;
-            }
+            if SettingsState.general-shown: GeneralSection { }
 
-            for row in SettingsState.rows: Rectangle {
-                height: row.heading ? 30px : 26px;
-
-                HorizontalLayout {
-                    padding-left: row.heading ? 0px : 12px;
-                    spacing: 8px;
-
-                    ClippedText {
-                        horizontal-stretch: 1;
-                        min-width: 24px;
-                        text: row.text;
-                        text-color: row.heading ? Theme.secondary : Theme.text;
-                        font-size: row.heading ? 12px : 13px;
-                        font-weight: row.heading ? 600 : 400;
-                    }
-
-                    if row.detail != "": Text {
-                        text: row.detail;
-                        color: Theme.secondary;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        min-width: self.preferred-width;
-                    }
-                }
-            }
+            if SettingsState.devices-shown: DevicesSection { }
         }
     }
 }

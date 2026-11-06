@@ -1,5 +1,13 @@
 // The main window. Layout, styling and bindings only (§8, ADR 0025): the Rust controller
 // decides what each page shows.
+//
+// Task 11: the menu bar. On macOS Slint 1.18.1 builds the app menu itself (About, Services, Hide,
+// Hide Others, Show All, Quit ⌘Q) and adds the `MenuBar` menus after it; it has no menu roles, so
+// Settings cannot go into the app menu, and a Slint "Edit" menu cannot use the native text
+// commands (its ⌘C would take the key from the text fields). So one menu, "Vault": Lock (⌘L) and
+// Settings… (⌘,); Slint's `Control` is ⌘ on macOS. No Edit menu: the text fields handle ⌘C, ⌘V,
+// ⌘X, ⌘A and ⌘Z themselves. The menu's ⌘L is the only ⌘L of the app (no key handler of the window
+// has one): one ⌘L is one `lock()` (R123).
 
 import { Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
@@ -54,8 +62,42 @@ export component AppWindow inherits Window {
 
     callback setup(string, string);
     callback unlock-password(string);
-    // The explicit lock (Task 11 adds ⌘L and the menu item).
+    // The explicit lock: the toolbar's Lock button, and the menu's Lock (⌘L) on every page (the
+    // controller decides, R28).
     callback lock();
+
+    // The drawn menu bar of a platform with no native one (the headless snapshot harness). The
+    // harness hides it, so the window's content starts at its top as on macOS, where the menu is
+    // in the system menu bar; hidden, its shortcuts still work (Slint `MenuBar.visible`). The app
+    // never sets it: false would also take the menu out of the macOS menu bar.
+    in property <bool> menu-bar-visible: true;
+
+    MenuBar {
+        visible: root.menu-bar-visible;
+
+        Menu {
+            title: "Vault";
+            MenuItem {
+                title: "Lock";
+                shortcut: @keys(Control + L);
+                activated => {
+                    root.lock();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "Settings…";
+                shortcut: @keys(Control + ",");
+                // R123: the main window only, and not over the "About sync" sheet (the window's
+                // own); the controller refuses it under its own sheets and dialogs.
+                activated => {
+                    if root.page == Page.main && !MainState.about-open {
+                        MainState.open-settings();
+                    }
+                }
+            }
+        }
+    }
 
     // For the snapshot harness only (tests/snapshots.rs). The app never calls it: light and
     // dark follow the OS.

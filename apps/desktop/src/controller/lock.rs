@@ -20,12 +20,15 @@ use super::{AppController, Followup, Page};
 use crate::core_api::{Error, LockState, Transport};
 use crate::runtime::RtHandle;
 
-/// Onboarding: the message under the fields for an empty password.
-const SETUP_EMPTY: &str = "Enter a master password.";
-/// Onboarding: the message under the fields when the confirmation differs.
-const SETUP_MISMATCH: &str = "The passwords do not match.";
-/// Lock screen: the message under the field on `Error::WrongPassword`.
-const WRONG_PASSWORD: &str = "Wrong password";
+/// Onboarding: the message under the fields for an empty password (also Settings → General, for
+/// an empty new password).
+pub(super) const SETUP_EMPTY: &str = "Enter a master password.";
+/// Onboarding: the message under the fields when the confirmation differs (also Settings →
+/// General).
+pub(super) const SETUP_MISMATCH: &str = "The passwords do not match.";
+/// Lock screen: the message under the field on `Error::WrongPassword` (also Settings → General,
+/// under the current password).
+pub(super) const WRONG_PASSWORD: &str = "Wrong password";
 
 impl<T: Transport> AppController<T> {
     /// First run (§7, onboarding). An empty password or a confirmation that differs is refused
@@ -116,8 +119,9 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// The explicit lock: ⌘L and the menu's Lock (Task 11); idle and sleep call it only while
-    /// unlocked (Task 11). It decides on the core state, not on the page (R28):
+    /// The explicit lock: the toolbar's Lock button and the menu's Lock (⌘L, Task 11); idle and
+    /// sleep call it only on the main window while core is unlocked (`settings.rs`, R16, R121).
+    /// It decides on the core state, not on the page (R28):
     ///
     /// - Unlocked: lock now (`lock_now`). This also covers a setup that core has finished while
     ///   the page still shows onboarding (its completion and `Unlocked` event not yet here).

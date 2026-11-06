@@ -4,10 +4,13 @@ import { PrimaryButton } from "buttons.slint";
 // Task 9 (R101): the keyboard follows the topmost dialog. When a dialog in front (a join request,
 // the no-ack message) closes over a sheet, the page adds one to `restore` and the open sheet takes
 // the keyboard; when a sheet closes under such a dialog, the page adds one to `front-restore` and
-// the dialog takes it. Slint-only handlers, no Rust callback.
+// the dialog takes it. Task 11 (R126): when such a dialog closes over an open edit form (no sheet),
+// the page adds one to `form-restore`, and the form's first field takes the keyboard. Slint-only
+// handlers, no Rust callback.
 export global SheetFocus {
     in-out property <int> restore;
     in-out property <int> front-restore;
+    in-out property <int> form-restore;
 }
 
 // A modal sheet: the window dims behind a centred card with a title, the children and an action
@@ -19,6 +22,16 @@ export global SheetFocus {
 // it, and the title and the action row stay in view: a name from another device can be 512 bytes
 // of lines. The action row: `cancel-text` (outlined) and `confirm-text` (filled), each shown when
 // it is not empty.
+//
+// Task 11 (R126, R43): Tab and Shift+Tab stay in the sheet. Slint 1.18.1 moves the focus in the
+// order of the whole window's items and has no focus scope, so two empty focus stops mark the ends
+// of the sheet's chain: `head` before its items, `tail` after its action row. Shift+Tab from the
+// first item reaches `head`, which gives the focus to the last enabled button of the action row
+// (the sheet's own focus scope when there is none). Tab from the last item reaches `tail`, which
+// gives the focus to the sheet's own focus scope (`keys`, the start of the chain; it takes no Tab
+// stop itself), and the next Tab goes to the first item. So one Tab after the last item lands on
+// the sheet itself: the keyboard stays in the sheet (Escape works there), nothing in it shows the
+// focus.
 export component Sheet inherits Rectangle {
     // Shown over the children; no title line when empty.
     in property <string> title;
@@ -45,10 +58,33 @@ export component Sheet inherits Rectangle {
         keys.focus();
     }
 
+    // R126: the last enabled button of the action row takes the focus when this changes.
+    property <int> focus-last;
+    property <bool> confirm-shown: root.confirm-text != "" && root.confirm-enabled;
+    property <bool> cancel-shown: root.cancel-text != "" && root.cancel-enabled;
+
+    // R126: the start of the sheet's focus chain (Shift+Tab from its first item comes here).
+    head := FocusScope {
+        width: 0;
+        height: 0;
+        focus-on-click: false;
+        changed has-focus => {
+            if self.has-focus {
+                if root.confirm-shown || root.cancel-shown {
+                    root.focus-last += 1;
+                } else {
+                    keys.focus();
+                }
+            }
+        }
+    }
+
     // Takes the clicks meant for the window behind.
     TouchArea { }
 
     keys := FocusScope {
+        // R126: no Tab stop of its own (a `focus()` still takes the keyboard).
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if event.text == Key.Escape {
                 root.dismissed();
@@ -100,23 +136,47 @@ export component Sheet inherits Rectangle {
                     spacing: 8px;
 
                     if root.cancel-text != "": PrimaryButton {
+                        property <int> pull: root.focus-last;
                         width: 96px;
                         text: root.cancel-text;
                         secondary: true;
                         enabled: root.cancel-enabled;
+                        changed pull => {
+                            if !root.confirm-shown {
+                                self.focus();
+                            }
+                        }
                         clicked => {
                             root.cancel();
                         }
                     }
 
                     if root.confirm-text != "": PrimaryButton {
+                        property <int> pull: root.focus-last;
                         width: 96px;
                         text: root.confirm-text;
                         enabled: root.confirm-enabled;
+                        changed pull => {
+                            if root.confirm-shown {
+                                self.focus();
+                            }
+                        }
                         clicked => {
                             root.confirm();
                         }
                     }
+                }
+            }
+        }
+
+        // R126: the end of the sheet's focus chain (Tab from its last item comes here).
+        tail := FocusScope {
+            width: 0;
+            height: 0;
+            focus-on-click: false;
+            changed has-focus => {
+                if self.has-focus {
+                    keys.focus();
                 }
             }
         }
