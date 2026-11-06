@@ -30,6 +30,7 @@
 //! `Zeroizing<String>` (the bridge copies them out of the Slint strings) and are held only for the
 //! call: no `UiState` field, no log and no `Debug` output has them.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
@@ -537,12 +538,25 @@ impl<T: Transport> AppController<T> {
             (c.node.core().clone(), c.password_serial)
         };
         drop(confirm);
+        // R132: core committed the change (it returns `Ok` also when a lock comes after the
+        // commit). Read by the completion's `finish`, which runs in any session.
+        let committed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&committed);
         Self::dispatch_blocking_finally(
             this,
             rt,
             // `old` and `new` are wiped when the call ends.
-            move || core.change_password(&old, &new),
-            move |c| c.password_change_ended(serial),
+            move || {
+                let result = core.change_password(&old, &new);
+                done.store(result.is_ok(), Ordering::SeqCst);
+                result
+            },
+            move |c| {
+                if committed.load(Ordering::SeqCst) {
+                    c.reenrol_pending = true;
+                }
+                c.password_change_ended(serial)
+            },
             move |c, result| c.apply_password_change(serial, result),
         );
     }
@@ -586,6 +600,7 @@ impl<T: Transport> AppController<T> {
             }
         };
         if changed {
+            self.reenrol_pending = false;
             self.after_password_change();
         }
         Vec::new()
@@ -603,9 +618,16 @@ impl<T: Transport> AppController<T> {
     /// The one hook after a successful change of the master password (§7 step 4). Task 12 gives
     /// it the argument `status: BiometricStatus` and the offer to enrol Touch ID again when
     /// `status != Unavailable` (R4: `BiometricApi` does not exist before Task 12). Here it only
-    /// counts (tests).
-    fn after_password_change(&mut self) {
+    /// counts (tests). It runs once per committed change: at the change's result, or, when a lock
+    /// dropped that result (R13), after the next `Unlocked` (R132, `reenrol_pending`).
+    pub(super) fn after_password_change(&mut self) {
         self.password_changes += 1;
+    }
+
+    /// R132: a change that core committed waits for its `after_password_change` (a lock dropped
+    /// its result).
+    pub fn reenrol_pending(&self) -> bool {
+        self.reenrol_pending
     }
 
     /// The calls of `after_password_change` so far.

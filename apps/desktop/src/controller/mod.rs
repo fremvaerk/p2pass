@@ -193,6 +193,9 @@ pub struct AppController<T: Transport> {
     password_serial: u64,
     /// The calls of `after_password_change` (tests).
     password_changes: u64,
+    /// R132: core committed a change of the master password whose result a lock dropped: the next
+    /// `Unlocked` runs `after_password_change`. Not session state, and no secret.
+    reenrol_pending: bool,
     /// The reads of the idle tick started and ended (tests).
     idle_reads: u64,
     idle_reads_ended: u64,
@@ -611,6 +614,7 @@ impl<T: Transport> AppController<T> {
             idle_read: false,
             password_serial: 0,
             password_changes: 0,
+            reenrol_pending: false,
             idle_reads: 0,
             idle_reads_ended: 0,
             ui: UiState::new(page),
@@ -659,6 +663,10 @@ impl<T: Transport> AppController<T> {
                 // The `VaultsChanged` / `QuarantineChanged` of unlock processing came before
                 // this event; the full reload covers them. R7: the diagnostics of the unlock.
                 self.ui.page = Page::Main;
+                // R132: the hook of a committed password change whose result a lock dropped.
+                if std::mem::take(&mut self.reenrol_pending) {
+                    self.after_password_change();
+                }
                 vec![Followup::ReloadAll, Followup::Diagnostics]
             }
             CoreEvent::EntriesChanged { vault } | CoreEvent::QuarantineChanged { vault, .. } => {

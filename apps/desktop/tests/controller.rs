@@ -8799,3 +8799,43 @@ fn change_password_busy_and_generation() {
     assert!(!g.busy);
     assert_eq!(g.failure, CHANGE_FAILED);
 }
+
+/// R132 (Codex 3, Claude M1): a change that core has committed keeps its hook when a lock drops
+/// its completion (R13): the completion's end records it (no secret), and the next unlock runs
+/// `after_password_change` once. The stale result changes nothing else.
+#[test]
+fn a_committed_password_change_keeps_its_hook_across_a_lock() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    open_general(&rig, d);
+    change_master(&rig, d, PASSWORD, NEW_PASSWORD, NEW_PASSWORD);
+    // Core's commit, without running the completion (this thread is the UI thread): on an
+    // unlocked core `unlock` only checks the password, and the new one passes once committed.
+    let deadline = Instant::now() + SLOW;
+    while rig.core(d).unlock(NEW_PASSWORD).is_err() {
+        assert!(Instant::now() < deadline, "the change did not commit");
+        thread::sleep(Duration::from_millis(5));
+    }
+    rig.guard(d).lock();
+    rig.settle_on(d, |c| c.reenrol_pending(), WAIT);
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.password_changes(), 0, "not in the locked session");
+        assert!(c.ui.settings.is_none(), "the stale result shows nothing");
+    }
+
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(NEW_PASSWORD));
+    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
+    rig.settle_on(d, |c| c.password_changes() == 1, WAIT);
+    assert!(!rig.guard(d).reenrol_pending());
+    relock_and_unlock(&rig, d, NEW_PASSWORD);
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    assert_eq!(rig.guard(d).password_changes(), 1, "once");
+
+    // The normal path: once, and nothing left pending.
+    open_general(&rig, d);
+    change_master(&rig, d, NEW_PASSWORD, PASSWORD, PASSWORD);
+    rig.settle_on(d, |c| !general(c).busy, SLOW);
+    assert_eq!(rig.guard(d).password_changes(), 2);
+    assert!(!rig.guard(d).reenrol_pending());
+}
