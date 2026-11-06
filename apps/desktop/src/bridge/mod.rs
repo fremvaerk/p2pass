@@ -103,7 +103,7 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     Installed { _idle: idle }
 }
 
-/// The will-sleep observer's action (R122, R128): `on_system_sleep`, then a render when it locked.
+/// The will-sleep observer's action (R122, R128, R135): `on_system_sleep` (⌘L), then a render.
 /// AppKit posts the notification on the main thread (the UI thread) and the observer has no
 /// queue, so the lock runs at once, before the Mac sleeps. Only when the hook runs on another
 /// thread, or the controller's guard is held further up this thread's stack (a nested run loop),
@@ -126,25 +126,23 @@ pub fn sleep_hook<T: Transport + 'static>(
         let _ = app.upgrade_in_event_loop(move |app| {
             if let Some(ctl) = ctl.upgrade() {
                 let mut c = AppController::guard(&ctl);
-                if c.on_system_sleep() {
-                    render(&app, &c);
-                }
+                c.on_system_sleep();
+                render(&app, &c);
             }
         });
     }
 }
 
-/// `on_system_sleep` now, with a render when it locked; false when the guard is held further up
-/// this thread (a `try_lock`: the std `Mutex` is not reentrant), and nothing ran.
+/// `on_system_sleep` now, and a render; false when the guard is held further up this thread (a
+/// `try_lock`: the std `Mutex` is not reentrant), and nothing ran.
 fn sleep_lock_now<T: Transport>(app: &AppWindow, ctl: &Mutex<AppController<T>>) -> bool {
     let mut c = match ctl.try_lock() {
         Ok(c) => c,
         Err(TryLockError::Poisoned(c)) => c.into_inner(),
         Err(TryLockError::WouldBlock) => return false,
     };
-    if c.on_system_sleep() {
-        render(app, &c);
-    }
+    c.on_system_sleep();
+    render(app, &c);
     true
 }
 

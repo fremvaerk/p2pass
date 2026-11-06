@@ -12,12 +12,11 @@
 //! The passwords come as `Zeroizing<String>` (the bridge copies the Slint string into one): the
 //! blocking call owns its copy and wipes it when the call ends.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
-use super::{AppController, Followup, Page};
+use super::{AppController, Followup, Page, page_for};
 use crate::core_api::{Error, LockState, Transport};
 use crate::runtime::RtHandle;
 
@@ -60,6 +59,8 @@ impl<T: Transport> AppController<T> {
             c.ui.toast = None;
             c.ui.busy = true;
             c.ui.setup_in_flight = true;
+            // R135: the attempt's stamp, now (on the UI thread, at dispatch).
+            c.stamp_attempt();
             c.node.core().clone()
         };
         drop(confirm);
@@ -71,7 +72,9 @@ impl<T: Transport> AppController<T> {
             |c, result| {
                 c.ui.busy = false;
                 match result {
-                    Ok(()) => c.ui.page = Page::Main,
+                    Ok(()) => {
+                        c.enter_main();
+                    }
                     // Set up already (for example by an earlier run of the app): the lock screen
                     // takes over.
                     Err(Error::AlreadySetUp) => c.ui.page = Page::Lock,
@@ -85,15 +88,14 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The lock screen (§7): `core.unlock(password)` with `busy` on. "Wrong password" on
-    /// `WrongPassword`; on success the main window (the `Unlocked` event reloads it), unless the Mac
-    /// went to sleep during the attempt (R129, R134: then the lock path runs, at the attempt's end
-    /// or at the `Unlocked` event, whichever comes first). An empty field is ignored: core would
-    /// only answer `WrongPassword`, after a full Argon2id run.
+    /// `WrongPassword`; on success the main window through `enter_main` (the `Unlocked` event
+    /// reloads it). An empty field is ignored: core would only answer `WrongPassword`, after a
+    /// full Argon2id run.
     ///
-    /// R134: each attempt has its number (`unlock_attempts`, never reset). Only the end of the
-    /// attempt that a sleep's lock was kept for (in its `finish`, in any session) drops that lock
-    /// (the attempt failed) or runs it (the attempt ended `Ok`); a new session, an event lag and
-    /// the end of another attempt leave it.
+    /// R135: the attempt is stamped on the lock fence now, on the UI thread, when it is
+    /// dispatched (not in the worker): a lock that comes after this moment and before the
+    /// attempt's success is newer than the attempt, and `enter_main` then locks instead of
+    /// showing page Main.
     pub fn unlock_password(this: &Arc<Mutex<Self>>, rt: &RtHandle, password: Zeroizing<String>) {
         let core = {
             let mut c = Self::guard(this);
@@ -103,42 +105,23 @@ impl<T: Transport> AppController<T> {
             c.ui.lock_error = None;
             c.ui.toast = None;
             c.ui.busy = true;
-            c.unlock_attempts += 1;
-            c.unlock_in_flight = Some(c.unlock_attempts);
-            (c.node.core().clone(), c.unlock_attempts)
+            c.stamp_attempt();
+            c.node.core().clone()
         };
-        let (core, attempt) = core;
-        // R134: the attempt ended `Ok`; read by its `finish`, which runs in any session.
-        let unlocked = Arc::new(AtomicBool::new(false));
-        let done = Arc::clone(&unlocked);
         Self::dispatch_blocking_finally(
             this,
             rt,
-            move || {
-                let result = core.unlock(&password);
-                done.store(result.is_ok(), Ordering::SeqCst);
-                result
-            },
-            move |c| {
+            move || core.unlock(&password),
+            |c| {
                 c.unlock_ends += 1;
-                if c.unlock_in_flight == Some(attempt) {
-                    c.unlock_in_flight = None;
-                }
-                // R129, R134: the sleep's lock of this attempt: it ran `Ok`, so lock now (a
-                // new session: its result then does not apply, and its late `Unlocked` event
-                // finds core locked and shows nothing); it failed, so the lock goes with it.
-                if c.lock_after_unlock == Some(attempt) {
-                    c.lock_after_unlock = None;
-                    if unlocked.load(Ordering::SeqCst) {
-                        c.lock_now();
-                    }
-                }
                 Vec::new()
             },
             |c, result| {
                 c.ui.busy = false;
                 match result {
-                    Ok(()) => c.ui.page = Page::Main,
+                    Ok(()) => {
+                        c.enter_main();
+                    }
                     Err(Error::WrongPassword) => c.ui.lock_error = Some(WRONG_PASSWORD.into()),
                     // A lock in this session: no text (1A carry-forward). Every lock of the
                     // desktop goes through `lock()`, which drops this completion before it
@@ -185,9 +168,56 @@ impl<T: Transport> AppController<T> {
     /// `core.lock()` on the UI thread (it only swaps the core state), always (R16). Then the lock
     /// screen.
     pub(super) fn lock_now(&mut self) {
+        self.stamp_lock();
         self.new_session();
         self.node.core().lock();
         self.ui.page = Page::Lock;
+    }
+
+    /// R135: a new attempt (an unlock or a setup) starts now: its stamp on the lock fence.
+    pub(super) fn stamp_attempt(&mut self) {
+        self.lock_fence += 1;
+        self.newest_attempt = self.lock_fence;
+    }
+
+    /// R135: a lock happens now: its stamp on the lock fence.
+    fn stamp_lock(&mut self) {
+        self.lock_fence += 1;
+        self.newest_lock = self.lock_fence;
+    }
+
+    /// R135: the one way to page Main after an unlock or a setup — the `Unlocked` event, the event
+    /// lag's recovery, and the unlock's and the setup's own completions call it. True when page
+    /// Main shows.
+    ///
+    /// 1. The fence first, before any followup: when the newest lock is newer than the newest
+    ///    attempt start, the unlock that got here started before a lock (a sleep, ⌘L): the lock
+    ///    runs again instead (`lock_now` while core is unlocked; while core is locked already, only
+    ///    `core.lock()`, which cancels an attempt that may still derive, and page Lock — no new
+    ///    session, so the field of the lock screen keeps what the user types).
+    /// 2. A late event of a session that a lock has ended (its `Locked` event follows): nothing.
+    /// 3. Page Main, and the hook of a committed password change whose result a lock dropped
+    ///    (R132, R136: once).
+    pub(super) fn enter_main(&mut self) -> bool {
+        let state = self.node.core().lock_state();
+        if self.newest_lock > self.newest_attempt {
+            if state == LockState::Unlocked {
+                self.lock_now();
+            } else {
+                self.stamp_lock();
+                self.node.core().lock();
+                self.ui.page = page_for(state);
+            }
+            return false;
+        }
+        if state == LockState::Locked {
+            return false;
+        }
+        self.ui.page = Page::Main;
+        if std::mem::take(&mut self.reenrol_pending) {
+            self.after_password_change();
+        }
+        true
     }
 
     /// The `finish` of a setup (R28): runs in every completion of the setup, in any session. The

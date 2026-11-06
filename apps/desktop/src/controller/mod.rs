@@ -108,16 +108,18 @@ pub struct AppController<T: Transport> {
     /// A `lock()` came while a setup ran (R28): the lock runs when the setup ends. It survives
     /// `new_session()`.
     lock_after_setup: bool,
-    /// R134: the unlock attempts started so far (each attempt's number). Never reset.
-    unlock_attempts: u64,
-    /// R129, R134: the newest unlock attempt, until its completion (in any session).
-    unlock_in_flight: Option<u64>,
-    /// R129, R134: the Mac went to sleep while this unlock attempt ran: when it (or any attempt,
-    /// through the `Unlocked` event) unlocks core, the window locks instead of showing page Main.
-    /// Only the end of that attempt drops it (it failed); a new session and an event lag keep it.
-    lock_after_unlock: Option<u64>,
+    /// R135: the lock fence. One counter, never reset (not by a new session, not by a lag), that
+    /// stamps each attempt start (every unlock and every setup, on the UI thread when it is
+    /// dispatched) and each lock; `newest_attempt` and `newest_lock` keep the newest stamps.
+    /// `enter_main` refuses page Main when the newest lock is newer than the newest attempt.
+    lock_fence: u64,
+    newest_attempt: u64,
+    newest_lock: u64,
     /// The unlock attempts that have ended (tests).
     unlock_ends: u64,
+    /// R137: the completion that sets it changed nothing that shows: `complete` skips the change
+    /// hook (the render) once.
+    no_render: bool,
     /// The timers of the main window (R33, R34): `Timing::DEFAULT`; tests make them short.
     timing: Timing,
     /// The reads of the list models, one at a time each (`vaults.rs`). They end in any session.
@@ -581,10 +583,11 @@ impl<T: Transport> AppController<T> {
             epoch: Epoch(0),
             on_change: None,
             lock_after_setup: false,
-            unlock_attempts: 0,
-            unlock_in_flight: None,
-            lock_after_unlock: None,
+            lock_fence: 0,
+            newest_attempt: 0,
+            newest_lock: 0,
             unlock_ends: 0,
+            no_render: false,
             timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),
             status_events: 0,
@@ -654,26 +657,20 @@ impl<T: Transport> AppController<T> {
             }
             CoreEvent::Unlocked => {
                 // R28: a setup that runs has ended with this event; a lock that came during it
-                // runs now, instead of the main window. R129: so does a sleep during an unlock.
+                // runs now, instead of the main window.
                 self.ui.setup_in_flight = false;
-                let after_setup = std::mem::take(&mut self.lock_after_setup);
-                if self.lock_after_unlock.take().is_some() || after_setup {
+                if std::mem::take(&mut self.lock_after_setup) {
                     self.lock_now();
                     return Vec::new();
                 }
-                // A late event of a session that a lock has ended (its `Locked` event follows):
-                // no main window over a locked core (Task 4 review minor).
-                if self.node.core().lock_state() == LockState::Locked {
-                    return Vec::new();
+                // R135: page Main only through `enter_main` (the fence). The `VaultsChanged` /
+                // `QuarantineChanged` of unlock processing came before this event; the full
+                // reload covers them. R7: the diagnostics of the unlock.
+                if self.enter_main() {
+                    vec![Followup::ReloadAll, Followup::Diagnostics]
+                } else {
+                    Vec::new()
                 }
-                // The `VaultsChanged` / `QuarantineChanged` of unlock processing came before
-                // this event; the full reload covers them. R7: the diagnostics of the unlock.
-                self.ui.page = Page::Main;
-                // R132: the hook of a committed password change whose result a lock dropped.
-                if std::mem::take(&mut self.reenrol_pending) {
-                    self.after_password_change();
-                }
-                vec![Followup::ReloadAll, Followup::Diagnostics]
             }
             CoreEvent::EntriesChanged { vault } | CoreEvent::QuarantineChanged { vault, .. } => {
                 if main {
@@ -756,12 +753,12 @@ impl<T: Transport> AppController<T> {
         self.ui.modals.extend(requests);
         self.front_request = front;
         self.note_front(Instant::now());
-        self.ui.page = page_for(self.node.core().lock_state());
-        // R129, R134: a sleep's lock kept for an unlock: it stays while core is locked (the
-        // attempt's end decides); core unlocked already (its `Unlocked` event may be lost): it
-        // runs now, instead of the main window.
-        if self.ui.page == Page::Main && self.lock_after_unlock.take().is_some() {
-            self.lock_now();
+        // R135: page Main only through `enter_main` (the fence; the `Unlocked` event may be lost).
+        match self.node.core().lock_state() {
+            LockState::Unlocked => {
+                self.enter_main();
+            }
+            state => self.ui.page = page_for(state),
         }
         let mut followups = self.page_followups();
         if let Some(code) = invite {
@@ -829,7 +826,6 @@ impl<T: Transport> AppController<T> {
         self.ui.busy = false;
         self.ui.lock_error = None;
         self.ui.setup_error = None;
-        // R134: a sleep's lock kept for an unlock in flight stays (the attempt's end decides).
         // Task 12: the Touch ID attempt goes back to idle here.
         // R17: the clipboard is cleared now if it still holds p2pass's copy (no copy-number
         // check). Directly, not through `dispatch_blocking` or `dispatch`, which an epoch change
@@ -992,7 +988,12 @@ impl<T: Transport> AppController<T> {
                 Vec::new()
             }
         });
-        let hook = c.on_change.clone();
+        // R137: an `apply` that changed nothing that shows (an idle tick that did not lock).
+        let hook = if std::mem::take(&mut c.no_render) {
+            None
+        } else {
+            c.on_change.clone()
+        };
         drop(c);
         Self::run_followups(ctl, rt, followups);
         if let Some(hook) = hook {

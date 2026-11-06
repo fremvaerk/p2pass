@@ -10,9 +10,8 @@
 //! unlocked and the session is the same (R13). A read error gives 15, the core default, and a
 //! stderr line (R85). Below 60 s of idle time no stored value can lock, so the tick reads nothing
 //! then. One read at a time. While locked the tick does nothing (R16): a `lock()` then would
-//! cancel an unlock in progress; only an explicit lock (the menu's Lock, ⌘L) does that. The
-//! system sleep (`on_system_sleep`, R122, R129) locks an unlocked core on any page, and keeps its
-//! lock for the end of an unlock or a setup in flight.
+//! cancel an unlock in progress; only an explicit lock (the menu's Lock, ⌘L) or the system sleep
+//! does that. The system sleep (`on_system_sleep`, R122, R135) is exactly ⌘L.
 //!
 //! General (R124, R125). The auto-lock picker offers 1, 5, 15, 30 and 60 minutes and Never (0); a
 //! stored value outside that list is one more choice, "{n} minutes", so the picker never shows a
@@ -347,7 +346,10 @@ impl<T: Transport> AppController<T> {
             },
             move |c, result| {
                 let minutes = stored_or_default(result);
-                c.lock_when_unlocked(|| should_lock(idle_secs, minutes));
+                // R137: a tick that did not lock changed nothing that shows: no render.
+                if !c.lock_when_unlocked(|| should_lock(idle_secs, minutes)) {
+                    c.no_render = true;
+                }
                 Vec::new()
             },
         );
@@ -363,30 +365,15 @@ impl<T: Transport> AppController<T> {
         self.idle_reads_ended
     }
 
-    /// The Mac goes to sleep (R122, R129; spec §7: auto-lock on system sleep). True when it
-    /// locked now.
-    ///
-    /// - Core unlocked: `lock()`, on any page (also before the `Unlocked` event reached the page;
-    ///   R28 decides).
-    /// - A setup in flight: `lock()`, which keeps the lock for the end of the setup (R28).
-    /// - An unlock in flight: the lock is kept for its end (`lock_after_unlock`): when it ends
-    ///   with `Unlocked`, the window locks instead of showing page Main. The unlock itself is not
-    ///   cancelled (R16: no `lock()` while core is locked); the flag goes with an attempt that ends
-    ///   without `Unlocked`, with a new session and with an explicit lock.
-    /// - Nothing in flight, core locked: nothing.
-    pub fn on_system_sleep(&mut self) -> bool {
-        if self.node.core().lock_state() == LockState::Unlocked {
-            self.lock();
-            true
-        } else if self.ui.setup_in_flight {
-            self.lock();
-            false
-        } else {
-            if let Some(attempt) = self.unlock_in_flight {
-                self.lock_after_unlock = Some(attempt);
-            }
-            false
-        }
+    /// The Mac goes to sleep (R122, R135; spec §7: auto-lock on system sleep): exactly ⌘L,
+    /// `lock()`, in every state; R28 decides. Core unlocked: the lock path at once (any page).
+    /// A setup in flight: the lock is kept for the setup's end. Core locked: the lock path too
+    /// (a new session), whose `core.lock()` cancels every unlock attempt that has already read
+    /// core's lock count; an attempt that reads it later and succeeds meets the lock fence in
+    /// `enter_main` (the sleep's lock is newer than that attempt). Needs setup, nothing in
+    /// flight: nothing.
+    pub fn on_system_sleep(&mut self) {
+        self.lock();
     }
 
     /// The idle lock's guard (R16, R121): never a `lock()` while core is not unlocked (it would
@@ -554,6 +541,13 @@ impl<T: Transport> AppController<T> {
             move |c| {
                 if committed.load(Ordering::SeqCst) {
                     c.reenrol_pending = true;
+                    // R136: in an unlocked session on the main window (this change's own, or one
+                    // that an unlock opened before this completion came), the hook runs now.
+                    if c.ui.page == Page::Main && c.node.core().lock_state() == LockState::Unlocked
+                    {
+                        c.reenrol_pending = false;
+                        c.after_password_change();
+                    }
                 }
                 c.password_change_ended(serial)
             },
@@ -581,27 +575,19 @@ impl<T: Transport> AppController<T> {
         };
         pw.busy = false;
         pw.failed = false;
-        let changed = match result {
+        match result {
+            // The hook ran in the completion's `finish`, which saw core's `Ok` (R132, R136).
             Ok(()) => {
                 pw.changed = true;
                 pw.cleared += 1;
-                true
             }
-            Err(Error::WrongPassword) => {
-                pw.problem = Some(PasswordProblem::WrongPassword);
-                false
-            }
+            Err(Error::WrongPassword) => pw.problem = Some(PasswordProblem::WrongPassword),
             // A lock in this session: no text.
-            Err(Error::Locked) => false,
+            Err(Error::Locked) => {}
             Err(e) => {
                 eprintln!("p2pass-desktop: could not change the master password: {e}");
                 pw.failed = true;
-                false
             }
-        };
-        if changed {
-            self.reenrol_pending = false;
-            self.after_password_change();
         }
         Vec::new()
     }
@@ -618,8 +604,9 @@ impl<T: Transport> AppController<T> {
     /// The one hook after a successful change of the master password (§7 step 4). Task 12 gives
     /// it the argument `status: BiometricStatus` and the offer to enrol Touch ID again when
     /// `status != Unavailable` (R4: `BiometricApi` does not exist before Task 12). Here it only
-    /// counts (tests). It runs once per committed change: at the change's result, or, when a lock
-    /// dropped that result (R13), after the next `Unlocked` (R132, `reenrol_pending`).
+    /// counts (tests). It runs once per committed change (R132, R136): in the change's completion
+    /// when that finds an unlocked session on the main window (its own, or one that an unlock
+    /// opened first), else at the top of the next `enter_main` (`reenrol_pending`).
     pub(super) fn after_password_change(&mut self) {
         self.password_changes += 1;
     }
