@@ -119,8 +119,12 @@ pub struct AppController<T: Transport> {
     newest_lock: u64,
     /// The unlock attempts that have ended (tests).
     unlock_ends: u64,
-    /// R137: the completion that sets it changed nothing that shows: `complete` skips the change
-    /// hook (the render) once.
+    /// R140 test seam (`set_unlock_gate`): runs in each unlock attempt's worker before core reads
+    /// its lock count. `None` in the app.
+    unlock_gate: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// R137, R140: the completion that sets it (an idle tick's `finish`, which `apply` clears when
+    /// the tick locks) changed nothing that shows: `complete` skips the change hook (the render)
+    /// once, also for a stale completion.
     no_render: bool,
     /// The timers of the main window (R33, R34): `Timing::DEFAULT`; tests make them short.
     timing: Timing,
@@ -590,6 +594,7 @@ impl<T: Transport> AppController<T> {
             ok_stamp: 0,
             newest_lock: 0,
             unlock_ends: 0,
+            unlock_gate: None,
             no_render: false,
             timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),
@@ -970,8 +975,10 @@ impl<T: Transport> AppController<T> {
         let mut followups = finish.map_or_else(Vec::new, |finish| finish(&mut c));
         if c.epoch != epoch {
             // A stale result: dropped here, before any update. Only `finish` may have changed
-            // the state; then the UI renders it.
-            let hook = c.on_change.clone().filter(|_| finished);
+            // the state; then the UI renders it (R137, R140: not when the `finish` changed
+            // nothing that shows, an idle tick's).
+            let quiet = std::mem::take(&mut c.no_render);
+            let hook = c.on_change.clone().filter(|_| finished && !quiet);
             drop(c);
             drop(result);
             Self::run_followups(ctl, rt, followups);
@@ -985,10 +992,12 @@ impl<T: Transport> AppController<T> {
             None => {
                 c.ui.busy = false;
                 c.ui.toast = Some(PANIC_TOAST.into());
+                // The toast shows.
+                c.no_render = false;
                 Vec::new()
             }
         });
-        // R137: an `apply` that changed nothing that shows (an idle tick that did not lock).
+        // R137: a completion that changed nothing that shows (an idle tick that did not lock).
         let hook = if std::mem::take(&mut c.no_render) {
             None
         } else {

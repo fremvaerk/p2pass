@@ -112,9 +112,13 @@ impl<T: Transport> AppController<T> {
             c.ui.lock_error = None;
             c.ui.toast = None;
             c.ui.busy = true;
-            (c.node.core().clone(), c.stamp_attempt())
+            (
+                c.node.core().clone(),
+                c.stamp_attempt(),
+                c.unlock_gate.clone(),
+            )
         };
-        let (core, stamp) = core;
+        let (core, stamp, gate) = core;
         // R139: the attempt ended Ok; read by its `finish`, which runs in any session.
         let ok = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&ok);
@@ -122,6 +126,10 @@ impl<T: Transport> AppController<T> {
             this,
             rt,
             move || {
+                // R140 test seam: none in the app.
+                if let Some(gate) = gate {
+                    gate(stamp);
+                }
                 let result = core.unlock(&password);
                 done.store(result.is_ok(), Ordering::SeqCst);
                 result
@@ -149,9 +157,10 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// The explicit lock: the toolbar's Lock button and the menu's Lock (⌘L, Task 11); idle and
-    /// sleep call it only on the main window while core is unlocked (`settings.rs`, R16, R121).
-    /// It decides on the core state, not on the page (R28):
+    /// The explicit lock: the toolbar's Lock button and the menu's Lock (⌘L, Task 11). The idle
+    /// tick calls it only on the main window while core is unlocked (`settings.rs`, R16, R121);
+    /// the system sleep calls it in every state (R135). It decides on the core state, not on the
+    /// page (R28):
     ///
     /// - Unlocked: lock now (`lock_now`). This also covers a setup that core has finished while
     ///   the page still shows onboarding (its completion and `Unlocked` event not yet here).
@@ -222,6 +231,7 @@ impl<T: Transport> AppController<T> {
     /// the event lag's recovery and the end of each attempt (`attempt_ended`) call it. It returns
     /// the reloads of the main window when it shows it now.
     ///
+    /// 0. A lock kept for a setup in flight (R28, R140): nothing; the setup's end locks.
     /// 1. An attempt that started after the newest lock ended Ok (`ok_stamp`), or there was no
     ///    lock since the start: page Main (unless core is locked: a late event of a session that
     ///    a lock ended, whose `Locked` event follows), and the hook of a committed password
@@ -234,6 +244,11 @@ impl<T: Transport> AppController<T> {
     ///    no new session, so the field of the lock screen keeps what the user types.
     pub(super) fn enter_main(&mut self) -> Vec<Followup> {
         let state = self.node.core().lock_state();
+        // R140: a lock kept for the end of a setup in flight (R28): no page Main; the setup's end
+        // (`end_setup`, or its `Unlocked` event) locks. The lag recovery gets here with it.
+        if self.lock_after_setup {
+            return Vec::new();
+        }
         if self.newest_lock == 0 || self.ok_stamp > self.newest_lock {
             if state == LockState::Locked {
                 return Vec::new();
@@ -276,6 +291,13 @@ impl<T: Transport> AppController<T> {
             return Vec::new();
         }
         self.attempt_ended(stamp, ok)
+    }
+
+    /// R140 test seam: `gate` runs in each unlock attempt's worker, with the attempt's stamp,
+    /// before core reads its lock count; a test holds the attempt there until it lets it go. The
+    /// app sets none.
+    pub fn set_unlock_gate(&mut self, gate: impl Fn(u64) + Send + Sync + 'static) {
+        self.unlock_gate = Some(Arc::new(gate));
     }
 
     /// The unlock attempts that have ended, in any session (tests settle on them).

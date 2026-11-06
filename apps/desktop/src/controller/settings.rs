@@ -342,13 +342,16 @@ impl<T: Transport> AppController<T> {
             |c| {
                 c.idle_read = false;
                 c.idle_reads_ended += 1;
+                // R137, R140: nothing that shows changed; a stale tick (its `apply` skipped)
+                // renders nothing either.
+                c.no_render = true;
                 Vec::new()
             },
             move |c, result| {
                 let minutes = stored_or_default(result);
-                // R137: a tick that did not lock changed nothing that shows: no render.
-                if !c.lock_when_unlocked(|| should_lock(idle_secs, minutes)) {
-                    c.no_render = true;
+                // R137: only a tick that locked renders.
+                if c.lock_when_unlocked(|| should_lock(idle_secs, minutes)) {
+                    c.no_render = false;
                 }
                 Vec::new()
             },
