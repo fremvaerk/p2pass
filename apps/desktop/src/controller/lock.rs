@@ -48,6 +48,11 @@ pub(super) const SETUP_MISMATCH: &str = "The passwords do not match.";
 /// Lock screen: the message under the field on `Error::WrongPassword` (also Settings → General,
 /// under the current password).
 pub(super) const WRONG_PASSWORD: &str = "Wrong password";
+/// Onboarding: under the fields when core refused the setup for another reason (R184: the reason
+/// goes to stderr only, R85).
+const SETUP_FAILED: &str = "Could not set up p2pass. Try again.";
+/// Lock screen: under the field when core refused the unlock for another reason (R184).
+const UNLOCK_FAILED: &str = "Could not unlock p2pass. Try again.";
 /// Lock screen: under the field after a Touch ID attempt ended with `BiometricInvalidated` (R145).
 pub(super) const TOUCH_ID_RESET: &str = "Touch ID is no longer set up. Unlock with your password.";
 /// Lock screen: under the field after any other failure of a Touch ID attempt (R145).
@@ -132,7 +137,11 @@ impl<T: Transport> AppController<T> {
                     Err(Error::AlreadySetUp) => c.ui.page = Page::Lock,
                     // A lock in this session: no text (the `Locked` event shows the lock screen).
                     Err(Error::Locked) => {}
-                    Err(e) => c.ui.setup_error = Some(format!("Could not set up p2pass: {e}")),
+                    // R184 (R85): a fixed text; core's reason goes to stderr.
+                    Err(e) => {
+                        eprintln!("p2pass-desktop: could not set up p2pass: {e}");
+                        c.ui.setup_error = Some(SETUP_FAILED.into());
+                    }
                 }
                 Vec::new()
             },
@@ -196,7 +205,11 @@ impl<T: Transport> AppController<T> {
                     Err(Error::Locked) => {}
                     // Nothing stored: a setup that never completed.
                     Err(Error::NeedsSetup) => c.ui.page = Page::Onboarding,
-                    Err(e) => c.ui.lock_error = Some(format!("Could not unlock: {e}")),
+                    // R184 (R85): a fixed text; core's reason goes to stderr.
+                    Err(e) => {
+                        eprintln!("p2pass-desktop: could not unlock: {e}");
+                        c.ui.lock_error = Some(UNLOCK_FAILED.into());
+                    }
                 }
                 Vec::new()
             },

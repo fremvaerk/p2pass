@@ -2270,6 +2270,9 @@ fn search_result_of_an_older_query_is_dropped() {
     c.apply_search("bank", Err(Error::Locked));
     assert_eq!(c.ui.toast, None);
     assert_eq!(c.ui.results.len(), 1);
+    // R184 (R85): a failed search says so in a fixed text; core's reason goes to stderr only.
+    c.apply_search("bank", Err(Error::Storage("disk I/O error".into())));
+    assert_eq!(c.ui.toast.as_deref(), Some("Could not search. Try again."));
 }
 
 /// `EntryRow` (Task 5 interface): the subtitle is the username of a Login (its first URL when
@@ -4661,8 +4664,8 @@ fn secret_file_errors_name_only_the_file() {
 
     load(secret_dir.join("missing.bin"));
     let missing = form_error(&rig).expect("a message");
-    assert!(missing.contains("“missing.bin”"), "{missing}");
-    assert!(!missing.contains("private-folder"), "{missing}");
+    // R184: the file's name, and no OS reason (it goes to stderr).
+    assert_eq!(missing, "Could not read “missing.bin”.");
 
     // A file of exactly 65,536 bytes loads (the record is then too large: the meter says so).
     load(limit);
@@ -4685,11 +4688,8 @@ fn secret_file_errors_name_only_the_file() {
     );
     rig.settle(|c| c.entry_stats().files > files, WAIT);
     let toast = rig.guard(d).ui.toast.clone().expect("a toast");
-    assert!(toast.starts_with("Could not save “out.bin”"), "{toast}");
-    assert!(
-        !toast.contains("private-folder") && !toast.contains("gone"),
-        "{toast}"
-    );
+    // R184: the file's name, and no OS reason (it goes to stderr).
+    assert_eq!(toast, "Could not save “out.bin”.");
 }
 
 /// ADR 0023, R64: an empty, a duplicate (exact strings) or a too long field name shows its
@@ -5055,13 +5055,13 @@ fn file_load_lands_only_in_the_chosen_field() {
     // A stale error shows nothing; a current one shows in the form.
     let target = start_load(&mut c, 1);
     c.secret_move_field(0, 1);
-    c.apply_secret_load(target, Err("Could not read “a.bin”: denied".into()));
+    c.apply_secret_load(target, Err("Could not read “a.bin”.".into()));
     assert_eq!(c.ui.edit.as_ref().and_then(|f| f.error.clone()), None);
     let target = start_load(&mut c, 1);
-    c.apply_secret_load(target, Err("Could not read “a.bin”: denied".into()));
+    c.apply_secret_load(target, Err("Could not read “a.bin”.".into()));
     assert_eq!(
         c.ui.edit.as_ref().and_then(|f| f.error.as_deref()),
-        Some("Could not read “a.bin”: denied")
+        Some("Could not read “a.bin”.")
     );
 
     // Another form: the target of the old one is dropped.
@@ -5288,7 +5288,7 @@ fn save_to_file_replaces_a_link_and_keeps_the_old_file_on_failure() {
     let left = names(&locked);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("0700");
     let toast = toast.expect("a toast");
-    assert!(toast.starts_with("Could not save “old.p12”"), "{toast}");
+    assert_eq!(toast, "Could not save “old.p12”.", "R184: no OS reason");
     assert_eq!(kept, "old content", "the old file is unchanged");
     assert_eq!(left, ["old.p12"], "no temporary file stays");
 }
@@ -5464,7 +5464,7 @@ fn a_stale_save_to_file_result_is_dropped() {
 
     open_entry(&rig, d, work, item.entry_id);
     let toast = save_failing(&rig, &|_| {}).expect("a current failure shows");
-    assert!(toast.starts_with("Could not save “out.bin”"), "{toast}");
+    assert_eq!(toast, "Could not save “out.bin”.", "R184: no OS reason");
 }
 
 // ------------------------------------------------------------- Task 8: folders, move to vault

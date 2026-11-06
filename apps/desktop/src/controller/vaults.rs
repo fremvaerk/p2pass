@@ -122,6 +122,10 @@ const FORK: &str = "This device identity is in use on two computers. Remove p2pa
 const LAN_BLOCKED: &str = "LAN sync is blocked by macOS settings. Allow p2pass in System \
                            Settings → Privacy & Security → Local Network.";
 const DAMAGE: &str = "Some data on this Mac could not be read. Your other devices still hold it.";
+/// R184 (R85): a read of the vault list, or of the items, that core refused; its reason goes to
+/// stderr only.
+const VAULTS_FAILED: &str = "Could not load the vaults. Try again.";
+const ITEMS_FAILED: &str = "Could not load the items. Try again.";
 const NAME_EMPTY: &str = "Enter a vault name.";
 pub(super) const NO_FOLDER: &str = "No folder";
 
@@ -978,7 +982,11 @@ impl<T: Transport> AppController<T> {
                     form.busy = false;
                     form.error = Some(match e {
                         Error::Schema(_) => format!("The name must be 1 to {NAME_LIMIT} bytes."),
-                        e => format!("Could not create the vault: {e}"),
+                        // R184 (R85): a fixed text; core's reason goes to stderr.
+                        e => {
+                            eprintln!("p2pass-desktop: could not create a vault: {e}");
+                            "Could not create the vault. Try again.".into()
+                        }
                     });
                 }
             }
@@ -1012,7 +1020,8 @@ impl<T: Transport> AppController<T> {
                 if let Err(e) = result
                     && !matches!(e, Error::Locked)
                 {
-                    c.ui.toast = Some(format!("Could not change the relay setting: {e}"));
+                    eprintln!("p2pass-desktop: could not change the relay setting: {e}");
+                    c.ui.toast = Some("Could not change the relay setting. Try again.".into());
                 }
                 Vec::new()
             },
@@ -1213,7 +1222,8 @@ impl<T: Transport> AppController<T> {
             Ok(vaults) => self.ui.vaults = vaults,
             Err(Error::Locked) => return Vec::new(),
             Err(e) => {
-                self.ui.toast = Some(format!("Could not load the vaults: {e}"));
+                eprintln!("p2pass-desktop: could not load the vaults: {e}");
+                self.ui.toast = Some(VAULTS_FAILED.into());
                 return Vec::new();
             }
         }
@@ -1307,7 +1317,10 @@ impl<T: Transport> AppController<T> {
                 self.ui.rows.clear();
                 return vec![Followup::ReloadVaults];
             }
-            Err(e) => self.ui.toast = Some(format!("Could not load the items: {e}")),
+            Err(e) => {
+                eprintln!("p2pass-desktop: could not load the items: {e}");
+                self.ui.toast = Some(ITEMS_FAILED.into());
+            }
         }
         Vec::new()
     }
@@ -1362,7 +1375,10 @@ impl<T: Transport> AppController<T> {
                 self.drop_gone_detail();
             }
             Err(Error::Locked) => {}
-            Err(e) => self.ui.toast = Some(format!("Could not search: {e}")),
+            Err(e) => {
+                eprintln!("p2pass-desktop: could not search: {e}");
+                self.ui.toast = Some("Could not search. Try again.".into());
+            }
         }
         Vec::new()
     }

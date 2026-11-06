@@ -70,7 +70,9 @@ impl<T: Transport> AppController<T> {
     /// invite code goes through here too.
     pub(super) fn write_clipboard(&mut self, value: &str) -> Vec<Followup> {
         if let Err(e) = self.clipboard.set_text(value) {
-            self.ui.toast = Some(format!("Could not copy: {e}"));
+            // R184 (R85): the pasteboard's reason goes to stderr only.
+            eprintln!("p2pass-desktop: could not copy: {e}");
+            self.ui.toast = Some("Could not copy. Try again.".into());
             return Vec::new();
         }
         self.clipboard_copies += 1;

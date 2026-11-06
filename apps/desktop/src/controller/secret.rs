@@ -373,7 +373,11 @@ fn file_label(path: &Path) -> String {
 /// (a file that grew is refused too), into a buffer of fixed size, so no smaller copy is left
 /// behind by a growing buffer.
 fn read_file(path: &Path) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
-    let failed = |e: io::Error| format!("Could not read “{}”: {e}", file_label(path));
+    // R184 (R85): the file's name only; the OS reason goes to stderr.
+    let failed = |e: io::Error| {
+        eprintln!("p2pass-desktop: could not read a file: {e}");
+        format!("Could not read “{}”.", file_label(path))
+    };
     if !fs::metadata(path).map_err(failed)?.is_file() {
         return Err(NOT_REGULAR.into());
     }
@@ -414,7 +418,11 @@ fn read_file(path: &Path) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
 /// `sync_all`, then a rename over `path`. The rename replaces what is at `path`, a symlink too,
 /// and never follows it. On a failure the temporary file goes and the old file stays as it was.
 fn write_file(path: &Path, data: &[u8]) -> std::result::Result<(), String> {
-    let failed = |e: io::Error| format!("Could not save “{}”: {e}", file_label(path));
+    // R184 (R85): the file's name only; the OS reason goes to stderr.
+    let failed = |e: io::Error| {
+        eprintln!("p2pass-desktop: could not save a file: {e}");
+        format!("Could not save “{}”.", file_label(path))
+    };
     let folder = match path.parent() {
         Some(folder) if !folder.as_os_str().is_empty() => folder,
         _ => Path::new("."),

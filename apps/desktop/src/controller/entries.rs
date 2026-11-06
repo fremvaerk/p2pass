@@ -291,7 +291,8 @@ impl<T: Transport> AppController<T> {
                         }
                     }
                     Err(Error::Locked) => {}
-                    Err(e) => c.ui.toast = Some(format!("Could not delete the item: {e}")),
+                    // R184 (R85): the one mapping of a refused write.
+                    Err(e) => c.ui.toast = Some(write_error(&e, "Could not delete the item")),
                 }
                 Vec::new()
             },
@@ -348,7 +349,8 @@ impl<T: Transport> AppController<T> {
                 Ok(()) => vec![Followup::ReloadRows(vault)],
                 Err(Error::Locked) => Vec::new(),
                 Err(e) => {
-                    c.ui.toast = Some(format!("Could not dismiss the notice: {e}"));
+                    // R184 (R85): the one mapping of a refused write.
+                    c.ui.toast = Some(write_error(&e, "Could not dismiss the notice"));
                     Vec::new()
                 }
             },

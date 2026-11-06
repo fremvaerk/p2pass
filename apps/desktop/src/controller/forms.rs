@@ -165,7 +165,11 @@ fn generator_error(e: &Error) -> String {
                 None => "The generator refused these choices.".into(),
             }
         }
-        e => e.to_string(),
+        // R184 (R85): any other refusal: a fixed text, the reason to stderr.
+        e => {
+            eprintln!("p2pass-desktop: could not generate a password: {e}");
+            "Could not generate a password. Try again.".into()
+        }
     }
 }
 
