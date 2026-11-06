@@ -158,7 +158,7 @@ Pass: steps 2 to 11 as described.
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
 
-## T1–T6 — Touch ID unlock through the Keychain item (to run by hand)
+## T1–T7 — Touch ID unlock through the Keychain item (to run by hand)
 
 Added by plan 1D Task 12 (ADR 0010, spec §4.1 and §7); Task 13 repeats it on the signed app (§12
 D1, D2). Not run yet: each check needs a finger on the Touch ID sensor, and the implementer did not
@@ -182,14 +182,21 @@ PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/118714f0-3
 
 Caution: the app uses its real data directory, as in D8a; use a throwaway master password. The
 probe and the app use the app's one Touch ID item (service `dk.fremvaerk.p2pass.desktop`, account
-`biometric-local-key`); the probe refuses to run when that item exists (turn Touch ID off in
-Settings first).
+`biometric-local-key`); the probe refuses to run unless Touch ID can evaluate and that item does not
+exist (turn Touch ID off in Settings first), and it deletes the signed `p2pass-probe.app` at the end.
 
 1. **The probe's read (K0).** In the repository root:
    `apps/desktop/bundle/keychain-probe.sh --sign "$IDENTITY" --profile "$PROFILE" --read`. The
    Touch ID prompt shows ("p2pass" is trying to test the Touch ID item of p2pass). Touch the
-   sensor. Pass: one prompt only, and the test ends `ok`. If it fails or you cancel, run the same
-   command with `--cleanup` instead of `--read`: it deletes the item.
+   sensor. Pass: one prompt only, and the test ends `ok`. The probe deletes its item also when it
+   fails; `--cleanup` instead of `--read` deletes the app's item (also a real enrolment). Read the
+   line `keychain probe: the read answered …`:
+   - `Ok(…)`: pass.
+   - `Err(KeyStore("Touch ID keychain item: OSStatus -25308"))`: the keychain did not take the
+     matched context without UI. The app then keeps the item and shows "Touch ID could not unlock
+     p2pass. Use your password." on every attempt: report it.
+   - `Err(BiometricInvalidated)` after a real match: the read was refused with -25293 (or
+     -25300), and the app deletes the enrolment on every attempt: report it.
 2. **The signed app launches (S).** `apps/desktop/bundle/make-app.sh --sign "$IDENTITY" --profile
    "$PROFILE"`, then `open` the path it prints. Pass: the window shows (no alert that the app is
    damaged or cannot be opened). Check also: `codesign -d --entitlements - <path>` lists
@@ -198,7 +205,15 @@ Settings first).
    unlock" offers it; click **Use Touch ID**). Otherwise Settings → General → turn on **Unlock with
    Touch ID**. Press ⌘L. Click another app, then click p2pass: the prompt shows by itself (once per
    lock, on the app's activation). Touch the sensor. Pass: the main window shows, with one prompt
-   only. Lock again and click **Unlock with Touch ID**: the same.
+   only. Lock again and click **Unlock with Touch ID**: the same. Then:
+   - **The launch order.** Quit p2pass with ⌘Q and open it again from Finder. Pass: the prompt
+     shows by itself at the first launch (the activation observer exists before macOS posts the
+     first `didBecomeActive`). If it does not, record it (the button still works).
+   - **A sleep and a wake (R151).** Note `sysctl kern.bootsessionuuid`. Put the Mac to sleep
+     (Apple menu → **Sleep**), wait a minute, wake it. Pass: `kern.bootsessionuuid` is the same,
+     p2pass shows the lock screen (the sleep locks), and Touch ID unlocks (the enrolment survived
+     the wake). If the automatic prompt does not show after the wake, click **Unlock with Touch
+     ID** and record it.
 4. **T2 — Cancel in the prompt.** Lock, start the prompt, click **Cancel** in it. Pass: the lock
    screen stays, with no text; the prompt does not come back when p2pass becomes active again; the
    password unlocks.
@@ -206,10 +221,11 @@ Settings first).
    Lock**) while it shows. Pass: the prompt closes at once, the lock screen shows with the field
    enabled and no text, and the password unlocks. (This meets the index acceptance phrase "lock
    while the Touch ID prompt is open closes it". A sleep is ⌘L too, R135.)
-6. **T4 — reboot.** With Touch ID on, restart the Mac and open p2pass. Start Touch ID and touch the
-   sensor. Pass: p2pass stays locked and says "Touch ID is no longer set up. Unlock with your
-   password."; the password unlocks; Settings → General shows **Unlock with Touch ID** off and
-   usable (the enrolment is offered again); turning it on and T1 work again.
+6. **T4 — reboot.** With Touch ID on, restart the Mac and open p2pass (`kern.bootsessionuuid` is
+   new). Start Touch ID and touch the sensor. Pass: p2pass stays locked and says "Touch ID is no
+   longer set up. Unlock with your password."; the password unlocks, and the main window offers
+   "Use Touch ID to unlock" ("Touch ID was turned off for p2pass, so p2pass asked for the master
+   password. …", R150); **Use Touch ID** turns it on, and T1 works again.
 7. **T5 — change the master password.** With Touch ID on, Settings → General → **Change master
    password**. Pass: "The master password was changed.", and the offer "Use Touch ID to unlock"
    ("The master password changed, so Touch ID was turned off for p2pass. …") shows; **Not Now**
@@ -218,10 +234,20 @@ Settings first).
 8. **T6 — add a fingerprint.** With Touch ID on, add a fingerprint in System Settings → Touch ID &
    Password. Lock p2pass, start Touch ID, touch the sensor. Pass: p2pass stays locked with "Touch
    ID is no longer set up. Unlock with your password." (`biometryCurrentSet` refuses the item; p2pass
-   deletes it), and the password unlocks. Remove the extra fingerprint afterwards.
-9. At the end, turn **Unlock with Touch ID** off (or keep it, if you keep this store).
+   deletes it), the password unlocks, and the offer of T4 shows. Remove the extra fingerprint
+   afterwards.
+9. **T7 — the OS lockout (R149).** With Touch ID on, lock p2pass, start Touch ID and touch the
+   sensor with a finger that is not enrolled. After 3 failures the prompt ends ("Touch ID could
+   not unlock p2pass. Use your password."); click **Unlock with Touch ID** and fail again until
+   macOS locks Touch ID out (5 failures in all). Pass: p2pass stays locked with "Touch ID is no
+   longer set up. Unlock with your password."; the master password unlocks. End the lockout with the Mac's login password (lock
+   the screen with ⌃⌘Q and log in with the password). Lock p2pass again. Pass: no "Unlock with
+   Touch ID" button and no automatic prompt (the lockout deleted the item: the Mac's password alone
+   does not bring Touch ID back); Settings → General shows the switch off, and turning it on (with
+   the master password session open) makes T1 work again.
+10. At the end, turn **Unlock with Touch ID** off (or keep it, if you keep this store).
 
-Pass: steps 1 to 8 as described.
+Pass: steps 1 to 9 as described.
 
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|

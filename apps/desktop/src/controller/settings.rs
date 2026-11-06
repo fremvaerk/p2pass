@@ -37,8 +37,10 @@
 //! change Touch ID. Try again." (the reason on stderr only, R85), and the switch shows the status
 //! read back. The offer of the main window (after the setup, after a change of the master
 //! password: R4, R145) enrols through the same call. After a committed change of the master
-//! password (core deleted the Touch ID item), the change's own call reads the status, and
-//! `after_password_change` offers Touch ID again unless it is `Unavailable` (R4).
+//! password (core deleted the Touch ID item), the change's own call reads the status back, and
+//! `after_password_change` offers Touch ID again unless the newest status is `Unavailable` (R4).
+//! R153: every read and every change that reads the status back is stamped at dispatch, and its
+//! `finish` (in any session) keeps the newest status; the failure text stays session state.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -341,7 +343,10 @@ impl<T: Transport> AppController<T> {
                 self.touch_id,
                 Some(BiometricStatus::NotEnrolled | BiometricStatus::Enrolled)
             ) && !self.touch_id_setting,
-            touch_id_line: if self.touch_id == Some(BiometricStatus::Unavailable) {
+            touch_id_line: if matches!(
+                self.touch_id,
+                Some(BiometricStatus::Unavailable | BiometricStatus::LockedOut)
+            ) {
                 TOUCH_ID_UNAVAILABLE
             } else {
                 ""
@@ -538,7 +543,7 @@ impl<T: Transport> AppController<T> {
         new: Zeroizing<String>,
         confirm: Zeroizing<String>,
     ) {
-        let (core, serial) = {
+        let (core, serial, status_stamp) = {
             let mut guard = Self::guard(this);
             let c = &mut *guard;
             let Some(pw) = c.ui.settings.as_mut().map(|s| &mut s.general.password) else {
@@ -567,7 +572,7 @@ impl<T: Transport> AppController<T> {
             c.password_serial += 1;
             pw.busy = true;
             pw.serial = c.password_serial;
-            (c.node.core().clone(), c.password_serial)
+            (c.node.core().clone(), c.password_serial, c.status_stamp())
         };
         drop(confirm);
         // R132: core committed the change (it returns `Ok` also when a lock comes after the
@@ -593,13 +598,16 @@ impl<T: Transport> AppController<T> {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 if let Some(status) = status {
-                    c.reenrol_pending = Some(status);
+                    // R153: the status read back, kept when it is the newest.
+                    c.store_touch_id(status_stamp, status);
+                    c.reenrol_pending = true;
                     // R136: in an unlocked session on the main window (this change's own, or one
                     // that an unlock opened before this completion came), the hook runs now.
                     if c.ui.page == Page::Main && c.node.core().lock_state() == LockState::Unlocked
                     {
-                        c.reenrol_pending = None;
-                        c.after_password_change(status);
+                        c.reenrol_pending = false;
+                        let newest = c.touch_id.unwrap_or(BiometricStatus::Unavailable);
+                        c.after_password_change(newest);
                     }
                 }
                 c.password_change_ended(serial)
@@ -655,17 +663,19 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The one hook after a successful change of the master password (§7 step 4, R4): `status`
-    /// is the Touch ID status that the change's call read right after its commit (core deleted
-    /// the item). Unless Touch ID is `Unavailable`, the main window offers it again (a
-    /// confirmation in front of the Settings sheet: "Use Touch ID" enrols). It counts its calls
-    /// (tests). It runs once per committed change (R132, R136): in the change's completion when
-    /// that finds an unlocked session on the main window (its own, or one that an unlock opened
-    /// first), else at the top of the next `enter_main` (`reenrol_pending`). Public so that a
-    /// test can give each status.
+    /// is the newest Touch ID status (R153: the change's own read-back, or a newer read; core
+    /// deleted the item). Unless Touch ID is `Unavailable` (or `LockedOut`), the main window
+    /// offers it again (a confirmation in front of the Settings sheet: "Use Touch ID" enrols). It
+    /// counts its calls (tests) and stores no status. It runs once per committed change (R132,
+    /// R136): in the change's completion when that finds an unlocked session on the main window
+    /// (its own, or one that an unlock opened first), else at the next page Main after an unlock
+    /// (`reenrol_pending`). Public so that a test can give each status.
     pub fn after_password_change(&mut self, status: BiometricStatus) {
         self.password_changes += 1;
-        self.touch_id = Some(status);
-        if status != BiometricStatus::Unavailable {
+        if !matches!(
+            status,
+            BiometricStatus::Unavailable | BiometricStatus::LockedOut
+        ) {
             self.offer_touch_id(REENROL_OFFER);
         }
     }
@@ -673,7 +683,7 @@ impl<T: Transport> AppController<T> {
     /// R132: a change that core committed waits for its `after_password_change` (a lock dropped
     /// its result).
     pub fn reenrol_pending(&self) -> bool {
-        self.reenrol_pending.is_some()
+        self.reenrol_pending
     }
 
     // ------------------------------------------------------------------------------ Touch ID
@@ -684,7 +694,7 @@ impl<T: Transport> AppController<T> {
     /// a time; the switch is disabled while it runs. A failure says so in Settings → General when
     /// the sheet is open, else in the toast; the reason goes to stderr only (R85).
     pub fn set_touch_id(this: &Arc<Mutex<Self>>, rt: &RtHandle, on: bool) {
-        let (core, serial) = {
+        let (core, serial, status_stamp) = {
             let mut guard = Self::guard(this);
             let c = &mut *guard;
             if c.touch_id_setting || c.ui.page != Page::Main {
@@ -695,8 +705,11 @@ impl<T: Transport> AppController<T> {
             if let Some(sheet) = c.ui.settings.as_mut() {
                 sheet.general.touch_id_failed = false;
             }
-            (c.node.core().clone(), c.touch_id_serial)
+            (c.node.core().clone(), c.touch_id_serial, c.status_stamp())
         };
+        // R153: the status read back goes to the `finish`, which keeps it in any session.
+        let read_back = Arc::new(Mutex::new(None));
+        let done = Arc::clone(&read_back);
         Self::dispatch_blocking_finally(
             this,
             rt,
@@ -707,15 +720,22 @@ impl<T: Transport> AppController<T> {
                 } else {
                     touch_id.disable()
                 };
-                (result, touch_id.status())
+                *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(touch_id.status());
+                result
             },
             // R59: the switch is free again in every completion, a stale or a panicked one too.
-            |c| {
+            move |c| {
                 c.touch_id_setting = false;
+                let status = read_back
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(status) = status {
+                    c.store_touch_id(status_stamp, status);
+                }
                 Vec::new()
             },
-            move |c, (result, status)| {
-                c.touch_id = Some(status);
+            move |c, result| {
                 if let Err(e) = result
                     && c.touch_id_serial == serial
                 {

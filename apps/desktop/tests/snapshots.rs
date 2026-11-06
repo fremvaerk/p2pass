@@ -376,7 +376,8 @@ fn main() {
                 confirm: Some(ConfirmVm {
                     title: "Use Touch ID to unlock".into(),
                     text: "Unlock p2pass with your fingerprint instead of the master password. \
-                           After the Mac restarts, p2pass asks for the master password once."
+                           After the Mac restarts, p2pass asks for the master password, then \
+                           offers Touch ID again."
                         .into(),
                     confirm: "Use Touch ID".into(),
                     cancel: "Not Now".into(),
@@ -1818,9 +1819,18 @@ fn real_controller(dir: &Path) -> Result<(Ctl, Rt, Core), String> {
 
 /// `real_controller` whose runtime posts its completions to `post`.
 fn real_controller_with(dir: &Path, post: Arc<dyn UiPost>) -> Result<(Ctl, Rt, Core), String> {
+    real_controller_on(dir, post, MemoryKeyStore::default())
+}
+
+/// `real_controller_with` on the key store `keystore` (Task 12: its Touch ID double).
+fn real_controller_on(
+    dir: &Path,
+    post: Arc<dyn UiPost>,
+    keystore: MemoryKeyStore,
+) -> Result<(Ctl, Rt, Core), String> {
     let core = Core::open(CoreConfig {
         db_path: dir.join("p2pass.sqlite3"),
-        keystore: KeyStore::Memory(MemoryKeyStore::default()),
+        keystore: KeyStore::Memory(keystore),
         kdf: KdfParams::TEST,
         clock: Clock::System,
         device_name: "Mac A".into(),
@@ -6522,7 +6532,12 @@ fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
 /// field enabled, and leaves Settings' Touch ID flags off and its strings blank.
 fn touch_id_state_clears_on_lock() -> Result<String, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let (mut c, _rt, _core) = real_controller(dir.path())?;
+    let keystore = MemoryKeyStore::default();
+    keystore.set_biometric_available(true);
+    let (c, rt, core) = real_controller_on(dir.path(), Arc::new(NoPost), keystore.clone())?;
+    core.biometric().enroll().map_err(|e| e.to_string())?;
+    let ctl = Arc::new(Mutex::new(c));
+    let mut c = lock(&ctl);
     let _ = c.show_touch_id_status(BiometricStatus::Enrolled);
     c.ui.settings = Some(SettingsSheet {
         section: SettingsSection::General,
@@ -6544,9 +6559,12 @@ fn touch_id_state_clears_on_lock() -> Result<String, String> {
         return Err("Settings → General does not show the Touch ID switch and its text".into());
     }
 
-    // The lock screen while a Touch ID attempt runs.
+    // The lock screen while a Touch ID attempt runs (its prompt is the double's; this runtime
+    // posts no completion).
     c.lock();
-    c.ui.touch_id_busy = true;
+    drop(c);
+    AppController::unlock_touch_id(&ctl, &rt.handle());
+    let mut c = lock(&ctl);
     bridge::render(&app, &c);
     settle();
     let busy = one_button(&app, "Waiting for Touch ID…")?;
@@ -6565,7 +6583,7 @@ fn touch_id_state_clears_on_lock() -> Result<String, String> {
         return Err("Settings' Touch ID part kept its state on the lock screen".into());
     }
 
-    // ⌘L on the lock screen: a new session.
+    // ⌘L on the lock screen: a new session; the lock frees the attempt (R152).
     c.lock();
     bridge::render(&app, &c);
     settle();

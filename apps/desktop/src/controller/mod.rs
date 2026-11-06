@@ -208,13 +208,27 @@ pub struct AppController<T: Transport> {
     /// The calls of `after_password_change` (tests).
     password_changes: u64,
     /// R132: core committed a change of the master password whose result a lock dropped: the next
-    /// `Unlocked` runs `after_password_change` with this Touch ID status (Task 12: read in the
-    /// change's own call, right after its commit). Not session state, and no secret.
-    reenrol_pending: Option<BiometricStatus>,
-    /// Task 12: the newest Touch ID status that a read gave (`BiometricApi::status`); `None`
-    /// before the first. The lock screen shows "Unlock with Touch ID" and Settings → General
-    /// shows its switch from it. Not session state, and no secret.
+    /// `Unlocked` runs `after_password_change` with the newest Touch ID status (R153). Not session
+    /// state, and no secret.
+    reenrol_pending: bool,
+    /// R150: a Touch ID attempt ended `BiometricInvalidated`, or a status read saw `LockedOut`
+    /// (core deleted the item): the next page Main after an unlock offers Touch ID again, once.
+    /// Not session state.
+    reset_offer: bool,
+    /// Task 12, R153: the newest Touch ID status (`BiometricApi::status`), and the stamp of the
+    /// read or the change that gave it; `None` before the first. Each read and each change that
+    /// reads the status back takes a stamp at dispatch (`touch_id_stamps`); its `finish` (in any
+    /// session) stores the status only when its stamp is newer. The lock screen shows "Unlock
+    /// with Touch ID" and Settings → General shows its switch from it. Not session state, no
+    /// secret.
     touch_id: Option<BiometricStatus>,
+    touch_id_stamp: u64,
+    touch_id_stamps: u64,
+    /// R152: the lock-fence stamp of the Touch ID attempt that runs (its prompt can show). Not
+    /// session state: an event lag keeps it; a lock (`lock_now`) frees it at once, as its
+    /// `core.lock()` closes the prompt; else only the attempt's own `finish` (a stamp match).
+    /// While it lives, no other attempt starts and the lock screen shows it busy.
+    touch_id_attempt: Option<u64>,
     /// R145: the automatic Touch ID attempt of this lock has not started: set by each lock, spent
     /// by the start of any Touch ID attempt (so a Cancel in the prompt does not start it again).
     touch_id_auto: bool,
@@ -362,9 +376,6 @@ pub struct UiState {
     /// completion (in any session) or its `Unlocked` event, whichever comes first, clears it.
     /// The bridge shows `busy || setup_in_flight`.
     pub setup_in_flight: bool,
-    /// Task 12: a Touch ID attempt of the lock screen runs (the prompt shows): its button is busy,
-    /// and the password field and Unlock are disabled. A new session resets it (review N1).
-    pub touch_id_busy: bool,
 }
 
 impl UiState {
@@ -401,7 +412,6 @@ impl UiState {
             setup_error: None,
             lock_error: None,
             setup_in_flight: false,
-            touch_id_busy: false,
         }
     }
 
@@ -664,8 +674,12 @@ impl<T: Transport> AppController<T> {
             idle_read: false,
             password_serial: 0,
             password_changes: 0,
-            reenrol_pending: None,
+            reenrol_pending: false,
+            reset_offer: false,
             touch_id: None,
+            touch_id_stamp: 0,
+            touch_id_stamps: 0,
+            touch_id_attempt: None,
             // The lock screen at the start is a lock too (R145).
             touch_id_auto: true,
             touch_id_activated: false,
@@ -704,6 +718,9 @@ impl<T: Transport> AppController<T> {
                 self.new_session();
                 self.ui.page = Page::Lock;
                 self.arm_touch_id();
+                // R152: only an attempt that started before the newest lock goes; a slow event
+                // of a lock that came before an attempt started does not end that attempt.
+                self.free_touch_id_before(self.newest_lock);
                 Vec::new()
             }
             CoreEvent::Unlocked => {
@@ -857,7 +874,8 @@ impl<T: Transport> AppController<T> {
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,
     /// `ui.busy = false`, and the lock screen back to idle (field enabled, no error text, no
-    /// unlock or Touch ID attempt shown: Task 12's `touch_id_busy`). The bridge
+    /// unlock attempt shown). A Touch ID attempt that runs stays (R152): an event lag ends no
+    /// prompt; a lock frees it in `lock_now`. The bridge
     /// renders the new epoch, and every mounted `PasswordField` empties and conceals itself
     /// (R25), also when the page stays the same. A setup in flight and a lock kept for its end
     /// stay (R28): they end with the setup. R17: it also clears the clipboard if it still holds
@@ -874,9 +892,6 @@ impl<T: Transport> AppController<T> {
         self.ui.busy = false;
         self.ui.lock_error = None;
         self.ui.setup_error = None;
-        // Task 12 (review N1, R145): the Touch ID attempt goes back to idle; a lock has closed its
-        // prompt (`core.lock()`), and its completion is dropped.
-        self.ui.touch_id_busy = false;
         // R17: the clipboard is cleared now if it still holds p2pass's copy (no copy-number
         // check). Directly, not through `dispatch_blocking` or `dispatch`, which an epoch change
         // would drop; a pending clear timer is not epoch-guarded either. R55: one try; after a

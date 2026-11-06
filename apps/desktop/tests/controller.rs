@@ -9276,7 +9276,9 @@ const TOUCH_ID_FAILED: &str = "Touch ID could not unlock p2pass. Use your passwo
 const TOUCH_ID_UNAVAILABLE: &str = "Touch ID is not available on this Mac.";
 const TOUCH_ID_CHANGE_FAILED: &str = "Could not change Touch ID. Try again.";
 const SETUP_OFFER: &str = "Unlock p2pass with your fingerprint instead of the master password. \
-     After the Mac restarts, p2pass asks for the master password once.";
+     After the Mac restarts, p2pass asks for the master password, then offers Touch ID again.";
+const RESET_OFFER: &str = "Touch ID was turned off for p2pass, so p2pass asked for the master \
+     password. Unlock p2pass with your fingerprint again?";
 const REENROL_OFFER: &str = "The master password changed, so Touch ID was turned off for p2pass. \
      Unlock p2pass with your fingerprint again?";
 
@@ -9351,7 +9353,7 @@ fn add_touch_id_locked(rig: &mut TestRig, name: &str) -> usize {
 }
 
 /// The lock screen at rest: page Lock, no attempt shown (the button idle, the field and Unlock
-/// enabled: `busy` and `touch_id_busy` off), no text.
+/// enabled: `busy` off and no Touch ID attempt), no text.
 fn assert_lock_screen_idle(c: &Ctl, why: &str) {
     assert_eq!(c.ui.page, Page::Lock, "{why}");
     assert_eq!(
@@ -9360,7 +9362,7 @@ fn assert_lock_screen_idle(c: &Ctl, why: &str) {
         "{why}: the attempt is not shown"
     );
     assert!(
-        !c.ui.busy && !c.ui.touch_id_busy,
+        !c.ui.busy && c.touch_id_attempt().is_none(),
         "{why}: the field is enabled"
     );
     assert_eq!(
@@ -9385,7 +9387,7 @@ fn lock_during_touch_id_attempt_resets_lock_screen() {
         {
             let c = rig.guard(d);
             assert_eq!(c.touch_id_button(), (true, true), "the attempt shows");
-            assert!(c.ui.touch_id_busy, "the field is disabled");
+            assert!(c.touch_id_attempt().is_some(), "the field is disabled");
         }
         if prompt_first {
             prompts_open(&rig, d, 1);
@@ -9423,7 +9425,7 @@ fn lock_during_touch_id_attempt_resets_lock_screen() {
         |c| c.ui.page == Page::Main && c.touch_id_ends() == 3,
         WAIT,
     );
-    assert!(!rig.guard(d).ui.touch_id_busy);
+    assert!(rig.guard(d).touch_id_attempt().is_none());
 }
 
 /// R4: after a change of the master password, the hook offers Touch ID again for `NotEnrolled`
@@ -9490,12 +9492,15 @@ fn touch_id_starts_once_per_lock_on_activation() {
     let mut rig = TestRig::new();
     let d = add_touch_id_locked(&mut rig, "Mac A");
     assert!(
-        !rig.guard(d).ui.touch_id_busy,
+        rig.guard(d).touch_id_attempt().is_none(),
         "no activation since the lock"
     );
 
     activate(&rig, d);
-    assert!(rig.guard(d).ui.touch_id_busy, "the activation started it");
+    assert!(
+        rig.guard(d).touch_id_attempt().is_some(),
+        "the activation started it"
+    );
     prompts_open(&rig, d, 1);
     // Cancel in the prompt: no text, still locked.
     assert!(rig.keystore(d).answer_biometric_prompt(false));
@@ -9504,7 +9509,10 @@ fn touch_id_starts_once_per_lock_on_activation() {
     // The prompt closed and the app is active again: no second attempt in this lock.
     activate(&rig, d);
     activate(&rig, d);
-    assert!(!rig.guard(d).ui.touch_id_busy, "not again after a Cancel");
+    assert!(
+        rig.guard(d).touch_id_attempt().is_none(),
+        "not again after a Cancel"
+    );
     assert_eq!(rig.keystore(d).open_biometric_prompts(), 0);
 
     // "Unlock with Touch ID" still starts it on demand.
@@ -9515,7 +9523,7 @@ fn touch_id_starts_once_per_lock_on_activation() {
 
     // A new lock (⌘L on the lock screen) arms it again; the lock itself starts nothing.
     window_lock(&rig, d);
-    assert!(!rig.guard(d).ui.touch_id_busy);
+    assert!(rig.guard(d).touch_id_attempt().is_none());
     activate(&rig, d);
     prompts_open(&rig, d, 1);
     assert!(rig.keystore(d).answer_biometric_prompt(true));
@@ -9555,15 +9563,21 @@ fn touch_id_waits_for_a_password_unlock_and_needs_an_enrolment() {
     {
         let c = rig.guard(d);
         assert!(c.ui.busy, "the password unlock still runs");
-        assert!(!c.ui.touch_id_busy, "no Touch ID attempt while it runs");
+        assert!(
+            c.touch_id_attempt().is_none(),
+            "no Touch ID attempt while it runs"
+        );
     }
     // The button does nothing while it runs either.
     AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
-    assert!(!rig.guard(d).ui.touch_id_busy);
+    assert!(rig.guard(d).touch_id_attempt().is_none());
     release.send(()).expect("the attempt waits at the gate");
     rig.settle_on(d, |c| c.unlock_ends() > ends, WAIT);
     assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
-    assert!(!rig.guard(d).ui.touch_id_busy, "the activation was spent");
+    assert!(
+        rig.guard(d).touch_id_attempt().is_none(),
+        "the activation was spent"
+    );
     assert_eq!(rig.keystore(d).open_biometric_prompts(), 0);
 
     // Not enrolled: no button; an activation starts nothing.
@@ -9573,7 +9587,7 @@ fn touch_id_waits_for_a_password_unlock_and_needs_an_enrolment() {
     let c = rig.guard(d);
     assert_eq!(c.touch_id_status(), Some(BiometricStatus::NotEnrolled));
     assert_eq!(c.touch_id_button(), (false, false));
-    assert!(!c.ui.touch_id_busy);
+    assert_eq!(c.touch_id_attempt(), None);
 }
 
 /// R135, R139: a sleep during a Touch ID attempt (a lock while locked) cancels it, also when the
@@ -9625,10 +9639,13 @@ fn touch_id_failures_show_their_texts() {
     {
         let c = rig.guard(d);
         assert_eq!(c.ui.lock_error.as_deref(), Some(TOUCH_ID_RESET));
-        assert!(!c.ui.touch_id_busy);
+        assert_eq!(c.touch_id_attempt(), None);
         assert_eq!(c.touch_id_button(), (false, false), "the button goes");
     }
     ui_unlock(&rig, d, PASSWORD);
+    // R150: page Main offers Touch ID again; "Not Now", then Settings offers it too.
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+    rig.guard(d).dismiss_modal();
     open_general(&rig, d);
     rig.settle_on(d, |c| c.touch_id_reads() > reads + 1, WAIT);
     {
@@ -9650,7 +9667,7 @@ fn touch_id_failures_show_their_texts() {
     {
         let c = rig.guard(d);
         assert_eq!(c.ui.lock_error.as_deref(), Some(TOUCH_ID_FAILED));
-        assert!(!c.ui.touch_id_busy);
+        assert_eq!(c.touch_id_attempt(), None);
     }
     rig.settle_on(d, |c| c.touch_id_button() == (false, false), WAIT);
 
@@ -9670,10 +9687,8 @@ fn touch_id_failures_show_their_texts() {
         (Ok(()), None),
     ] {
         c.ui.lock_error = None;
-        c.ui.touch_id_busy = true;
         let _ = c.apply_touch_id(result);
         assert_eq!(c.ui.lock_error.as_deref(), text);
-        assert!(!c.ui.touch_id_busy);
     }
 }
 
@@ -9851,4 +9866,302 @@ fn a_failed_offer_says_so_in_the_toast() {
     let c = rig.guard(d);
     assert_eq!(c.ui.toast.as_deref(), Some(TOUCH_ID_CHANGE_FAILED));
     assert_eq!(c.touch_id_status(), Some(BiometricStatus::Unavailable));
+}
+
+/// R148 (Codex 1): a Touch ID attempt is `Ok` only after a match in this attempt. A password
+/// attempt A, stamped before ⌘L and held in its worker until after it, unlocks core; Touch ID
+/// attempt B, stamped after ⌘L, gets no finger. B must not give the lock fence an `Ok`: page Main
+/// never shows, and core ends locked (A's unlock started before the lock).
+#[test]
+fn a_touch_id_attempt_without_a_match_never_shows_main() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    let main = watch_main(&rig, d);
+    let gate = Gate::install(&rig, d);
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    let (_, release) = gate.next();
+    rig.guard(d).lock();
+    release.send(()).expect("A waits at the gate");
+    let deadline = Instant::now() + WAIT;
+    while rig.core(d).lock_state() != LockState::Unlocked {
+        assert!(Instant::now() < deadline, "A did not unlock core");
+        thread::sleep(Duration::from_millis(1));
+    }
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| c.touch_id_ends() == 1 && c.unlock_ends() == 1, WAIT);
+    let deadline = Instant::now() + WAIT;
+    while rig.core(d).lock_state() != LockState::Locked {
+        assert!(Instant::now() < deadline, "core did not lock again");
+        rig.drain();
+        thread::sleep(Duration::from_millis(1));
+    }
+    rig.drain();
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+    assert!(!main.load(Ordering::SeqCst), "page Main showed at a render");
+    assert_eq!(
+        rig.keystore(d).open_biometric_prompts(),
+        0,
+        "B showed no prompt"
+    );
+}
+
+/// R150 (Claude I1, brief T4): an attempt that ends `BiometricInvalidated` (here the item is gone
+/// at the match) leaves an obligation that survives the lock screen's sessions; the next page
+/// Main after an unlock offers Touch ID again once, with its own text.
+#[test]
+fn an_invalidated_touch_id_offers_it_again_once() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    prompts_open(&rig, d, 1);
+    rig.core(d).biometric().disable().expect("disable");
+    let reads = rig.guard(d).touch_id_reads();
+    assert!(rig.keystore(d).answer_biometric_prompt(true));
+    rig.settle_on(
+        d,
+        |c| c.touch_id_ends() == 1 && c.touch_id_reads() > reads,
+        WAIT,
+    );
+    // ⌘L on the lock screen: a new session; the obligation stays.
+    window_lock(&rig, d);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+    rig.guard(d).dismiss_modal();
+    window_lock(&rig, d);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), None, "once");
+}
+
+/// R149, R150: a lockout that a status read sees deletes the item (core) and leaves the
+/// obligation; once the OS enables Touch ID again (a read says `NotEnrolled`), the next page Main
+/// offers it again. While the newest status is `Unavailable`, the obligation is spent with no
+/// offer.
+#[test]
+fn a_lockout_offers_touch_id_again_after_the_password() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    rig.keystore(d).set_biometric_lockout(true);
+    activate(&rig, d);
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.touch_id_status(), Some(BiometricStatus::LockedOut));
+        assert_eq!(c.touch_id_button(), (false, false));
+    }
+    assert_eq!(
+        rig.core(d).biometric().status(),
+        BiometricStatus::Unavailable
+    );
+    rig.keystore(d).set_biometric_lockout(false);
+    activate(&rig, d);
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::NotEnrolled)
+    );
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), offer(RESET_OFFER));
+
+    // A lockout seen while the OS still has Touch ID locked out at the unlock: no offer, and the
+    // obligation is spent.
+    rig.guard(d).dismiss_modal();
+    rig.core(d).biometric().enroll().expect("enrol");
+    window_lock(&rig, d);
+    rig.keystore(d).set_biometric_lockout(true);
+    activate(&rig, d);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), None, "Unavailable: no offer");
+    rig.keystore(d).set_biometric_lockout(false);
+    window_lock(&rig, d);
+    activate(&rig, d);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), None, "spent");
+}
+
+/// R150: a committed password change whose result a lock dropped and an invalidated attempt
+/// give one offer at the next page Main: the password change's text; both are spent.
+#[test]
+fn both_reenrol_obligations_give_one_offer() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device("Mac A");
+    rig.keystore(d).set_biometric_available(true);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    rig.core(d).biometric().enroll().expect("enrol");
+    open_general(&rig, d);
+    commit_change(&rig, d);
+    // The lock and its `Locked` event.
+    window_lock(&rig, d);
+    rig.settle_on(d, |c| c.reenrol_pending(), WAIT);
+    // An attempt that ends `BiometricInvalidated`: the change deleted the item.
+    let _ = rig.guard(d).show_touch_id_status(BiometricStatus::Enrolled);
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    prompts_open(&rig, d, 1);
+    let reads = rig.guard(d).touch_id_reads();
+    assert!(rig.keystore(d).answer_biometric_prompt(true));
+    rig.settle_on(
+        d,
+        |c| c.touch_id_ends() == 1 && c.touch_id_reads() > reads,
+        WAIT,
+    );
+    assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(TOUCH_ID_RESET));
+    ui_unlock(&rig, d, NEW_PASSWORD);
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.confirm_vm(), offer(REENROL_OFFER));
+        assert_eq!(c.ui.modals.len(), 1, "one offer");
+    }
+    rig.guard(d).dismiss_modal();
+    window_lock(&rig, d);
+    ui_unlock(&rig, d, NEW_PASSWORD);
+    assert_eq!(rig.guard(d).confirm_vm(), None, "both spent");
+}
+
+/// R152 (Codex 3): a slow `Locked` event of a lock that came before a Touch ID attempt started
+/// (the attempt subscribed after that lock, so the lock does not cancel it) does not free the
+/// attempt: the button stays busy, a click opens no second prompt, and the prompt's match ends it
+/// normally.
+#[test]
+fn a_delayed_locked_event_keeps_the_touch_id_attempt() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device("Mac A");
+    rig.keystore(d).set_biometric_available(true);
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    rig.core(d).biometric().enroll().expect("enrol");
+    read_touch_id(&rig, d);
+    // ⌘L: its `Locked` event waits in the channel.
+    rig.guard(d).lock();
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    prompts_open(&rig, d, 1);
+    rig.drain();
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.page, Page::Lock);
+        assert_eq!(c.touch_id_button(), (true, true), "the attempt still shows");
+    }
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    assert_eq!(
+        rig.keystore(d).open_biometric_prompts(),
+        1,
+        "no second prompt"
+    );
+    assert!(rig.keystore(d).answer_biometric_prompt(true));
+    rig.settle_on(
+        d,
+        |c| c.ui.page == Page::Main && c.touch_id_ends() == 1,
+        WAIT,
+    );
+    assert_eq!(rig.guard(d).touch_id_attempt(), None);
+}
+
+/// R152 (Codex 3, Claude M1): an event lag (a new session with no lock) keeps the Touch ID
+/// attempt: the button stays busy, a click opens no second prompt, the password submit is
+/// refused; the prompt's answer ends it normally.
+#[test]
+fn a_lag_keeps_the_touch_id_attempt() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    prompts_open(&rig, d, 1);
+    let _ = rig.guard(d).on_events_lagged();
+    assert_eq!(
+        rig.guard(d).touch_id_button(),
+        (true, true),
+        "busy after the lag"
+    );
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    assert_eq!(
+        rig.keystore(d).open_biometric_prompts(),
+        1,
+        "no second prompt"
+    );
+    let ends = rig.guard(d).unlock_ends();
+    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
+    assert!(!rig.guard(d).ui.busy, "the password submit is refused");
+    assert!(rig.keystore(d).answer_biometric_prompt(true));
+    rig.settle_on(
+        d,
+        |c| c.ui.page == Page::Main && c.touch_id_ends() == 1,
+        WAIT,
+    );
+    assert_eq!(rig.guard(d).unlock_ends(), ends, "no password attempt ran");
+}
+
+/// R152 (Codex 7): a Touch ID attempt that ends with no result (a panic: only its `finish` runs)
+/// frees the lock screen; the end of another stamp changes nothing. Tested at that level: core
+/// has no panic to inject.
+#[test]
+fn a_touch_id_attempt_with_no_result_frees_the_field() {
+    let mut rig = TestRig::new();
+    let d = add_touch_id_locked(&mut rig, "Mac A");
+    AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
+    prompts_open(&rig, d, 1);
+    let stamp = rig.guard(d).touch_id_attempt().expect("the attempt lives");
+    {
+        let mut c = rig.guard(d);
+        let _ = c.touch_id_attempt_ended(stamp + 1, false, false);
+        assert_eq!(c.touch_id_button(), (true, true), "another attempt's end");
+        let _ = c.touch_id_attempt_ended(stamp, false, false);
+        assert_eq!(c.touch_id_attempt(), None);
+        assert_eq!(
+            c.touch_id_button(),
+            (true, false),
+            "the field is enabled again"
+        );
+    }
+    assert!(rig.keystore(d).answer_biometric_prompt(false));
+    rig.settle_on(d, |c| c.touch_id_ends() >= 1, WAIT);
+    assert_lock_screen_idle(&rig.guard(d), "the late completion");
+}
+
+/// The next completion that the rig's runtime posts, held back (not run).
+fn hold_next_completion(rig: &TestRig) -> Job {
+    rig.jobs.recv_timeout(WAIT).expect("a completion")
+}
+
+/// R153 (Codex 5): a status read that started before an enrolment and completes after its
+/// read-back does not overwrite `Enrolled` (one newest status, stamped at dispatch).
+#[test]
+fn an_older_status_read_does_not_overwrite_a_newer_one() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    rig.keystore(d).set_biometric_available(true);
+    open_general(&rig, d);
+    rig.settle_on(d, |c| general(c).touch_id_enabled, WAIT);
+    rig.drain();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::TouchIdStatus]);
+    let older = hold_next_completion(&rig);
+    AppController::set_touch_id(rig.ctl(d), &rig.handle(), true);
+    rig.settle_on(d, |c| !c.touch_id_setting(), WAIT);
+    assert_eq!(
+        rig.guard(d).touch_id_status(),
+        Some(BiometricStatus::Enrolled)
+    );
+    older();
+    let c = rig.guard(d);
+    assert_eq!(c.touch_id_status(), Some(BiometricStatus::Enrolled));
+    assert!(general(&c).touch_id_on);
+}
+
+/// R153 (Claude M3): a switch result that ⌘L dropped still updates the status: the lock screen
+/// shows "Unlock with Touch ID" after an enrolment that the lock overtook.
+#[test]
+fn a_dropped_switch_result_still_updates_the_lock_screen() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.keystore(d).set_biometric_available(true);
+    open_general(&rig, d);
+    rig.settle_on(d, |c| general(c).touch_id_enabled, WAIT);
+    AppController::set_touch_id(rig.ctl(d), &rig.handle(), true);
+    // The enrolment is done in core (its completion not run yet), then ⌘L.
+    let deadline = Instant::now() + WAIT;
+    while rig.core(d).biometric().status() != BiometricStatus::Enrolled {
+        assert!(Instant::now() < deadline, "the enrolment did not happen");
+        thread::sleep(Duration::from_millis(1));
+    }
+    window_lock(&rig, d);
+    rig.settle_on(d, |c| !c.touch_id_setting(), WAIT);
+    let c = rig.guard(d);
+    assert_eq!(c.ui.page, Page::Lock);
+    assert_eq!(c.touch_id_button(), (true, false));
 }
