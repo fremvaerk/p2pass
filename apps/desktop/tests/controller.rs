@@ -549,6 +549,10 @@ fn core_calls_run_off_ui_thread() {
     let core = rig.core(d).clone();
     let seen = Arc::new(Mutex::new(Vec::new()));
 
+    // Nothing else reads now, so the status read after the call is its followup's.
+    rig.settle(|c| c.reads().idle, WAIT);
+    let statuses = rig.guard(d).reads().statuses;
+
     // A real synchronous core call (R23: `dispatch_blocking`): on an unlocked core, `unlock`
     // runs the Argon2id check of the password.
     let seen_in_apply = Arc::clone(&seen);
@@ -564,7 +568,15 @@ fn core_calls_run_off_ui_thread() {
             vec![Followup::ReloadStatus]
         },
     );
-    rig.settle(|c| c.ui.toast.as_deref() == Some("blocking done"), WAIT);
+    // R182: the followup that `apply` returned ran (a status read ended).
+    rig.settle(
+        |c| {
+            c.ui.toast.as_deref() == Some("blocking done")
+                && c.reads().statuses == statuses + 1
+                && c.reads().idle
+        },
+        WAIT,
+    );
 
     // An async call.
     let seen_in_apply = Arc::clone(&seen);
@@ -600,14 +612,17 @@ fn blocking_calls_leave_the_async_workers_free() {
     // More waiting synchronous calls than async workers. Dropping `holds` (also on a failed
     // assert) lets them end before the rig drops the runtime.
     let mut holds = Vec::new();
+    let (started_tx, started) = mpsc::channel::<()>();
     for _ in 0..3 {
         let (hold, release) = mpsc::channel::<()>();
         holds.push(hold);
         let finished = Arc::clone(&finished);
+        let started_tx = started_tx.clone();
         AppController::dispatch_blocking(
             rig.ctl(d),
             &rig.handle(),
             move || {
+                let _ = started_tx.send(());
                 let _ = release.recv();
             },
             move |_: &mut Ctl, ()| {
@@ -615,6 +630,11 @@ fn blocking_calls_leave_the_async_workers_free() {
                 Vec::new()
             },
         );
+    }
+
+    // R182: all three hold their thread before the timer call starts.
+    for _ in 0..3 {
+        started.recv_timeout(WAIT).expect("a blocking call started");
     }
 
     // An async call that needs a timer completes while they wait.
@@ -1132,6 +1152,7 @@ fn lock_during_unlock_resets_lock_screen() {
     rig.core(d).lock();
     rig.settle_on(d, |c| c.ui.page == Page::Lock, WAIT);
 
+    let ends = rig.guard(d).unlock_ends();
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
     let asked = Instant::now();
     let before = {
@@ -1139,7 +1160,10 @@ fn lock_during_unlock_resets_lock_screen() {
         assert!(c.ui.busy, "busy during the derive");
         c.epoch()
     };
-    // Well into the derive: the blocking thread runs `core.unlock` now.
+    // Well into the derive: the blocking thread runs `core.unlock` now. A placement in the window
+    // of the derive, not a wait for a result (R182): nothing outside core marks the moment core
+    // reads its lock count, and the other order (the lock first) would make core unlock and the
+    // window lock it again, which the checks below see (a second session, a `Locked` event).
     thread::sleep(derive / 5);
     rig.guard(d).lock();
     assert!(asked.elapsed() < derive, "the lock came during the derive");
@@ -1152,8 +1176,9 @@ fn lock_during_unlock_resets_lock_screen() {
         assert_eq!(c.epoch(), Epoch(before.0 + 1));
     }
 
-    // After the derive: the completion is dropped and changes nothing.
-    thread::sleep(derive * 2 + Duration::from_millis(500));
+    // After the derive: the completion is dropped and changes nothing (R182: the attempt's end,
+    // then every job it posted).
+    rig.settle_on(d, |c| c.unlock_ends() == ends + 1, SLOW);
     rig.drain();
     let c = rig.guard(d);
     assert_eq!(
@@ -3871,8 +3896,22 @@ fn changed_content_is_never_cleared_and_retries_stop() {
     rig.settle(|c| copies(c) == 2, WAIT);
     clip.fail_reads(100);
     rig.settle(|c| c.entry_stats().clear_timers == 5, WAIT);
-    thread::sleep(Duration::from_millis(600));
-    rig.drain();
+    // R182: a fourth try would come `clipboard_retry` (100 ms) after the third. A timer of three
+    // times that, started now, ends after it, and the runtime posts both to this thread in the
+    // order of their deadlines: once its completion has run, so has any fourth try.
+    AppController::dispatch(
+        rig.ctl(d),
+        &rig.handle(),
+        async { tokio::time::sleep(Duration::from_millis(300)).await },
+        |c: &mut Ctl, ()| {
+            c.ui.toast = Some("after the retry time".into());
+            Vec::new()
+        },
+    );
+    rig.settle(
+        |c| c.ui.toast.as_deref() == Some("after the retry time"),
+        WAIT,
+    );
     assert_eq!(timers(&rig), 5, "no fourth try");
     assert_eq!(clip.text().as_deref(), Some("hunter2"));
 }
@@ -8560,38 +8599,61 @@ fn gated_locked(rig: &mut TestRig, name: &str) -> (usize, Gate, broadcast::Recei
 /// Plays the core events that `events` has received so far on device `d` (it has no pump), in
 /// order, as the pump would, with their followups. True when page Main showed after any of them.
 fn play_events(rig: &TestRig, d: usize, events: &mut broadcast::Receiver<CoreEvent>) -> bool {
-    let mut main = false;
+    play_events_seen(rig, d, events).0
+}
+
+/// `play_events`, and the `Unlocked` events it played (R182: a test checks that the event it
+/// is about was there).
+fn play_events_seen(
+    rig: &TestRig,
+    d: usize,
+    events: &mut broadcast::Receiver<CoreEvent>,
+) -> (bool, usize) {
+    let (mut main, mut unlocked) = (false, 0);
     while let Ok(ev) = events.try_recv() {
+        unlocked += usize::from(matches!(ev, CoreEvent::Unlocked));
         let followups = rig.guard(d).handle_event(ev);
         main |= rig.guard(d).ui.page == Page::Main;
         AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
     }
-    main
+    (main, unlocked)
 }
 
-/// Waits until core of device `d` is unlocked (an attempt's worker has finished in core), without
-/// running any completion.
-fn wait_core_unlocked(rig: &TestRig, d: usize) {
+/// Waits until `events` (a receiver of its own, not the one the test plays) has the `Unlocked`
+/// of an attempt, without running any completion. Core sets its state before it broadcasts
+/// `Unlocked` (`Core::unlock_with_key`: the install, then the pending work and the check that the
+/// unlock is still current), so core's state alone does not show that the event exists (R182).
+fn wait_for_unlocked(events: &mut broadcast::Receiver<CoreEvent>) {
     let deadline = Instant::now() + WAIT;
-    while rig.core(d).lock_state() != LockState::Unlocked {
-        assert!(Instant::now() < deadline, "core did not unlock");
-        thread::sleep(Duration::from_millis(1));
+    loop {
+        match events.try_recv() {
+            Ok(CoreEvent::Unlocked) => return,
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "no Unlocked event");
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("the event receiver failed: {e:?}"),
+        }
     }
 }
 
 /// After the attempts of device `d` have ended (`ends` of them), plays every held event and runs
 /// every completion until none is left, and checks the end state: page Main never showed (`main`:
-/// the change hook; the played events), the page is Lock and core is locked.
+/// the change hook; the played events), the page is Lock and core is locked. Returns the
+/// `Unlocked` events it played.
 fn assert_never_main(
     rig: &TestRig,
     d: usize,
     ends: u64,
     events: &mut broadcast::Receiver<CoreEvent>,
     main: &AtomicBool,
-) {
+) -> usize {
     rig.settle_on(d, |c| c.unlock_ends() >= ends, WAIT);
+    let mut unlocked = 0;
     loop {
-        let shown = play_events(rig, d, events);
+        let (shown, played) = play_events_seen(rig, d, events);
+        unlocked += played;
         assert!(!shown, "page Main showed after a held event");
         rig.drain();
         if events.is_empty() {
@@ -8601,6 +8663,7 @@ fn assert_never_main(
     assert!(!main.load(Ordering::SeqCst), "page Main showed at a render");
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+    unlocked
 }
 
 /// R135 (a), Codex ordering 1, exact (R140): controller attempt A starts and is held in its worker;
@@ -8626,7 +8689,10 @@ fn codex_ordering_1_a_sleep_after_another_attempt_ended_never_shows_main() {
     assert_eq!(rig.guard(d).ui.lock_error.as_deref(), Some(WRONG_PASSWORD));
     rig.guard(d).on_system_sleep();
     drop(release_a);
-    assert_never_main(&rig, d, ends + 2, &mut events, &main);
+    let unlocked = assert_never_main(&rig, d, ends + 2, &mut events, &main);
+    // R182: A ended Ok (core broadcasts `Unlocked` only after a successful unlock; B's password
+    // is wrong), so the fence, not a failure of A, kept page Main away.
+    assert_eq!(unlocked, 1, "A unlocked core");
 }
 
 /// R135 (b), Codex ordering 2, exact (R140): attempt A unlocks core; its `Unlocked` event is held;
@@ -8640,14 +8706,18 @@ fn codex_ordering_2_a_stale_event_and_a_held_attempt_never_show_main() {
     let main = watch_main(&rig, d);
     let ends = rig.guard(d).unlock_ends();
 
+    // R182: a receiver of its own shows A's `Unlocked` before ⌘L (the lock must not come
+    // between core's install and its broadcast: then no stale event would exist).
+    let mut a_unlocked = rig.core(d).events();
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
     drop(gate.next().1);
-    wait_core_unlocked(&rig, d);
+    wait_for_unlocked(&mut a_unlocked);
     rig.guard(d).lock();
     AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
     let (_, release_b) = gate.next();
     rig.guard(d).on_system_sleep();
-    let shown = play_events(&rig, d, &mut events);
+    let (shown, played) = play_events_seen(&rig, d, &mut events);
+    assert_eq!(played, 1, "the stale A event was played");
     assert!(!shown, "the stale A event showed page Main");
     rig.drain();
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
@@ -9594,9 +9664,12 @@ fn touch_id_waits_for_a_password_unlock_and_needs_an_enrolment() {
     assert_eq!(c.touch_id_attempt(), None);
 }
 
-/// R135, R139: a sleep during a Touch ID attempt (a lock while locked) cancels it, also when the
-/// finger matches at the same time: page Main never shows, and core stays locked. A later attempt
-/// unlocks.
+/// R135, R139: a sleep during a Touch ID attempt (a lock while locked) cancels it: the prompt
+/// closes, a finger then finds no prompt, page Main never shows, and core stays locked. A later
+/// attempt unlocks. R182: the branch is fixed (the cancel; the prompt has closed before the
+/// finger). The other order, a match and then the lock before the key install, is core's
+/// `lock_after_prompt_reply_never_unlocks`: its hook (`biometric_after_match`) is `cfg(test)` in
+/// core, out of reach here.
 #[test]
 fn a_sleep_during_a_touch_id_attempt_never_shows_main() {
     let mut rig = TestRig::new();
@@ -9605,8 +9678,11 @@ fn a_sleep_during_a_touch_id_attempt_never_shows_main() {
     AppController::unlock_touch_id(rig.ctl(d), &rig.handle());
     prompts_open(&rig, d, 1);
     rig.guard(d).on_system_sleep();
-    // The finger matches as the Mac goes to sleep (the prompt may have closed already).
-    let _ = rig.keystore(d).answer_biometric_prompt(true);
+    prompts_open(&rig, d, 0);
+    assert!(
+        !rig.keystore(d).answer_biometric_prompt(true),
+        "the sleep closed the prompt: the finger matches nothing"
+    );
     rig.settle_on(d, |c| c.touch_id_ends() == 1, WAIT);
     rig.drain();
     assert_lock_screen_idle(&rig.guard(d), "after the sleep");
