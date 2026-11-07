@@ -283,3 +283,11 @@ Added to the index section "Spec questions" as SQ49–SQ51 (R178, R180, R181).
 - **SQ50 (S2, R180; spec §7):** amend §7 to "a stale item is refused and deleted at the first attempt", or add a non-secret generation/boot attribute so startup can delete it without a prompt (follow-up).
 - **SQ51 (R178; spec §8 clipboard):** should text copied with ⌘C from a shown `Secret` value also get the 90 s clear (a pasteboard watch), or stay as the system's normal copy?
 - **SQ45–SQ48** (from 1C, in the index) are still open.
+
+## After the plan: the user's daily use (2026-11-07)
+
+The user chose to use the app with real data and report issues instead of running the manual first (the acceptance record, R167, is still open). Each fix below had a TDD test, `scripts/check.sh` exit 0, and a Claude and a Codex review.
+
+- **R188 (undo/redo panic):** `02aa507`, `d896223` — see Known residuals.
+- **Text cursor invisible:** on macOS Slint 1.18.1 draws the cursor in `selection-background-color` at alpha 1 (`i-slint-core` `items/text.rs` `cursor_uses_selection_color`), and the app used `Theme.accent-soft`, almost the field color (1.05:1 dark, 1.15:1 light). `980423a`: a `Theme.selection` token (the accent at 40 % / 25 % alpha) for every `TextInput`; the cursor is the accent (6.8:1 dark, 5.1:1 light on `card`); selected text 5.6:1 / 11.8:1; test `text_cursor_is_visible`; 16 goldens changed by one 2×26 px cursor bar each. Confirmed by the user in the app.
+- **LAN banner after Allow:** two causes. (1) The Xcode signing stub from the profile renewal had the same bundle id, and nehelper looped "Local network allowed by preference … but received prompt"; the stub was removed and the renewal docs now say to Clean Build Folder (`190fccf`); the user also removed two stale `p2pass-desktop` entries (unsigned earlier builds) from Local Network. (2) The first probe runs while macOS's prompt is open (it reads "denied"), and the next probe came 60 s later. `1fa6c36`: a blocked LAN is re-probed every 2 s; `15b3899`: the banner shows only when the LAN is still blocked 60 s after app start (`Timing::lan_banner_grace`, started once in `main.rs`, survives a lock).
