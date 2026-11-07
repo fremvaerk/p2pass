@@ -15,7 +15,12 @@
 //! permission denied shows that the probe reports `Denied` there (plan 1D, Task 13). The tests
 //! here check the mapping and the loop with [`Probe::Fake`]; the real probe is an ignored test.
 //!
-//! The transport runs the probe at bind and every [`PROBE_INTERVAL`] while mDNS is on.
+//! The transport runs the probe at bind and every [`PROBE_INTERVAL`] while mDNS is on. While the
+//! last answer is "denied", it runs every [`PROBE_INTERVAL_BLOCKED`] instead, so the banner goes
+//! soon after the user allows the access. This is safe: a probe sends no packet, and macOS shows
+//! its Local Network prompt once per app identity (a probe while the prompt is open does not
+//! show another). A probe holds one short-lived connection object and a blocking thread for at
+//! most [`PROBE_WAIT`], so a 2 s cadence costs almost nothing.
 
 use std::time::Duration;
 
@@ -24,6 +29,8 @@ use tokio::sync::broadcast;
 
 /// How often the probe runs while mDNS is on.
 pub(crate) const PROBE_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the probe runs while the last answer is "denied" (module doc: why this is safe).
+pub(crate) const PROBE_INTERVAL_BLOCKED: Duration = Duration::from_secs(2);
 /// How long one probe waits for the connection's path.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const PROBE_WAIT: Duration = Duration::from_secs(2);
@@ -120,14 +127,23 @@ impl Reported {
 /// Runs `p` now and then every `interval`, and sends each change. `events` has no replay, so a
 /// change that no subscriber received is sent again at a later probe: while it is pending (an
 /// `Unknown` result keeps it pending), the next probe comes after [`UNDELIVERED_RETRY`], for the
-/// first [`FAST_RETRIES`] times.
+/// first [`FAST_RETRIES`] times. While the last answer is "denied" (sent or not), the next probe
+/// comes after [`PROBE_INTERVAL_BLOCKED`] at most.
 pub(crate) async fn watch(p: Probe, interval: Duration, events: broadcast::Sender<TransportEvent>) {
     let mut reported = Reported::default();
     let mut fast_retries = FAST_RETRIES;
     let mut pending = false;
+    // The last answer that was not `Unknown`; it sets the cadence, also for a change that no
+    // subscriber received yet.
+    let mut blocked = false;
     loop {
         let state = probe(&p).await;
         tracing::debug!(?state, "local network probe");
+        match state {
+            LanState::Denied => blocked = true,
+            LanState::Allowed => blocked = false,
+            LanState::Unknown => {}
+        }
         match reported.on_probe(state) {
             Some(event) => {
                 pending = events.send(event).is_err();
@@ -143,6 +159,8 @@ pub(crate) async fn watch(p: Probe, interval: Duration, events: broadcast::Sende
         let wait = if pending && fast_retries > 0 {
             fast_retries -= 1;
             interval.min(UNDELIVERED_RETRY)
+        } else if blocked {
+            interval.min(PROBE_INTERVAL_BLOCKED)
         } else {
             interval
         };
@@ -343,6 +361,86 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_secs(300)).await;
         assert!(rx.try_recv().is_err(), "sent once");
+        task.abort();
+    }
+
+    /// While the last answer is "blocked", the next probe comes after 2 s: a grant is sent at
+    /// the first probe that sees it, not up to 60 s later.
+    #[tokio::test(start_paused = true)]
+    async fn a_blocked_state_is_checked_again_after_2_s() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let states = vec![LanState::Denied, LanState::Denied, LanState::Allowed];
+        let task = tokio::spawn(watch(
+            Probe::Seq(std::sync::Arc::new(std::sync::Mutex::new(states))),
+            Duration::from_secs(60),
+            tx,
+        ));
+        // t = 0: Denied (sent); t = 2 s: Denied (nothing); t = 4 s: Allowed (sent).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TransportEvent::LanBlocked { blocked: true }
+        );
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert!(rx.try_recv().is_err(), "the same state sends nothing");
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TransportEvent::LanBlocked { blocked: false },
+            "at the probe 4 s after the start, not at 60 s"
+        );
+        task.abort();
+    }
+
+    /// While the last answer is "allowed", the next probe comes after the 60 s interval.
+    #[tokio::test(start_paused = true)]
+    async fn an_allowed_state_is_checked_again_after_60_s() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let states = vec![LanState::Denied, LanState::Allowed, LanState::Denied];
+        let task = tokio::spawn(watch(
+            Probe::Seq(std::sync::Arc::new(std::sync::Mutex::new(states))),
+            Duration::from_secs(60),
+            tx,
+        ));
+        // t = 0: Denied; t = 2 s: Allowed; then the next probe at t = 62 s: Denied.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TransportEvent::LanBlocked { blocked: true }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TransportEvent::LanBlocked { blocked: false }
+        );
+        tokio::time::sleep(Duration::from_secs(58)).await; // t = 60.5 s
+        assert!(rx.try_recv().is_err(), "no probe before 62 s");
+        tokio::time::sleep(Duration::from_secs(2)).await; // t = 62.5 s
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TransportEvent::LanBlocked { blocked: true }
+        );
+        task.abort();
+    }
+
+    /// A blocked change that nobody received still counts as blocked for the cadence: after the
+    /// fast retries are used up, the probe keeps the 2 s cadence.
+    #[tokio::test(start_paused = true)]
+    async fn the_blocked_cadence_holds_after_the_undelivered_retries() {
+        let tx = broadcast::channel(8).0;
+        let task = tokio::spawn(watch(
+            Probe::Fake(LanState::Denied),
+            Duration::from_secs(60),
+            tx.clone(),
+        ));
+        // 60 retries of 1 s with nobody listening; then the cadence is 2 s.
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        let mut rx = tx.subscribe();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            TransportEvent::LanBlocked { blocked: true },
+            "within 2 s after the retries ended"
+        );
         task.abort();
     }
 
