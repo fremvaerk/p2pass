@@ -134,7 +134,8 @@ impl<T: Transport> AppController<T> {
 
     /// The start read of the device settings (once, at the app start): "Keep running…" and the
     /// auto-lock minutes into their caches, in one call on the blocking pool. Its `finish` stores
-    /// them, in any session (R13).
+    /// them, in any session (R13); the auto-lock minutes only while no set of them has started
+    /// (`settings.rs`).
     pub fn start_settings_read(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let core = Self::guard(this).node.core().clone();
         let read = Arc::new(Mutex::new(None));
@@ -156,7 +157,7 @@ impl<T: Transport> AppController<T> {
                     read.lock().unwrap_or_else(PoisonError::into_inner).take()
                 {
                     c.keep_running.on = stored_or_default(keep_running);
-                    c.cache_auto_lock(auto_lock);
+                    c.cache_start_read(auto_lock);
                 }
                 Vec::new()
             },

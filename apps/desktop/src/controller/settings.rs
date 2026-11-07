@@ -5,16 +5,21 @@
 //! window with no other sheet and no dialog open (R123), and a new session empties it (R50).
 //!
 //! Auto-lock (R121). The auto-lock minutes are a cache of the device setting (not session state:
-//! a lock or a new session does not touch it): the start read fills it (`start_settings_read`,
-//! with "Keep running…", `window.rs`), and so do the Settings sheet's read and a set of the picker.
-//! Until the start read ends, and after a read error, it is 15, the core default (with a stderr
-//! line, R85). The idle check ([`AppController::on_idle_tick`]: the 15 s tick, before a modal panel
-//! opens, on every activation of the app, and before an explicit show of the window) decides at
-//! once, under the guard, with no store read: only on the main window while core is unlocked, it
-//! locks through [`AppController::lock`] when `should_lock` holds for the idle stretch below.
-//! While locked it does nothing (R16): a `lock()` then would cancel an unlock in progress; only an
-//! explicit lock (the menu's Lock, ⌘L) or the system sleep does that. The system sleep
-//! (`on_system_sleep`, R122, R135) is exactly ⌘L. Only a check that locks renders (R137).
+//! a lock or a new session does not touch it). Only two writers (fix round 4), so a wrong value
+//! cannot turn auto-lock off: the start read (`start_settings_read`, with "Keep running…",
+//! `window.rs`), and only while no set has started since the app start; and the end of a set of
+//! the picker (its `finish`, in any session; one set at a time, so they are ordered): the value
+//! read back, else the value written when the write succeeded, else 15. The Settings sheet's read
+//! fills only the picker: the store changes only through a set, so the cache already has the
+//! stored value. Until the start read ends, and after a read error, it is 15, the core default
+//! (with a stderr line, R85). The idle check ([`AppController::on_idle_tick`]: the 15 s tick,
+//! before a modal panel opens, on every activation of the app, and before an explicit show of the
+//! window) decides at once, under the guard, with no store read: only on the main window while
+//! core is unlocked, it locks through [`AppController::lock`] when `should_lock` holds for the idle
+//! stretch below. While locked it does nothing (R16): a `lock()` then would cancel an unlock in
+//! progress; only an explicit lock (the menu's Lock, ⌘L) or the system sleep does that. The
+//! system sleep (`on_system_sleep`, R122, R135) is exactly ⌘L. Only a check that locks renders
+//! (R137).
 //!
 //! The idle stretch and a missed check (the menu bar fix rounds, 2026-11-07). The idle time of
 //! macOS gives only the time since the newest input, so when checks are held back (App Nap while
@@ -241,7 +246,7 @@ pub struct SettingsVm {
 
 /// The stored auto-lock minutes, or 15 (the core default) with a stderr line when they do not read
 /// (R121, R85).
-pub(super) fn stored_or_default(result: Result<u32>) -> u32 {
+fn stored_or_default(result: Result<u32>) -> u32 {
     result.unwrap_or_else(|e| {
         eprintln!(
             "p2pass-desktop: could not read the auto-lock setting ({e}); {AUTO_LOCK_DEFAULT} \
@@ -275,6 +280,17 @@ fn auto_lock_choices(stored: Option<u32>) -> (Vec<AutoLockChoice>, Option<usize>
     });
     let chosen = stored.and_then(|m| choices.iter().position(|c| c.minutes == m));
     (choices, chosen)
+}
+
+/// The cache after a set of `minutes` (fix round 4): the value read back (the stored one, also
+/// after a failed write); after a successful write whose read-back failed, the value written;
+/// after two failures, 15 (the core default). Never the old cache: it can be an older Never.
+fn after_set(set: &Result<()>, stored: &Result<u32>, minutes: u32) -> u32 {
+    match (set, stored) {
+        (_, Ok(stored)) => *stored,
+        (Ok(()), Err(_)) => minutes,
+        (Err(_), Err(_)) => AUTO_LOCK_DEFAULT,
+    }
 }
 
 impl<T: Transport> AppController<T> {
@@ -500,9 +516,14 @@ impl<T: Transport> AppController<T> {
         self.auto_lock_minutes
     }
 
-    /// The stored minutes, or the default after a read error (with a stderr line), into the cache.
-    pub(super) fn cache_auto_lock(&mut self, result: Result<u32>) {
-        self.auto_lock_minutes = stored_or_default(result);
+    /// The start read's minutes (`start_settings_read`) into the cache: the stored value, or the
+    /// default after a read error (with a stderr line). Only while no set has started since the
+    /// app start: a set's end is newer, whatever the order of the completions.
+    pub(super) fn cache_start_read(&mut self, result: Result<u32>) {
+        let minutes = stored_or_default(result);
+        if !self.auto_lock_set_started {
+            self.auto_lock_minutes = minutes;
+        }
     }
 
     /// The Mac goes to sleep (R122, R135; spec §7: auto-lock on system sleep): exactly ⌘L,
@@ -535,7 +556,8 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The picker's read of the stored minutes (R130), when the sheet opens: on the blocking
-    /// pool; the newest read applies. It refreshes the cache too.
+    /// pool; the newest read applies. It does not write the cache (only the start read and a set
+    /// do).
     fn read_auto_lock(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let (core, token) = {
             let mut c = Self::guard(this);
@@ -558,11 +580,10 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// The stored minutes of read `token` into the cache, and into the picker if it is still the
-    /// newest read.
+    /// The stored minutes of read `token` (15 after a read error) into the picker, if it is still
+    /// the newest read. Not into the cache.
     fn show_stored_auto_lock(&mut self, token: u64, result: Result<u32>) {
-        self.cache_auto_lock(result);
-        let minutes = self.auto_lock_minutes;
+        let minutes = stored_or_default(result);
         if let Some(sheet) = self
             .ui
             .settings
@@ -575,8 +596,9 @@ impl<T: Transport> AppController<T> {
 
     /// A pick of the auto-lock picker (R124): `minutes` (0 is Never) into the store and read
     /// back, in one call on the blocking pool, one set at a time (also across sessions). A
-    /// failure says so; the picker shows the value read back, which is the stored one. The value
-    /// read back goes into the cache in any session (`finish`, R13: a device setting).
+    /// failure says so; the picker shows the value read back, which is the stored one. Its end
+    /// writes the cache in any session (`finish`, R13: a device setting; `after_set`), and its
+    /// dispatch stops the start read from writing it.
     pub fn set_auto_lock(this: &Arc<Mutex<Self>>, rt: &RtHandle, minutes: u32) {
         let (core, token) = {
             let mut guard = Self::guard(this);
@@ -597,10 +619,11 @@ impl<T: Transport> AppController<T> {
             c.auto_lock_reads += 1;
             general.read = c.auto_lock_reads;
             c.auto_lock_saving = true;
+            c.auto_lock_set_started = true;
             (c.node.core().clone(), c.auto_lock_reads)
         };
-        let read_back = Arc::new(Mutex::new(None));
-        let slot = Arc::clone(&read_back);
+        let cached = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&cached);
         Self::dispatch_blocking_finally(
             this,
             rt,
@@ -609,17 +632,15 @@ impl<T: Transport> AppController<T> {
                 let set = settings.set_auto_lock_minutes(minutes);
                 let stored = settings.auto_lock_minutes();
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) =
-                    stored.as_ref().ok().copied();
+                    Some(after_set(&set, &stored, minutes));
                 (set, stored)
             },
             move |c| {
                 c.auto_lock_saving = false;
-                if let Some(stored) = read_back
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
+                // `None` after a panic: the cache stays.
+                if let Some(minutes) = cached.lock().unwrap_or_else(PoisonError::into_inner).take()
                 {
-                    c.auto_lock_minutes = stored;
+                    c.auto_lock_minutes = minutes;
                 }
                 Vec::new()
             },

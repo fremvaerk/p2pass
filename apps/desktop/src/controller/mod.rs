@@ -212,9 +212,12 @@ pub struct AppController<T: Transport> {
     auto_lock_reads: u64,
     /// R124: a set of the auto-lock runs (one at a time, in any session).
     auto_lock_saving: bool,
-    /// The cached auto-lock minutes (0 is Never) of the idle check (`settings.rs`): the start read,
-    /// the Settings sheet's read and a set fill it; 15 (the core default) before the start read and
-    /// after a read error. Not session state.
+    /// A set of the auto-lock has started since the app start (set at its dispatch): from then on
+    /// the start read does not write the cache. Never reset.
+    auto_lock_set_started: bool,
+    /// The cached auto-lock minutes (0 is Never) of the idle check (`settings.rs`). Only two
+    /// writers: the start read (while no set has started) and the end of a set; 15 (the core
+    /// default) before the start read and after a read error. Not session state.
     auto_lock_minutes: u32,
     /// The observation record of the idle check (`settings.rs`): the monotonic time and the idle
     /// time of the previous observation of the unlocked interval. Seeded at an unlock, kept over a
@@ -700,6 +703,7 @@ impl<T: Transport> AppController<T> {
             scan_serial: 0,
             auto_lock_reads: 0,
             auto_lock_saving: false,
+            auto_lock_set_started: false,
             auto_lock_minutes: AUTO_LOCK_DEFAULT,
             idle_record: None,
             password_serial: 0,

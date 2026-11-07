@@ -8274,14 +8274,17 @@ fn tick(rig: &TestRig, d: usize, idle_secs: u64) -> bool {
     AppController::on_idle_tick(rig.ctl(d), idle_secs)
 }
 
-/// Stores `minutes` for device `d` and fills the controller's cache through the Settings sheet's
-/// read (the sheet opens and closes again).
+/// Sets `minutes` on device `d` through the picker of Settings → General (the sheet opens and
+/// closes again): a set writes the store, and its completion the cache.
 fn set_minutes(rig: &TestRig, d: usize, minutes: u32) {
-    rig.core(d)
-        .settings()
-        .set_auto_lock_minutes(minutes)
-        .unwrap();
     open_general(rig, d);
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), minutes);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    assert_eq!(
+        rig.core(d).settings().auto_lock_minutes().unwrap(),
+        minutes,
+        "the store"
+    );
     assert_eq!(rig.guard(d).auto_lock_minutes(), minutes, "the cache");
     rig.guard(d).close_settings();
 }
@@ -8430,6 +8433,11 @@ fn auto_lock_picker_shows_the_stored_value() {
     assert_eq!(general(&rig.guard(d)).save_error, SAVE_FAILED);
     assert_eq!(picker(&rig.guard(d)), (ten, Some("10 minutes".into())));
     assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 10);
+    assert_eq!(
+        rig.guard(d).auto_lock_minutes(),
+        10,
+        "the cache: the stored value, not the pick"
+    );
 
     AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 60);
     assert_eq!(
@@ -8447,21 +8455,35 @@ fn auto_lock_picker_shows_the_stored_value() {
     );
 }
 
-/// R130: a stored value that does not read (`Err(Storage)`) gives the core default, 15 minutes, in
-/// the picker and in the cache of the idle check.
+/// R130: a stored value that does not read (`Err(Storage)`) gives the core default, 15 minutes: in
+/// the cache of the idle check (the start read) and in the picker (the sheet's read). The cache
+/// starts at 1 minute, so the 15 is the default and not a value that stayed. The sheet's read does
+/// not write the cache (fix round 4). No event pump: the start read's completion is the next one.
 #[test]
 fn auto_lock_read_error_gives_15_minutes() {
     let mut rig = TestRig::new();
-    let d = add_settled_unlocked(&mut rig, "Mac A");
-    rig.core(d).settings().set_auto_lock_minutes(5).unwrap();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(1).unwrap();
+    read_keep_running(&rig, d);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 1, "not the default");
     let mut store = Store::open(&rig.db_path(d)).expect("open the store");
     store
         .tx(|tx| Store::set_setting(tx, "auto_lock_minutes", "soon"))
         .expect("write a malformed value");
     assert!(rig.core(d).settings().auto_lock_minutes().is_err());
+    // The start read (at the next start of p2pass), held back until the sheet's read has ended.
+    AppController::start_settings_read(rig.ctl(d), &rig.handle());
+    let start = hold_next_completion(&rig);
     open_general(&rig, d);
     assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("15 minutes"));
     rig.guard(d).close_settings();
+    assert_eq!(
+        rig.guard(d).auto_lock_minutes(),
+        1,
+        "the sheet's read does not write the cache"
+    );
+    start();
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 15, "the default");
     assert!(!tick(&rig, d, 899));
     assert_eq!(rig.guard(d).ui.page, Page::Main);
     assert!(tick(&rig, d, 900));
@@ -8494,8 +8516,9 @@ fn page(rig: &TestRig, d: usize) -> Page {
 }
 
 /// The cache of the auto-lock minutes: 15 (the default) before the start read, then the stored
-/// value; the Settings sheet's read and a set of the picker refresh it; a store write that no read
-/// saw does not count; a lock keeps it.
+/// value; a store write that no read saw does not count; a lock keeps it. Only the start read and
+/// a set write it (fix round 4): the Settings sheet's read fills only the picker (the store changes
+/// only through a set; this test writes it directly).
 #[test]
 fn the_idle_check_uses_the_cached_minutes() {
     let mut rig = TestRig::new();
@@ -8520,18 +8543,206 @@ fn the_idle_check_uses_the_cached_minutes() {
     let epoch = rig.guard(d).epoch();
     assert!(tick(&rig, d, 60), "the cache still says 1 minute");
 
-    // The sheet's read, then a set of the picker.
+    // The sheet's read fills only the picker; then a set of the picker.
     rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
     ui_unlock(&rig, d, PASSWORD);
     open_general(&rig, d);
-    assert_eq!(rig.guard(d).auto_lock_minutes(), 0, "the sheet's read");
-    assert!(!tick(&rig, d, u64::MAX), "Never");
+    assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("Never"));
+    assert_eq!(
+        rig.guard(d).auto_lock_minutes(),
+        1,
+        "the sheet's read does not write the cache"
+    );
     AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 5);
     rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
     assert_eq!(rig.guard(d).auto_lock_minutes(), 5, "the set");
     rig.guard(d).close_settings();
     assert!(!tick(&rig, d, 299));
     assert!(tick(&rig, d, 300));
+}
+
+/// `minutes` in the store of device `d`, and its start read, settled: the cache has them.
+fn start_read_of(rig: &TestRig, d: usize, minutes: u32) {
+    rig.core(d)
+        .settings()
+        .set_auto_lock_minutes(minutes)
+        .unwrap();
+    read_keep_running(rig, d);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), minutes, "the start read");
+}
+
+/// Codex Important 1 (fix round 4): an old read of the Settings sheet (it read Never) that ends
+/// after a newer set of 1 minute leaves the cache at 1 minute; the idle check locks at 60 s. The
+/// sheet's first opening is held back (its three reads: the devices, the auto-lock, Touch ID), the
+/// sheet closes and opens again, its read ends, a set of 1 minute ends, and then the held
+/// completions run (in any order). No event pump: only the controller's completions are posted.
+#[test]
+fn an_old_sheet_read_that_ends_after_a_set_leaves_the_cache() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    start_read_of(&rig, d, 0);
+    AppController::open_settings(rig.ctl(d), &rig.handle());
+    let old: Vec<Job> = (0..3).map(|_| hold_next_completion(&rig)).collect();
+    rig.guard(d).close_settings();
+    open_general(&rig, d);
+    assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("Never"));
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 1);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 1, "the set");
+
+    for job in old {
+        job();
+    }
+    assert_eq!(
+        rig.guard(d).auto_lock_minutes(),
+        1,
+        "the old read of Never does not write the cache"
+    );
+    assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("1 minute"));
+    rig.guard(d).close_settings();
+    assert!(!tick(&rig, d, 59));
+    assert!(tick(&rig, d, 60), "1 minute");
+    assert_eq!(page(&rig, d), Page::Lock);
+}
+
+/// Fix round 4: the start read writes the cache only while no set has started since the app
+/// start. A start read that read Never and ends after a set of 1 minute is ignored.
+#[test]
+fn a_start_read_that_ends_after_a_set_is_ignored() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(0).unwrap();
+    AppController::start_settings_read(rig.ctl(d), &rig.handle());
+    let start = hold_next_completion(&rig);
+    open_general(&rig, d);
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 1);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 1, "the set");
+
+    start();
+    assert!(rig.guard(d).keep_running_known(), "the start read ended");
+    assert_eq!(
+        rig.guard(d).auto_lock_minutes(),
+        1,
+        "the start read of Never is ignored"
+    );
+    rig.guard(d).close_settings();
+    assert!(!tick(&rig, d, 59));
+    assert!(tick(&rig, d, 60), "1 minute");
+}
+
+/// Runs `sql` on the store of device `d` (a second connection; triggers, a malformed value).
+fn store_sql(rig: &TestRig, d: usize, sql: &str) {
+    let mut store = Store::open(&rig.db_path(d)).expect("open the store");
+    store
+        .tx(|tx| {
+            tx.execute_batch(sql)?;
+            Ok(())
+        })
+        .expect("run the SQL");
+}
+
+/// The store of device `d` refuses each write of the auto-lock minutes.
+fn refuse_auto_lock_writes(rig: &TestRig, d: usize) {
+    store_sql(
+        rig,
+        d,
+        "CREATE TRIGGER refuse_auto_lock BEFORE INSERT ON settings \
+         WHEN NEW.key = 'auto_lock_minutes' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+    );
+}
+
+/// A pick of `minutes` on device `d` (with the event pump) that a lock overtakes: ⌘L runs before
+/// the set's completion, so only its `finish` runs (its `apply` is stale). Returns when the set
+/// has ended and the lock's `Locked` event has come (the lock's session, then the event's).
+fn set_overtaken_by_a_lock(rig: &TestRig, d: usize, minutes: u32) {
+    let epoch = rig.guard(d).epoch();
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), minutes);
+    assert!(rig.guard(d).auto_lock_saving(), "the set runs");
+    rig.guard(d).lock();
+    rig.settle_on(
+        d,
+        |c| !c.auto_lock_saving() && c.epoch() == Epoch(epoch.0 + 2),
+        WAIT,
+    );
+    assert_eq!(page(rig, d), Page::Lock);
+}
+
+/// Codex Important 2 (fix round 4): a set that a lock overtakes, whose write succeeds and whose
+/// read-back fails, caches the value written (its `finish`, in any session), not the old Never.
+/// After the unlock the idle check locks at 60 s.
+#[test]
+fn a_set_overtaken_by_a_lock_with_a_read_back_error_caches_the_value_written() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    start_read_of(&rig, d, 0);
+    open_general(&rig, d);
+    // The write succeeds; the value then reads back as malformed.
+    store_sql(
+        &rig,
+        d,
+        "CREATE TRIGGER spoil_auto_lock_insert AFTER INSERT ON settings \
+         WHEN NEW.key = 'auto_lock_minutes' AND NEW.value <> 'soon' \
+         BEGIN UPDATE settings SET value = 'soon' WHERE key = NEW.key; END; \
+         CREATE TRIGGER spoil_auto_lock_update AFTER UPDATE ON settings \
+         WHEN NEW.key = 'auto_lock_minutes' AND NEW.value <> 'soon' \
+         BEGIN UPDATE settings SET value = 'soon' WHERE key = NEW.key; END;",
+    );
+    set_overtaken_by_a_lock(&rig, d, 1);
+    assert!(
+        rig.core(d).settings().auto_lock_minutes().is_err(),
+        "the read-back fails"
+    );
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 1, "the value written");
+
+    ui_unlock(&rig, d, PASSWORD);
+    assert!(!tick(&rig, d, 59));
+    assert!(tick(&rig, d, 60), "1 minute");
+}
+
+/// Fix round 4: a set that a lock overtakes, whose write and read-back both fail, caches the
+/// default, 15 minutes (with a stderr line), not the old Never.
+#[test]
+fn a_set_overtaken_by_a_lock_with_two_errors_caches_15_minutes() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    start_read_of(&rig, d, 0);
+    open_general(&rig, d);
+    store_sql(
+        &rig,
+        d,
+        "UPDATE settings SET value = 'soon' WHERE key = 'auto_lock_minutes';",
+    );
+    refuse_auto_lock_writes(&rig, d);
+    assert!(rig.core(d).settings().auto_lock_minutes().is_err());
+    set_overtaken_by_a_lock(&rig, d, 1);
+    assert!(
+        rig.core(d).settings().auto_lock_minutes().is_err(),
+        "nothing was written"
+    );
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 15, "the default");
+
+    ui_unlock(&rig, d, PASSWORD);
+    assert!(!tick(&rig, d, 899));
+    assert!(tick(&rig, d, 900), "15 minutes");
+}
+
+/// Fix round 4: a set that a lock overtakes, whose write fails and whose read-back succeeds,
+/// caches the stored value (read back), not the pick. The cache starts at the default (no start
+/// read), so each of the three possible values differs: 15 (left as it was), 1 (the pick), 10
+/// (the stored value).
+#[test]
+fn a_set_overtaken_by_a_lock_with_a_write_error_caches_the_stored_value() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(10).unwrap();
+    open_general(&rig, d);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 15, "no start read yet");
+    refuse_auto_lock_writes(&rig, d);
+    set_overtaken_by_a_lock(&rig, d, 1);
+    assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 10);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 10, "the stored value");
 }
 
 /// A missed interval (App Nap, a busy main thread): the first check after the unlock comes 310 s
