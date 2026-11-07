@@ -339,17 +339,19 @@ Pass: steps 1 to 9 as described.
 
 ## M1–M19 — the menu bar icon and the close button (to run by hand)
 
-Added with the menu bar icon (2026-11-07), corrected in its fix rounds 1 to 3. Not run yet: the
+Added with the menu bar icon (2026-11-07), corrected in its fix rounds 1 to 4. Not run yet: the
 implementer does not launch the app.
 
 What it checks: the automated tests cover the setting (core), the controller's cache, its start
 read and its switch (also a lock during a set), the Lock/Unlock item, the close action, the icon's
-Lock, the stop of a scan when the window hides, the idle check (the cached auto-lock minutes, the
+Lock, the stop of a scan when the window hides, the idle check (the cached auto-lock minutes and
+their two writers, the start read and a set, in any order of completion and across a lock; the
 on-time limit, a missed interval with its observation record, an event lag, the check before a
-modal panel and its re-seed after it), the idle check before an explicit show, the click
-decision (`platform::status_item::is_menu_click`), the hide state of the window (a late activation
-does not reopen it), the App Nap activity's begin and end, and the will-become-active observer (a
-notification posted in the test process). They cannot see the status item, the clicks, the menu,
+modal panel and its re-seed after it), the bridge's check before a panel and at the activation of
+a shown window (its own handlers, with no real panel), the idle check before an explicit show, the
+click decision (`platform::status_item::is_menu_click`), the hide state of the window (a late
+activation does not reopen it), the App Nap activity's begin and end, and the will-become-active
+observer (a notification posted in the test process). They cannot see the status item, the clicks, the menu,
 the Dock icon (the activation policy), the activation of the app, the close button, App Nap, the
 camera light or a crash at quit.
 
@@ -472,9 +474,9 @@ the same entry, and no "p2pass quit unexpectedly" dialog showed.
 19. **A long open panel does not lock an active user.** Start: A. Set **Lock after** to **1
     minute** and press Escape. Select a Secret, click **Edit**, and choose **Add file field…** (the
     open panel shows). Stay in the panel for 90 seconds and move the mouse in it all the time. Click
-    **Cancel**, then keep working in p2pass (move the mouse, select items) for 30 seconds. Pass:
-    p2pass stays unlocked. Cancel the edit, set **Lock after** to **15 minutes**, and press Escape
-    (state A).
+    **Cancel** in the panel, then **Cancel** in the edit form (a selection would close the form
+    too), then keep working in p2pass (move the mouse, select items) for 30 seconds. Pass: p2pass
+    stays unlocked. Set **Lock after** to **15 minutes** and press Escape (state A).
 
 Pass: M1 to M16 and M19 as described (M5's onboarding part may be "not run"); M17 and M18 are
 records.

@@ -8337,8 +8337,8 @@ fn should_lock_table() {
 }
 
 /// R124, R130: a pick goes to the store, and the picker shows what is stored; it is still there
-/// after a lock and an unlock; one set runs at a time; the tick reads the stored value; Never turns
-/// the idle lock off.
+/// after a lock and an unlock; one set runs at a time; the check uses the cached minutes (a set
+/// writes them); Never turns the idle lock off.
 #[test]
 fn auto_lock_setting_persists() {
     let mut rig = TestRig::new();
@@ -8979,7 +8979,7 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     }
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
-    // The lock screen: the tick does not read; the sleep is ⌘L (a new session, core stays
+    // The lock screen: the check does nothing; the sleep is ⌘L (a new session, core stays
     // locked).
     rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
     assert!(!tick(&rig, d, u64::MAX));
@@ -8997,8 +8997,8 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 
-    // The main window, but core is locked (its `Locked` event has not come yet): the tick does
-    // not read; the sleep shows the lock screen.
+    // The main window, but core is locked (its `Locked` event has not come yet): the check does
+    // nothing; the sleep shows the lock screen.
     let quiet = add_quiet_unlocked(&mut rig, "Mac C");
     rig.core(quiet).lock();
     assert!(!tick(&rig, quiet, u64::MAX));
@@ -9023,11 +9023,11 @@ fn watch_main(rig: &TestRig, d: usize) -> Arc<AtomicBool> {
     seen
 }
 
-/// R135 (e), the brief's test. Idle half (R16): the tick does not lock (nor read) while an unlock
-/// runs; the unlock ends Ok and the window shows page Main (the unlock goes through the lock
-/// screen, so that it is an attempt of the window, R135). Sleep half (R135: the sleep is ⌘L):
-/// a sleep during the controller's own unlock locks at once (page Lock, a new session) and cancels
-/// that unlock; core stays locked and page Main never shows.
+/// R135 (e), the brief's test. Idle half (R16): the check does not lock while an unlock runs; the
+/// unlock ends Ok and the window shows page Main (the unlock goes through the lock screen, so that
+/// it is an attempt of the window, R135). Sleep half (R135: the sleep is ⌘L): a sleep during the
+/// controller's own unlock locks at once (page Lock, a new session) and cancels that unlock; core
+/// stays locked and page Main never shows.
 #[test]
 fn idle_and_sleep_never_lock_while_locked() {
     let mut rig = TestRig::new();
@@ -9061,7 +9061,7 @@ fn idle_and_sleep_never_lock_while_locked() {
     // Accepted limit (brief): this does not prove that the worker reached the derive; the derive
     // takes about 3 s, which keeps the window wide.
     thread::sleep(Duration::from_millis(300));
-    assert!(!tick(&rig, d, u64::MAX), "no read, no lock while locked");
+    assert!(!tick(&rig, d, u64::MAX), "no lock while locked");
     assert!(rig.guard(d).ui.busy, "the unlock runs on");
     rig.settle_on(d, |c| c.unlock_ends() > ends, SLOW);
     assert!(
