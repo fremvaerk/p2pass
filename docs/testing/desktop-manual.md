@@ -337,15 +337,16 @@ Pass: steps 1 to 9 as described.
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
 
-## M1–M18 — the menu bar icon and the close button (to run by hand)
+## M1–M19 — the menu bar icon and the close button (to run by hand)
 
-Added with the menu bar icon (2026-11-07), corrected in its fix rounds 1 and 2. Not run yet: the
+Added with the menu bar icon (2026-11-07), corrected in its fix rounds 1 to 3. Not run yet: the
 implementer does not launch the app.
 
 What it checks: the automated tests cover the setting (core), the controller's cache, its start
 read and its switch (also a lock during a set), the Lock/Unlock item, the close action, the icon's
-Lock, the stop of a scan when the window hides, the idle check after a missed interval (its
-observation record, an event lag, a modal panel), the idle check before an explicit show, the click
+Lock, the stop of a scan when the window hides, the idle check (the cached auto-lock minutes, the
+on-time limit, a missed interval with its observation record, an event lag, the check before a
+modal panel and its re-seed after it), the idle check before an explicit show, the click
 decision (`platform::status_item::is_menu_click`), the hide state of the window (a late activation
 does not reopen it), the App Nap activity's begin and end, and the will-become-active observer (a
 notification posted in the test process). They cannot see the status item, the clicks, the menu,
@@ -361,8 +362,9 @@ check before it.
 - **A (open):** p2pass runs and is unlocked, the window is open on the main window, no sheet or
   dialog is open, **Keep running in the menu bar when the window closes** is on (Settings → General,
   the first switch; on is the default) and **Lock after** is **15 minutes**. To get there: if
-  p2pass does not run, open it from Finder; if the window is hidden, click the icon; unlock; press
-  Escape until no sheet shows.
+  p2pass does not run, open it from Finder; if the window is hidden, click the icon; unlock; open
+  Settings → General and set the switch on and **Lock after** to **15 minutes** if they differ;
+  press Escape until no sheet shows.
 - **B (hidden):** A, then click the window's close button (red).
 - **Off:** p2pass does not run (quit it with ⌘Q if it runs).
 
@@ -409,11 +411,13 @@ the same entry, and no "p2pass quit unexpectedly" dialog showed.
    titles).
 8. **A second start while hidden.** Start: B. Open p2pass from Finder (double-click the bundle).
    Pass: the window opens and comes to the front, with the Dock icon and the **Vault** menu (press
-   ⌘,: Settings opens; press Escape). Close the window (state B) and repeat with Spotlight, then
-   with `open "<path of p2pass.app>"` in Terminal, then with a second process:
+   ⌘,: Settings opens; press Escape). Repeat it three more times, each from state B (before each
+   start, close the window with the close button): with Spotlight, with
+   `open "<path of p2pass.app>"` in Terminal, and with a second process:
    `"<path of p2pass.app>/Contents/MacOS/p2pass-desktop"; echo exit=$?` (it prints only `exit=0`;
-   R20). Record which ones open the window. Last, start p2pass once more from Finder and close the
-   window at once when it shows: it stays closed (a late activation does not reopen it).
+   R20). Record which ones open the window. Last, from state B again, start p2pass once more from
+   Finder and close the window at once when it shows: it stays closed (a late activation does not
+   reopen it).
 9. **⌘Q while hidden.** Start: B. Click the desktop (Finder in front; Finder has no Quit) and press
    ⌘Q. Pass: p2pass keeps running (the icon stays). Click the icon with the left button (the window
    opens) and press ⌘Q: p2pass quits (the icon goes, `pgrep -x p2pass-desktop` prints nothing), and
@@ -439,7 +443,7 @@ the same entry, and no "p2pass quit unexpectedly" dialog showed.
 13. **App Nap while hidden.** Start: A. Open Activity Monitor, the **Energy** tab, and show the
     **App Nap** column (View → Columns → **App Nap**). In p2pass set **Lock after** to **1 minute**,
     press Escape, and close the window (state B). Watch the App Nap column of p2pass for 2 minutes,
-    and move the mouse now and then (so that p2pass stays unlocked). Pass: it stays **No**. Then do
+    and move the mouse every 20 seconds (so that p2pass stays unlocked). Pass: it stays **No**. Then do
     not touch the Mac for 3 minutes; move the mouse and at once click the icon: the window shows the
     lock screen, not the vault. (After the lock the column may show **Yes**.) Unlock, set **Lock
     after** to **15 minutes**, and press Escape (state A).
@@ -465,7 +469,15 @@ the same entry, and no "p2pass quit unexpectedly" dialog showed.
     whether an empty full-screen Space stays. Click the icon: record whether the window opens in
     full screen or not. Leave full screen (green button) if it is in full screen.
 
-Pass: M1 to M16 as described (M5's onboarding part may be "not run"); M17 and M18 are records.
+19. **A long open panel does not lock an active user.** Start: A. Set **Lock after** to **1
+    minute** and press Escape. Select a Secret, click **Edit**, and choose **Add file field…** (the
+    open panel shows). Stay in the panel for 90 seconds and move the mouse in it all the time. Click
+    **Cancel**, then keep working in p2pass (move the mouse, select items) for 30 seconds. Pass:
+    p2pass stays unlocked. Cancel the edit, set **Lock after** to **15 minutes**, and press Escape
+    (state A).
+
+Pass: M1 to M16 and M19 as described (M5's onboarding part may be "not run"); M17 and M18 are
+records.
 
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
