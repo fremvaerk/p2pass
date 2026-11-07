@@ -107,6 +107,8 @@ fn run() -> Result<(), String> {
     let _installed = bridge::install(&app, Arc::clone(&ctl), &rt);
     // R33: the relay check, 5 s once, then 2 s every 60 s; it ends at the runtime shutdown.
     AppController::start_relay_poll(&ctl, &rt.handle());
+    // The Local Network banner stays hidden for the first 60 s (the macOS prompt may be open).
+    AppController::start_lan_grace(&ctl, &rt.handle());
 
     let quit = Rc::new(Quit(Cell::new(Some(QuitParts {
         app: app.as_weak(),

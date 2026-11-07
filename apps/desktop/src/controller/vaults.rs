@@ -71,12 +71,16 @@ pub struct Timing {
     pub measure_debounce: Duration,
     /// R98 (Task 9): how long Allow is refused after a join request becomes the front one.
     pub allow_delay: Duration,
+    /// How long after the app starts the Local Network banner stays hidden: macOS shows its
+    /// permission prompt at the first start, and a probe sees "denied" while the prompt is open.
+    pub lan_banner_grace: Duration,
 }
 
 impl Timing {
     /// 2 minutes; the relay checked with 5 s once, then with 2 s every 60 s; a copy cleared
     /// after 90 s, a failed clear tried again after 5 s; a Secret form measured 300 ms after its
-    /// last change; Allow of a join request 500 ms after it shows.
+    /// last change; Allow of a join request 500 ms after it shows; the Local Network banner hidden
+    /// for the first 60 s after the app starts.
     pub const DEFAULT: Timing = Timing {
         slow_sync_after: Duration::from_secs(120),
         relay_first_check: Duration::from_secs(5),
@@ -86,6 +90,7 @@ impl Timing {
         clipboard_retry: Duration::from_secs(5),
         measure_debounce: Duration::from_millis(300),
         allow_delay: Duration::from_millis(500),
+        lan_banner_grace: Duration::from_secs(60),
     };
 }
 
@@ -798,7 +803,9 @@ impl<T: Transport> AppController<T> {
             action: None,
         };
         let mut out = Vec::new();
-        if ui.lan_blocked {
+        // The start grace (`Timing::lan_banner_grace`) is applied here, once, so it holds on
+        // every path that sets `lan_blocked` (event, start read, lag read, unlock read).
+        if ui.lan_blocked && ui.lan_grace_over {
             out.push(Banner {
                 action: Some(BannerAction::OpenLocalNetworkSettings),
                 ..window(LAN_BLOCKED)
@@ -1086,6 +1093,30 @@ impl<T: Transport> AppController<T> {
                 // Built here, on a runtime worker (a sleep built outside the runtime panics).
                 tokio::time::sleep(timing.relay_period).await;
                 timeout = timing.relay_check;
+            }
+        });
+    }
+
+    /// The start grace of the Local Network banner: a one-shot timer of `Timing::lan_banner_grace`
+    /// that sets `ui.lan_grace_over` and renders. Call it once, at the app start (a lock must not
+    /// restart it). R13: the flag is not session state, so the completion is not epoch-guarded:
+    /// `spawn_ui` (like the clipboard timer), not `dispatch`, which drops a result after a new
+    /// session. The task holds the controller weakly. The sleep is built inside the async block,
+    /// on a runtime worker. Render only reads the flag and never calls back here.
+    pub fn start_lan_grace(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        let after = Self::guard(this).timing.lan_banner_grace;
+        let ctl = Arc::downgrade(this);
+        rt.spawn_ui(async move { tokio::time::sleep(after).await }, move |()| {
+            let Some(ctl) = ctl.upgrade() else {
+                return;
+            };
+            let hook = {
+                let mut c = Self::guard(&ctl);
+                c.ui.lan_grace_over = true;
+                c.on_change.clone()
+            };
+            if let Some(hook) = hook {
+                hook();
             }
         });
     }

@@ -372,6 +372,9 @@ pub struct UiState {
     pub sync: SyncMap,
     /// The macOS Local Network permission is denied (SQ32). Not session state.
     pub lan_blocked: bool,
+    /// The start grace of the Local Network banner is over (`Timing::lan_banner_grace`): the
+    /// banner shows only when this and `lan_blocked` hold. Not session state: a lock keeps it.
+    pub lan_grace_over: bool,
     /// The message under the onboarding fields: an empty or mismatched password, or a failed
     /// setup.
     pub setup_error: Option<String>,
@@ -415,6 +418,7 @@ impl UiState {
             notices: VecDeque::new(),
             sync: SyncMap::new(),
             lan_blocked: false,
+            lan_grace_over: false,
             setup_error: None,
             lock_error: None,
             setup_in_flight: false,
