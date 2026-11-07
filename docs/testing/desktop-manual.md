@@ -54,7 +54,7 @@ D8a; use throwaway master passwords and vaults.
 2. Make a temporary Xcode project (macOS → App) with the bundle id `dk.fremvaerk.p2pass.desktop`
    and the Personal Team as its team. In **Signing & Capabilities** turn on **Automatically manage
    signing** and add the **Keychain Sharing** capability. Build it once (⌘B) so that Xcode writes
-   the profile to `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`. Then
+   the profile to `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`. Then select **Product → Clean Build Folder** (⇧⌘K): the stub app that Xcode built has the same bundle id as p2pass, and while it stays, macOS can apply the Local Network permission to the wrong app (2026-11-07: the LAN banner stayed after Allow). Then
    `ls -lt "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"` shows the new file;
    it lasts 7 days.
 3. Install the Rust toolchain on Mac B (`rustup`, with the version of `rust-toolchain.toml` or the
@@ -854,7 +854,7 @@ All of them run after D9, on the signed bundle, unless they say otherwise.
 14. **Profile renewal (Task 12; ledger line 455).** After 2026-11-14 08:10 UTC `make-app.sh --sign`
     stops with "the provisioning profile expired at …: renew it in Xcode". Renew it in Xcode (the
     temporary project `p2pass-signing`, bundle id `dk.fremvaerk.p2pass.desktop` with Keychain
-    Sharing; Xcode reuses a profile that is still valid, so to renew one before it expires, move the old file out of `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`, then Clean Build Folder (⇧⌘K) and Build (⌘B) in the temporary project `p2pass-signing`), put the new file name into `PROFILE`, then run the signed `make-app.sh` again and check S. The agent
+    Sharing; Xcode reuses a profile that is still valid, so to renew one before it expires, move the old file out of `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`, then Clean Build Folder (⇧⌘K) and Build (⌘B) in the temporary project `p2pass-signing`, then Clean Build Folder again (the stub app has p2pass's bundle id)), put the new file name into `PROFILE`, then run the signed `make-app.sh` again and check S. The agent
     does not do this.
 
 | Carry | Date | macOS | Build | Result | Evidence |
