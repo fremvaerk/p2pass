@@ -8629,6 +8629,71 @@ fn an_explicit_show_runs_the_idle_check_first() {
     );
 }
 
+/// A read of the idle check whose completion is stale (an event lag while unlocked starts a new
+/// session while the read runs): its decision is lost, so the record must still hold the missed
+/// interval, and the next check locks.
+#[test]
+fn a_stale_idle_read_keeps_the_missed_interval() {
+    let mut rig = TestRig::new();
+    let d = five_minute_device(&mut rig);
+    wait_secs(&rig, d, 310);
+    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), 3);
+    assert_eq!(rig.guard(d).idle_reads(), 1, "the read runs");
+    let followups = rig.guard(d).on_events_lagged();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    rig.settle_on(d, |c| c.idle_reads_ended() == 1, WAIT);
+    assert_eq!(
+        page(&rig, d),
+        Page::Main,
+        "the stale completion decided nothing"
+    );
+    wait_secs(&rig, d, 15);
+    assert!(tick(&rig, d, 18));
+    assert_eq!(
+        page(&rig, d),
+        Page::Lock,
+        "the next check finds the missed interval"
+    );
+}
+
+/// A show that waits for a read whose completion is stale does not run with no decision: a new
+/// check decides first, and the show follows it (no lock due here: 240 s of idle time).
+#[test]
+fn a_waiter_of_a_stale_read_waits_for_a_new_decision() {
+    let mut rig = TestRig::new();
+    let d = five_minute_device(&mut rig);
+    assert!(!tick(&rig, d, 0));
+    wait_secs(&rig, d, 240);
+    let shown = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&shown);
+    AppController::check_idle_then(
+        rig.ctl(d),
+        &rig.handle(),
+        240,
+        Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    assert_eq!(rig.guard(d).idle_reads(), 1, "the read runs");
+    let followups = rig.guard(d).on_events_lagged();
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    rig.settle_on(d, |c| c.idle_reads_ended() == 1, WAIT);
+    assert_eq!(
+        shown.load(Ordering::SeqCst),
+        0,
+        "no show after a stale read"
+    );
+    assert_eq!(rig.guard(d).idle_reads(), 2, "a new read decides first");
+    rig.settle_on(d, |c| c.idle_reads_ended() == 2, WAIT);
+    rig.drain();
+    assert_eq!(
+        shown.load(Ordering::SeqCst),
+        1,
+        "the show after the decision"
+    );
+    assert_eq!(page(&rig, d), Page::Main);
+}
+
 /// R130 (Codex 1): no cache. Each tick reads the stored minutes, so a value that another writer
 /// stored applies at the next tick; a tick reads only while core is unlocked on the main window
 /// (and not below 60 s of idle time, where no setting can lock); a read that ends after core

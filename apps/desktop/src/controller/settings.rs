@@ -23,7 +23,10 @@
 //! larger of `I` and `I0 + (t - t0) - I`: the longest idle stretch that can have ended between the
 //! two observations (exact when there was one input in between, an upper bound otherwise), and
 //! locks when that reaches the auto-lock time (auto-lock off never locks); then the record is
-//! (`t`, `I`). On-time checks (15 s) with input in between never reach it. The monotonic clock
+//! (`t`, `I`), only once the read of the stored minutes has decided: a completion that decides
+//! nothing (stale, or a panic) leaves the older record (fail closed), and a show of the window
+//! that waits for it does not run with no decision. On-time checks (15 s) with input in between
+//! never reach it. The monotonic clock
 //! (`Instant`) does not advance while the Mac sleeps, so a sleep adds nothing; the sleep locks by
 //! itself (R122). A modal open or save panel (`rfd`) runs its modal loop inside the event handler,
 //! so no check runs while it is open: when it closes, the record starts again from that moment
@@ -425,12 +428,19 @@ impl<T: Transport> AppController<T> {
     /// The idle check (R121, R130, and the missed interval of the module doc). Only on the main
     /// window while core is unlocked. With the observation record (`t0`, `I0`) and this check at
     /// `t` with idle `I`, the longest idle stretch to judge is the larger of `I` and
-    /// `I0 + (t - t0) - I`; from 60 s of it (no setting locks sooner) it reads the stored minutes
-    /// on the blocking pool, one read at a time, and the read's completion locks through `lock()`
-    /// when `should_lock` holds for it, the page is still the main window and core is still
-    /// unlocked (and, `dispatch_blocking`, the session is the same). Then the record is (`t`,
-    /// `I`). A check that finds a read running records nothing (the next one measures from the
-    /// older record: still an upper bound) and its `then` waits for that read.
+    /// `I0 + (t - t0) - I`. Below 60 s of it (no setting locks sooner) the record becomes (`t`,
+    /// `I`) at once. Else it reads the stored minutes on the blocking pool, one read at a time, and
+    /// leaves the record as it is: the read's `apply` decides (it locks through `lock()` when
+    /// `should_lock` holds, the page is still the main window and core is still unlocked) and only
+    /// then makes (`t`, `I`) the record (while one runs, and unless a newer one replaced it: a
+    /// modal panel). A completion whose `apply` is skipped (stale: a new session, an event lag, came
+    /// while it ran; or a panic) decides nothing and leaves the older record, so the next check
+    /// still finds the missed interval (fail closed).
+    ///
+    /// A check that finds a read running records nothing (the next one measures from the older
+    /// record: still an upper bound), and its `then` joins that read: it uses that read's decision
+    /// (the read started a few milliseconds earlier, from the same record). The shows that wait run
+    /// only after a decision ([`AppController::release_idle_waiters`]).
     fn idle_check(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
@@ -450,24 +460,25 @@ impl<T: Transport> AppController<T> {
                 None
             } else {
                 let now = c.monotonic_now();
-                let missed_secs = match c.idle_record.replace((now, idle_secs)) {
-                    Some((then_at, then_idle)) => (then_idle
-                        + now.saturating_duration_since(then_at).as_secs())
-                    .saturating_sub(idle_secs),
-                    None => 0,
-                };
+                let missed_secs = c.idle_record.map_or(0, |(then_at, then_idle)| {
+                    (then_idle + now.saturating_duration_since(then_at).as_secs())
+                        .saturating_sub(idle_secs)
+                });
                 let longest_secs = idle_secs.max(missed_secs);
                 if longest_secs < 60 {
+                    c.idle_record = Some((now, idle_secs));
                     None
                 } else {
                     c.idle_read = true;
                     c.idle_reads += 1;
+                    c.idle_decided = false;
+                    c.idle_pending = Some((c.epoch, now, idle_secs));
                     c.idle_waiters.extend(then.take());
-                    Some((c.node.core().clone(), longest_secs))
+                    Some((c.node.core().clone(), now, longest_secs))
                 }
             }
         };
-        let Some((core, longest_secs)) = read else {
+        let Some((core, now, longest_secs)) = read else {
             if let Some(then) = then {
                 then();
             }
@@ -483,7 +494,7 @@ impl<T: Transport> AppController<T> {
                 // R137, R140: nothing that shows changed; a stale tick (its `apply` skipped)
                 // renders nothing either.
                 c.no_render = true;
-                // The shows that wait for this check: after `apply` (its lock), as followups.
+                // The shows that wait for this check: after `apply` (its decision), as followups.
                 if c.idle_waiters.is_empty() {
                     Vec::new()
                 } else {
@@ -492,13 +503,59 @@ impl<T: Transport> AppController<T> {
             },
             move |c, result| {
                 let minutes = stored_or_default(result);
+                c.idle_decided = true;
                 // R137: only a tick that locked renders.
                 if c.lock_when_unlocked(|| should_lock(longest_secs, minutes)) {
                     c.no_render = false;
                 }
+                // The decision ran: this observation becomes the record (a lock cleared it).
+                if c.idle_record.is_some_and(|(then_at, _)| then_at <= now) {
+                    c.idle_record = Some((now, idle_secs));
+                }
                 Vec::new()
             },
         );
+    }
+
+    /// `Followup::IdleWaiters`, after the completion of an idle read (`apply` has run or was
+    /// skipped). After a decision the shows run (a due lock has run first). After a stale
+    /// completion (a new session while the read ran) the idle check runs again for them, under the
+    /// current session: a new decision comes first. Its idle time is the stale check's, plus the
+    /// time since it (no input assumed: a few milliseconds). After a panic of the read (the same
+    /// session, no decision) they are dropped, with a stderr line: the window does not show, and a
+    /// new click asks again (fail closed, and no loop of reads that panic).
+    pub(super) fn release_idle_waiters(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        enum Next {
+            Show,
+            CheckAgain(u64),
+            Drop,
+        }
+        let (waiters, next) = {
+            let mut c = Self::guard(this);
+            let waiters = std::mem::take(&mut c.idle_waiters);
+            let pending = c.idle_pending.take();
+            let next = match pending {
+                _ if c.idle_decided => Next::Show,
+                Some((epoch, at, idle_secs)) if epoch != c.epoch => {
+                    let since = c.monotonic_now().saturating_duration_since(at).as_secs();
+                    Next::CheckAgain(idle_secs + since)
+                }
+                _ => Next::Drop,
+            };
+            (waiters, next)
+        };
+        match next {
+            Next::Show => waiters.into_iter().for_each(|show| show()),
+            Next::CheckAgain(idle_secs) => {
+                for show in waiters {
+                    Self::idle_check(this, rt, idle_secs, Some(show));
+                }
+            }
+            Next::Drop => eprintln!(
+                "p2pass-desktop: the idle check before a show of the window ended with no \
+                 decision; the window does not show"
+            ),
+        }
     }
 
     /// A modal panel (the open and save panels of a Secret's files, `rfd`) has closed, with

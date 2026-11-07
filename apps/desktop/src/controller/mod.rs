@@ -223,8 +223,12 @@ pub struct AppController<T: Transport> {
     /// new session while unlocked, cleared by a lock and at quit. Not session state.
     idle_record: Option<(Instant, u64)>,
     /// The explicit shows of the window that wait for the idle read that runs
-    /// (`check_idle_then`); its completion runs them (`Followup::IdleWaiters`).
+    /// (`check_idle_then`); its completion releases them (`Followup::IdleWaiters`).
     idle_waiters: Vec<IdleWaiter>,
+    /// The idle read that runs (or ran last): its session, and the time and idle time of its
+    /// check; and whether its `apply` decided (`settings.rs`, `release_idle_waiters`).
+    idle_pending: Option<(Epoch, Instant, u64)>,
+    idle_decided: bool,
     /// R125: the number of the last change of the master password started. Never reset.
     password_serial: u64,
     /// The calls of `after_password_change` (tests).
@@ -331,7 +335,7 @@ pub enum Followup {
     /// Task 12 (R145): the automatic Touch ID attempt of the lock screen.
     TouchIdUnlock,
     /// The explicit shows of the window that waited for an idle read (`check_idle_then`), after
-    /// its lock.
+    /// its completion: shown after a decision, checked again after a stale one.
     IdleWaiters,
 }
 
@@ -715,6 +719,8 @@ impl<T: Transport> AppController<T> {
             idle_read: false,
             idle_record: None,
             idle_waiters: Vec::new(),
+            idle_pending: None,
+            idle_decided: false,
             password_serial: 0,
             password_changes: 0,
             reenrol_pending: false,
@@ -1167,12 +1173,7 @@ impl<T: Transport> AppController<T> {
                 Followup::Devices => Self::load_devices(this, rt),
                 Followup::TouchIdStatus => Self::read_touch_id(this, rt),
                 Followup::TouchIdUnlock => Self::unlock_touch_id(this, rt),
-                Followup::IdleWaiters => {
-                    let waiters = std::mem::take(&mut Self::guard(this).idle_waiters);
-                    for waiter in waiters {
-                        waiter();
-                    }
-                }
+                Followup::IdleWaiters => Self::release_idle_waiters(this, rt),
                 Followup::Attention => {
                     let hook = Self::guard(this).on_attention.clone();
                     if let Some(hook) = hook {
