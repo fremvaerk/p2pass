@@ -126,7 +126,10 @@ Measured numbers, untuned, recorded as facts only:
   through `Window.safe-area-insets` (the latter verified in the prototype).
 - **Desktop extras** (tray, menu bar, global hotkey): Slint `system-tray`
   feature and `MenuBar` element, `global-hotkey` crate. Untested in the
-  prototype.
+  prototype. Note (2026-11-07): the macOS tray is an `NSStatusItem` through
+  objc2, not Slint's `SystemTrayIcon`: on macOS that item pops its menu on
+  every left click, and the app needs left click = window, right click =
+  menu (see the 1D execution notes).
 - **Tests**: Rust-level tests on the UI-facing API, plus screenshot tests
   with `Window::take_snapshot()` (it worked in the prototype without the
   macOS Screen Recording permission).
