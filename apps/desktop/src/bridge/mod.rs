@@ -10,6 +10,7 @@
 //! thread, so UI calls show `busy` and never block the UI thread.
 
 mod scan;
+mod tray;
 
 pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
 
@@ -60,9 +61,11 @@ pub struct Installed {
 /// - Task 11: the 15 s idle check (`on_idle_tick` with `platform::idle::system_idle_secs`, R121,
 ///   R130) and the will-sleep observer (`on_system_sleep`, R122), both on the UI thread;
 /// - Task 12: the first read of the Touch ID status, and the activation observer
-///   (`on_app_activated`, R145), whose work is posted to the event loop.
+///   (`on_app_activated`, R145), whose work is posted to the event loop;
+/// - the menu bar icon, the window's close button and the window that opens again on an
+///   activation while the close button has it hidden (`tray.rs`).
 ///
-/// The pump, the hook, the callbacks, the timer and the observer hold weak references: the
+/// The pump, the hook, the callbacks, the timer and the observers hold weak references: the
 /// caller keeps `ctl` while the window runs, and the returned [`Installed`] too.
 pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     let rt = rt.handle();
@@ -91,8 +94,14 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     render(app, &AppController::guard(&ctl));
     // R122: one observer for the app's life.
     crate::platform::sleep::on_will_sleep(sleep_hook(app, &ctl));
-    // R145: one observer for the app's life; the launch is an activation too.
+    // R145: one observer for the app's life; the launch is an activation too. It also opens the
+    // window that the close button hid (`tray.rs`), after the will-become-active observer has put
+    // the Dock icon back.
+    crate::platform::activation::on_will_become_active(tray::will_become_active);
     crate::platform::activation::on_did_become_active(activation_hook(app, &ctl, &rt));
+    // The close button, and the menu bar icon (`tray.rs`).
+    tray::install_close_handler(app, &ctl);
+    tray::install_status_item(app, &ctl, &rt);
     // R121, R130: the idle check, for the app's life. A lock comes from the completion of its
     // settings read, which renders through the change hook.
     let idle = slint::Timer::default();
@@ -139,9 +148,10 @@ pub fn sleep_hook<T: Transport + 'static>(
     }
 }
 
-/// The activation observer's action (R145): on the event loop, `on_app_activated`, its followups
-/// (the guard dropped) and a render. Posted, not run in the observer: nothing needs it before the
-/// event loop runs again.
+/// The activation observer's action (R145): on the event loop, the window opens if the close button
+/// hid it (`tray.rs`: a start of p2pass while it runs in the menu bar), then `on_app_activated`,
+/// its followups (the guard dropped) and a render. Posted, not run in the observer: nothing needs
+/// it before the event loop runs again.
 fn activation_hook<T: Transport + 'static>(
     app: &AppWindow,
     ctl: &Arc<Mutex<AppController<T>>>,
@@ -153,6 +163,7 @@ fn activation_hook<T: Transport + 'static>(
     move || {
         let (ctl, rt) = (Weak::clone(&ctl), rt.clone());
         let _ = app.upgrade_in_event_loop(move |app| {
+            tray::show_if_hidden(&app);
             if let Some(ctl) = ctl.upgrade() {
                 let followups = AppController::guard(&ctl).on_app_activated();
                 AppController::run_followups(&ctl, &rt, followups);
@@ -160,6 +171,13 @@ fn activation_hook<T: Transport + 'static>(
             }
         });
     }
+}
+
+/// The explicit lock: the app menu's Lock (⌘L), the toolbar's Lock button and the menu bar icon's
+/// Lock all call it. `lock()` decides on the core state (R28). No core work beyond `core.lock()`,
+/// so no followups. Public for the tests.
+pub fn menu_lock<T: Transport>(ctl: &Mutex<AppController<T>>) {
+    AppController::guard(ctl).lock();
 }
 
 /// `on_system_sleep` now, and a render; false when the guard is held further up this thread (a
@@ -200,10 +218,7 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     });
     app.on_lock({
         let link = link.clone();
-        move || {
-            // No core work beyond `core.lock()`, so no followups.
-            link.call(|ctl, _| AppController::guard(ctl).lock());
-        }
+        move || link.call(|ctl, _| menu_lock(ctl))
     });
     // Task 12: "Unlock with Touch ID".
     app.on_unlock_touch_id({
@@ -332,6 +347,11 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
     settings.on_set_touch_id({
         let link = link.clone();
         move |on| link.call(|ctl, rt| AppController::set_touch_id(ctl, rt, on))
+    });
+    // The value the "Keep running in the menu bar…" switch asks for (`controller/window.rs`).
+    settings.on_set_keep_running({
+        let link = link.clone();
+        move |on| link.call(|ctl, rt| AppController::set_keep_running(ctl, rt, on))
     });
     settings.on_change_password({
         let link = link.clone();
@@ -1015,6 +1035,9 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
         c.notice_vm().as_ref(),
     );
     render_settings(app, c.settings_vm().filter(|_| main_page).as_ref());
+    // The menu bar icon's Lock/Unlock item, only when it changes (an AppKit menu item; nothing
+    // calls back here).
+    tray::push_lock_item(c.tray_lock_item());
 }
 
 /// The invite sheet (R88); `None` empties it, its code and its QR code. The QR code is drawn
@@ -1180,6 +1203,10 @@ fn render_general(app: &AppWindow, vm: Option<&GeneralVm>) {
     state.set_touch_id_enabled(vm.is_some_and(|g| g.touch_id_enabled));
     state.set_touch_id_line(text(|g| &g.touch_id_line));
     state.set_touch_id_error(text(|g| &g.touch_id_error));
+    // "Keep running in the menu bar when the window closes" (`controller/window.rs`).
+    state.set_keep_running_on(vm.is_some_and(|g| g.keep_running_on));
+    state.set_keep_running_enabled(vm.is_some_and(|g| g.keep_running_enabled));
+    state.set_keep_running_error(text(|g| &g.keep_running_error));
 }
 
 /// The edit form: `EditState`, and `SecretEditState` for a Secret. Off the main window, none

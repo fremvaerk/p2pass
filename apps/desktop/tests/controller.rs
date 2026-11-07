@@ -28,15 +28,17 @@ use p2pass_core::testutil::{
 };
 use p2pass_core::transport::mem::{MemNetwork, MemTransport};
 use p2pass_core::{Hlc, VaultKey};
+use p2pass_desktop::bridge;
 use p2pass_desktop::controller::{
-    AppController, Banner, BannerAction, CardForm, ConfirmAction, ConfirmVm, DetailVm, DeviceRowVm,
-    EditForm, EntryDetail, EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget, FolderChoice,
-    FolderSheet, FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions, IdentityForm,
-    InviteSheet, InviteState, JoinEnd, JoinStage, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm,
-    MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, NoAckNotice, OnlineCheck,
-    Page, PasskeyForm, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState, SecretFieldForm,
-    SecretForm, SettingsSection, SettingsSheet, SidebarRow, SlowTimerProbe, SshKeyForm, Timing,
-    VaultMembers, VaultStatusVm, VaultView, join_text, should_lock,
+    AppController, Banner, BannerAction, CardForm, CloseAction, ConfirmAction, ConfirmVm, DetailVm,
+    DeviceRowVm, EditForm, EntryDetail, EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget,
+    FolderChoice, FolderSheet, FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions,
+    IdentityForm, InviteSheet, InviteState, JoinEnd, JoinStage, KindForm,
+    LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget,
+    NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PasskeyForm, PasswordState, RowKey, ScanCamera,
+    ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SidebarRow,
+    SlowTimerProbe, SshKeyForm, Timing, TrayLockItem, VaultMembers, VaultStatusVm, VaultView,
+    join_text, should_lock,
 };
 use p2pass_desktop::core_api::{
     BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
@@ -10637,4 +10639,254 @@ fn an_enrolment_spends_the_obligation_only_when_it_is_newer_and_enrolled() {
     let _ = c.touch_id_change_ended(Some((true, newer + 2, BiometricStatus::Enrolled)));
     assert!(!c.touch_id_offer_pending(), "a newer enrolment spends it");
     assert!(!c.touch_id_setting());
+}
+
+// ------------------------------------------------- the menu bar icon and the close button
+
+/// A device whose stored "Keep running in the menu bar when the window closes" is `keep`, with its
+/// start read not started.
+fn keep_running_device(rig: &mut TestRig, keep: bool) -> usize {
+    let d = add_settled_unlocked(rig, "Mac A");
+    rig.core(d)
+        .settings()
+        .set_keep_running_on_close(keep)
+        .unwrap();
+    d
+}
+
+/// The start read of device `d`, settled.
+fn read_keep_running(rig: &TestRig, d: usize) {
+    AppController::start_keep_running_read(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, AppController::keep_running_known, WAIT);
+}
+
+/// Counts the renders of device `d` (the change hook, as the bridge's `render`).
+fn count_renders(rig: &TestRig, d: usize) -> Arc<AtomicUsize> {
+    let renders = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&renders);
+    rig.guard(d).set_on_change(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    renders
+}
+
+/// Settings → General's toggle: (shown on, enabled, error line).
+fn keep_running_toggle(c: &Ctl) -> (bool, bool, String) {
+    let g = general(c);
+    (
+        g.keep_running_on,
+        g.keep_running_enabled,
+        g.keep_running_error,
+    )
+}
+
+/// The cache is the default (on, so the close button hides the window) until the start read
+/// ends; the toggle cannot change it before that; then the stored value applies.
+#[test]
+fn keep_running_is_on_until_the_start_read_ends() {
+    let mut rig = TestRig::new();
+    let d = keep_running_device(&mut rig, false);
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Hide);
+    assert!(!rig.guard(d).keep_running_known());
+    // Opened first: `open_general` drains the rig.
+    open_general(&rig, d);
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (true, false, String::new()),
+        "the default, disabled until the read ends"
+    );
+
+    AppController::start_keep_running_read(rig.ctl(d), &rig.handle());
+    // The completion runs only when the rig drains: the read has not ended for the controller.
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Hide);
+    assert!(!keep_running_toggle(&rig.guard(d)).1);
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), false);
+    assert!(
+        !rig.guard(d).keep_running_saving(),
+        "no set before the read"
+    );
+
+    rig.settle_on(d, AppController::keep_running_known, WAIT);
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Quit);
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (false, true, String::new())
+    );
+}
+
+/// R13: a device setting, not session state. A lock between the start read and its completion
+/// does not drop the read, and locks after it keep the cached value.
+#[test]
+fn keep_running_start_read_and_cache_survive_a_lock() {
+    let mut rig = TestRig::new();
+    let d = keep_running_device(&mut rig, false);
+    let epoch = rig.guard(d).epoch();
+    AppController::start_keep_running_read(rig.ctl(d), &rig.handle());
+    rig.guard(d).lock();
+    assert_ne!(rig.guard(d).epoch(), epoch, "a new session");
+    rig.settle_on(d, AppController::keep_running_known, WAIT);
+    assert_eq!(
+        rig.guard(d).close_action(),
+        CloseAction::Quit,
+        "the read applied after the lock"
+    );
+
+    // The `Locked` event's session, an unlock, and a lock again.
+    rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
+    ui_unlock(&rig, d, PASSWORD);
+    relock_and_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Quit);
+    assert!(rig.guard(d).keep_running_known());
+}
+
+/// A stored value that does not read keeps the default (on), as the auto-lock keeps 15 minutes on
+/// a read error (R121); the toggle is usable.
+#[test]
+fn keep_running_read_error_keeps_the_default() {
+    let mut rig = TestRig::new();
+    let d = keep_running_device(&mut rig, false);
+    let mut store = Store::open(&rig.db_path(d)).expect("open the store");
+    store
+        .tx(|tx| Store::set_setting(tx, "keep_running_on_close", "sometimes"))
+        .expect("write a malformed value");
+    assert!(rig.core(d).settings().keep_running_on_close().is_err());
+    read_keep_running(&rig, d);
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Hide);
+    open_general(&rig, d);
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (true, true, String::new())
+    );
+}
+
+/// The toggle writes the store and the cache (one set at a time, the toggle disabled while it
+/// runs), the window renders, and the close action follows.
+#[test]
+fn keep_running_toggle_writes_and_renders() {
+    let mut rig = TestRig::new();
+    let d = keep_running_device(&mut rig, true);
+    read_keep_running(&rig, d);
+    open_general(&rig, d);
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (true, true, String::new())
+    );
+    let renders = count_renders(&rig, d);
+
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), false);
+    assert!(rig.guard(d).keep_running_saving(), "the set runs");
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (true, false, String::new()),
+        "disabled, and it shows the stored value until the set ends"
+    );
+    // One set at a time.
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), true);
+    rig.settle_on(d, |c| !c.keep_running_saving(), WAIT);
+    rig.drain();
+    assert!(renders.load(Ordering::SeqCst) > 0, "the completion renders");
+    assert!(!rig.core(d).settings().keep_running_on_close().unwrap());
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (false, true, String::new())
+    );
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Quit);
+
+    // The same value is a no-op; the other one goes back.
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), false);
+    assert!(!rig.guard(d).keep_running_saving());
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), true);
+    rig.settle_on(d, |c| !c.keep_running_saving(), WAIT);
+    assert!(rig.core(d).settings().keep_running_on_close().unwrap());
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Hide);
+
+    // Only from Settings → General.
+    rig.guard(d).close_settings();
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), false);
+    assert!(!rig.guard(d).keep_running_saving());
+}
+
+/// A set that the store refuses says "Could not save the setting. Try again."; the toggle and the
+/// close action keep the stored value; the next set clears the message.
+#[test]
+fn keep_running_failed_write_reverts_with_an_error() {
+    let mut rig = TestRig::new();
+    let d = keep_running_device(&mut rig, true);
+    read_keep_running(&rig, d);
+    let mut store = Store::open(&rig.db_path(d)).expect("open the store");
+    store
+        .tx(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER refuse_keep_running BEFORE INSERT ON settings \
+                 WHEN NEW.key = 'keep_running_on_close' \
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install the trigger");
+    open_general(&rig, d);
+
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), false);
+    rig.settle_on(d, |c| !c.keep_running_saving(), WAIT);
+    rig.drain();
+    assert!(rig.core(d).settings().keep_running_on_close().unwrap());
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (true, true, SAVE_FAILED.to_owned())
+    );
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Hide);
+
+    store
+        .tx(|tx| {
+            tx.execute_batch("DROP TRIGGER refuse_keep_running;")?;
+            Ok(())
+        })
+        .expect("drop the trigger");
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), false);
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)).2,
+        "",
+        "a new set clears it"
+    );
+    rig.settle_on(d, |c| !c.keep_running_saving(), WAIT);
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Quit);
+}
+
+/// The icon menu's Lock/Unlock item follows the page: none before the first setup, "Lock" on the
+/// main window, "Unlock" on the lock screen; it changes after a lock and an unlock.
+#[test]
+fn tray_lock_item_follows_the_page() {
+    let mut rig = TestRig::new();
+    let d = rig.add_device("Mac A");
+    assert_eq!(rig.guard(d).ui.page, Page::Onboarding);
+    assert_eq!(rig.guard(d).tray_lock_item(), TrayLockItem::None);
+
+    rig.core(d).setup(PASSWORD).expect("setup");
+    rig.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+    assert_eq!(rig.guard(d).tray_lock_item(), TrayLockItem::Lock);
+
+    rig.guard(d).lock();
+    assert_eq!(rig.guard(d).tray_lock_item(), TrayLockItem::Unlock);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).tray_lock_item(), TrayLockItem::Lock);
+}
+
+/// The icon menu's Lock is the app menu's Lock (⌘L, R28): the main window locks; before the first
+/// setup it does nothing.
+#[test]
+fn tray_lock_locks_like_the_menu_lock() {
+    let mut rig = TestRig::new();
+    let fresh = rig.add_device("Mac A");
+    let epoch = rig.guard(fresh).epoch();
+    bridge::menu_lock(rig.ctl(fresh));
+    assert_eq!(rig.guard(fresh).ui.page, Page::Onboarding);
+    assert_eq!(rig.guard(fresh).epoch(), epoch, "nothing to lock");
+
+    let d = add_settled_unlocked(&mut rig, "Mac B");
+    let epoch = rig.guard(d).epoch();
+    bridge::menu_lock(rig.ctl(d));
+    assert_eq!(rig.guard(d).ui.page, Page::Lock);
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+    assert_eq!(rig.guard(d).epoch(), Epoch(epoch.0 + 1), "a new session");
+    assert_eq!(rig.guard(d).tray_lock_item(), TrayLockItem::Unlock);
 }

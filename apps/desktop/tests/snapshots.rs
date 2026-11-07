@@ -361,7 +361,7 @@ fn main() {
         );
     });
     // Task 12 (R146): no Touch ID on this Mac: the switch off and disabled, its line, and the
-    // text of a failed change.
+    // text of a failed change. The menu bar setting: off, with the text of a failed set.
     snapshot("settings-general-no-touch-id", |app| {
         show_main(app, &two_vaults_vm());
         bridge::render_settings(
@@ -369,6 +369,8 @@ fn main() {
             Some(&general_vm(GeneralVm {
                 touch_id_line: "Touch ID is not available on this Mac.".into(),
                 touch_id_error: "Could not change Touch ID. Try again.".into(),
+                keep_running_on: false,
+                keep_running_error: SAVE_FAILED.into(),
                 ..auto_lock_vm()
             })),
         );
@@ -539,6 +541,10 @@ fn main() {
     check(
         "touch_id_controls_reach_their_callbacks",
         touch_id_controls_reach_their_callbacks,
+    );
+    check(
+        "keep_running_switch_reaches_its_callback",
+        keep_running_switch_reaches_its_callback,
     );
     finish();
 }
@@ -5813,7 +5819,8 @@ fn quit_stops_a_camera_that_starts_late() -> Result<String, String> {
 
 const SAVE_FAILED: &str = "Could not save the setting. Try again.";
 
-/// Settings → General with the picker on 15 minutes, nothing else.
+/// Settings → General with the picker on 15 minutes and "Keep running in the menu bar when the
+/// window closes" on (the default, read), nothing else.
 fn auto_lock_vm() -> GeneralVm {
     let choice = |minutes: u32, label: &str| AutoLockChoice {
         minutes,
@@ -5829,6 +5836,8 @@ fn auto_lock_vm() -> GeneralVm {
             choice(0, "Never"),
         ],
         chosen: Some(2),
+        keep_running_on: true,
+        keep_running_enabled: true,
         ..GeneralVm::default()
     }
 }
@@ -6494,8 +6503,9 @@ fn tab_reversals_stay_in_the_sheet() -> Result<String, String> {
             return Err("busy Settings: Shift+Tab after the ring did not reach the picker".into());
         }
         press(&app, Key::Escape);
-        // Shift+Tab (the picker is the last enabled item): the ring at the end. Then Tab: the
-        // first item, the section list.
+        // Shift+Tab from the picker: the menu bar switch, the section list (the first item), then
+        // the ring of the card. Then Tab: the first item, the section list.
+        back_tab(&app);
         back_tab(&app);
         back_tab(&app);
         if !ring_shows(&app, "Settings")? {
@@ -7018,6 +7028,44 @@ fn touch_id_state_clears_on_lock() -> Result<String, String> {
         " (an attempt, then ⌘L: the button idle, the field enabled; Settings' Touch ID part blank)"
             .into(),
     )
+}
+
+/// The switch "Keep running in the menu bar when the window closes" calls `set-keep-running` with
+/// the other value; a disabled switch calls nothing.
+fn keep_running_switch_reaches_its_callback() -> Result<String, String> {
+    const LABEL: &str = "Keep running in the menu bar when the window closes";
+    let calls = Calls::new();
+    let app = shown_window(Page::Main);
+    show_main(&app, &two_vaults_vm());
+    let settings = app.global::<SettingsState>();
+    let switched = Rc::clone(&calls.0);
+    settings.on_set_keep_running(move |on| {
+        switched.borrow_mut().push(format!("set-keep-running {on}"));
+    });
+    bridge::render_settings(&app, Some(&general_vm(auto_lock_vm())));
+    settle();
+    let on = switch(&app, LABEL)?;
+    if on.accessible_checked() != Some(true) {
+        return Err("the switch does not show on".into());
+    }
+    click(&app, &on);
+    settle();
+    bridge::render_settings(
+        &app,
+        Some(&general_vm(GeneralVm {
+            keep_running_on: false,
+            keep_running_enabled: false,
+            ..auto_lock_vm()
+        })),
+    );
+    settle();
+    click(&app, &switch(&app, LABEL)?);
+    settle();
+    let seen = calls.0.borrow().clone();
+    if seen != ["set-keep-running false"] {
+        return Err(format!("the calls were {seen:?}"));
+    }
+    Ok(" (the switch asks for off; a disabled switch calls nothing)".into())
 }
 
 /// Task 12: "Unlock with Touch ID" calls `unlock-touch-id`, the Touch ID switch calls

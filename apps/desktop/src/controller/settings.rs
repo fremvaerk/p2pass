@@ -42,6 +42,9 @@
 //! R153, R160: every status read (a read of its own, or the read-back of a change) takes its stamp
 //! in the worker right before it reads, and its `finish` (in any session) keeps the newest status;
 //! the failure text stays session state.
+//!
+//! General also has the switch "Keep running in the menu bar when the window closes": its cache,
+//! its start read and its set are in `window.rs`; only its failure text is sheet state here.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -119,6 +122,8 @@ pub struct GeneralState {
     pub password: PasswordState,
     /// R146: the last change of Touch ID failed.
     pub touch_id_failed: bool,
+    /// The last set of "Keep running in the menu bar when the window closes" failed (`window.rs`).
+    pub keep_running_failed: bool,
 }
 
 /// "Change master password" (R125).
@@ -185,6 +190,12 @@ pub struct GeneralVm {
     pub touch_id_enabled: bool,
     pub touch_id_line: String,
     pub touch_id_error: String,
+    /// The switch "Keep running in the menu bar when the window closes" (`window.rs`): on (the
+    /// cached value), usable (the start read has ended and no set runs), and the failure ("Could
+    /// not save the setting. Try again."; else empty).
+    pub keep_running_on: bool,
+    pub keep_running_enabled: bool,
+    pub keep_running_error: String,
 }
 
 /// The Settings sheet as the window shows it.
@@ -323,6 +334,7 @@ impl<T: Transport> AppController<T> {
 
     fn general_vm(&self, general: &GeneralState) -> GeneralVm {
         let (choices, chosen) = auto_lock_choices(general.stored);
+        let (keep_running_on, keep_running_enabled) = self.keep_running_switch();
         let pw = &general.password;
         let problem = |p: PasswordProblem, text: &str| {
             if pw.problem == Some(p) { text } else { "" }.to_owned()
@@ -355,6 +367,14 @@ impl<T: Transport> AppController<T> {
             .into(),
             touch_id_error: if general.touch_id_failed {
                 TOUCH_ID_CHANGE_FAILED
+            } else {
+                ""
+            }
+            .into(),
+            keep_running_on,
+            keep_running_enabled,
+            keep_running_error: if general.keep_running_failed {
+                SAVE_FAILED
             } else {
                 ""
             }

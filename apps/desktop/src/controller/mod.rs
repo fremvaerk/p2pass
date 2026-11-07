@@ -60,6 +60,7 @@ mod lock;
 mod secret;
 mod settings;
 mod vaults;
+mod window;
 
 pub use detail::{DetailVm, EntryDetail, FieldRow, TotpVm};
 pub use devices::{DeviceRowVm, VaultMembers};
@@ -85,6 +86,7 @@ pub use vaults::{
     RowKey, SidebarRow, SlowTimerProbe, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView,
     device_label, status_detail, vault_status_vm,
 };
+pub use window::{CloseAction, TrayLockItem};
 
 /// How the controller asks "is the home relay connected?" (`IrohTransport::online`; tests:
 /// always true).
@@ -256,6 +258,9 @@ pub struct AppController<T: Transport> {
     /// The reads of the idle tick started and ended (tests).
     idle_reads: u64,
     idle_reads_ended: u64,
+    /// "Keep running in the menu bar when the window closes" (`window.rs`): the cache of the
+    /// device setting. Not session state (R13).
+    keep_running: window::KeepRunning,
     pub ui: UiState,
 }
 
@@ -707,6 +712,7 @@ impl<T: Transport> AppController<T> {
             touch_id_ends: 0,
             idle_reads: 0,
             idle_reads_ended: 0,
+            keep_running: window::KeepRunning::default(),
             ui: UiState::new(page),
         }
     }

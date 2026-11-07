@@ -3,7 +3,8 @@
 //! Order: refuse a build with core test features (R6) or the desktop's test seams (R183), the
 //! data directory, the single-instance
 //! lock (R20), the core, the window, the runtime, the transport, the `Node`, the controller and
-//! the bridge, the relay poll; then the event loop and the quit sequence (1C carry-forward).
+//! the bridge (with the menu bar icon), the relay poll, the start read of "Keep running in the menu
+//! bar when the window closes"; then the event loop and the quit sequence (1C carry-forward).
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("p2pass-desktop is a macOS app (phase 1)");
@@ -109,6 +110,9 @@ fn run() -> Result<(), String> {
     AppController::start_relay_poll(&ctl, &rt.handle());
     // The Local Network banner stays hidden for the first 60 s (the macOS prompt may be open).
     AppController::start_lan_grace(&ctl, &rt.handle());
+    // "Keep running in the menu bar when the window closes", read off the UI thread; until it
+    // ends, the close button keeps running (the default).
+    AppController::start_keep_running_read(&ctl, &rt.handle());
 
     let quit = Rc::new(Quit(Cell::new(Some(QuitParts {
         app: app.as_weak(),
@@ -117,14 +121,20 @@ fn run() -> Result<(), String> {
         node,
         transport,
     }))));
-    // ⌘Q and Quit in the app menu: AppKit exits after this notification, so `run()` never
-    // returns on that path.
+    // ⌘Q, Quit in the app menu and Quit in the menu bar icon's menu: AppKit exits after this
+    // notification, so the event loop never returns on that path.
     platform::terminate::on_will_terminate({
         let quit = Rc::clone(&quit);
         move || quit.run()
     });
-    // The window's close button: `run()` returns.
-    let ran = app.run().map_err(|e| format!("event loop: {e}"));
+    // The event loop goes on while the window is hidden (the close button with "Keep running in the
+    // menu bar…" on, `bridge/tray.rs`). With it off, the close button ends the loop
+    // (`slint::quit_event_loop`), and the quit sequence runs here.
+    let ran = app
+        .show()
+        .and_then(|()| slint::run_event_loop_until_quit())
+        .map_err(|e| format!("event loop: {e}"));
+    let _ = app.hide();
     quit.run();
     // Held until here: the bridge holds only weak references.
     drop(ctl);

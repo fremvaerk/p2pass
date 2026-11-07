@@ -7,8 +7,10 @@ pub mod attention;
 pub mod camera;
 pub mod clipboard;
 mod device_name;
+pub mod dock;
 pub mod idle;
 pub mod sleep;
+pub mod status_item;
 pub mod terminate;
 
 pub use device_name::device_name;
