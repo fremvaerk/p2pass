@@ -90,6 +90,10 @@ const MAX_DIFFERING_PIXELS: usize = 100;
 static CLOCK_MS: AtomicU64 = AtomicU64::new(0);
 const SETTLE: Duration = Duration::from_secs(60);
 
+/// The blink cycle of the text cursor, in ms; 0 is no blink. A field reads it when it takes the
+/// focus.
+static CURSOR_CYCLE_MS: AtomicU64 = AtomicU64::new(0);
+
 /// The clipboard of the headless platform: what a copy or a cut put there.
 static CLIPBOARD: Mutex<Option<String>> = Mutex::new(None);
 
@@ -105,8 +109,9 @@ impl Platform for Headless {
     }
 
     /// No blink: a focused field draws its text cursor in every snapshot, whatever the clock.
+    /// `text_cursor_is_visible` turns the blink on for its own window.
     fn cursor_flash_cycle(&self) -> Duration {
-        Duration::ZERO
+        Duration::from_millis(CURSOR_CYCLE_MS.load(Ordering::Relaxed))
     }
 
     fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
@@ -392,6 +397,7 @@ fn main() {
         "password_field_hides_text_from_accessibility",
         password_field_hides_text_from_accessibility,
     );
+    check("text_cursor_is_visible", text_cursor_is_visible);
     check("password_field_refuses_copy", password_field_refuses_copy);
     check(
         "password_field_refuses_undo_and_redo",
@@ -2808,6 +2814,81 @@ fn password_field_refuses_copy() -> Result<String, String> {
     }
     app.hide().map_err(|e| e.to_string())?;
     Ok(" (⌘V pastes; concealed and revealed: ⌘C and ⌘X copy nothing)".into())
+}
+
+/// Relative luminance of an sRGB pixel (WCAG 2.x).
+fn luminance(px: &[u8]) -> f64 {
+    let lin = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(px[0]) + 0.7152 * lin(px[1]) + 0.0722 * lin(px[2])
+}
+
+/// WCAG contrast ratio of two pixels.
+fn contrast(a: &[u8], b: &[u8]) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The text cursor of a focused, empty field is visible: Slint on macOS draws it in the
+/// `selection-background-color` of the input (alpha forced to 1), not in the text color, so a
+/// selection color close to the field made it invisible (user report, 2026-11-07). The blink
+/// is on for this window: one frame with the cursor, one 500 ms later without it. The pixels
+/// that differ are the cursor (the focus border does not blink), and its color needs a 3:1
+/// contrast with the field behind it (WCAG 1.4.11), in both themes.
+fn text_cursor_is_visible() -> Result<String, String> {
+    CURSOR_CYCLE_MS.store(1000, Ordering::Relaxed);
+    let outcome = (|| {
+        let app = shown_window(Page::Lock);
+        let field = one_field(&app, "Master password")?;
+        click(&app, &field);
+        let mut report = Vec::new();
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            app.invoke_set_dark(dark);
+            settle();
+            let mut frames = Vec::new();
+            for _ in 0..2 {
+                // Half a cycle: the blink timer toggles the cursor once.
+                CLOCK_MS.fetch_add(500, Ordering::Relaxed);
+                slint::platform::update_timers_and_animations();
+                let shot = app
+                    .window()
+                    .take_snapshot()
+                    .map_err(|e| format!("take_snapshot failed: {e}"))?;
+                frames.push(shot.as_bytes().to_vec());
+            }
+            let (a, b) = (&frames[0], &frames[1]);
+            let (mut best, mut changed) = (0.0_f64, 0);
+            for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+                if pa[..3] != pb[..3] {
+                    changed += 1;
+                    best = best.max(contrast(pa, pb));
+                }
+            }
+            if changed == 0 {
+                return Err(format!("{theme}: the two frames are the same: no blink"));
+            }
+            if best < 3.0 {
+                return Err(format!(
+                    "{theme}: the text cursor ({changed} pixels) has a contrast of {best:.2}:1 \
+                     with the field, under 3:1"
+                ));
+            }
+            report.push(format!("{theme} {best:.1}:1 ({changed} px)"));
+        }
+        app.hide().map_err(|e| e.to_string())?;
+        Ok(format!(
+            " (cursor against the field: {})",
+            report.join(", ")
+        ))
+    })();
+    CURSOR_CYCLE_MS.store(0, Ordering::Relaxed);
+    outcome
 }
 
 /// R188: a `PasswordField` refuses undo (⌘Z, also ⌘⌥Z), concealed and revealed. Slint 1.18.1

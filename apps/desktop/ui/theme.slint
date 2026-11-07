@@ -15,6 +15,11 @@ export global Theme {
     out property <color> accent: dark ? #3CCBA8 : #0E7C66;
     out property <color> accent-text: dark ? #3CCBA8 : #0B5E4E;
     out property <color> accent-soft: dark ? #17352E : #E3F3EE;
+    // Text selection. Slint draws the macOS text cursor in the selection color at full alpha, so
+    // the cursor is the accent (`#3CCBA8` / `#0E7C66`: 6.8:1 on `card` `#2C2C2E` and 5.1:1 on
+    // white, above the 3:1 of WCAG 1.4.11) and the selection is a translucent accent (40 % /
+    // 25 %). `text` on the blended selection over `card`: 5.6:1 dark, 11.8:1 light.
+    out property <color> selection: dark ? #3CCBA866 : #0E7C6640;
     out property <color> on-accent: dark ? #062A22 : #FFFFFF;
     out property <color> warning-bg: dark ? #3A2E14 : #FDF0D5;
     out property <color> warning-text: dark ? #F5C26B : #92400E;
