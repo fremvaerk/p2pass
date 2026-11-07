@@ -25,12 +25,12 @@ and the builds. Every item that needs Mac B points back here.
    caution).
 
 **The signed bundle, built once per Mac.** The profile of the free Personal Team lasts 7 days and
-**expires 2026-11-08 07:55:21 UTC**; after that `make-app.sh` stops with "the provisioning profile
+**expires 2026-11-14 08:10:27 UTC** (renewed 2026-11-07); after that `make-app.sh` stops with "the provisioning profile
 expired at …: renew it in Xcode" (carried check 14).
 
 ```sh
 IDENTITY="Apple Development: anatolii.lapytskyi@gmail.com (MMF5SA93UV)"
-PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/118714f0-35cc-482a-bfbd-2cdc3bc89468.provisionprofile"
+PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/6015e87e-f1f4-46ad-b591-d8fe00e3b9da.provisionprofile"
 CARGO_INCREMENTAL=0 apps/desktop/bundle/make-app.sh --sign "$IDENTITY" --profile "$PROFILE"   # prints the path of p2pass.app
 git rev-parse --short HEAD                                                 # the build commit
 sw_vers -productVersion                                                    # the macOS version
@@ -253,11 +253,11 @@ LocalAuthentication, no keychain). They cannot see the macOS prompt, the keychai
 prompt's `LAContext` shows no second prompt.
 
 The signing identity and the profile (the free Personal Team profile lasts 7 days; it expires
-2026-11-08: renew it in Xcode first if the scripts say that it expired):
+2026-11-14: renew it in Xcode first if the scripts say that it expired):
 
 ```sh
 IDENTITY="Apple Development: anatolii.lapytskyi@gmail.com (MMF5SA93UV)"
-PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/118714f0-35cc-482a-bfbd-2cdc3bc89468.provisionprofile"
+PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/6015e87e-f1f4-46ad-b591-d8fe00e3b9da.provisionprofile"
 ```
 
 Caution: the app uses its real data directory, as in D8a; use a throwaway master password. The
@@ -851,10 +851,10 @@ All of them run after D9, on the signed bundle, unless they say otherwise.
 13. **The Login "L" glyph (ledger line 237, R61).** Open a Login's detail in dark mode and in
     light mode. Pass: the header tile shows the letter "L" (the goldens showed it; look at the
     real app).
-14. **Profile renewal (Task 12; ledger line 455).** After 2026-11-08 07:55 UTC `make-app.sh --sign`
+14. **Profile renewal (Task 12; ledger line 455).** After 2026-11-14 08:10 UTC `make-app.sh --sign`
     stops with "the provisioning profile expired at …: renew it in Xcode". Renew it in Xcode (the
-    temporary project of index decision 1: rebuild it so that Xcode writes a new profile for
-    `dk.fremvaerk.p2pass.desktop`), then run the signed `make-app.sh` again and check S. The agent
+    temporary project `p2pass-signing`, bundle id `dk.fremvaerk.p2pass.desktop` with Keychain
+    Sharing; Xcode reuses a profile that is still valid, so to renew one before it expires, move the old file out of `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`, then Clean Build Folder (⇧⌘K) and Build (⌘B) in the temporary project `p2pass-signing`), put the new file name into `PROFILE`, then run the signed `make-app.sh` again and check S. The agent
     does not do this.
 
 | Carry | Date | macOS | Build | Result | Evidence |
