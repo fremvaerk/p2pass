@@ -534,6 +534,11 @@ fn main() {
         "the_sleep_hook_locks_at_once_on_the_main_thread",
         the_sleep_hook_locks_at_once_on_the_main_thread,
     );
+    check("a_due_lock_opens_no_panel", a_due_lock_opens_no_panel);
+    check(
+        "an_activation_of_a_shown_window_runs_the_idle_check",
+        an_activation_of_a_shown_window_runs_the_idle_check,
+    );
     check(
         "touch_id_state_clears_on_lock",
         touch_id_state_clears_on_lock,
@@ -6596,6 +6601,111 @@ fn the_sleep_hook_locks_at_once_on_the_main_thread() -> Result<String, String> {
     drop(rt);
     result?;
     Ok(" (core locked, page Lock rendered, before the hook returned)".into())
+}
+
+/// A controller on the main window with a due idle lock, and a vault selected: the `Unlocked` event
+/// seeds the idle check's record (as the window's unlock does), then an hour passes with no check
+/// (a missed interval). The stretch is then at least 30 minutes whatever the real idle time of the
+/// Mac (the larger of `I` and `3600 - I`), so the next check locks with the default 15 minutes.
+fn due_lock_controller(dir: &Path) -> Result<(Arc<Mutex<Ctl>>, Rt, Core), String> {
+    let (mut c, rt, core) = real_controller(dir)?;
+    let vault = core.vault().create("Work").map_err(|e| e.to_string())?;
+    c.ui.selected_vault = Some(vault);
+    let _ = c.handle_event(CoreEvent::Unlocked);
+    c.advance_clock(Duration::from_secs(3_600));
+    Ok((Arc::new(Mutex::new(c)), rt, core))
+}
+
+/// After a callback that opens a panel: no panel opened (`bridge::panels_opened` is still
+/// `opened`), and the idle check locked (core locked, the controller on the lock screen).
+fn locked_with_no_panel(ctl: &Mutex<Ctl>, core: &Core, opened: u64) -> Result<(), String> {
+    let panels = bridge::panels_opened() - opened;
+    if panels != 0 {
+        return Err(format!("{panels} panel(s) opened"));
+    }
+    let state = core.lock_state();
+    if state != p2pass_desktop::core_api::LockState::Locked {
+        return Err(format!("core is {state:?}: no idle check locked"));
+    }
+    if lock(ctl).ui.page != CtlPage::Lock {
+        return Err("the controller is not on the lock screen".into());
+    }
+    Ok(())
+}
+
+/// Codex Minor 3 (fix round 4): each callback that opens a modal panel (`rfd`) runs the idle check
+/// first, and a due lock opens no panel: "Save to file" of the detail, "Load from file…" and "Add
+/// file field…" of a Secret form (each with a file field to load, so that without the check the
+/// panel would open). Through the bridge's own handlers (`bridge::install_file_callbacks`); a test
+/// build never opens a real panel, it counts the openings (`bridge::panels_opened`).
+fn a_due_lock_opens_no_panel() -> Result<String, String> {
+    type Invoke = fn(&AppWindow, i32);
+    let actions: [(&str, Invoke); 3] = [
+        ("Save to file", |app, _| {
+            app.global::<DetailState>()
+                .invoke_save_file("field".into(), "keystore.p12".into());
+        }),
+        ("Load from file…", |app, field| {
+            app.global::<SecretEditState>().invoke_load_file(field);
+        }),
+        ("Add file field…", |app, _| {
+            app.global::<SecretEditState>().invoke_add_field(true);
+        }),
+    ];
+    for (name, invoke) in actions {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (ctl, rt, core) = due_lock_controller(dir.path())?;
+        let field = {
+            let mut c = lock(&ctl);
+            let _ = c.new_entry(Kind::Secret);
+            let _ = c.secret_add_field(true);
+            match c.ui.edit.as_ref().map(|f| &f.kind) {
+                Some(KindForm::Secret(form)) => form.fields.len() - 1,
+                _ => return Err(format!("{name}: no Secret form")),
+            }
+        };
+        if lock(&ctl).file_target(field).is_none() {
+            return Err(format!("{name}: the form has no file field to load"));
+        }
+        let app = shown_window(Page::Main);
+        bridge::install_file_callbacks(&app, &ctl, &rt.handle());
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        let opened = bridge::panels_opened();
+        invoke(&app, i32::try_from(field).map_err(|e| e.to_string())?);
+        let result = locked_with_no_panel(&ctl, &core, opened);
+        app.hide().map_err(|e| e.to_string())?;
+        drop(ctl);
+        drop(rt);
+        result.map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(" (save, load and add file field: the check locked, no panel opened)".into())
+}
+
+/// Codex Minor 3 (fix round 4): every activation of the app runs the idle check, also for a
+/// window that shows (the close button did not hide it, so no show runs its check): a due lock
+/// locks at the activation. The posted half of the bridge's activation hook
+/// (`bridge::app_activated`), called as the event loop would, with no ticket (no show).
+fn an_activation_of_a_shown_window_runs_the_idle_check() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (ctl, rt, core) = due_lock_controller(dir.path())?;
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &lock(&ctl));
+    settle();
+    let opened = bridge::panels_opened();
+    bridge::app_activated(&app, &ctl, &rt.handle(), None);
+    let result = locked_with_no_panel(&ctl, &core, opened).and_then(|()| {
+        if app.get_page() == Page::Lock {
+            Ok(())
+        } else {
+            Err("the window does not show the lock screen".into())
+        }
+    });
+    app.hide().map_err(|e| e.to_string())?;
+    drop(ctl);
+    drop(rt);
+    result?;
+    Ok(" (the activation's check locked; the window shows the lock screen)".into())
 }
 
 static OPTIONS: OnceLock<Options> = OnceLock::new();

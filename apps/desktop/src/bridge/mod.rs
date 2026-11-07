@@ -14,6 +14,7 @@ mod tray;
 
 pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
@@ -145,12 +146,9 @@ pub fn sleep_hook<T: Transport + 'static>(
     }
 }
 
-/// The activation observer's action (R145): on the event loop, the window opens if the close button
-/// hid it (`tray.rs`: a start of p2pass while it runs in the menu bar; the ticket, taken when the
-/// notification comes, keeps a late half from reopening a window that was closed after it; the
-/// idle check runs before the show), then
-/// `on_app_activated`, its followups (the guard dropped) and a render. Posted, not run in the
-/// observer: nothing needs it before the event loop runs again.
+/// The activation observer's action (R145): it takes the ticket of this activation (the hide
+/// generation, `tray.rs`) when the notification comes, and posts [`app_activated`] to the event
+/// loop. Posted, not run in the observer: nothing needs it before the event loop runs again.
 fn activation_hook<T: Transport + 'static>(
     app: &AppWindow,
     ctl: &Arc<Mutex<AppController<T>>>,
@@ -164,18 +162,32 @@ fn activation_hook<T: Transport + 'static>(
         let ticket = tray::activation_ticket();
         let _ = app.upgrade_in_event_loop(move |app| {
             if let Some(ctl) = ctl.upgrade() {
-                // Every activation (⌘Tab, a click on a covered window, the Dock) checks the idle
-                // time; a show of the hidden window checks it before it shows.
-                if !tray::show_if_hidden(&app, &ctl, ticket) {
-                    let idle_secs = crate::platform::idle::system_idle_secs();
-                    AppController::on_idle_tick(&ctl, idle_secs);
-                }
-                let followups = AppController::guard(&ctl).on_app_activated();
-                AppController::run_followups(&ctl, &rt, followups);
-                render(&app, &AppController::guard(&ctl));
+                app_activated(&app, &ctl, &rt, ticket);
             }
         });
     }
+}
+
+/// The posted half of an activation (R145), on the event loop: the window opens if the close
+/// button hid it and has not hidden it again since the activation (`ticket`: a start of p2pass
+/// while it runs in the menu bar; a late half does not reopen a window that was closed after it;
+/// the show runs the idle check first); else the idle check runs here, so every activation (⌘Tab,
+/// a click on a covered window, the Dock) checks the idle time. Then `on_app_activated`, its
+/// followups (the guard dropped) and a render. Public for the snapshot harness, which calls it as
+/// the event loop would (with no ticket: no show).
+pub fn app_activated<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+    ticket: Option<u64>,
+) {
+    if !tray::show_if_hidden(app, ctl, ticket) {
+        let idle_secs = crate::platform::idle::system_idle_secs();
+        AppController::on_idle_tick(ctl, idle_secs);
+    }
+    let followups = AppController::guard(ctl).on_app_activated();
+    AppController::run_followups(ctl, rt, followups);
+    render(app, &AppController::guard(ctl));
 }
 
 /// The explicit lock: the app menu's Lock (⌘L), the toolbar's Lock button and the menu bar icon's
@@ -237,6 +249,7 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     install_detail_callbacks(app, &link);
     install_edit_callbacks(app, &link);
     install_secret_callbacks(app, &link);
+    install_file_callbacks(app, ctl, rt);
     install_pairing_callbacks(app, &link);
     install_scan_callbacks(app, ctl, rt);
     install_join_confirm_callbacks(app, ctl, rt);
@@ -672,25 +685,6 @@ fn install_detail_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move || link.call(AppController::dismiss_lost_version)
     });
-    // Task 7: the save panel first (modal, on the UI thread, with no guard held); the
-    // controller gets the path (R62). The field's name is the file name it proposes.
-    detail.on_save_file({
-        let link = link.clone();
-        move |field, label| {
-            // A due lock opens no panel (its modal loop holds the checks back).
-            if link.idle_check_locks() {
-                return;
-            }
-            let chosen = rfd::FileDialog::new()
-                .set_file_name(label.as_str())
-                .save_file();
-            link.modal_panel_closed();
-            let Some(path) = chosen else {
-                return;
-            };
-            link.call(|ctl, rt| AppController::secret_save_file(ctl, rt, &field, path));
-        }
-    });
     // Every second while a one-time code shows: only the code is written, not the window (a
     // full render compares every list row).
     detail.on_totp_tick({
@@ -777,7 +771,8 @@ fn install_edit_callbacks(app: &AppWindow, link: &Link) {
 /// The callbacks of the Secret form (`SecretEditState`, Task 7). The form lives in the controller
 /// (`controller/secret.rs`), so each edit goes there at once; the typing renders only the form
 /// (`Link::change_form`). The open panel (`rfd`, modal, on the UI thread) shows with no guard
-/// held, after the field's target is taken (R62): its bytes land only in that field.
+/// held, after the field's target is taken (R62): its bytes land only in that field
+/// (`install_file_callbacks`).
 fn install_secret_callbacks(app: &AppWindow, link: &Link) {
     let state = app.global::<SecretEditState>();
     let index = |i: i32| usize::try_from(i).ok();
@@ -834,6 +829,40 @@ fn install_secret_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move || link.change(AppController::secret_toggle_confirm)
     });
+}
+
+/// The callbacks that open a modal panel (`rfd`, on the UI thread, with no guard held): "Save to
+/// file" of the detail, and "Add file field…" and "Load from file…" of a Secret form (Task 7).
+/// Each runs the idle check first: a due lock opens no panel (its modal loop holds the checks
+/// back). Public and generic for the snapshot harness, which installs them on a real controller.
+pub fn install_file_callbacks<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+) {
+    let link = Link {
+        app: app.as_weak(),
+        ctl: Arc::downgrade(ctl),
+        rt: rt.clone(),
+    };
+    // The save panel first; the controller gets the path (R62). The field's name is the file
+    // name it proposes.
+    app.global::<DetailState>().on_save_file({
+        let link = link.clone();
+        move |field, label| {
+            // A due lock opens no panel (its modal loop holds the checks back).
+            if link.idle_check_locks() {
+                return;
+            }
+            let chosen = save_panel(label.as_str());
+            link.modal_panel_closed();
+            let Some(path) = chosen else {
+                return;
+            };
+            link.call(|ctl, rt| AppController::secret_save_file(ctl, rt, &field, path));
+        }
+    });
+    let state = app.global::<SecretEditState>();
     // "Add file field…": the field first, then the panel for it (the new field is the last); a
     // cancelled panel removes the field again (R80).
     state.on_add_field({
@@ -854,14 +883,46 @@ fn install_secret_callbacks(app: &AppWindow, link: &Link) {
             }
         }
     });
-    state.on_load_file({
-        let link = link.clone();
-        move |i| {
-            if let Some(i) = index(i) {
-                link.load_file(|c| c.file_target(i), |_, _| Vec::new());
-            }
+    state.on_load_file(move |i| {
+        if let Ok(i) = usize::try_from(i) {
+            link.load_file(|c| c.file_target(i), |_, _| Vec::new());
         }
     });
+}
+
+/// The openings of a modal panel in a test build (`panels_opened`).
+#[cfg(feature = "test-seams")]
+static PANELS_OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// The modal panels that this test build has opened: a test build (the `test-seams` feature,
+/// R183) opens no real panel; each opening counts here and chooses nothing.
+#[cfg(feature = "test-seams")]
+pub fn panels_opened() -> u64 {
+    PANELS_OPENED.load(Ordering::SeqCst)
+}
+
+/// The save panel (modal), with the file name `name` proposed: the path chosen, or none. A test
+/// build opens none (`panels_opened`).
+fn save_panel(name: &str) -> Option<PathBuf> {
+    #[cfg(feature = "test-seams")]
+    {
+        let _ = name;
+        PANELS_OPENED.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+    #[cfg(not(feature = "test-seams"))]
+    rfd::FileDialog::new().set_file_name(name).save_file()
+}
+
+/// The open panel (modal): the file chosen, or none. A test build opens none (`panels_opened`).
+fn open_panel() -> Option<PathBuf> {
+    #[cfg(feature = "test-seams")]
+    {
+        PANELS_OPENED.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+    #[cfg(not(feature = "test-seams"))]
+    rfd::FileDialog::new().pick_file()
 }
 
 /// R71: the item of a drag payload. Only the exact key of a list row counts, `<vault hex>:<entry
@@ -972,7 +1033,7 @@ impl<T: Transport> Link<T> {
         let Some(target) = target(&mut AppController::guard(&ctl)) else {
             return;
         };
-        let chosen = rfd::FileDialog::new().pick_file();
+        let chosen = open_panel();
         self.modal_panel_closed();
         match chosen {
             Some(path) => {
