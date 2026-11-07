@@ -100,9 +100,9 @@ pub type ChangeHook = Arc<dyn Fn() + Send + Sync>;
 /// The toast of a core call that panicked (R22).
 const PANIC_TOAST: &str = "Something went wrong. Try again.";
 
-/// What waits for the idle check before an explicit show of the window (`check_idle_then`): it runs
-/// on the UI thread, with no guard held.
-pub type IdleWaiter = Box<dyn FnOnce() + Send>;
+/// The period of the idle check (R121): the bridge's timer. A gap of twice this between two
+/// checks is a missed check (`settings.rs`).
+pub const IDLE_CHECK: Duration = Duration::from_secs(15);
 
 /// The type of an absent `finish` (`dispatch_blocking_finally`).
 type Finish<C> = fn(&mut C) -> Vec<Followup>;
@@ -139,10 +139,6 @@ pub struct AppController<T: Transport> {
     /// its lock count. Only in test builds (R183).
     #[cfg(feature = "test-seams")]
     unlock_gate: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    /// R137, R140: the completion that sets it (an idle tick's `finish`, which `apply` clears when
-    /// the tick locks) changed nothing that shows: `complete` skips the change hook (the render)
-    /// once, also for a stale completion.
-    no_render: bool,
     /// The timers of the main window (R33, R34): `Timing::DEFAULT`; tests make them short.
     timing: Timing,
     /// The reads of the list models, one at a time each (`vaults.rs`). They end in any session.
@@ -216,19 +212,14 @@ pub struct AppController<T: Transport> {
     auto_lock_reads: u64,
     /// R124: a set of the auto-lock runs (one at a time, in any session).
     auto_lock_saving: bool,
-    /// R130: a read of the idle tick runs (one at a time, in any session).
-    idle_read: bool,
+    /// The cached auto-lock minutes (0 is Never) of the idle check (`settings.rs`): the start read,
+    /// the Settings sheet's read and a set fill it; 15 (the core default) before the start read and
+    /// after a read error. Not session state.
+    auto_lock_minutes: u32,
     /// The observation record of the idle check (`settings.rs`): the monotonic time and the idle
     /// time of the previous observation of the unlocked interval. Seeded at an unlock, kept over a
     /// new session while unlocked, cleared by a lock and at quit. Not session state.
     idle_record: Option<(Instant, u64)>,
-    /// The explicit shows of the window that wait for the idle read that runs
-    /// (`check_idle_then`); its completion releases them (`Followup::IdleWaiters`).
-    idle_waiters: Vec<IdleWaiter>,
-    /// The idle read that runs (or ran last): its session, and the time and idle time of its
-    /// check; and whether its `apply` decided (`settings.rs`, `release_idle_waiters`).
-    idle_pending: Option<(Epoch, Instant, u64)>,
-    idle_decided: bool,
     /// R125: the number of the last change of the master password started. Never reset.
     password_serial: u64,
     /// The calls of `after_password_change` (tests).
@@ -274,9 +265,6 @@ pub struct AppController<T: Transport> {
     touch_id_reads_started: u64,
     touch_id_reads: u64,
     touch_id_ends: u64,
-    /// The reads of the idle tick started and ended (tests).
-    idle_reads: u64,
-    idle_reads_ended: u64,
     /// "Keep running in the menu bar when the window closes" (`window.rs`): the cache of the
     /// device setting. Not session state (R13).
     keep_running: window::KeepRunning,
@@ -334,9 +322,6 @@ pub enum Followup {
     TouchIdStatus,
     /// Task 12 (R145): the automatic Touch ID attempt of the lock screen.
     TouchIdUnlock,
-    /// The explicit shows of the window that waited for an idle read (`check_idle_then`), after
-    /// its completion: shown after a decision, checked again after a stale one.
-    IdleWaiters,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -683,7 +668,6 @@ impl<T: Transport> AppController<T> {
             lan_grace_starts: 0,
             #[cfg(feature = "test-seams")]
             clock_offset: Duration::ZERO,
-            no_render: false,
             timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),
             status_events: 0,
@@ -716,11 +700,8 @@ impl<T: Transport> AppController<T> {
             scan_serial: 0,
             auto_lock_reads: 0,
             auto_lock_saving: false,
-            idle_read: false,
+            auto_lock_minutes: AUTO_LOCK_DEFAULT,
             idle_record: None,
-            idle_waiters: Vec::new(),
-            idle_pending: None,
-            idle_decided: false,
             password_serial: 0,
             password_changes: 0,
             reenrol_pending: false,
@@ -738,8 +719,6 @@ impl<T: Transport> AppController<T> {
             touch_id_reads_started: 0,
             touch_id_reads: 0,
             touch_id_ends: 0,
-            idle_reads: 0,
-            idle_reads_ended: 0,
             keep_running: window::KeepRunning::default(),
             ui: UiState::new(page),
         }
@@ -1105,10 +1084,8 @@ impl<T: Transport> AppController<T> {
         let mut followups = finish.map_or_else(Vec::new, |finish| finish(&mut c));
         if c.epoch != epoch {
             // A stale result: dropped here, before any update. Only `finish` may have changed
-            // the state; then the UI renders it (R137, R140: not when the `finish` changed
-            // nothing that shows, an idle tick's).
-            let quiet = std::mem::take(&mut c.no_render);
-            let hook = c.on_change.clone().filter(|_| finished && !quiet);
+            // the state; then the UI renders it.
+            let hook = c.on_change.clone().filter(|_| finished);
             drop(c);
             drop(result);
             Self::run_followups(ctl, rt, followups);
@@ -1122,17 +1099,10 @@ impl<T: Transport> AppController<T> {
             None => {
                 c.ui.busy = false;
                 c.ui.toast = Some(PANIC_TOAST.into());
-                // The toast shows.
-                c.no_render = false;
                 Vec::new()
             }
         });
-        // R137: a completion that changed nothing that shows (an idle tick that did not lock).
-        let hook = if std::mem::take(&mut c.no_render) {
-            None
-        } else {
-            c.on_change.clone()
-        };
+        let hook = c.on_change.clone();
         drop(c);
         Self::run_followups(ctl, rt, followups);
         if let Some(hook) = hook {
@@ -1173,7 +1143,6 @@ impl<T: Transport> AppController<T> {
                 Followup::Devices => Self::load_devices(this, rt),
                 Followup::TouchIdStatus => Self::read_touch_id(this, rt),
                 Followup::TouchIdUnlock => Self::unlock_touch_id(this, rt),
-                Followup::IdleWaiters => Self::release_idle_waiters(this, rt),
                 Followup::Attention => {
                     let hook = Self::guard(this).on_attention.clone();
                     if let Some(hook) = hook {

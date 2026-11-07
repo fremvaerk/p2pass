@@ -17,7 +17,7 @@ pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use p2pass_net_iroh::IrohTransport;
 use slint::{ComponentHandle, DataTransfer, Model, ModelRc, SharedString, VecModel};
@@ -26,9 +26,10 @@ use zeroize::Zeroizing;
 use crate::controller::{
     AppController, Banner, BannerAction, CONFIRM_LINE, CardForm, DetailVm, EditForm, EntryRow,
     FieldRow, FieldValueForm, FileTarget, FolderChoice, Followup, GeneralVm, GeneratorOptions,
-    IdentityForm, InviteVm, JoinConfirmVm, JoinVm, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm,
-    MainVm, NEW_ITEM_KINDS, NoticeVm, Page, PasskeyForm, RowKey, SecretFieldForm, SettingsSection,
-    SettingsVm, SidebarRow, SshKeyForm, TotpVm, unix_now, unix_now_ms,
+    IDLE_CHECK, IdentityForm, InviteVm, JoinConfirmVm, JoinVm, KindForm,
+    LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, NoticeVm, Page, PasskeyForm,
+    RowKey, SecretFieldForm, SettingsSection, SettingsVm, SidebarRow, SshKeyForm, TotpVm, unix_now,
+    unix_now_ms,
 };
 use crate::core_api::{EntryId, JoinRequestId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
@@ -39,9 +40,6 @@ use crate::{
 };
 
 type Ctl = AppController<IrohTransport>;
-
-/// The period of the idle check (R121).
-const IDLE_CHECK: Duration = Duration::from_secs(15);
 
 /// What `install` starts that lives as long as the window: the 15 s idle check (R121). Keep it
 /// until the event loop ends; dropping it stops the check.
@@ -102,16 +100,15 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     // The close button, and the menu bar icon (`tray.rs`).
     tray::install_close_handler(app, &ctl);
     tray::install_status_item(app, &ctl, &rt);
-    // R121, R130: the idle check, for the app's life. A lock comes from the completion of its
-    // settings read, which renders through the change hook.
+    // R121: the idle check, for the app's life. It decides at once (the cached minutes); a lock
+    // renders through the change hook.
     let idle = slint::Timer::default();
     idle.start(slint::TimerMode::Repeated, IDLE_CHECK, {
         let ctl = Arc::downgrade(&ctl);
-        let rt = rt.clone();
         move || {
             if let Some(ctl) = ctl.upgrade() {
                 let idle_secs = crate::platform::idle::system_idle_secs();
-                AppController::on_idle_tick(&ctl, &rt, idle_secs);
+                AppController::on_idle_tick(&ctl, idle_secs);
             }
         }
     });
@@ -167,7 +164,12 @@ fn activation_hook<T: Transport + 'static>(
         let ticket = tray::activation_ticket();
         let _ = app.upgrade_in_event_loop(move |app| {
             if let Some(ctl) = ctl.upgrade() {
-                tray::show_if_hidden(&app, &ctl, &rt, ticket);
+                // Every activation (⌘Tab, a click on a covered window, the Dock) checks the idle
+                // time; a show of the hidden window checks it before it shows.
+                if !tray::show_if_hidden(&app, &ctl, ticket) {
+                    let idle_secs = crate::platform::idle::system_idle_secs();
+                    AppController::on_idle_tick(&ctl, idle_secs);
+                }
                 let followups = AppController::guard(&ctl).on_app_activated();
                 AppController::run_followups(&ctl, &rt, followups);
                 render(&app, &AppController::guard(&ctl));
@@ -675,6 +677,10 @@ fn install_detail_callbacks(app: &AppWindow, link: &Link) {
     detail.on_save_file({
         let link = link.clone();
         move |field, label| {
+            // A due lock opens no panel (its modal loop holds the checks back).
+            if link.idle_check_locks() {
+                return;
+            }
             let chosen = rfd::FileDialog::new()
                 .set_file_name(label.as_str())
                 .save_file();
@@ -931,6 +937,15 @@ impl<T: Transport> Link<T> {
         }
     }
 
+    /// The idle check before a modal panel (open, save) opens: true when it locked (then no panel
+    /// opens; the check rendered the lock screen).
+    fn idle_check_locks(&self) -> bool {
+        self.ctl.upgrade().is_some_and(|ctl| {
+            let idle_secs = crate::platform::idle::system_idle_secs();
+            AppController::on_idle_tick(&ctl, idle_secs)
+        })
+    }
+
     /// A modal panel (open, save) has closed: no idle check ran while it was open, and the user was
     /// working in it, so the idle check's record starts again now (`modal_panel_closed`).
     fn modal_panel_closed(&self) {
@@ -947,6 +962,10 @@ impl<T: Transport> Link<T> {
         target: impl FnOnce(&mut AppController<T>) -> Option<FileTarget>,
         cancelled: impl FnOnce(&mut AppController<T>, FileTarget) -> Vec<Followup>,
     ) {
+        // A due lock opens no panel (its modal loop holds the checks back).
+        if self.idle_check_locks() {
+            return;
+        }
         let Some(ctl) = self.ctl.upgrade() else {
             return;
         };

@@ -4,10 +4,10 @@
 //! `SettingsApi::keep_running_on_close`, default on). On, the close button hides the window and
 //! p2pass keeps running (sync too, ADR 0009); off, it quits. The controller caches the value: the
 //! bridge's close handler reads only the cache ([`AppController::close_action`]), never the store.
-//! The cache is the default (on) until the start read ends ([`AppController::start_keep_running_read`],
-//! once at the app start, on the blocking pool: R23, no store read on the UI thread). A read that
-//! fails keeps the default and prints a stderr line, as the auto-lock keeps 15 minutes after a read
-//! error (R121, R85).
+//! The cache is the default (on) until the start read ends ([`AppController::start_settings_read`],
+//! once at the app start, on the blocking pool: R23, no store read on the UI thread; it reads the
+//! auto-lock minutes for their cache too, `settings.rs`). A read that fails keeps the default and
+//! prints a stderr line, as the auto-lock keeps 15 minutes after a read error (R121, R85).
 //!
 //! R13: the value is a device setting, not session state. The cache and its flags are controller
 //! fields outside `UiState`, which `new_session()` does not touch. The start read and the set of
@@ -132,9 +132,10 @@ impl<T: Transport> AppController<T> {
         (k.on, k.known && !k.saving)
     }
 
-    /// The start read (once, at the app start): the stored value into the cache, on the blocking
-    /// pool. Its `finish` stores it, in any session (R13).
-    pub fn start_keep_running_read(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+    /// The start read of the device settings (once, at the app start): "Keep running…" and the
+    /// auto-lock minutes into their caches, in one call on the blocking pool. Its `finish` stores
+    /// them, in any session (R13).
+    pub fn start_settings_read(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let core = Self::guard(this).node.core().clone();
         let read = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&read);
@@ -142,14 +143,20 @@ impl<T: Transport> AppController<T> {
             this,
             rt,
             move || {
-                *slot.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(core.settings().keep_running_on_close());
+                let settings = core.settings();
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((
+                    settings.keep_running_on_close(),
+                    settings.auto_lock_minutes(),
+                ));
             },
             move |c| {
                 c.keep_running.known = true;
-                // `None` after a panic: the default stays.
-                if let Some(result) = read.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                    c.keep_running.on = stored_or_default(result);
+                // `None` after a panic: the defaults stay.
+                if let Some((keep_running, auto_lock)) =
+                    read.lock().unwrap_or_else(PoisonError::into_inner).take()
+                {
+                    c.keep_running.on = stored_or_default(keep_running);
+                    c.cache_auto_lock(auto_lock);
                 }
                 Vec::new()
             },

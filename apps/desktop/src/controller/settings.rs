@@ -4,34 +4,41 @@
 //! "Settings…" open the sheet on it) and "Devices" (`devices.rs`). It opens only on the main
 //! window with no other sheet and no dialog open (R123), and a new session empties it (R50).
 //!
-//! Auto-lock (R121, R130). There is no cached value: the 15 s tick (`on_idle_tick`), only on the
-//! main window while core is unlocked, reads the stored minutes on the blocking pool, and its
-//! completion locks through [`AppController::lock`] when `should_lock` holds, core is still
-//! unlocked and the session is the same (R13). A read error gives 15, the core default, and a
-//! stderr line (R85). Below 60 s of idle time no stored value can lock, so the tick reads nothing
-//! then. One read at a time. While locked the tick does nothing (R16): a `lock()` then would
-//! cancel an unlock in progress; only an explicit lock (the menu's Lock, ⌘L) or the system sleep
-//! does that. The system sleep (`on_system_sleep`, R122, R135) is exactly ⌘L.
+//! Auto-lock (R121). The auto-lock minutes are a cache of the device setting (not session state:
+//! a lock or a new session does not touch it): the start read fills it (`start_settings_read`,
+//! with "Keep running…", `window.rs`), and so do the Settings sheet's read and a set of the picker.
+//! Until the start read ends, and after a read error, it is 15, the core default (with a stderr
+//! line, R85). The idle check ([`AppController::on_idle_tick`]: the 15 s tick, before a modal panel
+//! opens, on every activation of the app, and before an explicit show of the window) decides at
+//! once, under the guard, with no store read: only on the main window while core is unlocked, it
+//! locks through [`AppController::lock`] when `should_lock` holds for the idle stretch below.
+//! While locked it does nothing (R16): a `lock()` then would cancel an unlock in progress; only an
+//! explicit lock (the menu's Lock, ⌘L) or the system sleep does that. The system sleep
+//! (`on_system_sleep`, R122, R135) is exactly ⌘L. Only a check that locks renders (R137).
 //!
-//! A missed interval (the menu bar fix rounds, 2026-11-07). The idle time of macOS gives only the
-//! time since the newest input, so when checks are held back (App Nap while the window is hidden,
-//! a busy main thread), a late check alone cannot tell whether the user was away long enough in
-//! between. The controller keeps an observation record of the unlocked interval: (`t0`, `I0`),
-//! the monotonic time and the idle time of the previous observation. An unlock seeds it (the time
-//! of the unlock, idle 0); it stays over an event lag (R14) and any other new session while the
-//! vault stays unlocked; a lock and the quit clear it. A check at `t` with idle `I` judges the
-//! larger of `I` and `I0 + (t - t0) - I`: the longest idle stretch that can have ended between the
-//! two observations (exact when there was one input in between, an upper bound otherwise), and
-//! locks when that reaches the auto-lock time (auto-lock off never locks); then the record is
-//! (`t`, `I`), only once the read of the stored minutes has decided: a completion that decides
-//! nothing (stale, or a panic) leaves the older record (fail closed), and a show of the window
-//! that waits for it does not run with no decision. On-time checks (15 s) with input in between
-//! never reach it. The monotonic clock
-//! (`Instant`) does not advance while the Mac sleeps, so a sleep adds nothing; the sleep locks by
-//! itself (R122). A modal open or save panel (`rfd`) runs its modal loop inside the event handler,
-//! so no check runs while it is open: when it closes, the record starts again from that moment
-//! (`modal_panel_closed`), as the user was working in it. Known limit: a user who leaves the Mac
-//! with such a panel open is not covered (as before this rule), until the panel closes.
+//! The idle stretch and a missed check (the menu bar fix rounds, 2026-11-07). The idle time of
+//! macOS gives only the time since the newest input, so when checks are held back (App Nap while
+//! the window is hidden, a busy main thread), a late check alone cannot tell whether the user was
+//! away long enough in between. The controller keeps an observation record of the unlocked
+//! interval: (`t0`, `I0`), the monotonic time and the idle time of the previous check. The UI's
+//! handling of an unlock seeds it (`enter_main`: the time then, idle 0); it stays over an event
+//! lag (R14) and any other new session while the vault stays unlocked; a lock and the quit clear
+//! it. A check at `t` with idle `I` judges `I` when it came on time (`t - t0` below
+//! 2 × [`IDLE_CHECK`], 30 s: the R121 rule), and the larger of `I` and `I0 + (t - t0) - I` when a
+//! check was missed (30 s or more): that is the longest idle stretch that can have ended between
+//! the two checks (exact with one input in between, an upper bound with more; a false lock after a
+//! missed check is the safe side). It locks when that reaches the auto-lock time (auto-lock off
+//! never locks); else the record becomes (`t`, `I`). The sums saturate (an infinite idle time is
+//! `u64::MAX`). The monotonic clock (`Instant`) does not advance while the Mac sleeps, so a sleep
+//! adds nothing; the sleep locks by itself (R122). A modal open or save panel (`rfd`) runs its
+//! modal loop inside the event handler, so no check runs while it is open: the check runs before
+//! it opens (a due lock opens no panel), and when it closes the record starts again from that
+//! moment (`modal_panel_closed`), as the user was working in it.
+//!
+//! Accepted residuals: the record is seeded when the UI handles the unlock, not at the core's
+//! unlock instant (the unlock is a user action at the Mac; a delivery delay of the auto-lock time
+//! is not realistic); and a user who leaves the Mac with an open or save panel open is not covered
+//! until the panel closes.
 //!
 //! General (R124, R125). The auto-lock picker offers 1, 5, 15, 30 and 60 minutes and Never (0); a
 //! stored value outside that list is one more choice, "{n} minutes", so the picker never shows a
@@ -72,7 +79,7 @@ use zeroize::Zeroizing;
 
 use super::devices::{DeviceRowVm, VaultMembers};
 use super::lock::{REENROL_OFFER, SETUP_EMPTY, SETUP_MISMATCH, WRONG_PASSWORD, stamped_status};
-use super::{AppController, Followup, IdleWaiter, Page};
+use super::{AppController, Followup, IDLE_CHECK, Page};
 use crate::core_api::{BiometricStatus, Error, LockState, Result, Transport};
 use crate::runtime::RtHandle;
 
@@ -234,7 +241,7 @@ pub struct SettingsVm {
 
 /// The stored auto-lock minutes, or 15 (the core default) with a stderr line when they do not read
 /// (R121, R85).
-fn stored_or_default(result: Result<u32>) -> u32 {
+pub(super) fn stored_or_default(result: Result<u32>) -> u32 {
     result.unwrap_or_else(|e| {
         eprintln!(
             "p2pass-desktop: could not read the auto-lock setting ({e}); {AUTO_LOCK_DEFAULT} \
@@ -404,164 +411,71 @@ impl<T: Transport> AppController<T> {
 
     // -------------------------------------------------------------------------- auto-lock
 
-    /// The 15 s tick (R121, R130): `idle_secs` since the last input of the user (macOS). The idle
-    /// check of the timer; [`AppController::check_idle_then`] runs the same check before an
-    /// explicit show of the window.
-    pub fn on_idle_tick(this: &Arc<Mutex<Self>>, rt: &RtHandle, idle_secs: u64) {
-        Self::idle_check(this, rt, idle_secs, None);
+    /// The idle check, with `idle_secs` since the last input of the user (macOS): the 15 s tick
+    /// (R121), the check before a modal panel opens and the check on every activation of the app.
+    /// It decides at once under the guard ([`AppController::idle_check`]); a check that locks renders
+    /// (the change hook, with no guard held; R137: only such a check renders). True when it locked.
+    pub fn on_idle_tick(this: &Arc<Mutex<Self>>, idle_secs: u64) -> bool {
+        let (locked, hook) = {
+            let mut c = Self::guard(this);
+            let locked = c.idle_check(idle_secs);
+            (locked, c.on_change.clone().filter(|_| locked))
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        locked
     }
 
     /// The idle check before an explicit show of the window (the menu bar icon, "Open main window",
     /// "Unlock", a start of p2pass or another activation while the close button has the window
-    /// hidden): the check of the timer, and `then` on the UI thread when it has ended. At once
-    /// when it needs no read; else after the read's completion has locked (or not), so a due lock
-    /// comes before the window shows vault content. `then` runs as a followup, with no guard held.
-    pub fn check_idle_then(
-        this: &Arc<Mutex<Self>>,
-        rt: &RtHandle,
-        idle_secs: u64,
-        then: IdleWaiter,
-    ) {
-        Self::idle_check(this, rt, idle_secs, Some(then));
+    /// hidden): [`AppController::on_idle_tick`], then `then`, with no guard held. A due lock comes
+    /// before the window shows vault content.
+    pub fn check_idle_then(this: &Arc<Mutex<Self>>, idle_secs: u64, then: impl FnOnce()) {
+        let _ = Self::on_idle_tick(this, idle_secs);
+        then();
     }
 
-    /// The idle check (R121, R130, and the missed interval of the module doc). Only on the main
-    /// window while core is unlocked. With the observation record (`t0`, `I0`) and this check at
-    /// `t` with idle `I`, the longest idle stretch to judge is the larger of `I` and
-    /// `I0 + (t - t0) - I`. Below 60 s of it (no setting locks sooner) the record becomes (`t`,
-    /// `I`) at once. Else it reads the stored minutes on the blocking pool, one read at a time, and
-    /// leaves the record as it is: the read's `apply` decides (it locks through `lock()` when
-    /// `should_lock` holds, the page is still the main window and core is still unlocked) and only
-    /// then makes (`t`, `I`) the record (while one runs, and unless a newer one replaced it: a
-    /// modal panel). A completion whose `apply` is skipped (stale: a new session, an event lag, came
-    /// while it ran; or a panic) decides nothing and leaves the older record, so the next check
-    /// still finds the missed interval (fail closed).
-    ///
-    /// A check that finds a read running records nothing (the next one measures from the older
-    /// record: still an upper bound), and its `then` joins that read: it uses that read's decision
-    /// (the read started a few milliseconds earlier, from the same record). The shows that wait run
-    /// only after a decision ([`AppController::release_idle_waiters`]).
-    fn idle_check(
-        this: &Arc<Mutex<Self>>,
-        rt: &RtHandle,
-        idle_secs: u64,
-        mut then: Option<IdleWaiter>,
-    ) {
-        let read = {
-            let mut c = Self::guard(this);
-            let unlocked = c.node.core().lock_state() == LockState::Unlocked;
-            if !unlocked {
-                c.idle_record = None;
-            }
-            if c.idle_read {
-                c.idle_waiters.extend(then.take());
-                None
-            } else if c.ui.page != Page::Main || !unlocked {
-                None
-            } else {
-                let now = c.monotonic_now();
-                let missed_secs = c.idle_record.map_or(0, |(then_at, then_idle)| {
-                    (then_idle + now.saturating_duration_since(then_at).as_secs())
-                        .saturating_sub(idle_secs)
-                });
-                let longest_secs = idle_secs.max(missed_secs);
-                if longest_secs < 60 {
-                    c.idle_record = Some((now, idle_secs));
-                    None
-                } else {
-                    c.idle_read = true;
-                    c.idle_reads += 1;
-                    c.idle_decided = false;
-                    c.idle_pending = Some((c.epoch, now, idle_secs));
-                    c.idle_waiters.extend(then.take());
-                    Some((c.node.core().clone(), now, longest_secs))
-                }
-            }
-        };
-        let Some((core, now, longest_secs)) = read else {
-            if let Some(then) = then {
-                then();
-            }
-            return;
-        };
-        Self::dispatch_blocking_finally(
-            this,
-            rt,
-            move || core.settings().auto_lock_minutes(),
-            |c| {
-                c.idle_read = false;
-                c.idle_reads_ended += 1;
-                // R137, R140: nothing that shows changed; a stale tick (its `apply` skipped)
-                // renders nothing either.
-                c.no_render = true;
-                // The shows that wait for this check: after `apply` (its decision), as followups.
-                if c.idle_waiters.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Followup::IdleWaiters]
-                }
-            },
-            move |c, result| {
-                let minutes = stored_or_default(result);
-                c.idle_decided = true;
-                // R137: only a tick that locked renders.
-                if c.lock_when_unlocked(|| should_lock(longest_secs, minutes)) {
-                    c.no_render = false;
-                }
-                // The decision ran: this observation becomes the record (a lock cleared it).
-                if c.idle_record.is_some_and(|(then_at, _)| then_at <= now) {
-                    c.idle_record = Some((now, idle_secs));
-                }
-                Vec::new()
-            },
-        );
-    }
-
-    /// `Followup::IdleWaiters`, after the completion of an idle read (`apply` has run or was
-    /// skipped). After a decision the shows run (a due lock has run first). After a stale
-    /// completion (a new session while the read ran) the idle check runs again for them, under the
-    /// current session: a new decision comes first. Its idle time is the stale check's, plus the
-    /// time since it (no input assumed: a few milliseconds). After a panic of the read (the same
-    /// session, no decision) they are dropped, with a stderr line: the window does not show, and a
-    /// new click asks again (fail closed, and no loop of reads that panic).
-    pub(super) fn release_idle_waiters(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        enum Next {
-            Show,
-            CheckAgain(u64),
-            Drop,
+    /// The decision of the idle check (module doc): only on the main window while core is unlocked
+    /// (a check that finds core not unlocked clears the record); the stretch is `I`, or after a
+    /// missed check the larger of `I` and `I0 + gap - I`; `lock()` when `should_lock` holds for it
+    /// with the cached minutes, else the record becomes (`t`, `I`). True when it locked.
+    fn idle_check(&mut self, idle_secs: u64) -> bool {
+        if self.node.core().lock_state() != LockState::Unlocked {
+            self.idle_record = None;
+            return false;
         }
-        let (waiters, next) = {
-            let mut c = Self::guard(this);
-            let waiters = std::mem::take(&mut c.idle_waiters);
-            let pending = c.idle_pending.take();
-            let next = match pending {
-                _ if c.idle_decided => Next::Show,
-                Some((epoch, at, idle_secs)) if epoch != c.epoch => {
-                    let since = c.monotonic_now().saturating_duration_since(at).as_secs();
-                    Next::CheckAgain(idle_secs + since)
-                }
-                _ => Next::Drop,
-            };
-            (waiters, next)
-        };
-        match next {
-            Next::Show => waiters.into_iter().for_each(|show| show()),
-            Next::CheckAgain(idle_secs) => {
-                for show in waiters {
-                    Self::idle_check(this, rt, idle_secs, Some(show));
+        if self.ui.page != Page::Main {
+            return false;
+        }
+        let now = self.monotonic_now();
+        let stretch_secs = match self.idle_record {
+            Some((then_at, then_idle)) => {
+                let gap = now.saturating_duration_since(then_at);
+                if gap >= 2 * IDLE_CHECK {
+                    let missed = then_idle
+                        .saturating_add(gap.as_secs())
+                        .saturating_sub(idle_secs);
+                    idle_secs.max(missed)
+                } else {
+                    idle_secs
                 }
             }
-            Next::Drop => eprintln!(
-                "p2pass-desktop: the idle check before a show of the window ended with no \
-                 decision; the window does not show"
-            ),
+            None => idle_secs,
+        };
+        let minutes = self.auto_lock_minutes;
+        if self.lock_when_unlocked(|| should_lock(stretch_secs, minutes)) {
+            return true;
         }
+        self.idle_record = Some((now, idle_secs));
+        false
     }
 
     /// A modal panel (the open and save panels of a Secret's files, `rfd`) has closed, with
     /// `idle_secs` of idle time now. The panel's modal loop runs inside the event handler, so no
     /// check ran while it was open; the user was working in it, so its time is not a missed
-    /// interval: the record starts again here (only while there is one: unlocked).
+    /// interval: the record starts again here (only while there is one: unlocked). The check before
+    /// the panel opened judged the time before it.
     pub fn modal_panel_closed(&mut self, idle_secs: u64) {
         if self.idle_record.is_some() {
             self.idle_record = Some((self.monotonic_now(), idle_secs));
@@ -581,14 +495,14 @@ impl<T: Transport> AppController<T> {
         self.idle_record = None;
     }
 
-    /// The reads of the idle tick started so far (tests).
-    pub fn idle_reads(&self) -> u64 {
-        self.idle_reads
+    /// The cached auto-lock minutes (0 is Never) that the idle check uses.
+    pub fn auto_lock_minutes(&self) -> u32 {
+        self.auto_lock_minutes
     }
 
-    /// The reads of the idle tick that have ended, in any session (tests settle on them).
-    pub fn idle_reads_ended(&self) -> u64 {
-        self.idle_reads_ended
+    /// The stored minutes, or the default after a read error (with a stderr line), into the cache.
+    pub(super) fn cache_auto_lock(&mut self, result: Result<u32>) {
+        self.auto_lock_minutes = stored_or_default(result);
     }
 
     /// The Mac goes to sleep (R122, R135; spec §7: auto-lock on system sleep): exactly ⌘L,
@@ -621,7 +535,7 @@ impl<T: Transport> AppController<T> {
     }
 
     /// The picker's read of the stored minutes (R130), when the sheet opens: on the blocking
-    /// pool; the newest read applies.
+    /// pool; the newest read applies. It refreshes the cache too.
     fn read_auto_lock(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let (core, token) = {
             let mut c = Self::guard(this);
@@ -644,9 +558,11 @@ impl<T: Transport> AppController<T> {
         );
     }
 
-    /// The stored minutes of read `token` into the picker, if it is still the newest read.
+    /// The stored minutes of read `token` into the cache, and into the picker if it is still the
+    /// newest read.
     fn show_stored_auto_lock(&mut self, token: u64, result: Result<u32>) {
-        let minutes = stored_or_default(result);
+        self.cache_auto_lock(result);
+        let minutes = self.auto_lock_minutes;
         if let Some(sheet) = self
             .ui
             .settings
@@ -659,7 +575,8 @@ impl<T: Transport> AppController<T> {
 
     /// A pick of the auto-lock picker (R124): `minutes` (0 is Never) into the store and read
     /// back, in one call on the blocking pool, one set at a time (also across sessions). A
-    /// failure says so; the picker shows the value read back, which is the stored one.
+    /// failure says so; the picker shows the value read back, which is the stored one. The value
+    /// read back goes into the cache in any session (`finish`, R13: a device setting).
     pub fn set_auto_lock(this: &Arc<Mutex<Self>>, rt: &RtHandle, minutes: u32) {
         let (core, token) = {
             let mut guard = Self::guard(this);
@@ -682,18 +599,28 @@ impl<T: Transport> AppController<T> {
             c.auto_lock_saving = true;
             (c.node.core().clone(), c.auto_lock_reads)
         };
+        let read_back = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&read_back);
         Self::dispatch_blocking_finally(
             this,
             rt,
             move || {
                 let settings = core.settings();
-                (
-                    settings.set_auto_lock_minutes(minutes),
-                    settings.auto_lock_minutes(),
-                )
+                let set = settings.set_auto_lock_minutes(minutes);
+                let stored = settings.auto_lock_minutes();
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                    stored.as_ref().ok().copied();
+                (set, stored)
             },
-            |c| {
+            move |c| {
                 c.auto_lock_saving = false;
+                if let Some(stored) = read_back
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    c.auto_lock_minutes = stored;
+                }
                 Vec::new()
             },
             move |c, (set, stored)| {

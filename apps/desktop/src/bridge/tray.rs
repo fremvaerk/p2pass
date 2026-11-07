@@ -176,7 +176,7 @@ pub(super) fn install_status_item(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &R
                 let link = link.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) {
-                        request_show(&app, &ctl, &link.rt);
+                        request_show(&app, &ctl);
                     }
                 });
             }
@@ -195,29 +195,14 @@ pub(super) fn install_status_item(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &R
     });
 }
 
-/// An explicit show of the window: the idle check first (`check_idle_then`), then, when it has
-/// ended (a due lock has run), a render and [`show_window`].
-fn request_show<T: Transport + 'static>(
-    app: &AppWindow,
-    ctl: &Arc<Mutex<AppController<T>>>,
-    rt: &RtHandle,
-) {
-    let (weak_app, weak_ctl) = (app.as_weak(), Arc::downgrade(ctl));
+/// An explicit show of the window: the idle check first (`check_idle_then`: a due lock runs at
+/// once), then a render and [`show_window`].
+fn request_show<T: Transport + 'static>(app: &AppWindow, ctl: &Arc<Mutex<AppController<T>>>) {
     let idle_secs = crate::platform::idle::system_idle_secs();
-    AppController::check_idle_then(
-        ctl,
-        rt,
-        idle_secs,
-        Box::new(move || {
-            let Some(app) = weak_app.upgrade() else {
-                return;
-            };
-            if let Some(ctl) = weak_ctl.upgrade() {
-                render(&app, &AppController::guard(&ctl));
-            }
-            show_window(&app);
-        }),
-    );
+    AppController::check_idle_then(ctl, idle_secs, || {
+        render(app, &AppController::guard(ctl));
+        show_window(app);
+    });
 }
 
 /// Opens the window and brings it to the front: the Dock icon, the app unhidden, the window (also
@@ -242,17 +227,19 @@ pub(super) fn activation_ticket() -> Option<u64> {
     MainThreadMarker::new().map(|_| HIDE.get().ticket())
 }
 
-/// The posted half of an activation (on the event loop): the window opens ([`request_show`]) when
-/// the close button hid it and has not hidden it again since the activation (`ticket`).
+/// The posted half of an activation (on the event loop): the window opens ([`request_show`], with
+/// its idle check) when the close button hid it and has not hidden it again since the activation
+/// (`ticket`). True when it did.
 pub(super) fn show_if_hidden<T: Transport + 'static>(
     app: &AppWindow,
     ctl: &Arc<Mutex<AppController<T>>>,
-    rt: &RtHandle,
     ticket: Option<u64>,
-) {
-    if ticket.is_some_and(|ticket| HIDE.get().still_hidden(ticket)) {
-        request_show(app, ctl, rt);
+) -> bool {
+    let show = ticket.is_some_and(|ticket| HIDE.get().still_hidden(ticket));
+    if show {
+        request_show(app, ctl);
     }
+    show
 }
 
 /// The app is about to become active (AppKit's will-become-active, on the main thread): while the

@@ -8268,17 +8268,22 @@ fn add_settled_unlocked(rig: &mut TestRig, name: &str) -> usize {
     rig.add_unlocked(name)
 }
 
-/// The 15 s tick of device `d` with `idle_secs` of idle time (R130). When it starts a read of the
-/// auto-lock minutes, it waits until that read has ended (and its lock, if any, has run). True
-/// when it started a read.
+/// The idle check of device `d` with `idle_secs` of idle time (the 15 s tick, R121): it decides at
+/// once with the cached minutes. True when it locked.
 fn tick(rig: &TestRig, d: usize, idle_secs: u64) -> bool {
-    let before = rig.guard(d).idle_reads();
-    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), idle_secs);
-    let started = rig.guard(d).idle_reads() > before;
-    if started {
-        rig.settle_on(d, |c| c.idle_reads_ended() == c.idle_reads(), WAIT);
-    }
-    started
+    AppController::on_idle_tick(rig.ctl(d), idle_secs)
+}
+
+/// Stores `minutes` for device `d` and fills the controller's cache through the Settings sheet's
+/// read (the sheet opens and closes again).
+fn set_minutes(rig: &TestRig, d: usize, minutes: u32) {
+    rig.core(d)
+        .settings()
+        .set_auto_lock_minutes(minutes)
+        .unwrap();
+    open_general(rig, d);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), minutes, "the cache");
+    rig.guard(d).close_settings();
 }
 
 /// Settings opened on device `d`, on its "General" section, with the picker's read ended (R130:
@@ -8371,7 +8376,7 @@ fn auto_lock_setting_persists() {
     open_general(&rig, d);
     assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("5 minutes"));
     rig.guard(d).close_settings();
-    assert!(tick(&rig, d, 299));
+    assert!(!tick(&rig, d, 299));
     assert_eq!(rig.guard(d).ui.page, Page::Main);
     let before = rig.guard(d).epoch();
     assert!(tick(&rig, d, 300));
@@ -8388,7 +8393,7 @@ fn auto_lock_setting_persists() {
     rig.drain();
     assert_eq!(rig.core(d).settings().auto_lock_minutes().unwrap(), 0);
     assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("Never"));
-    assert!(tick(&rig, d, u64::MAX));
+    assert!(!tick(&rig, d, u64::MAX));
     assert_eq!(rig.guard(d).ui.page, Page::Main, "Never");
     assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
 }
@@ -8442,8 +8447,8 @@ fn auto_lock_picker_shows_the_stored_value() {
     );
 }
 
-/// R130: a stored value that does not read (`Err(Storage)`) gives the core default, 15 minutes,
-/// at the tick (and in the picker).
+/// R130: a stored value that does not read (`Err(Storage)`) gives the core default, 15 minutes, in
+/// the picker and in the cache of the idle check.
 #[test]
 fn auto_lock_read_error_gives_15_minutes() {
     let mut rig = TestRig::new();
@@ -8457,7 +8462,7 @@ fn auto_lock_read_error_gives_15_minutes() {
     open_general(&rig, d);
     assert_eq!(picker(&rig.guard(d)).1.as_deref(), Some("15 minutes"));
     rig.guard(d).close_settings();
-    assert!(tick(&rig, d, 899));
+    assert!(!tick(&rig, d, 899));
     assert_eq!(rig.guard(d).ui.page, Page::Main);
     assert!(tick(&rig, d, 900));
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
@@ -8470,15 +8475,63 @@ fn wait_secs(rig: &TestRig, d: usize, secs: u64) {
 }
 
 /// A device unlocked through its `Unlocked` event (the observation record is seeded then) with an
-/// auto-lock of 5 minutes.
+/// auto-lock of 5 minutes in its cache.
 fn five_minute_device(rig: &mut TestRig) -> usize {
     let d = add_settled_unlocked(rig, "Mac A");
-    rig.core(d).settings().set_auto_lock_minutes(5).unwrap();
+    set_minutes(rig, d, 5);
+    d
+}
+
+/// The same with an auto-lock of 1 minute.
+fn one_minute_device(rig: &mut TestRig) -> usize {
+    let d = add_settled_unlocked(rig, "Mac A");
+    set_minutes(rig, d, 1);
     d
 }
 
 fn page(rig: &TestRig, d: usize) -> Page {
     rig.guard(d).ui.page
+}
+
+/// The cache of the auto-lock minutes: 15 (the default) before the start read, then the stored
+/// value; the Settings sheet's read and a set of the picker refresh it; a store write that no read
+/// saw does not count; a lock keeps it.
+#[test]
+fn the_idle_check_uses_the_cached_minutes() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(1).unwrap();
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 15, "the default");
+    assert!(!tick(&rig, d, 60), "15 minutes until the start read");
+
+    AppController::start_settings_read(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, AppController::keep_running_known, WAIT);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 1, "the start read");
+    assert!(!tick(&rig, d, 59));
+    let epoch = rig.guard(d).epoch();
+    assert!(tick(&rig, d, 60), "1 minute");
+
+    // A lock keeps the cache; a store write that no read saw does not count. (The lock's session,
+    // then its `Locked` event's.)
+    rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
+    ui_unlock(&rig, d, PASSWORD);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 1);
+    rig.core(d).settings().set_auto_lock_minutes(0).unwrap();
+    let epoch = rig.guard(d).epoch();
+    assert!(tick(&rig, d, 60), "the cache still says 1 minute");
+
+    // The sheet's read, then a set of the picker.
+    rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
+    ui_unlock(&rig, d, PASSWORD);
+    open_general(&rig, d);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 0, "the sheet's read");
+    assert!(!tick(&rig, d, u64::MAX), "Never");
+    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 5);
+    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
+    assert_eq!(rig.guard(d).auto_lock_minutes(), 5, "the set");
+    rig.guard(d).close_settings();
+    assert!(!tick(&rig, d, 299));
+    assert!(tick(&rig, d, 300));
 }
 
 /// A missed interval (App Nap, a busy main thread): the first check after the unlock comes 310 s
@@ -8507,26 +8560,24 @@ fn a_long_locked_interval_then_an_unlock_does_not_lock() {
     rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
     wait_secs(&rig, d, 3_600);
     ui_unlock(&rig, d, PASSWORD);
-    assert!(
-        !tick(&rig, d, 0),
-        "no idle stretch since the unlock: no read"
-    );
+    assert!(!tick(&rig, d, 0), "no idle stretch since the unlock");
     assert_eq!(page(&rig, d), Page::Main);
 }
 
-/// R14: an event lag while unlocked starts a new session but keeps the record, so a late check
-/// after it still locks.
+/// R14: an event lag while unlocked starts a new session but keeps the record. The missed interval
+/// ends before the lag; the check after the lag still finds it (a lag that cleared or re-seeded the
+/// record would hide it).
 #[test]
 fn an_event_lag_while_unlocked_keeps_the_record() {
     let mut rig = TestRig::new();
     let d = five_minute_device(&mut rig);
     assert!(!tick(&rig, d, 0));
+    wait_secs(&rig, d, 310);
     let epoch = rig.guard(d).epoch();
     let followups = rig.guard(d).on_events_lagged();
     AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
     assert_ne!(rig.guard(d).epoch(), epoch, "a new session");
     assert_eq!(page(&rig, d), Page::Main);
-    wait_secs(&rig, d, 310);
     assert!(tick(&rig, d, 3));
     assert_eq!(page(&rig, d), Page::Lock);
 }
@@ -8540,8 +8591,7 @@ fn slow_checks_lock_when_the_idle_time_reached_the_limit_between_them() {
     let d = five_minute_device(&mut rig);
     assert!(!tick(&rig, d, 0));
     wait_secs(&rig, d, 240);
-    assert!(tick(&rig, d, 240), "240 s idle reads the minutes");
-    assert_eq!(page(&rig, d), Page::Main, "240 s is below 5 minutes");
+    assert!(!tick(&rig, d, 240), "240 s is below 5 minutes");
     wait_secs(&rig, d, 240);
     assert!(tick(&rig, d, 10));
     assert_eq!(page(&rig, d), Page::Lock);
@@ -8554,11 +8604,61 @@ fn on_time_checks_with_input_never_lock() {
     let d = five_minute_device(&mut rig);
     // Input every 105 s: idle 0, 15, …, 90, then 0 again.
     for n in 0..80u64 {
-        tick(&rig, d, (n % 7) * 15);
+        assert!(!tick(&rig, d, (n % 7) * 15));
         wait_secs(&rig, d, 15);
     }
     assert_eq!(page(&rig, d), Page::Main);
     assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+}
+
+/// The limit of an on-time check: idle 46 s at one check, then work, and the next check 15 s
+/// later sees 0 s. The checks came on time, so only the idle time counts: no lock (the loose upper
+/// bound 46 + 15 - 0 = 61 s must not lock an active user).
+#[test]
+fn on_time_checks_at_the_limit_do_not_lock_an_active_user() {
+    let mut rig = TestRig::new();
+    let d = one_minute_device(&mut rig);
+    tick(&rig, d, 46);
+    wait_secs(&rig, d, 15);
+    tick(&rig, d, 0);
+    assert_eq!(page(&rig, d), Page::Main);
+}
+
+/// A gap of 29 s is still an on-time check (below 2 × 15 s): no missed term.
+#[test]
+fn a_gap_below_two_checks_uses_no_missed_term() {
+    let mut rig = TestRig::new();
+    let d = one_minute_device(&mut rig);
+    tick(&rig, d, 46);
+    wait_secs(&rig, d, 29);
+    tick(&rig, d, 0);
+    assert_eq!(page(&rig, d), Page::Main);
+}
+
+/// A gap of 30 s or more is a missed check: the missed term counts, and 46 + 30 - 0 = 76 s locks.
+#[test]
+fn a_missed_check_with_the_stretch_at_the_limit_locks() {
+    let mut rig = TestRig::new();
+    let d = one_minute_device(&mut rig);
+    tick(&rig, d, 46);
+    wait_secs(&rig, d, 30);
+    tick(&rig, d, 0);
+    assert_eq!(page(&rig, d), Page::Lock);
+}
+
+/// An infinite idle time (`u64::MAX`, `platform::idle`) with Never, then a missed check: the sums
+/// saturate, nothing panics, nothing locks.
+#[test]
+fn an_infinite_idle_time_with_never_does_not_overflow() {
+    let mut rig = TestRig::new();
+    let d = one_minute_device(&mut rig);
+    set_minutes(&rig, d, 0);
+    tick(&rig, d, u64::MAX);
+    wait_secs(&rig, d, 3_600);
+    tick(&rig, d, 0);
+    wait_secs(&rig, d, 15);
+    tick(&rig, d, u64::MAX);
+    assert_eq!(page(&rig, d), Page::Main);
 }
 
 /// Never (0 minutes): no gap and no idle time locks.
@@ -8566,11 +8666,11 @@ fn on_time_checks_with_input_never_lock() {
 fn auto_lock_off_never_locks_after_a_gap() {
     let mut rig = TestRig::new();
     let d = five_minute_device(&mut rig);
-    rig.core(d).settings().set_auto_lock_minutes(0).unwrap();
+    set_minutes(&rig, d, 0);
     wait_secs(&rig, d, 86_400);
-    assert!(tick(&rig, d, 3));
+    assert!(!tick(&rig, d, 3));
     wait_secs(&rig, d, 86_400);
-    assert!(tick(&rig, d, 86_400));
+    assert!(!tick(&rig, d, 86_400));
     assert_eq!(page(&rig, d), Page::Main);
     assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
 }
@@ -8582,179 +8682,58 @@ fn auto_lock_off_never_locks_after_a_gap() {
 fn a_modal_panel_does_not_count_as_a_missed_interval() {
     let mut rig = TestRig::new();
     let d = five_minute_device(&mut rig);
-    assert!(!tick(&rig, d, 0));
+    assert!(!tick(&rig, d, 0), "the check before the panel opens");
     wait_secs(&rig, d, 400);
     rig.guard(d).modal_panel_closed(2);
     wait_secs(&rig, d, 15);
     assert!(!tick(&rig, d, 17), "the panel's 400 s do not count");
-    assert_eq!(page(&rig, d), Page::Main);
     wait_secs(&rig, d, 310);
-    assert!(tick(&rig, d, 3));
-    assert_eq!(page(&rig, d), Page::Lock, "a later missed interval locks");
+    assert!(tick(&rig, d, 3), "a later missed interval locks");
+    assert_eq!(page(&rig, d), Page::Lock);
 }
 
-/// An explicit show of the window (the icon, an activation) runs the idle check first and shows
-/// only after it: when the check locks, the window shows the lock screen; with no read to do, it
-/// shows at once.
+/// An interval that expired before a panel opens: the check before the panel (the bridge runs it
+/// first) locks, so no panel opens, and its re-seed cannot hide the interval.
+#[test]
+fn an_interval_that_expired_before_a_panel_locks_at_its_open() {
+    let mut rig = TestRig::new();
+    let d = five_minute_device(&mut rig);
+    assert!(!tick(&rig, d, 0));
+    wait_secs(&rig, d, 310);
+    assert!(
+        tick(&rig, d, 3),
+        "the check before the panel locks: no panel"
+    );
+    assert_eq!(page(&rig, d), Page::Lock);
+    rig.guard(d).modal_panel_closed(3);
+    assert_eq!(page(&rig, d), Page::Lock);
+}
+
+/// An explicit show of the window (the icon, an activation) runs the idle check first: when it
+/// locks, the window shows the lock screen; else the main window.
 #[test]
 fn an_explicit_show_runs_the_idle_check_first() {
     let mut rig = TestRig::new();
     let d = five_minute_device(&mut rig);
-    let seen = Arc::new(Mutex::new(Vec::<Page>::new()));
-    let show = |rig: &TestRig, idle_secs: u64| {
-        let (ctl, seen) = (Arc::downgrade(rig.ctl(d)), Arc::clone(&seen));
-        AppController::check_idle_then(
-            rig.ctl(d),
-            &rig.handle(),
-            idle_secs,
-            Box::new(move || {
-                let ctl = ctl.upgrade().expect("the controller");
-                let page = ctl.lock().unwrap_or_else(PoisonError::into_inner).ui.page;
-                seen.lock().unwrap().push(page);
-            }),
-        );
+    let shown = |rig: &TestRig, idle_secs: u64| -> Page {
+        let seen = Arc::new(Mutex::new(None));
+        let ctl = Arc::clone(rig.ctl(d));
+        AppController::check_idle_then(rig.ctl(d), idle_secs, || {
+            let c = ctl.lock().unwrap_or_else(PoisonError::into_inner);
+            *seen.lock().unwrap() = Some(c.ui.page);
+        });
+        let page = seen.lock().unwrap().take();
+        page.expect("the show ran")
     };
-    show(&rig, 0);
-    assert_eq!(*seen.lock().unwrap(), [Page::Main], "no read: at once");
-
+    assert_eq!(shown(&rig, 0), Page::Main, "no lock due");
     wait_secs(&rig, d, 310);
-    show(&rig, 3);
-    assert_eq!(seen.lock().unwrap().len(), 1, "it waits for the check");
-    rig.settle_on(d, |c| c.idle_reads_ended() == c.idle_reads(), WAIT);
-    rig.drain();
-    assert_eq!(
-        *seen.lock().unwrap(),
-        [Page::Main, Page::Lock],
-        "the lock first, then the show"
-    );
+    assert_eq!(shown(&rig, 3), Page::Lock, "the lock first, then the show");
 }
 
-/// A read of the idle check whose completion is stale (an event lag while unlocked starts a new
-/// session while the read runs): its decision is lost, so the record must still hold the missed
-/// interval, and the next check locks.
-#[test]
-fn a_stale_idle_read_keeps_the_missed_interval() {
-    let mut rig = TestRig::new();
-    let d = five_minute_device(&mut rig);
-    wait_secs(&rig, d, 310);
-    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), 3);
-    assert_eq!(rig.guard(d).idle_reads(), 1, "the read runs");
-    let followups = rig.guard(d).on_events_lagged();
-    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
-    rig.settle_on(d, |c| c.idle_reads_ended() == 1, WAIT);
-    assert_eq!(
-        page(&rig, d),
-        Page::Main,
-        "the stale completion decided nothing"
-    );
-    wait_secs(&rig, d, 15);
-    assert!(tick(&rig, d, 18));
-    assert_eq!(
-        page(&rig, d),
-        Page::Lock,
-        "the next check finds the missed interval"
-    );
-}
-
-/// A show that waits for a read whose completion is stale does not run with no decision: a new
-/// check decides first, and the show follows it (no lock due here: 240 s of idle time).
-#[test]
-fn a_waiter_of_a_stale_read_waits_for_a_new_decision() {
-    let mut rig = TestRig::new();
-    let d = five_minute_device(&mut rig);
-    assert!(!tick(&rig, d, 0));
-    wait_secs(&rig, d, 240);
-    let shown = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&shown);
-    AppController::check_idle_then(
-        rig.ctl(d),
-        &rig.handle(),
-        240,
-        Box::new(move || {
-            count.fetch_add(1, Ordering::SeqCst);
-        }),
-    );
-    assert_eq!(rig.guard(d).idle_reads(), 1, "the read runs");
-    let followups = rig.guard(d).on_events_lagged();
-    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
-    rig.settle_on(d, |c| c.idle_reads_ended() == 1, WAIT);
-    assert_eq!(
-        shown.load(Ordering::SeqCst),
-        0,
-        "no show after a stale read"
-    );
-    assert_eq!(rig.guard(d).idle_reads(), 2, "a new read decides first");
-    rig.settle_on(d, |c| c.idle_reads_ended() == 2, WAIT);
-    rig.drain();
-    assert_eq!(
-        shown.load(Ordering::SeqCst),
-        1,
-        "the show after the decision"
-    );
-    assert_eq!(page(&rig, d), Page::Main);
-}
-
-/// R130 (Codex 1): no cache. Each tick reads the stored minutes, so a value that another writer
-/// stored applies at the next tick; a tick reads only while core is unlocked on the main window
-/// (and not below 60 s of idle time, where no setting can lock); a read that ends after core
-/// locked does not lock again.
-#[test]
-fn idle_tick_reads_the_stored_minutes_each_time() {
-    let mut rig = TestRig::new();
-    let d = add_settled_unlocked(&mut rig, "Mac A");
-    rig.core(d).settings().set_auto_lock_minutes(1).unwrap();
-    assert!(
-        !tick(&rig, d, 59),
-        "below 60 s no setting can lock: no read"
-    );
-    let before = rig.guard(d).epoch();
-    assert!(tick(&rig, d, 60));
-    assert_eq!(
-        rig.guard(d).ui.page,
-        Page::Lock,
-        "1 minute, read at the tick"
-    );
-    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
-
-    // While locked: no read. (The lock's session, then its `Locked` event's.)
-    rig.settle_on(d, |c| c.epoch() == Epoch(before.0 + 2), WAIT);
-    assert!(!tick(&rig, d, u64::MAX), "no read while locked");
-
-    AppController::unlock_password(rig.ctl(d), &rig.handle(), secret(PASSWORD));
-    rig.settle_on(d, |c| c.ui.page == Page::Main && !c.ui.busy, WAIT);
-    rig.core(d).settings().set_auto_lock_minutes(0).unwrap();
-    assert!(tick(&rig, d, u64::MAX));
-    assert_eq!(rig.guard(d).ui.page, Page::Main, "Never, read at the tick");
-
-    // A set through the picker applies at the next tick.
-    open_general(&rig, d);
-    AppController::set_auto_lock(rig.ctl(d), &rig.handle(), 1);
-    rig.settle_on(d, |c| !c.auto_lock_saving(), WAIT);
-    rig.guard(d).close_settings();
-    assert!(tick(&rig, d, 60));
-    assert_eq!(rig.guard(d).ui.page, Page::Lock);
-
-    // A read that ends after core locked (no `Locked` event delivered: no pump) does not lock.
-    let quiet = add_quiet_unlocked(&mut rig, "Mac B");
-    rig.core(quiet).settings().set_auto_lock_minutes(1).unwrap();
-    let epoch = rig.guard(quiet).epoch();
-    AppController::on_idle_tick(rig.ctl(quiet), &rig.handle(), 60);
-    assert_eq!(rig.guard(quiet).idle_reads(), 1, "the read started");
-    rig.core(quiet).lock();
-    rig.settle_on(quiet, |c| c.idle_reads_ended() == 1, WAIT);
-    let c = rig.guard(quiet);
-    assert_eq!(
-        c.epoch(),
-        epoch,
-        "no lock() from a read that ended after core locked"
-    );
-    assert_eq!(c.ui.page, Page::Main);
-}
-
-/// R121, R130, R135: the idle tick locks only on the main window while core is unlocked: at the
+/// R121, R135: the idle check locks only on the main window while core is unlocked: at the
 /// threshold (15 minutes by default), through `lock()` (a new session). On onboarding, on the
-/// lock screen, and on a main window whose core is locked (no `Locked` event yet), it does not even
-/// read. The system sleep is ⌘L (R135): it locks on every page where core can be locked.
+/// lock screen, and on a main window whose core is locked (no `Locked` event yet), it does
+/// nothing. The system sleep is ⌘L (R135): it locks on every page where core can be locked.
 #[test]
 fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     let mut rig = TestRig::new();
@@ -8773,7 +8752,7 @@ fn idle_and_sleep_lock_only_the_unlocked_main_window() {
     // The main window: 15 minutes by default.
     let d = add_settled_unlocked(&mut rig, "Mac A");
     let epoch = rig.guard(d).epoch();
-    assert!(tick(&rig, d, 899));
+    assert!(!tick(&rig, d, 899));
     assert_eq!(rig.guard(d).epoch(), epoch, "below the threshold: nothing");
     assert!(tick(&rig, d, 900));
     {
@@ -9546,7 +9525,7 @@ fn the_reenrol_hook_runs_once_in_each_order() {
     assert!(!rig.guard(d).reenrol_pending());
 }
 
-/// R137: a tick whose read does not lock causes no render; a tick that locks renders once.
+/// R137: a check that does not lock causes no render; a check that locks renders.
 #[test]
 fn an_idle_tick_that_does_not_lock_does_not_render() {
     let mut rig = TestRig::new();
@@ -9557,7 +9536,7 @@ fn an_idle_tick_that_does_not_lock_does_not_render() {
     rig.guard(d).set_on_change(move || {
         count.fetch_add(1, Ordering::SeqCst);
     });
-    assert!(tick(&rig, d, 899));
+    assert!(!tick(&rig, d, 899));
     assert_eq!(renders.load(Ordering::SeqCst), 0, "no lock, no render");
     assert!(tick(&rig, d, 900));
     assert_eq!(rig.guard(d).ui.page, Page::Lock);
@@ -9667,29 +9646,6 @@ fn a_lag_during_a_setup_with_a_kept_lock_does_not_show_main() {
     assert_eq!(rig.guard(d).ui.page, Page::Lock, "the setup's end locked");
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
     assert!(!main.load(Ordering::SeqCst), "page Main showed at a render");
-}
-
-/// R137, R140 (Codex re-check Minor 1): an idle tick whose completion a lock made stale renders
-/// nothing (its `finish` changes nothing that shows). No event pump: no `Locked` event renders.
-#[test]
-fn a_stale_idle_tick_does_not_render() {
-    let mut rig = TestRig::new();
-    let d = add_quiet_unlocked(&mut rig, "Mac A");
-    let renders = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&renders);
-    rig.guard(d).set_on_change(move || {
-        count.fetch_add(1, Ordering::SeqCst);
-    });
-    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), 900);
-    assert_eq!(rig.guard(d).idle_reads(), 1, "the tick reads");
-    rig.guard(d).lock();
-    rig.settle_on(d, |c| c.idle_reads_ended() == 1, WAIT);
-    rig.drain();
-    assert_eq!(
-        renders.load(Ordering::SeqCst),
-        0,
-        "a stale tick does not render"
-    );
 }
 
 // ------------------------------------------------------------------------ Task 12: Touch ID
@@ -10886,7 +10842,7 @@ fn keep_running_device(rig: &mut TestRig, keep: bool) -> usize {
 
 /// The start read of device `d`, settled.
 fn read_keep_running(rig: &TestRig, d: usize) {
-    AppController::start_keep_running_read(rig.ctl(d), &rig.handle());
+    AppController::start_settings_read(rig.ctl(d), &rig.handle());
     rig.settle_on(d, AppController::keep_running_known, WAIT);
 }
 
@@ -10926,7 +10882,7 @@ fn keep_running_is_on_until_the_start_read_ends() {
         "the default, disabled until the read ends"
     );
 
-    AppController::start_keep_running_read(rig.ctl(d), &rig.handle());
+    AppController::start_settings_read(rig.ctl(d), &rig.handle());
     // The completion runs only when the rig drains: the read has not ended for the controller.
     assert_eq!(rig.guard(d).close_action(), CloseAction::Hide);
     assert!(!keep_running_toggle(&rig.guard(d)).1);
@@ -10951,7 +10907,7 @@ fn keep_running_start_read_and_cache_survive_a_lock() {
     let mut rig = TestRig::new();
     let d = keep_running_device(&mut rig, false);
     let epoch = rig.guard(d).epoch();
-    AppController::start_keep_running_read(rig.ctl(d), &rig.handle());
+    AppController::start_settings_read(rig.ctl(d), &rig.handle());
     rig.guard(d).lock();
     assert_ne!(rig.guard(d).epoch(), epoch, "a new session");
     rig.settle_on(d, AppController::keep_running_known, WAIT);
