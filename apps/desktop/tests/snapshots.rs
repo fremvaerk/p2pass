@@ -2810,11 +2810,16 @@ fn password_field_refuses_copy() -> Result<String, String> {
     Ok(" (⌘V pastes; concealed and revealed: ⌘C and ⌘X copy nothing)".into())
 }
 
-/// R188: a `PasswordField` refuses undo and redo (⌘Z, ⌘Y, ⌘⇧Z), concealed and revealed. Slint
-/// 1.18.1 panics in `TextInput::undo` and `redo` of a password input (the cursor of the history
-/// entry is past the end of the shorter text), and a macOS secure field has no undo; a typed
-/// master password must not come back either. Each crash sequence runs on a fresh field, and
-/// the keys must change nothing: Return sends the text as typed. The control: ⌘V pastes.
+/// R188: a `PasswordField` refuses undo (⌘Z, also ⌘⌥Z), concealed and revealed. Slint 1.18.1
+/// panics in `TextInput::undo` and `redo` of a password input (the cursor of the history entry
+/// is past the end of the shorter text), and a macOS secure field has no undo; a typed master
+/// password must not come back either. Each case runs on a fresh field with one undo shortcut
+/// at its end (the bare-undo cases: their text after the key is the proof, revealed; concealed
+/// the unpatched field panics), then Return reads the text. The three crash sequences of the
+/// defect end with a redo; their final text alone proves nothing (undo and redo cancel), they
+/// only guard against the panic. The redo refusal (⌘⇧Z, "Z", and ⌘Y: a dead key on macOS in
+/// Slint 1.18.1, `input.rs` has it for Windows only) is a guard that no key test can observe:
+/// with undo refused, nothing fills the redo stack. The control: ⌘V pastes.
 fn password_field_refuses_undo_and_redo() -> Result<String, String> {
     #[derive(Clone, Copy)]
     enum Step {
@@ -2824,8 +2829,8 @@ fn password_field_refuses_undo_and_redo() -> Result<String, String> {
         Back,
         One,
         Undo,
+        UndoAlt,
         Redo,
-        RedoY,
     }
     let run = |steps: &[Step], reveal_first: bool| -> Result<String, String> {
         let app = shown_window(Page::Lock);
@@ -2852,8 +2857,19 @@ fn password_field_refuses_undo_and_redo() -> Result<String, String> {
                 }
                 Step::One => type_text(&app, "x"),
                 Step::Undo => command(&app, "z"),
+                Step::UndoAlt => {
+                    // ⌘⌥Z: Slint maps control + "z" to Undo whatever alt is.
+                    let window = app.window();
+                    window.dispatch_event(WindowEvent::KeyPressed {
+                        text: Key::Alt.into(),
+                    });
+                    command(&app, "z");
+                    window.dispatch_event(WindowEvent::KeyReleased {
+                        text: Key::Alt.into(),
+                    });
+                    settle();
+                }
                 Step::Redo => command_shift(&app, "z"),
-                Step::RedoY => command(&app, "y"),
             }
         }
         press(&app, Key::Return);
@@ -2863,19 +2879,22 @@ fn password_field_refuses_undo_and_redo() -> Result<String, String> {
     };
     let kept = &SECRET[..SECRET.len() - 2];
     use Step::*;
-    // The three crash sequences, then the history of a typed and erased password (same session).
-    let cases: [(&str, &[Step], &str); 4] = [
+    let cases: [(&str, &[Step], &str); 7] = [
+        ("type, erase, ⌘Z", &[Type, Erase, Undo], ""),
+        ("type, Backspace x2, ⌘Z", &[Type, Back, Back, Undo], kept),
+        ("type, ⌘A, type 1, ⌘Z", &[Type, All, One, Undo], "x"),
+        ("type, erase, ⌘⌥Z", &[Type, Erase, UndoAlt], ""),
+        // The crash sequences of the defect (guards).
         ("type, erase, ⌘Z, ⌘⇧Z", &[Type, Erase, Undo, Redo], ""),
         (
             "type, Backspace x2, ⌘Z, ⌘⇧Z",
             &[Type, Back, Back, Undo, Redo],
             kept,
         ),
-        ("type, ⌘A, type 1, ⌘Z", &[Type, All, One, Undo], "x"),
         (
-            "type, erase, ⌘Z, ⌘Y, ⌘⇧Z",
-            &[Type, Erase, Undo, RedoY, Redo],
-            "",
+            "type, ⌘A, type 1, ⌘Z, ⌘⇧Z",
+            &[Type, All, One, Undo, Redo],
+            "x",
         ),
     ];
     for revealed in [false, true] {
@@ -2909,7 +2928,7 @@ fn password_field_refuses_undo_and_redo() -> Result<String, String> {
         ));
     }
     app.hide().map_err(|e| e.to_string())?;
-    Ok(" (concealed and revealed: ⌘Z, ⌘Y, ⌘⇧Z change nothing; ⌘V pastes)".into())
+    Ok(" (concealed and revealed: ⌘Z and ⌘⌥Z change nothing; ⌘V pastes)".into())
 }
 
 /// R25: a new session (a lock) empties and conceals every mounted `PasswordField`, also when the
@@ -2989,8 +3008,9 @@ const HISTORIES: [(&[Edit], [Edit; 2]); 3] = [
 /// `align_to_text`), so the old clear (`input.text = ""`) of a field that was typed in and then
 /// erased kept its history: ⌘Z after a lock gave the typed text back. For each history
 /// (`HISTORIES`), the keys after the new session leave the field empty: the lock screen's
-/// `PasswordField` (then Show and Return: Return sends the text; it also refuses the keys, R188,
-/// so its case holds with or without the reset), and in an edit form a
+/// `PasswordField` (then Show and Return: Return sends the text; it refuses undo and redo, R188,
+/// so its case no longer proves that the reset clears the history, but it still proves that a new
+/// session empties and conceals the field: the type-only history needs the reset), and in an edit form a
 /// `TextField`, a concealed `PasswordField` and a `TextArea` (read through the globals they are
 /// bound to, after each key). The frame drawn right after the new session is the frame of the
 /// empty field: the wipe's marker text is never drawn.
