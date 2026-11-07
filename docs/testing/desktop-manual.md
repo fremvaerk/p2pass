@@ -339,12 +339,13 @@ Pass: steps 1 to 9 as described.
 
 ## M1–M18 — the menu bar icon and the close button (to run by hand)
 
-Added with the menu bar icon (2026-11-07), corrected in its fix round 1. Not run yet: the
+Added with the menu bar icon (2026-11-07), corrected in its fix rounds 1 and 2. Not run yet: the
 implementer does not launch the app.
 
 What it checks: the automated tests cover the setting (core), the controller's cache, its start
 read and its switch (also a lock during a set), the Lock/Unlock item, the close action, the icon's
-Lock, the stop of a scan when the window hides, the idle check after a missed interval, the click
+Lock, the stop of a scan when the window hides, the idle check after a missed interval (its
+observation record, an event lag, a modal panel), the idle check before an explicit show, the click
 decision (`platform::status_item::is_menu_click`), the hide state of the window (a late activation
 does not reopen it), the App Nap activity's begin and end, and the will-become-active observer (a
 notification posted in the test process). They cannot see the status item, the clicks, the menu,
@@ -352,86 +353,117 @@ the Dock icon (the activation policy), the activation of the app, the close butt
 camera light or a crash at quit.
 
 Caution: the app uses its real data directory, as in D8a; use a throwaway master password. Use the
-signed bundle of "Before the run". Start with **Keep running in the menu bar when the window
-closes** on (Settings → General, the first switch; on is the default).
+signed bundle of "Before the run".
 
-A crash check for every quit below: no "p2pass quit unexpectedly" dialog shows, and
-`ls -t ~/Library/Logs/DiagnosticReports | grep -i p2pass | head -3` lists no new report.
+**Start states.** Each check starts from the state on its "Start:" line, not from the end of the
+check before it.
 
-1. **The icon.** Open p2pass. Pass: a key icon shows in the menu bar (top right) and follows the
-   menu bar's light or dark look; the Dock icon and the window show. The icon stays until p2pass
-   quits (M10, M11).
-2. **Left click.** Put another app's window over the p2pass window, then click the icon with the
-   left button. Pass: the p2pass window comes to the front and p2pass is the active app. Minimize
-   the window (yellow button) and click the icon again: the window comes back from the Dock.
-3. **Right click.** Click the icon with the right button. Pass: a menu shows under the icon:
-   **Open main window**, **Lock**, a separator, **Quit**. No window opens, and the menu bar of the
-   front app stays (a click on the icon does not activate p2pass). Press Escape: the menu closes.
-   Then click the icon with the left button: the window opens (the menu did not stay on the icon).
-   Open the menu again and choose an item: it works, and the next left click opens the window.
-4. **Control-click.** Hold Control and click the icon with the left button. Pass: the same menu as
-   in M3. **Open main window** opens the window and brings it to the front.
-5. **Lock and Unlock.** On the main window open the icon's menu. Pass: it has **Lock** and no
-   **Unlock**. Choose **Lock**: p2pass locks as with ⌘L (the lock screen; the window does not come
-   to the front by itself). Open the menu again: it has **Unlock** and no **Lock**. Put another
-   app in front and choose **Unlock**: the window comes to the front on the lock screen (with Touch
-   ID on, the prompt starts by itself, R145). Before the first setup (onboarding) the menu has
-   neither item: check this only on a second macOS user account (a fresh data directory), or
-   record "not run".
-6. **Close, option on.** Click the window's close button (red). Pass: the window hides, the Dock
-   icon goes, the menu bar shows the next app's menus, and the icon stays. p2pass still runs
-   (`pgrep -x p2pass-desktop` prints a number) and syncs: change an item on Mac B, then open the
-   window from the icon and see the change. The close does not lock: the window opens on the page
-   that showed before (the main window, with the same selection).
-7. **Back from the icon.** After M6, click the icon (left). Pass: the window and the Dock icon show
-   again, and the menu bar has p2pass's menus: the app menu (p2pass) and **Vault**. Press ⌘, then
-   ⌘L: Settings opens, then p2pass locks (the menu bar works, not only its titles).
-8. **A second start while hidden.** Close the window (M6). Open p2pass from Finder (double-click
-   the bundle). Pass: the window opens and comes to the front, with the Dock icon and the
-   **Vault** menu (⌘, works). Repeat it with Spotlight, with `open "<path of p2pass.app>"` in
-   Terminal, and with a second process: `"<path of p2pass.app>/Contents/MacOS/p2pass-desktop";
-   echo exit=$?` (it prints only `exit=0`; R20). Record which ones open the window. Then close the
-   window at once after one of these starts: it stays closed (a late activation does not reopen it).
-9. **⌘Q while hidden.** Close the window (M6). Click the desktop (Finder in front; Finder has no
-   Quit) and press ⌘Q. Pass: p2pass keeps running (the icon stays). Then open the window from the
-   icon and press ⌘Q: p2pass quits (the icon goes, `pgrep -x p2pass-desktop` prints nothing).
-10. **Quit from the icon clears the clipboard (R56).** Open p2pass, copy a password with **Copy**,
-    and within 90 seconds choose **Quit** in the icon's menu. Pass: the icon and the Dock icon go,
-    the process ends within about 6 seconds, a paste into a text editor gives nothing, and the
-    crash check passes. Repeat it with the window hidden (copy, close the window, **Quit** from the
-    icon): the same.
-11. **Close, option off.** Open Settings → General and turn **Keep running in the menu bar when the
-    window closes** off. Copy a password with **Copy**. Click the window's close button. Pass:
-    p2pass quits (the window, the Dock icon and the icon go; the process ends within about 6
-    seconds), and the paste gives nothing. Open p2pass again: the switch is still off. Turn it on
-    again.
-12. **Auto-lock and sleep while hidden.** Set **Lock after** to **1 minute** and close the window
-    (M6). Do not touch the Mac for 2 minutes. Pass: the icon's menu shows **Unlock**; **Open main
-    window** shows the lock screen. Unlock. Close the window again, put the Mac to sleep (Apple menu
-    → **Sleep**), and wake it: the icon's menu shows **Unlock**. Set **Lock after** back.
-13. **App Nap while hidden.** Unlock, open Activity Monitor (CPU tab, show the **App Nap** column),
-    set **Lock after** to **1 minute**, and close the window (M6). Pass: the App Nap column shows
-    **No** for p2pass while it is unlocked. Do not touch the Mac for 3 minutes, then move the mouse
-    and at once open the window from the icon: p2pass is locked (the lock screen shows). After the
-    lock the column may show **Yes**. Set **Lock after** back.
-14. **Quit from the app menu clears the clipboard (R56).** Copy a password with **Copy**, then
-    choose **Quit p2pass** in the app menu (p2pass) within 90 seconds. Pass: p2pass quits, the paste
-    gives nothing, and the crash check passes.
-15. **A quit while a Settings set runs.** Open Settings → General, click **Keep running in the menu
-    bar when the window closes**, and press ⌘Q at once. Pass: p2pass quits (crash check), and after
-    a new start the switch shows on or off, never a broken state (the set is atomic). Record which
-    value it shows; set it back on.
-16. **The camera when the window hides (R109).** Open **Join a vault…**, choose **Scan QR code**
-    (the camera light comes on), then click the window's close button. Pass: the camera light goes
-    off at once; open the window from the icon: the join sheet shows its paste view, not the
-    camera.
-17. **A join request while hidden (R91).** On Mac A, close the window (M6). On Mac B, join a vault
-    of Mac A with a code from Mac A's invite (open the invite first, then close the window). Pass:
-    Mac A's window opens with the join confirmation in front (on purpose: it needs the answer).
-    Record what showed and whether macOS brought the window to the front.
-18. **Full screen.** Put the window in full screen (green button), then click the close button.
-    Record what happens: whether an empty full-screen Space stays, and whether the window opens
-    again from the icon (M7) in full screen or not.
+- **A (open):** p2pass runs and is unlocked, the window is open on the main window, no sheet or
+  dialog is open, **Keep running in the menu bar when the window closes** is on (Settings → General,
+  the first switch; on is the default) and **Lock after** is **15 minutes**. To get there: if
+  p2pass does not run, open it from Finder; if the window is hidden, click the icon; unlock; press
+  Escape until no sheet shows.
+- **B (hidden):** A, then click the window's close button (red).
+- **Off:** p2pass does not run (quit it with ⌘Q if it runs).
+
+**Crash check.** Before M1, run `ls -t ~/Library/Logs/DiagnosticReports | grep -i p2pass | head -1`
+and note the newest entry (or "none"). After each quit below, run it again: it passes when it shows
+the same entry, and no "p2pass quit unexpectedly" dialog showed.
+
+1. **The icon.** Start: Off. Open p2pass from Finder. Pass: a key icon shows in the menu bar (top
+   right) and follows the menu bar's light or dark look; the Dock icon and the window show. On the
+   lock screen, a right click on the icon shows a menu with **Unlock** (and no **Lock**). Unlock:
+   the menu now has **Lock** (and no **Unlock**).
+2. **Left click.** Start: A. Put another app's window over the p2pass window, then click the icon
+   with the left button. Pass: the p2pass window comes to the front and p2pass is the active app.
+   Minimize the window (yellow button) and click the icon again: the window comes back from the
+   Dock.
+3. **Right click, and the three ways the menu closes.** Start: A. Put another app in front. Click
+   the icon with the right button. Pass: a menu shows under the icon: **Open main window**,
+   **Lock**, a separator, **Quit**; no window comes to the front, and the menu bar of the front app
+   stays (a click on the icon does not activate p2pass). Then:
+   - press Escape: the menu closes; click the icon with the left button: the window comes to the
+     front (the menu did not stay on the icon);
+   - put the other app in front, open the menu again and click outside it (on the desktop): the
+     menu closes; a left click on the icon brings the window to the front;
+   - put the other app in front, open the menu again and choose **Open main window**: the window
+     comes to the front; put the other app in front again and click the icon with the left button:
+     the window comes to the front (no menu).
+4. **Control-click.** Start: A. Put another app in front. Hold Control and click the icon with the
+   left button. Pass: the same menu as in M3. Choose **Open main window**: the window comes to the
+   front.
+5. **Lock and Unlock.** Start: A. Open the icon's menu. Pass: it has **Lock** and no **Unlock**.
+   Choose **Lock**: p2pass locks as with ⌘L (the lock screen; the window does not come to the front
+   by itself). Open the menu again: it has **Unlock** and no **Lock**. Put another app in front and
+   choose **Unlock**: the window comes to the front on the lock screen (with Touch ID on, the prompt
+   starts by itself, R145). Before the first setup (onboarding) the menu has neither item: check
+   this only on a second macOS user account (a fresh data directory), or record "not run".
+6. **Close, option on.** Start: A, with an item selected in the list. Click the window's close
+   button (red). Pass: the window hides, the Dock icon goes, the menu bar shows the next app's
+   menus, and the icon stays. p2pass still runs (`pgrep -x p2pass-desktop` prints a number) and
+   syncs: change an item on Mac B, then click the icon and see the change. The close does not lock:
+   the window opens on the main window, with the same item selected.
+7. **Back from the icon.** Start: B. Click the icon with the left button. Pass: the window and the
+   Dock icon show again, and the menu bar has p2pass's menus: the app menu (p2pass) and **Vault**.
+   Press ⌘,: Settings opens. Press Escape, then ⌘L: p2pass locks (the menu bar works, not only its
+   titles).
+8. **A second start while hidden.** Start: B. Open p2pass from Finder (double-click the bundle).
+   Pass: the window opens and comes to the front, with the Dock icon and the **Vault** menu (press
+   ⌘,: Settings opens; press Escape). Close the window (state B) and repeat with Spotlight, then
+   with `open "<path of p2pass.app>"` in Terminal, then with a second process:
+   `"<path of p2pass.app>/Contents/MacOS/p2pass-desktop"; echo exit=$?` (it prints only `exit=0`;
+   R20). Record which ones open the window. Last, start p2pass once more from Finder and close the
+   window at once when it shows: it stays closed (a late activation does not reopen it).
+9. **⌘Q while hidden.** Start: B. Click the desktop (Finder in front; Finder has no Quit) and press
+   ⌘Q. Pass: p2pass keeps running (the icon stays). Click the icon with the left button (the window
+   opens) and press ⌘Q: p2pass quits (the icon goes, `pgrep -x p2pass-desktop` prints nothing), and
+   the crash check passes.
+10. **Quit from the icon clears the clipboard (R56).** Start: A. Copy a password with **Copy**, and
+    within 90 seconds choose **Quit** in the icon's menu. Pass: the icon and the Dock icon go, the
+    process ends within about 6 seconds, a paste into a text editor gives nothing, and the crash
+    check passes. Then the same with the window hidden: open p2pass from Finder and unlock (state
+    A), copy a password, close the window (state B), and choose **Quit** in the icon's menu within
+    90 seconds: the same results.
+11. **Close, option off.** Start: A. Open Settings → General, turn **Keep running in the menu bar
+    when the window closes** off, and press Escape. Copy a password with **Copy**. Click the
+    window's close button. Pass: p2pass quits (the window, the Dock icon and the icon go; the
+    process ends within about 6 seconds), the paste gives nothing, and the crash check passes. Open
+    p2pass from Finder and unlock, and open Settings: the switch is still off. Turn it on, and press
+    Escape.
+12. **Auto-lock and sleep while hidden.** Start: A. Set **Lock after** to **1 minute**, press
+    Escape, and close the window (state B). Do not touch the Mac for 2 minutes. Pass: the icon's
+    menu shows **Unlock**, and **Open main window** shows the lock screen. Unlock, and close the
+    window again. Put the Mac to sleep (Apple menu → **Sleep**) and wake it: the icon's menu shows
+    **Unlock**. Then choose **Unlock**, unlock, set **Lock after** to **15 minutes**, and press
+    Escape (state A).
+13. **App Nap while hidden.** Start: A. Open Activity Monitor, the **Energy** tab, and show the
+    **App Nap** column (View → Columns → **App Nap**). In p2pass set **Lock after** to **1 minute**,
+    press Escape, and close the window (state B). Watch the App Nap column of p2pass for 2 minutes,
+    and move the mouse now and then (so that p2pass stays unlocked). Pass: it stays **No**. Then do
+    not touch the Mac for 3 minutes; move the mouse and at once click the icon: the window shows the
+    lock screen, not the vault. (After the lock the column may show **Yes**.) Unlock, set **Lock
+    after** to **15 minutes**, and press Escape (state A).
+14. **Quit from the app menu clears the clipboard (R56).** Start: A. Copy a password with **Copy**,
+    then choose **Quit p2pass** in the app menu (p2pass) within 90 seconds. Pass: p2pass quits, the
+    paste gives nothing, and the crash check passes.
+15. **A quit while a Settings set runs.** Start: Off. Open p2pass from Finder, unlock, and open
+    Settings → General. Click **Keep running in the menu bar when the window closes** and press ⌘Q at
+    once. Pass: p2pass quits and the crash check passes. Open p2pass from Finder, unlock, and open
+    Settings: the switch shows on or off, never a broken state (the set is atomic). Record which
+    value it shows; turn it on, and press Escape.
+16. **The camera when the window hides (R109).** Start: A, on a Mac with a camera. Choose **Join a
+    vault…**, then **Scan QR code** (the camera light comes on). Click the window's close button.
+    Pass: the camera light goes off at once. Click the icon: the join sheet shows its paste view,
+    not the camera. Press Escape (state A).
+17. **A join request while hidden (R91).** Start: A on Mac A and on Mac B. On Mac A, make a new vault
+    (**+**, name it "M17": Mac B is not a member), choose **Invite a device…** for it, and note the
+    code. Close the window on Mac A (the invite stays open in the hidden window). On Mac B, choose
+    **Join a vault…**, paste the code and click **Join**. Pass: Mac A's window opens with the join
+    confirmation in front (on purpose: it needs the answer). Record what showed and whether macOS
+    brought the window to the front. Click **Decline**.
+18. **Full screen.** Start: A. Click the green button (full screen), then the close button. Record
+    whether an empty full-screen Space stays. Click the icon: record whether the window opens in
+    full screen or not. Leave full screen (green button) if it is in full screen.
 
 Pass: M1 to M16 as described (M5's onboarding part may be "not run"); M17 and M18 are records.
 
