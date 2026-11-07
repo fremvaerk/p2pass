@@ -13,15 +13,22 @@
 //! cancel an unlock in progress; only an explicit lock (the menu's Lock, ⌘L) or the system sleep
 //! does that. The system sleep (`on_system_sleep`, R122, R135) is exactly ⌘L.
 //!
-//! A missed check (the menu bar fix round, 2026-11-07): each tick that can lock (main window, core
-//! unlocked) records its monotonic time (`Instant`) with the session (`Epoch`). The idle time of
-//! macOS gives only the newest input, so when the checks were held back (App Nap while the window
-//! is hidden, a busy main thread), a late check cannot prove that the user was active in between.
-//! When the time since the previous check of the same session is at least the auto-lock time (and
-//! auto-lock is on), the check locks as if that gap were idle time. Only checks of the same
-//! session count: while locked the process may nap, and a gap that spans a lock and an unlock is
-//! not an unlocked gap (an unlock right after it must not lock). The monotonic clock does not
-//! advance while the Mac sleeps, so a sleep makes no gap; the sleep locks by itself (R122).
+//! A missed interval (the menu bar fix rounds, 2026-11-07). The idle time of macOS gives only the
+//! time since the newest input, so when checks are held back (App Nap while the window is hidden,
+//! a busy main thread), a late check alone cannot tell whether the user was away long enough in
+//! between. The controller keeps an observation record of the unlocked interval: (`t0`, `I0`),
+//! the monotonic time and the idle time of the previous observation. An unlock seeds it (the time
+//! of the unlock, idle 0); it stays over an event lag (R14) and any other new session while the
+//! vault stays unlocked; a lock and the quit clear it. A check at `t` with idle `I` judges the
+//! larger of `I` and `I0 + (t - t0) - I`: the longest idle stretch that can have ended between the
+//! two observations (exact when there was one input in between, an upper bound otherwise), and
+//! locks when that reaches the auto-lock time (auto-lock off never locks); then the record is
+//! (`t`, `I`). On-time checks (15 s) with input in between never reach it. The monotonic clock
+//! (`Instant`) does not advance while the Mac sleeps, so a sleep adds nothing; the sleep locks by
+//! itself (R122). A modal open or save panel (`rfd`) runs its modal loop inside the event handler,
+//! so no check runs while it is open: when it closes, the record starts again from that moment
+//! (`modal_panel_closed`), as the user was working in it. Known limit: a user who leaves the Mac
+//! with such a panel open is not covered (as before this rule), until the panel closes.
 //!
 //! General (R124, R125). The auto-lock picker offers 1, 5, 15, 30 and 60 minutes and Never (0); a
 //! stored value outside that list is one more choice, "{n} minutes", so the picker never shows a
@@ -57,13 +64,12 @@
 //! its start read and its set are in `window.rs`; only its failure text is sheet state here.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 
 use zeroize::Zeroizing;
 
 use super::devices::{DeviceRowVm, VaultMembers};
 use super::lock::{REENROL_OFFER, SETUP_EMPTY, SETUP_MISMATCH, WRONG_PASSWORD, stamped_status};
-use super::{AppController, Followup, Page};
+use super::{AppController, Followup, IdleWaiter, Page};
 use crate::core_api::{BiometricStatus, Error, LockState, Result, Transport};
 use crate::runtime::RtHandle;
 
@@ -395,38 +401,77 @@ impl<T: Transport> AppController<T> {
 
     // -------------------------------------------------------------------------- auto-lock
 
-    /// The 15 s tick (R121, R130): `idle_secs` since the last input of the user (macOS), and `now`,
-    /// the monotonic time of this check. Only on the main window while core is unlocked, and from
-    /// 60 s of idle time or of gap since the previous check (no setting locks sooner), it reads the
-    /// stored minutes on the blocking pool, one read at a time; the read's completion locks through
-    /// `lock()` when `should_lock` holds for the larger of the idle time and the gap, the page is
-    /// still the main window and core is still unlocked (and, `dispatch_blocking`, the session is
-    /// the same). Each tick on the main window while core is unlocked records `now` with the
-    /// session, except one that finds a read running (the next tick then measures its gap from the
-    /// tick that started that read); the gap counts only from a check of the same session.
-    pub fn on_idle_tick(this: &Arc<Mutex<Self>>, rt: &RtHandle, idle_secs: u64, now: Instant) {
-        let (core, unseen_secs) = {
+    /// The 15 s tick (R121, R130): `idle_secs` since the last input of the user (macOS). The idle
+    /// check of the timer; [`AppController::check_idle_then`] runs the same check before an
+    /// explicit show of the window.
+    pub fn on_idle_tick(this: &Arc<Mutex<Self>>, rt: &RtHandle, idle_secs: u64) {
+        Self::idle_check(this, rt, idle_secs, None);
+    }
+
+    /// The idle check before an explicit show of the window (the menu bar icon, "Open main window",
+    /// "Unlock", a start of p2pass or another activation while the close button has the window
+    /// hidden): the check of the timer, and `then` on the UI thread when it has ended. At once
+    /// when it needs no read; else after the read's completion has locked (or not), so a due lock
+    /// comes before the window shows vault content. `then` runs as a followup, with no guard held.
+    pub fn check_idle_then(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        idle_secs: u64,
+        then: IdleWaiter,
+    ) {
+        Self::idle_check(this, rt, idle_secs, Some(then));
+    }
+
+    /// The idle check (R121, R130, and the missed interval of the module doc). Only on the main
+    /// window while core is unlocked. With the observation record (`t0`, `I0`) and this check at
+    /// `t` with idle `I`, the longest idle stretch to judge is the larger of `I` and
+    /// `I0 + (t - t0) - I`; from 60 s of it (no setting locks sooner) it reads the stored minutes
+    /// on the blocking pool, one read at a time, and the read's completion locks through `lock()`
+    /// when `should_lock` holds for it, the page is still the main window and core is still
+    /// unlocked (and, `dispatch_blocking`, the session is the same). Then the record is (`t`,
+    /// `I`). A check that finds a read running records nothing (the next one measures from the
+    /// older record: still an upper bound) and its `then` waits for that read.
+    fn idle_check(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        idle_secs: u64,
+        mut then: Option<IdleWaiter>,
+    ) {
+        let read = {
             let mut c = Self::guard(this);
-            if c.idle_read
-                || c.ui.page != Page::Main
-                || c.node.core().lock_state() != LockState::Unlocked
-            {
-                return;
+            let unlocked = c.node.core().lock_state() == LockState::Unlocked;
+            if !unlocked {
+                c.idle_record = None;
             }
-            let epoch = c.epoch;
-            let gap_secs = match c.last_idle_check.replace((epoch, now)) {
-                Some((same, previous)) if same == epoch => {
-                    now.saturating_duration_since(previous).as_secs()
+            if c.idle_read {
+                c.idle_waiters.extend(then.take());
+                None
+            } else if c.ui.page != Page::Main || !unlocked {
+                None
+            } else {
+                let now = c.monotonic_now();
+                let missed_secs = match c.idle_record.replace((now, idle_secs)) {
+                    Some((then_at, then_idle)) => (then_idle
+                        + now.saturating_duration_since(then_at).as_secs())
+                    .saturating_sub(idle_secs),
+                    None => 0,
+                };
+                let longest_secs = idle_secs.max(missed_secs);
+                if longest_secs < 60 {
+                    None
+                } else {
+                    c.idle_read = true;
+                    c.idle_reads += 1;
+                    c.idle_waiters.extend(then.take());
+                    Some((c.node.core().clone(), longest_secs))
                 }
-                _ => 0,
-            };
-            let unseen_secs = idle_secs.max(gap_secs);
-            if unseen_secs < 60 {
-                return;
             }
-            c.idle_read = true;
-            c.idle_reads += 1;
-            (c.node.core().clone(), unseen_secs)
+        };
+        let Some((core, longest_secs)) = read else {
+            if let Some(then) = then {
+                then();
+            }
+            return;
         };
         Self::dispatch_blocking_finally(
             this,
@@ -438,17 +483,45 @@ impl<T: Transport> AppController<T> {
                 // R137, R140: nothing that shows changed; a stale tick (its `apply` skipped)
                 // renders nothing either.
                 c.no_render = true;
-                Vec::new()
+                // The shows that wait for this check: after `apply` (its lock), as followups.
+                if c.idle_waiters.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Followup::IdleWaiters]
+                }
             },
             move |c, result| {
                 let minutes = stored_or_default(result);
                 // R137: only a tick that locked renders.
-                if c.lock_when_unlocked(|| should_lock(unseen_secs, minutes)) {
+                if c.lock_when_unlocked(|| should_lock(longest_secs, minutes)) {
                     c.no_render = false;
                 }
                 Vec::new()
             },
         );
+    }
+
+    /// A modal panel (the open and save panels of a Secret's files, `rfd`) has closed, with
+    /// `idle_secs` of idle time now. The panel's modal loop runs inside the event handler, so no
+    /// check ran while it was open; the user was working in it, so its time is not a missed
+    /// interval: the record starts again here (only while there is one: unlocked).
+    pub fn modal_panel_closed(&mut self, idle_secs: u64) {
+        if self.idle_record.is_some() {
+            self.idle_record = Some((self.monotonic_now(), idle_secs));
+        }
+    }
+
+    /// The observation record of the idle check starts: at an unlock (page Main), with the time of
+    /// the unlock and no idle time. A record that runs (an event lag while unlocked) stays.
+    pub(super) fn seed_idle_record(&mut self) {
+        if self.idle_record.is_none() {
+            self.idle_record = Some((self.monotonic_now(), 0));
+        }
+    }
+
+    /// The vault locks (or the app quits): no record until the next unlock.
+    pub(super) fn clear_idle_record(&mut self) {
+        self.idle_record = None;
     }
 
     /// The reads of the idle tick started so far (tests).

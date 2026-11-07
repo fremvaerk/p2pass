@@ -100,6 +100,10 @@ pub type ChangeHook = Arc<dyn Fn() + Send + Sync>;
 /// The toast of a core call that panicked (R22).
 const PANIC_TOAST: &str = "Something went wrong. Try again.";
 
+/// What waits for the idle check before an explicit show of the window (`check_idle_then`): it runs
+/// on the UI thread, with no guard held.
+pub type IdleWaiter = Box<dyn FnOnce() + Send>;
+
 /// The type of an absent `finish` (`dispatch_blocking_finally`).
 type Finish<C> = fn(&mut C) -> Vec<Followup>;
 
@@ -127,6 +131,10 @@ pub struct AppController<T: Transport> {
     /// Test seam (`lan_grace_starts`): the grace timers started. Only in test builds (R183).
     #[cfg(feature = "test-seams")]
     lan_grace_starts: u64,
+    /// Test seam (`advance_clock`): added to the monotonic clock of the idle check
+    /// (`monotonic_now`). Only in test builds (R183).
+    #[cfg(feature = "test-seams")]
+    clock_offset: Duration,
     /// R140 test seam (`set_unlock_gate`): runs in each unlock attempt's worker before core reads
     /// its lock count. Only in test builds (R183).
     #[cfg(feature = "test-seams")]
@@ -210,9 +218,13 @@ pub struct AppController<T: Transport> {
     auto_lock_saving: bool,
     /// R130: a read of the idle tick runs (one at a time, in any session).
     idle_read: bool,
-    /// The session and the monotonic time of the previous idle check that could lock
-    /// (`on_idle_tick`): a gap of the auto-lock time or more in the same session locks.
-    last_idle_check: Option<(Epoch, Instant)>,
+    /// The observation record of the idle check (`settings.rs`): the monotonic time and the idle
+    /// time of the previous observation of the unlocked interval. Seeded at an unlock, kept over a
+    /// new session while unlocked, cleared by a lock and at quit. Not session state.
+    idle_record: Option<(Instant, u64)>,
+    /// The explicit shows of the window that wait for the idle read that runs
+    /// (`check_idle_then`); its completion runs them (`Followup::IdleWaiters`).
+    idle_waiters: Vec<IdleWaiter>,
     /// R125: the number of the last change of the master password started. Never reset.
     password_serial: u64,
     /// The calls of `after_password_change` (tests).
@@ -318,6 +330,9 @@ pub enum Followup {
     TouchIdStatus,
     /// Task 12 (R145): the automatic Touch ID attempt of the lock screen.
     TouchIdUnlock,
+    /// The explicit shows of the window that waited for an idle read (`check_idle_then`), after
+    /// its lock.
+    IdleWaiters,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -662,6 +677,8 @@ impl<T: Transport> AppController<T> {
             unlock_gate: None,
             #[cfg(feature = "test-seams")]
             lan_grace_starts: 0,
+            #[cfg(feature = "test-seams")]
+            clock_offset: Duration::ZERO,
             no_render: false,
             timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),
@@ -696,7 +713,8 @@ impl<T: Transport> AppController<T> {
             auto_lock_reads: 0,
             auto_lock_saving: false,
             idle_read: false,
-            last_idle_check: None,
+            idle_record: None,
+            idle_waiters: Vec::new(),
             password_serial: 0,
             password_changes: 0,
             reenrol_pending: false,
@@ -742,6 +760,7 @@ impl<T: Transport> AppController<T> {
                 // Selection, query, revealed value, edit form, list models, every modal (core
                 // closes its join dialogs on lock and burns every invite), busy and any unlock
                 // in progress go.
+                self.clear_idle_record();
                 self.new_session();
                 self.ui.page = Page::Lock;
                 self.arm_touch_id();
@@ -846,11 +865,14 @@ impl<T: Transport> AppController<T> {
         self.note_front(Instant::now());
         // R135: page Main only through `enter_main` (the fence; the `Unlocked` event may be lost).
         match self.node.core().lock_state() {
-            // Its reloads are the page's (below).
+            // Its reloads are the page's (below). The idle record stays (still unlocked).
             LockState::Unlocked => {
                 let _ = self.enter_main();
             }
-            state => self.ui.page = page_for(state),
+            state => {
+                self.clear_idle_record();
+                self.ui.page = page_for(state);
+            }
         }
         let mut followups = self.page_followups();
         if let Some(code) = invite {
@@ -930,6 +952,21 @@ impl<T: Transport> AppController<T> {
 
     pub fn epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    /// The monotonic time (`Instant`: it does not advance while the Mac sleeps) of the idle check.
+    /// Test builds add the seam's offset (`advance_clock`).
+    pub(crate) fn monotonic_now(&self) -> Instant {
+        #[cfg(feature = "test-seams")]
+        return Instant::now() + self.clock_offset;
+        #[cfg(not(feature = "test-seams"))]
+        Instant::now()
+    }
+
+    /// Test seam: the idle check's clock moves on by `by` (R183: test builds only).
+    #[cfg(feature = "test-seams")]
+    pub fn advance_clock(&mut self, by: Duration) {
+        self.clock_offset += by;
     }
 
     /// What a page loads when it comes back without its events (start, R14): `ReloadStatus`
@@ -1130,6 +1167,12 @@ impl<T: Transport> AppController<T> {
                 Followup::Devices => Self::load_devices(this, rt),
                 Followup::TouchIdStatus => Self::read_touch_id(this, rt),
                 Followup::TouchIdUnlock => Self::unlock_touch_id(this, rt),
+                Followup::IdleWaiters => {
+                    let waiters = std::mem::take(&mut Self::guard(this).idle_waiters);
+                    for waiter in waiters {
+                        waiter();
+                    }
+                }
                 Followup::Attention => {
                     let hook = Self::guard(this).on_attention.clone();
                     if let Some(hook) = hook {

@@ -250,6 +250,7 @@ impl<T: Transport> AppController<T> {
     /// screen.
     pub(super) fn lock_now(&mut self) {
         self.stamp_lock();
+        self.clear_idle_record();
         // R152: its `core.lock()` below closes a Touch ID prompt; the attempt's completion is
         // dropped, and its `finish` (a stale stamp) changes nothing.
         self.free_touch_id_before(self.newest_lock);
@@ -318,6 +319,8 @@ impl<T: Transport> AppController<T> {
             }
             let shown = self.ui.page == Page::Main;
             self.ui.page = Page::Main;
+            // The unlocked interval starts (kept when it runs: an event lag).
+            self.seed_idle_record();
             self.offer_after_unlock();
             return if shown {
                 Vec::new()
@@ -332,6 +335,7 @@ impl<T: Transport> AppController<T> {
             self.lock_now();
         } else {
             self.stamp_lock();
+            self.clear_idle_record();
             self.free_touch_id_before(self.newest_lock);
             self.node.core().lock();
             self.ui.page = page_for(state);

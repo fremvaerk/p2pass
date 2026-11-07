@@ -116,9 +116,10 @@ impl<T: Transport> AppController<T> {
 
     /// R56: the app quits. The copy still on the clipboard is cleared (one try, the same
     /// unchanged-only rule as a lock: a clipboard that changed since the copy stays). Both quit
-    /// paths of `main` call it before the runtime stops.
+    /// paths of `main` call it before the runtime stops. The idle check's record goes too.
     pub fn prepare_quit(&mut self) {
         self.clear_clipboard_if_unchanged(None);
+        self.clear_idle_record();
     }
 
     /// The clear timer of copy `copy` (R17): `spawn_ui` itself, not the epoch-guarded

@@ -111,7 +111,7 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
         move || {
             if let Some(ctl) = ctl.upgrade() {
                 let idle_secs = crate::platform::idle::system_idle_secs();
-                AppController::on_idle_tick(&ctl, &rt, idle_secs, Instant::now());
+                AppController::on_idle_tick(&ctl, &rt, idle_secs);
             }
         }
     });
@@ -150,7 +150,8 @@ pub fn sleep_hook<T: Transport + 'static>(
 
 /// The activation observer's action (R145): on the event loop, the window opens if the close button
 /// hid it (`tray.rs`: a start of p2pass while it runs in the menu bar; the ticket, taken when the
-/// notification comes, keeps a late half from reopening a window that was closed after it), then
+/// notification comes, keeps a late half from reopening a window that was closed after it; the
+/// idle check runs before the show), then
 /// `on_app_activated`, its followups (the guard dropped) and a render. Posted, not run in the
 /// observer: nothing needs it before the event loop runs again.
 fn activation_hook<T: Transport + 'static>(
@@ -165,8 +166,8 @@ fn activation_hook<T: Transport + 'static>(
         let (ctl, rt) = (Weak::clone(&ctl), rt.clone());
         let ticket = tray::activation_ticket();
         let _ = app.upgrade_in_event_loop(move |app| {
-            tray::show_if_hidden(&app, ticket);
             if let Some(ctl) = ctl.upgrade() {
+                tray::show_if_hidden(&app, &ctl, &rt, ticket);
                 let followups = AppController::guard(&ctl).on_app_activated();
                 AppController::run_followups(&ctl, &rt, followups);
                 render(&app, &AppController::guard(&ctl));
@@ -674,10 +675,11 @@ fn install_detail_callbacks(app: &AppWindow, link: &Link) {
     detail.on_save_file({
         let link = link.clone();
         move |field, label| {
-            let Some(path) = rfd::FileDialog::new()
+            let chosen = rfd::FileDialog::new()
                 .set_file_name(label.as_str())
-                .save_file()
-            else {
+                .save_file();
+            link.modal_panel_closed();
+            let Some(path) = chosen else {
                 return;
             };
             link.call(|ctl, rt| AppController::secret_save_file(ctl, rt, &field, path));
@@ -929,6 +931,15 @@ impl<T: Transport> Link<T> {
         }
     }
 
+    /// A modal panel (open, save) has closed: no idle check ran while it was open, and the user was
+    /// working in it, so the idle check's record starts again now (`modal_panel_closed`).
+    fn modal_panel_closed(&self) {
+        if let Some(ctl) = self.ctl.upgrade() {
+            let idle_secs = crate::platform::idle::system_idle_secs();
+            AppController::guard(&ctl).modal_panel_closed(idle_secs);
+        }
+    }
+
     /// "Load from file…": the field's target now (`target`), then the open panel; with a file
     /// chosen, the load (R62); with none, `cancelled`. Nothing without a target.
     fn load_file(
@@ -942,7 +953,9 @@ impl<T: Transport> Link<T> {
         let Some(target) = target(&mut AppController::guard(&ctl)) else {
             return;
         };
-        match rfd::FileDialog::new().pick_file() {
+        let chosen = rfd::FileDialog::new().pick_file();
+        self.modal_panel_closed();
+        match chosen {
             Some(path) => {
                 self.call(|ctl, rt| AppController::secret_load_file(ctl, rt, target, path));
             }

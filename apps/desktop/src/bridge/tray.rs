@@ -13,7 +13,7 @@
 //! - The icon ([`install_status_item`]) is made on the first turn of the event loop (after AppKit
 //!   has finished launching) and kept until the process ends. Its actions go to the event loop
 //!   (never inside AppKit's menu tracking): a left click, "Open main window" and "Unlock" show the
-//!   window ([`show_window`]); "Lock" is the app menu's Lock (`menu_lock`, through the bridge
+//!   window ([`request_show`]); "Lock" is the app menu's Lock (`menu_lock`, through the bridge
 //!   link, so a render follows); "Quit" ends the event loop (`slint::quit_event_loop()`, as the
 //!   close button with the option off), and `main` runs the quit sequence. Not `NSApp terminate:`
 //!   from the event loop: winit's will-terminate handler would run inside winit's own event
@@ -30,6 +30,9 @@
 //!   which needs the user's answer. The end of a Touch ID prompt (after a close during the prompt)
 //!   can show the window too; it is then on the lock screen, with no vault content. A click on the
 //!   icon or its menu does not activate the app, so it opens nothing by itself.
+//! - Every explicit show ([`request_show`]) runs the idle check first (`check_idle_then`, the
+//!   timer's check), and shows the window only when the check has ended: a lock that is due (late
+//!   checks, App Nap) comes before the window shows vault content.
 //! - `render` pushes the Lock/Unlock item ([`push_lock_item`]), only when it changes, and with it
 //!   the App Nap activity: held while the icon's menu has "Lock" (unlocked), ended on a lock and at
 //!   quit ([`end_activity`]).
@@ -43,6 +46,7 @@ use slint::{CloseRequestResponse, ComponentHandle};
 use super::{Ctl, Link, menu_lock, render};
 use crate::AppWindow;
 use crate::controller::{AppController, CloseAction, TrayLockItem};
+use crate::core_api::Transport;
 use crate::platform::activity::Activity;
 use crate::platform::dock;
 use crate::platform::status_item::{LockItem, StatusItem};
@@ -167,9 +171,14 @@ pub(super) fn install_status_item(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &R
             return;
         };
         let open = {
-            let app = link.app.clone();
+            let link = link.clone();
             move || {
-                let _ = app.upgrade_in_event_loop(|app| show_window(&app));
+                let link = link.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) {
+                        request_show(&app, &ctl, &link.rt);
+                    }
+                });
             }
         };
         let lock = move || {
@@ -184,6 +193,31 @@ pub(super) fn install_status_item(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &R
         item.set_lock_item(LOCK_ITEM.get().map_or(LockItem::None, lock_item));
         STATUS_ITEM.set(Some(item));
     });
+}
+
+/// An explicit show of the window: the idle check first (`check_idle_then`), then, when it has
+/// ended (a due lock has run), a render and [`show_window`].
+fn request_show<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+) {
+    let (weak_app, weak_ctl) = (app.as_weak(), Arc::downgrade(ctl));
+    let idle_secs = crate::platform::idle::system_idle_secs();
+    AppController::check_idle_then(
+        ctl,
+        rt,
+        idle_secs,
+        Box::new(move || {
+            let Some(app) = weak_app.upgrade() else {
+                return;
+            };
+            if let Some(ctl) = weak_ctl.upgrade() {
+                render(&app, &AppController::guard(&ctl));
+            }
+            show_window(&app);
+        }),
+    );
 }
 
 /// Opens the window and brings it to the front: the Dock icon, the app unhidden, the window (also
@@ -208,11 +242,16 @@ pub(super) fn activation_ticket() -> Option<u64> {
     MainThreadMarker::new().map(|_| HIDE.get().ticket())
 }
 
-/// The posted half of an activation (on the event loop): the window opens when the close button
-/// hid it and has not hidden it again since the activation (`ticket`).
-pub(super) fn show_if_hidden(app: &AppWindow, ticket: Option<u64>) {
+/// The posted half of an activation (on the event loop): the window opens ([`request_show`]) when
+/// the close button hid it and has not hidden it again since the activation (`ticket`).
+pub(super) fn show_if_hidden<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    rt: &RtHandle,
+    ticket: Option<u64>,
+) {
     if ticket.is_some_and(|ticket| HIDE.get().still_hidden(ticket)) {
-        show_window(app);
+        request_show(app, ctl, rt);
     }
 }
 
