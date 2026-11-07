@@ -394,6 +394,10 @@ fn main() {
     );
     check("password_field_refuses_copy", password_field_refuses_copy);
     check(
+        "password_field_refuses_undo_and_redo",
+        password_field_refuses_undo_and_redo,
+    );
+    check(
         "password_field_clears_on_new_session",
         password_field_clears_on_new_session,
     );
@@ -2806,6 +2810,108 @@ fn password_field_refuses_copy() -> Result<String, String> {
     Ok(" (⌘V pastes; concealed and revealed: ⌘C and ⌘X copy nothing)".into())
 }
 
+/// R188: a `PasswordField` refuses undo and redo (⌘Z, ⌘Y, ⌘⇧Z), concealed and revealed. Slint
+/// 1.18.1 panics in `TextInput::undo` and `redo` of a password input (the cursor of the history
+/// entry is past the end of the shorter text), and a macOS secure field has no undo; a typed
+/// master password must not come back either. Each crash sequence runs on a fresh field, and
+/// the keys must change nothing: Return sends the text as typed. The control: ⌘V pastes.
+fn password_field_refuses_undo_and_redo() -> Result<String, String> {
+    #[derive(Clone, Copy)]
+    enum Step {
+        Type,
+        Erase,
+        All,
+        Back,
+        One,
+        Undo,
+        Redo,
+        RedoY,
+    }
+    let run = |steps: &[Step], reveal_first: bool| -> Result<String, String> {
+        let app = shown_window(Page::Lock);
+        let unlocks = Rc::new(RefCell::new(Vec::<String>::new()));
+        app.on_unlock_password({
+            let unlocks = Rc::clone(&unlocks);
+            move |password| unlocks.borrow_mut().push(password.into())
+        });
+        let field = one_field(&app, "Master password")?;
+        click(&app, &field);
+        if reveal_first {
+            reveal(&app, &field)?;
+        }
+        for step in steps {
+            match step {
+                Step::Type => type_text(&app, SECRET),
+                Step::Erase => {
+                    command(&app, "a");
+                    press(&app, Key::Backspace);
+                }
+                Step::All => command(&app, "a"),
+                Step::Back => {
+                    press(&app, Key::Backspace);
+                }
+                Step::One => type_text(&app, "x"),
+                Step::Undo => command(&app, "z"),
+                Step::Redo => command_shift(&app, "z"),
+                Step::RedoY => command(&app, "y"),
+            }
+        }
+        press(&app, Key::Return);
+        let sent = unlocks.borrow_mut().pop();
+        app.hide().map_err(|e| e.to_string())?;
+        sent.ok_or_else(|| "Return sent nothing".to_owned())
+    };
+    let kept = &SECRET[..SECRET.len() - 2];
+    use Step::*;
+    // The three crash sequences, then the history of a typed and erased password (same session).
+    let cases: [(&str, &[Step], &str); 4] = [
+        ("type, erase, ⌘Z, ⌘⇧Z", &[Type, Erase, Undo, Redo], ""),
+        (
+            "type, Backspace x2, ⌘Z, ⌘⇧Z",
+            &[Type, Back, Back, Undo, Redo],
+            kept,
+        ),
+        ("type, ⌘A, type 1, ⌘Z", &[Type, All, One, Undo], "x"),
+        (
+            "type, erase, ⌘Z, ⌘Y, ⌘⇧Z",
+            &[Type, Erase, Undo, RedoY, Redo],
+            "",
+        ),
+    ];
+    for revealed in [false, true] {
+        let state = if revealed { "revealed" } else { "concealed" };
+        for (name, steps, expected) in cases {
+            let sent = run(steps, revealed)?;
+            if sent != expected {
+                return Err(format!(
+                    "{state}, {name}: Return sent {sent:?}, not {expected:?}"
+                ));
+            }
+        }
+    }
+    // Control: ⌘V pastes in the same field.
+    let app = shown_window(Page::Lock);
+    let unlocks = Rc::new(RefCell::new(Vec::<String>::new()));
+    app.on_unlock_password({
+        let unlocks = Rc::clone(&unlocks);
+        move |password| unlocks.borrow_mut().push(password.into())
+    });
+    let field = one_field(&app, "Master password")?;
+    click(&app, &field);
+    *clipboard_slot() = Some("-pasted".into());
+    command(&app, "v");
+    command(&app, "z");
+    press(&app, Key::Return);
+    if *unlocks.borrow() != ["-pasted"] {
+        return Err(format!(
+            "Return sent {:?}, not \"-pasted\": ⌘V did not reach the field, or ⌘Z undid it",
+            unlocks.borrow()
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(" (concealed and revealed: ⌘Z, ⌘Y, ⌘⇧Z change nothing; ⌘V pastes)".into())
+}
+
 /// R25: a new session (a lock) empties and conceals every mounted `PasswordField`, also when the
 /// page stays the same. The bridge renders the session (the controller's epoch) into the
 /// `Session` global; the field clears itself on its change.
@@ -2883,7 +2989,8 @@ const HISTORIES: [(&[Edit], [Edit; 2]); 3] = [
 /// `align_to_text`), so the old clear (`input.text = ""`) of a field that was typed in and then
 /// erased kept its history: ⌘Z after a lock gave the typed text back. For each history
 /// (`HISTORIES`), the keys after the new session leave the field empty: the lock screen's
-/// `PasswordField` (then Show and Return: Return sends the text), and in an edit form a
+/// `PasswordField` (then Show and Return: Return sends the text; it also refuses the keys, R188,
+/// so its case holds with or without the reset), and in an edit form a
 /// `TextField`, a concealed `PasswordField` and a `TextArea` (read through the globals they are
 /// bound to, after each key). The frame drawn right after the new session is the frame of the
 /// empty field: the wipe's marker text is never drawn.
