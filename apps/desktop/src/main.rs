@@ -121,15 +121,15 @@ fn run() -> Result<(), String> {
         node,
         transport,
     }))));
-    // ⌘Q, Quit in the app menu and Quit in the menu bar icon's menu: AppKit exits after this
-    // notification, so the event loop never returns on that path.
+    // ⌘Q and Quit in the app menu (`NSApp terminate:`): AppKit exits after this notification, so
+    // the event loop never returns on that path.
     platform::terminate::on_will_terminate({
         let quit = Rc::clone(&quit);
         move || quit.run()
     });
     // The event loop goes on while the window is hidden (the close button with "Keep running in the
-    // menu bar…" on, `bridge/tray.rs`). With it off, the close button ends the loop
-    // (`slint::quit_event_loop`), and the quit sequence runs here.
+    // menu bar…" on, `bridge/tray.rs`). The close button with it off, and Quit in the menu bar
+    // icon's menu, end the loop (`slint::quit_event_loop`), and the quit sequence runs here.
     let ran = app
         .show()
         .and_then(|()| slint::run_event_loop_until_quit())

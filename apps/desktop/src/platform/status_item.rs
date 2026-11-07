@@ -8,11 +8,13 @@
 //!
 //! The click: the button sends its action on a left and on a right mouse-up (`sendActionOn:`), and
 //! the action reads `NSApp.currentEvent` ([`is_menu_click`]). For the menu it attaches the menu to
-//! the status item, clicks the button (`performClick:`: the status item shows its menu under the
-//! icon and tracks it until it closes) and detaches the menu again, so that the next left click
-//! reaches the action. Chosen over `NSMenu popUpMenuPositioningItem:atLocation:inView:` because the
-//! status item then places and highlights the menu as it does for every menu bar item (the system
-//! look), with no position to compute. A click on the icon and its menu does not activate the app.
+//! the status item and clicks the button (`performClick:`: the status item shows its menu under the
+//! icon); the menu's delegate (the same target) detaches the menu when it closes (`menuDidClose:`),
+//! so that the next left click reaches the action again. The detach does not depend on whether
+//! `performClick:` returns before or after the menu closes (Apple does not document it). Chosen
+//! over `NSMenu popUpMenuPositioningItem:atLocation:inView:` because the status item then places
+//! and highlights the menu as it does for every menu bar item (the system look), with no position
+//! to compute. A click on the icon and its menu does not activate the app.
 //!
 //! As the rest of `platform`, it knows nothing about the controller: it takes the closures of the
 //! three actions and has a setter for the Lock/Unlock item. AppKit, so main thread only. The
@@ -20,11 +22,11 @@
 //! their target weakly.
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
-    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSApplication, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSString};
 
@@ -70,10 +72,18 @@ define_class!(
     // A prefixed name, unique in the process.
     #[name = "P2passStatusItemTarget"]
     #[ivars = Actions]
-    /// The target of the icon's button and of its menu items.
+    /// The target of the icon's button and of its menu items, and the menu's delegate.
     struct Target;
 
     unsafe impl NSObjectProtocol for Target {}
+
+    unsafe impl NSMenuDelegate for Target {
+        /// The menu closed: it leaves the status item, so a left click reaches the action again.
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            self.ivars().item.setMenu(None);
+        }
+    }
 
     impl Target {
         /// The button: a left click opens the window; a right or Control click shows the menu.
@@ -88,12 +98,12 @@ define_class!(
                 (actions.open)();
                 return;
             }
+            // Detached again by `menuDidClose:`.
             actions.item.setMenu(Some(&actions.menu));
             if let Some(button) = actions.item.button(mtm) {
-                // SAFETY: no sender. It returns when the menu has closed.
+                // SAFETY: no sender.
                 unsafe { button.performClick(None) };
             }
-            actions.item.setMenu(None);
         }
 
         /// "Open main window" and "Unlock".
@@ -126,7 +136,7 @@ impl Target {
 
 /// The icon in the menu bar, its menu and their target.
 pub struct StatusItem {
-    // Kept: the button and the menu items hold it weakly.
+    // Kept: the button, the menu items and the menu (its delegate) hold it weakly.
     _target: Retained<Target>,
     lock: Retained<NSMenuItem>,
     unlock: Retained<NSMenuItem>,
@@ -164,6 +174,11 @@ impl StatusItem {
                 quit: Box::new(quit),
             },
         );
+        // A weak property: `_target` keeps it.
+        target
+            .ivars()
+            .menu
+            .setDelegate(Some(ProtocolObject::from_ref(&*target)));
         let receiver: &AnyObject = &target;
         for entry in [&open_item, &lock_item, &unlock_item, &quit_item] {
             // SAFETY: `Target` has the item's action method.

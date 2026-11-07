@@ -1,24 +1,15 @@
-//! The quit path of ⌘Q, of Quit in the app menu and of Quit in the menu bar icon's menu. Slint
-//! builds the macOS app menu with a predefined Quit item (`NSApp terminate:`), the icon's Quit calls
-//! [`terminate_app`] (the same `terminate:`), and AppKit calls `exit()` after
-//! `applicationWillTerminate`, so code after the event loop never runs on that path.
+//! The quit path of ⌘Q and of Quit in the app menu. Slint builds the macOS app menu with a
+//! predefined Quit item (`NSApp terminate:`), and AppKit calls `exit()` after
+//! `applicationWillTerminate`, so code after the event loop never runs on that path. (The menu bar
+//! icon's Quit ends the event loop instead, `bridge/tray.rs`.)
 
 use std::cell::Cell;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSApplication, NSApplicationWillTerminateNotification};
+use objc2_app_kit::NSApplicationWillTerminateNotification;
 use objc2_foundation::{NSNotification, NSNotificationCenter};
-
-/// `NSApp terminate:`, as ⌘Q: AppKit posts `NSApplicationWillTerminateNotification` (the
-/// observer of [`on_will_terminate`] runs the quit sequence), then exits. Main thread only;
-/// elsewhere it does nothing.
-pub fn terminate_app() {
-    if let Some(mtm) = MainThreadMarker::new() {
-        NSApplication::sharedApplication(mtm).terminate(None);
-    }
-}
 
 /// Runs `f` once when AppKit posts `NSApplicationWillTerminateNotification`. Main thread only:
 /// `NSApp terminate:` posts the notification on the main thread, and the block runs on the

@@ -13,6 +13,16 @@
 //! cancel an unlock in progress; only an explicit lock (the menu's Lock, ⌘L) or the system sleep
 //! does that. The system sleep (`on_system_sleep`, R122, R135) is exactly ⌘L.
 //!
+//! A missed check (the menu bar fix round, 2026-11-07): each tick that can lock (main window, core
+//! unlocked) records its monotonic time (`Instant`) with the session (`Epoch`). The idle time of
+//! macOS gives only the newest input, so when the checks were held back (App Nap while the window
+//! is hidden, a busy main thread), a late check cannot prove that the user was active in between.
+//! When the time since the previous check of the same session is at least the auto-lock time (and
+//! auto-lock is on), the check locks as if that gap were idle time. Only checks of the same
+//! session count: while locked the process may nap, and a gap that spans a lock and an unlock is
+//! not an unlocked gap (an unlock right after it must not lock). The monotonic clock does not
+//! advance while the Mac sleeps, so a sleep makes no gap; the sleep locks by itself (R122).
+//!
 //! General (R124, R125). The auto-lock picker offers 1, 5, 15, 30 and 60 minutes and Never (0); a
 //! stored value outside that list is one more choice, "{n} minutes", so the picker never shows a
 //! value that is not stored. The sheet reads the stored value when it opens (R130). A pick sets
@@ -47,6 +57,7 @@
 //! its start read and its set are in `window.rs`; only its failure text is sheet state here.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use zeroize::Zeroizing;
 
@@ -384,24 +395,38 @@ impl<T: Transport> AppController<T> {
 
     // -------------------------------------------------------------------------- auto-lock
 
-    /// The 15 s tick (R121, R130): `idle_secs` since the last input of the user (macOS). Only on
-    /// the main window while core is unlocked, and from 60 s of idle time (no setting locks
-    /// sooner), it reads the stored minutes on the blocking pool, one read at a time; the read's
-    /// completion locks through `lock()` when `should_lock` holds, the page is still the main
-    /// window and core is still unlocked (and, `dispatch_blocking`, the session is the same).
-    pub fn on_idle_tick(this: &Arc<Mutex<Self>>, rt: &RtHandle, idle_secs: u64) {
-        let core = {
+    /// The 15 s tick (R121, R130): `idle_secs` since the last input of the user (macOS), and `now`,
+    /// the monotonic time of this check. Only on the main window while core is unlocked, and from
+    /// 60 s of idle time or of gap since the previous check (no setting locks sooner), it reads the
+    /// stored minutes on the blocking pool, one read at a time; the read's completion locks through
+    /// `lock()` when `should_lock` holds for the larger of the idle time and the gap, the page is
+    /// still the main window and core is still unlocked (and, `dispatch_blocking`, the session is
+    /// the same). Each tick on the main window while core is unlocked records `now` with the
+    /// session, except one that finds a read running (the next tick then measures its gap from the
+    /// tick that started that read); the gap counts only from a check of the same session.
+    pub fn on_idle_tick(this: &Arc<Mutex<Self>>, rt: &RtHandle, idle_secs: u64, now: Instant) {
+        let (core, unseen_secs) = {
             let mut c = Self::guard(this);
             if c.idle_read
-                || idle_secs < 60
                 || c.ui.page != Page::Main
                 || c.node.core().lock_state() != LockState::Unlocked
             {
                 return;
             }
+            let epoch = c.epoch;
+            let gap_secs = match c.last_idle_check.replace((epoch, now)) {
+                Some((same, previous)) if same == epoch => {
+                    now.saturating_duration_since(previous).as_secs()
+                }
+                _ => 0,
+            };
+            let unseen_secs = idle_secs.max(gap_secs);
+            if unseen_secs < 60 {
+                return;
+            }
             c.idle_read = true;
             c.idle_reads += 1;
-            c.node.core().clone()
+            (c.node.core().clone(), unseen_secs)
         };
         Self::dispatch_blocking_finally(
             this,
@@ -418,7 +443,7 @@ impl<T: Transport> AppController<T> {
             move |c, result| {
                 let minutes = stored_or_default(result);
                 // R137: only a tick that locked renders.
-                if c.lock_when_unlocked(|| should_lock(idle_secs, minutes)) {
+                if c.lock_when_unlocked(|| should_lock(unseen_secs, minutes)) {
                     c.no_render = false;
                 }
                 Vec::new()

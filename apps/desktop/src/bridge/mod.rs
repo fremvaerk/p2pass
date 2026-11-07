@@ -111,7 +111,7 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
         move || {
             if let Some(ctl) = ctl.upgrade() {
                 let idle_secs = crate::platform::idle::system_idle_secs();
-                AppController::on_idle_tick(&ctl, &rt, idle_secs);
+                AppController::on_idle_tick(&ctl, &rt, idle_secs, Instant::now());
             }
         }
     });
@@ -149,9 +149,10 @@ pub fn sleep_hook<T: Transport + 'static>(
 }
 
 /// The activation observer's action (R145): on the event loop, the window opens if the close button
-/// hid it (`tray.rs`: a start of p2pass while it runs in the menu bar), then `on_app_activated`,
-/// its followups (the guard dropped) and a render. Posted, not run in the observer: nothing needs
-/// it before the event loop runs again.
+/// hid it (`tray.rs`: a start of p2pass while it runs in the menu bar; the ticket, taken when the
+/// notification comes, keeps a late half from reopening a window that was closed after it), then
+/// `on_app_activated`, its followups (the guard dropped) and a render. Posted, not run in the
+/// observer: nothing needs it before the event loop runs again.
 fn activation_hook<T: Transport + 'static>(
     app: &AppWindow,
     ctl: &Arc<Mutex<AppController<T>>>,
@@ -162,8 +163,9 @@ fn activation_hook<T: Transport + 'static>(
     let rt = rt.clone();
     move || {
         let (ctl, rt) = (Weak::clone(&ctl), rt.clone());
+        let ticket = tray::activation_ticket();
         let _ = app.upgrade_in_event_loop(move |app| {
-            tray::show_if_hidden(&app);
+            tray::show_if_hidden(&app, ticket);
             if let Some(ctl) = ctl.upgrade() {
                 let followups = AppController::guard(&ctl).on_app_activated();
                 AppController::run_followups(&ctl, &rt, followups);
@@ -957,11 +959,13 @@ fn secret(text: &SharedString) -> Zeroizing<String> {
 /// every join request goes (no answer is sent); R56, the clipboard (p2pass's copy, if it is still
 /// there); R109, the camera of a scan stops (on a thread of its own: no wait here), and a camera
 /// that still starts stops when its start returns (R116); the scan's preview empties now, as no
-/// render follows. Public for the snapshot harness, which runs the same steps.
+/// render follows. The App Nap activity of the menu bar icon ends (`tray.rs`). Public for the
+/// snapshot harness, which runs the same steps.
 pub fn quit_first_steps<T: Transport>(app: Option<&AppWindow>, c: &mut AppController<T>) {
     c.drop_join_confirms();
     c.prepare_quit();
     c.stop_scan();
+    tray::end_activity();
     if let Some(app) = app {
         app.global::<JoinState>()
             .set_preview(slint::Image::default());

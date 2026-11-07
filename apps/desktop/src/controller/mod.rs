@@ -210,6 +210,9 @@ pub struct AppController<T: Transport> {
     auto_lock_saving: bool,
     /// R130: a read of the idle tick runs (one at a time, in any session).
     idle_read: bool,
+    /// The session and the monotonic time of the previous idle check that could lock
+    /// (`on_idle_tick`): a gap of the auto-lock time or more in the same session locks.
+    last_idle_check: Option<(Epoch, Instant)>,
     /// R125: the number of the last change of the master password started. Never reset.
     password_serial: u64,
     /// The calls of `after_password_change` (tests).
@@ -693,6 +696,7 @@ impl<T: Transport> AppController<T> {
             auto_lock_reads: 0,
             auto_lock_saving: false,
             idle_read: false,
+            last_idle_check: None,
             password_serial: 0,
             password_changes: 0,
             reenrol_pending: false,

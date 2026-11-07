@@ -3,6 +3,7 @@
 //! Slint pixel buffers (Task 10).
 
 pub mod activation;
+pub mod activity;
 pub mod attention;
 pub mod camera;
 pub mod clipboard;

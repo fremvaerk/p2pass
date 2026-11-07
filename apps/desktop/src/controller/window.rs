@@ -24,6 +24,9 @@
 //!
 //! The icon's menu has "Lock" on the main window, "Unlock" on the lock screen and neither before
 //! the first setup ([`AppController::tray_lock_item`]); the bridge pushes it from `render`.
+//!
+//! When the close button hides the window, a running scan stops ([`AppController::window_hidden`],
+//! R109).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -103,6 +106,13 @@ impl<T: Transport> AppController<T> {
             Page::Lock => TrayLockItem::Unlock,
             Page::Main => TrayLockItem::Lock,
         }
+    }
+
+    /// The close button hid the window ("Keep running…" on). R109: the camera of a scan stops, as at
+    /// quit (the join sheet stays, on its paste view): no camera runs with no window. It never
+    /// locks.
+    pub fn window_hidden(&mut self) {
+        self.stop_scan();
     }
 
     /// The start read has ended.

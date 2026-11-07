@@ -46,7 +46,8 @@ objc2 = "0.6.5"
 # The menu bar icon (`platform::status_item`): the status item, its button (a control), its menu
 # and the template image, and the event of a click; `objc2-core-foundation` for its length.
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "bitflags", "objc2-core-foundation", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWorkspace"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSDictionary", "NSError", "NSHost", "NSNotification", "NSOperation", "NSString", "NSURL", "NSValue"] }
+# `NSProcessInfo`: the App Nap activity while unlocked (`platform::activity`).
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSDictionary", "NSError", "NSHost", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL", "NSValue"] }
 # The camera of "Scan QR" (Task 10, R114: `platform::camera` captures through AVFoundation directly):
 # the capture session, its video output and delegate protocol, the camera permission; the frames'
 # sample and pixel buffers; the delegate's serial queue.

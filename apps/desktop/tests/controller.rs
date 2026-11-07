@@ -8272,8 +8272,13 @@ fn add_settled_unlocked(rig: &mut TestRig, name: &str) -> usize {
 /// auto-lock minutes, it waits until that read has ended (and its lock, if any, has run). True
 /// when it started a read.
 fn tick(rig: &TestRig, d: usize, idle_secs: u64) -> bool {
+    tick_at(rig, d, idle_secs, Instant::now())
+}
+
+/// `tick` with `now` as the monotonic time of the check.
+fn tick_at(rig: &TestRig, d: usize, idle_secs: u64, now: Instant) -> bool {
     let before = rig.guard(d).idle_reads();
-    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), idle_secs);
+    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), idle_secs, now);
     let started = rig.guard(d).idle_reads() > before;
     if started {
         rig.settle_on(d, |c| c.idle_reads_ended() == c.idle_reads(), WAIT);
@@ -8464,6 +8469,53 @@ fn auto_lock_read_error_gives_15_minutes() {
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
 }
 
+/// The idle check while App Nap (or anything else) delays it: when the time since the previous
+/// check is at least the auto-lock time, the checks in between cannot prove that the user was
+/// active, so the check locks, also with a small idle time now. A shorter gap, or Never, does not
+/// lock.
+#[test]
+fn idle_check_locks_after_a_missed_interval() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    rig.core(d).settings().set_auto_lock_minutes(5).unwrap();
+    let t0 = Instant::now();
+    let at = |secs: u64| t0 + Duration::from_secs(secs);
+    assert!(
+        !tick_at(&rig, d, 0, at(0)),
+        "the first check: no gap, no read"
+    );
+    assert!(
+        tick_at(&rig, d, 0, at(299)),
+        "a gap of 60 s or more reads the minutes"
+    );
+    assert_eq!(rig.guard(d).ui.page, Page::Main, "a gap below 5 minutes");
+    let epoch = rig.guard(d).epoch();
+    assert!(tick_at(&rig, d, 3, at(599)));
+    assert_eq!(
+        rig.guard(d).ui.page,
+        Page::Lock,
+        "a gap of 5 minutes locks, with 3 s of idle time"
+    );
+    assert_eq!(rig.core(d).lock_state(), LockState::Locked);
+
+    // While locked no check counts (App Nap may hold them back then): the first check after the
+    // unlock measures no gap from the checks before the lock. (The lock's session, then its
+    // `Locked` event's.)
+    rig.settle_on(d, |c| c.epoch() == Epoch(epoch.0 + 2), WAIT);
+    ui_unlock(&rig, d, PASSWORD);
+    assert!(
+        !tick_at(&rig, d, 0, at(599 + 3_600)),
+        "no gap across a lock: no read"
+    );
+    assert_eq!(rig.guard(d).ui.page, Page::Main);
+
+    // Never: no gap locks.
+    rig.core(d).settings().set_auto_lock_minutes(0).unwrap();
+    assert!(tick_at(&rig, d, 0, at(599 + 3_600 + 86_400)));
+    assert_eq!(rig.guard(d).ui.page, Page::Main, "Never");
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+}
+
 /// R130 (Codex 1): no cache. Each tick reads the stored minutes, so a value that another writer
 /// stored applies at the next tick; a tick reads only while core is unlocked on the main window
 /// (and not below 60 s of idle time, where no setting can lock); a read that ends after core
@@ -8508,7 +8560,7 @@ fn idle_tick_reads_the_stored_minutes_each_time() {
     let quiet = add_quiet_unlocked(&mut rig, "Mac B");
     rig.core(quiet).settings().set_auto_lock_minutes(1).unwrap();
     let epoch = rig.guard(quiet).epoch();
-    AppController::on_idle_tick(rig.ctl(quiet), &rig.handle(), 60);
+    AppController::on_idle_tick(rig.ctl(quiet), &rig.handle(), 60, Instant::now());
     assert_eq!(rig.guard(quiet).idle_reads(), 1, "the read started");
     rig.core(quiet).lock();
     rig.settle_on(quiet, |c| c.idle_reads_ended() == 1, WAIT);
@@ -9450,7 +9502,7 @@ fn a_stale_idle_tick_does_not_render() {
     rig.guard(d).set_on_change(move || {
         count.fetch_add(1, Ordering::SeqCst);
     });
-    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), 900);
+    AppController::on_idle_tick(rig.ctl(d), &rig.handle(), 900, Instant::now());
     assert_eq!(rig.guard(d).idle_reads(), 1, "the tick reads");
     rig.guard(d).lock();
     rig.settle_on(d, |c| c.idle_reads_ended() == 1, WAIT);
@@ -10889,4 +10941,54 @@ fn tray_lock_locks_like_the_menu_lock() {
     assert_eq!(rig.core(d).lock_state(), LockState::Locked);
     assert_eq!(rig.guard(d).epoch(), Epoch(epoch.0 + 1), "a new session");
     assert_eq!(rig.guard(d).tray_lock_item(), TrayLockItem::Unlock);
+}
+
+/// R109 when the close button hides the window ("Keep running…" on): the camera of a running scan
+/// stops, as at quit, and the join sheet stays on its paste view; the hide does not lock.
+#[test]
+fn hiding_the_window_stops_the_scan_and_does_not_lock() {
+    let mut rig = TestRig::new();
+    let d = rig.add_unlocked("Mac A");
+    let camera = fake_camera(&rig, d);
+    let scan = start_scan(&rig, d);
+    assert!(rig.guard(d).scan_shows(scan));
+    let epoch = rig.guard(d).epoch();
+
+    rig.guard(d).window_hidden();
+    assert_eq!(camera.stops(), 1, "the camera stopped");
+    assert_eq!(scan_state(&rig.guard(d)), "off");
+    assert!(!rig.guard(d).scan_shows(scan));
+    assert!(rig.guard(d).ui.join.is_some(), "the sheet stays");
+    assert_eq!(rig.guard(d).ui.page, Page::Main);
+    assert_eq!(rig.guard(d).epoch(), epoch, "no lock, no new session");
+    assert_eq!(rig.core(d).lock_state(), LockState::Unlocked);
+
+    // With no scan, nothing happens.
+    rig.guard(d).window_hidden();
+    assert_eq!(camera.stops(), 1);
+}
+
+/// R13 for a set of the switch: a lock between its dispatch and its completion does not leave the
+/// switch disabled or drop the value; the cache is the stored value.
+#[test]
+fn keep_running_set_survives_a_lock() {
+    let mut rig = TestRig::new();
+    let d = keep_running_device(&mut rig, true);
+    read_keep_running(&rig, d);
+    open_general(&rig, d);
+    AppController::set_keep_running(rig.ctl(d), &rig.handle(), false);
+    assert!(rig.guard(d).keep_running_saving());
+    rig.guard(d).lock();
+    rig.settle_on(d, |c| !c.keep_running_saving(), WAIT);
+    assert!(!rig.core(d).settings().keep_running_on_close().unwrap());
+    assert_eq!(rig.guard(d).close_action(), CloseAction::Quit);
+
+    rig.settle_on(d, |c| c.ui.page == Page::Lock, WAIT);
+    ui_unlock(&rig, d, PASSWORD);
+    open_general(&rig, d);
+    assert_eq!(
+        keep_running_toggle(&rig.guard(d)),
+        (false, true, String::new()),
+        "the stored value, usable again"
+    );
 }
