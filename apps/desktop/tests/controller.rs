@@ -1636,20 +1636,26 @@ fn lan_device(rig: &mut TestRig, grace: Duration) -> usize {
     d
 }
 
+fn has_lan_banner(rig: &TestRig, d: usize) -> bool {
+    vm(&rig.guard(d)).banners.contains(&lan_banner())
+}
+
+/// The real timer path: with a short grace the timer's completion arrives and the banner shows.
 #[test]
 fn lan_blocked_banner_shows_settings_path() {
     let mut rig = TestRig::new();
-    let d = lan_device(&mut rig, Duration::ZERO);
-    rig.settle(|c| c.ui.lan_grace_over, WAIT);
+    let d = lan_device(&mut rig, Duration::from_millis(300));
     let me = rig.core(d).peer_id();
     assert_eq!(
         LOCAL_NETWORK_SETTINGS_URL,
         "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
     );
-    assert!(!vm(&rig.guard(d)).banners.contains(&lan_banner()));
+    assert!(!has_lan_banner(&rig, d));
 
     // `CoreEvent::LanBlocked { blocked: true }`.
     rig.net.set_lan_blocked(me, true);
+    rig.settle(|c| c.ui.lan_blocked, WAIT);
+    // The timer's completion ends the grace; the banner shows.
     rig.settle(|c| vm(c).banners.contains(&lan_banner()), WAIT);
 
     // `node.lan_blocked()`, read again when events may be lost (start, R14).
@@ -1662,74 +1668,80 @@ fn lan_blocked_banner_shows_settings_path() {
     rig.settle(|c| !vm(c).banners.contains(&lan_banner()), WAIT);
 }
 
-/// The start grace: a block that is still there when the grace ends shows the banner then, not
-/// before (the user may be answering the macOS prompt).
+/// During the grace no banner shows, whatever the state; when the grace ends the banner shows
+/// at once if the block is still there, and then follows the state.
 #[test]
-fn lan_banner_waits_for_the_start_grace() {
+fn lan_banner_waits_for_the_end_of_the_grace() {
     let mut rig = TestRig::new();
-    let d = lan_device(&mut rig, Duration::from_millis(1500));
-    let started = Instant::now();
+    let d = lan_device(&mut rig, Duration::from_secs(60));
     let me = rig.core(d).peer_id();
     rig.net.set_lan_blocked(me, true);
     rig.settle(|c| c.ui.lan_blocked, WAIT);
+    assert!(!has_lan_banner(&rig, d), "no banner during the grace");
+
+    AppController::end_lan_grace_now(rig.ctl(d));
     assert!(
-        !vm(&rig.guard(d)).banners.contains(&lan_banner()),
-        "no banner during the grace"
+        has_lan_banner(&rig, d),
+        "the banner shows when the grace ends"
     );
-    rig.settle(|c| vm(c).banners.contains(&lan_banner()), WAIT);
-    assert!(
-        started.elapsed() >= Duration::from_millis(1400),
-        "the banner came at the end of the grace, not before"
-    );
+
+    rig.net.set_lan_blocked(me, false);
+    rig.settle(|c| !vm(c).banners.contains(&lan_banner()), WAIT);
 }
 
 /// A block that ends during the grace shows no banner, ever.
 #[test]
 fn lan_banner_never_shows_when_the_block_ends_in_the_grace() {
     let mut rig = TestRig::new();
-    let d = lan_device(&mut rig, Duration::from_millis(1000));
+    let d = lan_device(&mut rig, Duration::from_secs(60));
     let me = rig.core(d).peer_id();
     rig.net.set_lan_blocked(me, true);
     rig.settle(|c| c.ui.lan_blocked, WAIT);
-    assert!(!vm(&rig.guard(d)).banners.contains(&lan_banner()));
+    assert!(!has_lan_banner(&rig, d));
     rig.net.set_lan_blocked(me, false);
     rig.settle(|c| !c.ui.lan_blocked, WAIT);
-    rig.settle(|c| c.ui.lan_grace_over, WAIT);
-    assert!(!vm(&rig.guard(d)).banners.contains(&lan_banner()));
+    AppController::end_lan_grace_now(rig.ctl(d));
+    assert!(!has_lan_banner(&rig, d));
 }
 
-/// A lock during the grace does not restart it or drop its end; after the grace the banner
-/// follows the state at once, on every path that sets it.
+/// A lock (a new session) during the grace neither ends nor restarts it; after the grace a lock
+/// keeps it over.
 #[test]
-fn lan_banner_grace_survives_a_lock_and_then_follows_the_state() {
+fn lan_banner_grace_survives_a_lock() {
     let mut rig = TestRig::new();
-    let d = lan_device(&mut rig, Duration::from_millis(1200));
-    let started = Instant::now();
+    let d = lan_device(&mut rig, Duration::from_secs(60));
     let me = rig.core(d).peer_id();
+    assert_eq!(rig.guard(d).lan_grace_starts(), 1);
     rig.net.set_lan_blocked(me, true);
     rig.settle(|c| c.ui.lan_blocked, WAIT);
-    // A new session (a lock) during the grace.
+
     rig.guard(d).lock();
-    assert!(!rig.guard(d).ui.lan_grace_over);
     assert!(
-        !vm(&rig.guard(d)).banners.contains(&lan_banner()),
-        "still no banner after the lock"
+        !rig.guard(d).ui.lan_grace_over,
+        "the lock did not end the grace"
     );
-    rig.settle(|c| c.ui.lan_grace_over, WAIT);
-    assert!(
-        started.elapsed() >= Duration::from_millis(1100),
-        "the lock did not end the grace early"
+    assert_eq!(
+        rig.guard(d).lan_grace_starts(),
+        1,
+        "the lock started no timer"
     );
-    assert!(
-        started.elapsed() < Duration::from_millis(1100) + WAIT,
-        "the lock did not restart or drop the grace"
-    );
-    assert!(vm(&rig.guard(d)).banners.contains(&lan_banner()));
-    // After the grace: the banner follows the state at once.
+    assert!(!has_lan_banner(&rig, d), "still no banner after the lock");
+
+    AppController::end_lan_grace_now(rig.ctl(d));
+    assert!(has_lan_banner(&rig, d), "the banner follows the state");
     rig.net.set_lan_blocked(me, false);
     rig.settle(|c| !vm(c).banners.contains(&lan_banner()), WAIT);
     rig.net.set_lan_blocked(me, true);
     rig.settle(|c| vm(c).banners.contains(&lan_banner()), WAIT);
+
+    // A lock after the grace keeps the flag.
+    rig.guard(d).lock();
+    assert!(
+        rig.guard(d).ui.lan_grace_over,
+        "a lock does not restart the grace"
+    );
+    assert_eq!(rig.guard(d).lan_grace_starts(), 1);
+    assert!(has_lan_banner(&rig, d));
 }
 
 #[test]

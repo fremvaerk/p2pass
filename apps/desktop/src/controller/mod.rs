@@ -122,6 +122,9 @@ pub struct AppController<T: Transport> {
     newest_lock: u64,
     /// The unlock attempts that have ended (tests).
     unlock_ends: u64,
+    /// Test seam (`lan_grace_starts`): the grace timers started. Only in test builds (R183).
+    #[cfg(feature = "test-seams")]
+    lan_grace_starts: u64,
     /// R140 test seam (`set_unlock_gate`): runs in each unlock attempt's worker before core reads
     /// its lock count. Only in test builds (R183).
     #[cfg(feature = "test-seams")]
@@ -649,6 +652,8 @@ impl<T: Transport> AppController<T> {
             unlock_ends: 0,
             #[cfg(feature = "test-seams")]
             unlock_gate: None,
+            #[cfg(feature = "test-seams")]
+            lan_grace_starts: 0,
             no_render: false,
             timing: Timing::DEFAULT,
             loads: vaults::Loads::default(),

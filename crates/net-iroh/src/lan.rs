@@ -19,8 +19,8 @@
 //! last answer is "denied", it runs every [`PROBE_INTERVAL_BLOCKED`] instead, so the banner goes
 //! soon after the user allows the access. This is safe: a probe sends no packet, and macOS shows
 //! its Local Network prompt once per app identity (a probe while the prompt is open does not
-//! show another). A probe holds one short-lived connection object and a blocking thread for at
-//! most [`PROBE_WAIT`], so a 2 s cadence costs almost nothing.
+//! show another). The cost: a probe sends no packet, but while blocked one blocking-pool thread
+//! is busy for up to [`PROBE_WAIT`] (2 s) in each cycle of up to about 4 s.
 
 use std::time::Duration;
 

@@ -1104,21 +1104,47 @@ impl<T: Transport> AppController<T> {
     /// session. The task holds the controller weakly. The sleep is built inside the async block,
     /// on a runtime worker. Render only reads the flag and never calls back here.
     pub fn start_lan_grace(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let after = Self::guard(this).timing.lan_banner_grace;
+        let after = {
+            // `mut` only for the test seam counter below.
+            #[cfg_attr(not(feature = "test-seams"), allow(unused_mut))]
+            let mut c = Self::guard(this);
+            #[cfg(feature = "test-seams")]
+            {
+                c.lan_grace_starts += 1;
+            }
+            c.timing.lan_banner_grace
+        };
         let ctl = Arc::downgrade(this);
         rt.spawn_ui(async move { tokio::time::sleep(after).await }, move |()| {
-            let Some(ctl) = ctl.upgrade() else {
-                return;
-            };
-            let hook = {
-                let mut c = Self::guard(&ctl);
-                c.ui.lan_grace_over = true;
-                c.on_change.clone()
-            };
-            if let Some(hook) = hook {
-                hook();
+            if let Some(ctl) = ctl.upgrade() {
+                Self::end_lan_grace(&ctl);
             }
         });
+    }
+
+    /// The end of the grace: sets the flag and renders.
+    fn end_lan_grace(ctl: &Arc<Mutex<Self>>) {
+        let hook = {
+            let mut c = Self::guard(ctl);
+            c.ui.lan_grace_over = true;
+            c.on_change.clone()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Test seam: the grace ends now, as the timer's completion does (UI thread). Only in test
+    /// builds (the `test-seams` feature, R183).
+    #[cfg(feature = "test-seams")]
+    pub fn end_lan_grace_now(this: &Arc<Mutex<Self>>) {
+        Self::end_lan_grace(this);
+    }
+
+    /// Test seam: how many times `start_lan_grace` started a timer (a lock must not start one).
+    #[cfg(feature = "test-seams")]
+    pub fn lan_grace_starts(&self) -> u64 {
+        self.lan_grace_starts
     }
 
     fn relay_checked(ctl: &Weak<Mutex<Self>>, online: bool) {
