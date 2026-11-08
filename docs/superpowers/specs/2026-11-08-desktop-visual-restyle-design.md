@@ -3,6 +3,7 @@
 Date: 2026-11-08. Status: draft, waits for the user's approval.
 Companion file: `2026-11-08-desktop-visual-restyle-recon.md` (the recon): the mockup-vs-app
 measurements, with mockup and app line references. This document decides; the recon measures.
+Revision 2: after a builder check and a Codex review of revision 1 (433cdae).
 
 ## 1. Intent
 
@@ -35,6 +36,8 @@ spacing, sizes and colours. What the app does does not change.
 - **Measurements**: the recon, §1–§6 (layout, type, colours, shapes, icons, logo).
 - **Mockup-less screens**: the recon §8 says which mockup rules apply to them.
 
+Where this document departs from a mockup, it says so and why (§6).
+
 ## 3. Goals
 
 - G1. Text in the macOS system font (SF) with real weights; secrets and codes in a monospace font.
@@ -43,14 +46,16 @@ spacing, sizes and colours. What the app does does not change.
   mockups draw as icons.
 - G4. The logo: toolbar, lock screen, onboarding, an app icon (Dock, Finder, ⌘Tab, About), and a
   monochrome menu bar icon in place of `key.fill`.
-- G5. Each screen that has a mockup matches it within the non-goals below; each screen with no
-  mockup follows the mockup rules of the recon §8.
+- G5. Each screen that has a mockup matches it within §4–§6; each screen with no mockup follows
+  the mockup rules of the recon §8.
 
-## 4. Non-goals (features the mockups draw that the app does not have)
+## 4. Non-goals
 
-These stay out. A builder who meets one of them leaves the area as the app has it now, restyled.
+Features the mockups draw that the app does not have. They stay out; a builder who meets one
+leaves the area as the app has it now, restyled.
 
-- Categories combined with a vault selection, and an "All items" row.
+- An "All items" kind row. (The kind filter on top of a vault or folder exists already and stays:
+  `src/controller/vaults.rs:669`, `:677`, `:878`. The recon §7 is wrong on this point.)
 - The sort control ("Name ▾") in the list header.
 - The sync status of every vault in its sidebar row, and device names in the list subtitle
   ("in sync with iPhone and Mac mini").
@@ -62,26 +67,33 @@ These stay out. A builder who meets one of them leaves the area as the app has i
 - Item metadata ("Changed … on <device> · Created …").
 - The vault picker and "New folder…" in the edit form.
 - TOTP QR scan ("Add TOTP secret or scan QR code").
+- The one-time code's countdown ring: the view has the seconds as text only ("21 s"), not the
+  period (`src/bridge/mod.rs:1539`). The seconds text stays.
 - SSH key extras: key type, fingerprint, Export…, the detail's "Ask before each use" toggle, the
   ssh-agent line, Settings › SSH agent.
 - Passkey creation.
 - A separate Settings window, and the Settings tabs Security, Browsers and SSH agent.
-- Pairing extras: "Works once", the device-type icon from real data, the SAS request countdown.
+- Pairing extras: "Works once", the device-type icon from real data, the SAS request countdown, a
+  bold value inside "Expires in m:ss" (one controller string), and a big code on the joining side
+  (the join code line is one controller sentence, `src/controller/join.rs:812`).
+- The paused banner's body sentence (`Desktop-Dark.dc.html:94`): the app has no such text, and
+  its status detail is always empty while paused (`src/controller/vaults.rs:476-495`).
 - The lock screen's restart hint and its "Sync continues while p2pass is locked" footer: both
   are claims about behaviour, not look.
 - Coloured digits and symbols in the generator value.
 
 ## 5. Anti-goals
 
-- A behaviour change. Every action, shortcut, enable rule, focus order and message stays as it
-  is. The only controller changes allowed are the display data in §7.6 and §8.1 (the tile letter
-  and colour, the footer line).
+- A behaviour change. Every action, shortcut, show and enable rule, focus return (R86, R113,
+  R131), dismissal and message stays as it is. Focus order stays, with one exception: "New item"
+  moves to the toolbar (C1), so its Tab position follows the toolbar.
 - A lost accessible name or role. The harness finds elements by them (`tests/snapshots.rs`), and
   VoiceOver users depend on them. An icon-only button carries the accessible label that its text
   button had.
 - Colour literals in screens. Colours come from `Theme` tokens (the tile palette is the one list
   of literals, as now).
 - A new crate dependency.
+- Display data beyond §8. No controller string is split or reworded for the restyle.
 
 ## 6. Decisions
 
@@ -93,59 +105,87 @@ Taken with the user on 2026-11-08 (proposed by me, accepted with "just go on"):
   as in the mockups.
 - D3. **Window size**: the default stays 1100×700 (minimum 860×520). The sidebar and the list
   take the mockup widths; the detail pane stretches.
-- D4. **Sync status**: the selected vault's status goes under the list title, as the mockup's
-  list subtitle ("8 items · In sync"), with the "?" About sync button next to it. The paused
-  warning (with the relay switch) stays a banner across the list and the detail, drawn as the
-  dark mockup's banner.
+- D4. **Sync status**: the selected vault's status goes under the list title, with the "?" About
+  sync button next to it. The paused warning (with the relay switch) stays a banner across the
+  list and the detail, drawn as the dark mockup's banner. (§7.6 gives the full rule.)
 - D5. **Settings**: stays a sheet over the window, restyled: navigation with icons, a large
-  title with a description, uppercase section heads and cards.
+  title, uppercase section heads and cards.
 - D6. **Gear button**: replaced by the mockup's "This Mac" footer at the foot of the sidebar. A
   click on the footer opens Settings; ⌘, keeps working.
 
 My calls (the user can reverse any of them; each is cheap to undo):
 
-- C1. **Look-only boundary for layout moves**. The mockups move some controls. These moves are
-  in scope because the action stays the same and only its place or its drawing changes:
-  - "New item" moves from the list header "+" to the toolbar (primary button with a plus icon);
-    it opens the same kinds menu with the same enable rule.
-  - "Lock" becomes a 32×32 bordered icon button in the toolbar.
-  - The detail's "Move to vault…" and "Delete" go into a "⋯" More menu next to "Edit" (the
-    app's existing menu pattern, as the vault rows' "…"). At the 1100 default width, three text
-    buttons crowd the title, and the mockup draws the menu.
-  - The edit form's Cancel and Save move to the top right of the form, next to its title.
+- C1. **Moved controls.** In scope, because the action stays the same and only its place or its
+  drawing changes:
+  - "New item" moves from the list header "+" to the toolbar (primary button with a plus icon,
+    the label "New item"). It keeps its show rule (absent when `can-create` is false), its kinds
+    menu and its R113 rule. Its Tab position follows the toolbar (§5).
+  - "Lock" becomes a 32×32 bordered icon button in the toolbar (accessible label "Lock").
   - The lock screen's full-width "Unlock" button becomes the 36×36 arrow button next to the
-    password field (Return still submits). Touch ID becomes the full-width 40 px button under an
-    "or" divider.
-- C2. **The generator stays inline** in the edit form, restyled as the mockup's card (title,
-  segmented control, mono value box with the refresh button, length slider, the 2-column
-  character sets, a full-width "Use password"). The mockup's popover to the right of a 560 px
-  form does not fit the ~546 px detail pane of the 1100 px window.
-- C3. **Wording stays the app's**, except the new text that §8 names. For example "Kinds" stays
-  (not "Categories"), and the generator's "Characters / Words" stays (not "Random /
-  Passphrase").
+    password field (accessible label "Unlock"; Return still submits; it comes after the field in
+    the Tab order, as now). Touch ID becomes the full-width 40 px button under an "or" divider.
+- C2. **Departures from the mockups that keep behaviour:**
+  - No "⋯" More menu in the detail. "Edit", "Move to vault…" and "Delete" stay buttons
+    (secondary, 30 high, width from the text), because a menu would break R86 (Cancel or Escape
+    in the move picker gives the keyboard back to "Move to vault…", and Space opens the picker
+    again).
+  - The edit form's Cancel and Save stay in the footer, with the Secret size meter, the
+    own-identity fork warning ("over Save", SQ40) and the save error. A header placement would
+    separate the warning from Save and change the Tab order.
+  - The generator stays inline in the edit form, restyled as the mockup's card. The mockup's
+    popover to the right of a 560 px form does not fit the ~546 px detail pane of the 1100 px
+    window. The card keeps "Close" and the button label "Use" (`generator_use_fills_password`
+    finds it by that name), and the Words-mode controls.
+- C3. **Wording stays the app's.** "Kinds" stays (not "Categories"); "Characters / Words"
+  stays (not "Random / Passphrase"); "Decline / Allow" stays. The only new texts are static
+  labels with no claim about behaviour:
+  - lock: the subtitle "Enter the master password for this Mac.", the field label
+    "Master password", "or";
+  - onboarding: field labels above its fields, taken from their placeholders or accessible
+    labels today;
+  - edit: the generator card title "Password generator";
+  - SAS confirm: the code box label "Code";
+  - invite: the code label "Or send this invite code";
+  - the sidebar footer line (C6).
+  Settings sections get their name as the H1 and no description (the mockup has a description
+  only for Browsers, a non-goal).
 - C4. **Mono font: Menlo**, and **UI font: "System Font"** (§11 says why).
-- C5. **Tile colour rule**: palette index = the Unicode scalar value of the title's first letter
-  or digit, upper-cased, mod 6, over
-  the mockup palette `#2F6FDE #7A4FD0 #3A3A3C #B4461B #0E7C66 #A3367A`. The same title gets the
-  same tile on every device. If the title has no letter or digit, the tile shows the kind's
-  letter of today.
+- C5. **Tile rule** (an adaptation of the mockup, which picks colours by hand):
+  - letter: the first character of the title that is a letter or a digit
+    (`char::is_alphanumeric`), upper-cased, and of the upper-case form only its first character
+    ("ß" gives "S");
+  - colour: FNV-1a (32 bit) over the title's UTF-8 bytes, mod 6, into the mockup palette
+    `#2F6FDE #7A4FD0 #3A3A3C #B4461B #0E7C66 #A3367A`, so "GitHub" and "Google" can differ and
+    every device draws the same tile;
+  - a title with no letter or digit: today's kind letter, and the colour by the same hash.
 - C6. **The "This Mac" footer line** is "Auto-lock after N min" (or "Auto-lock off" for Never),
   from the auto-lock value that the controller already holds. It follows a change in Settings.
 - C7. **Dark form-label colour** (no dark form mockup): `#D1D1D6`.
-- C8. **Danger colour** stays the app's (`#D93025` / `#FF6B60`, contrast checked in 1D); the
-  mockups' `#C0362C` belongs to a Revoke button that is a non-goal.
+- C8. **Danger colour**: light becomes the mockups' `#C0362C` (5.5:1 on white, 5.1:1 on
+  `fill-subtle`, where the generator shows its error; the old `#D93025` is 4.4:1 there). Dark
+  stays `#FF6B60`.
 - C9. **App icon art** follows Apple's macOS grid (1024 canvas, 824 body, ~22.5 % corner
   radius); the in-app logo keeps the mockup's rx 6/24. The menu bar icon is a template image:
   a 16 pt rounded square with the two rings cut out, in an 18 pt box.
 - C10. **Icon assets are committed**: `AppIcon.icns` and `StatusIcon.pdf` with the Swift
-  generator script that makes them. `make-app.sh` copies them and does not run Swift.
+  generator script that makes them. `make-app.sh` copies them and does not run Swift. If macOS
+  draws the legacy `.icns` inside a grey tile in the Dock (§13), a later change can add an Icon
+  Composer icon; that needs Xcode's `actool` in the bundle script, so it is not in this work.
+- C11. **Input borders keep the mockups' values** (`#D4D4DA` / `#D9D9DE` light, `#48484C`
+  dark), as the app has now. They are below the 3:1 of WCAG 1.4.11 against white; every input
+  also has a visible label or placeholder and its own fill. Recorded as a residual, not changed,
+  because a darker border departs from the mockups.
+- C12. **Narrow panes**: forms stay one column. The detail and edit panes use the mockup's 36 px
+  side padding when the pane is at least 480 px wide, and 20 px below that (the 860 px minimum
+  window leaves a ~306 px pane).
 
 ## 7. The design
 
 ### 7.1 Colour tokens (`ui/theme.slint`)
 
-Changed dark values: `sidebar #232326`, `card #252528`, `accent-text #7FE0C6`,
-`accent-soft #173A33`, `warning-bg #3A2A10`, `border #3A3A3D`, `border-strong #48484C`.
+Changed values: dark `sidebar #232326`, `card #252528`, `accent-text #7FE0C6`,
+`accent-soft #173A33`, `warning-bg #3A2A10`, `border #3A3A3D`, `border-strong #48484C`; light
+`danger #C0362C` (C8).
 
 New tokens (light / dark):
 
@@ -160,11 +200,12 @@ New tokens (light / dark):
 | `segment-track` | `#EDEDF0` | `#2A2A2D` | segmented controls |
 | `focus-halo` | `#0E7C6638` | `#3CCBA838` | the 3 px ring around a focused input |
 | `warning-border` | `#F0D9A8` | `#5C4317` | banner bottom line |
-| `warning-body` | `#5C3A0A` | `#EDE3D0` | banner body text |
+| `warning-body` | `#5C3A0A` | `#EDE3D0` | banner body text (the non-paused banners) |
 
-The light values that the mockups do not draw (`warning-border`, `warning-body`, the dark
-`fill-subtle` and `segment-track`) are my values; the builder may tune them for contrast
-(text ≥ 4.5:1 on its background, WCAG AA). The tile blue becomes `#2F6FDE` (`rows.slint:18`).
+The values the mockups do not draw (light `warning-border` and `warning-body`, dark
+`fill-subtle` and `segment-track`) are mine; the builder may tune them, keeping text at ≥ 4.5:1
+on its background (WCAG AA). The tile blue becomes `#2F6FDE` (`rows.slint:18`); white on it is
+4.7:1.
 
 ### 7.2 Type
 
@@ -180,7 +221,7 @@ The light values that the mockups do not draw (`warning-border`, `warning-body`,
 | Edit title, Settings H1 | 20 / 600 |
 | List title, dialog title | 18 / 600 |
 | Brand next to the logo | 14 / 600 |
-| Values, inputs, notes (line height 1.5 where Slint supports it) | 14 / 400 |
+| Values, single-line inputs, notes | 14 / 400 |
 | Body, row titles (600), vault rows (500), buttons (primary 600, secondary 500) | 13 |
 | Form labels | 12 / 500, colour `label` |
 | Captions, help, list subtitle | 12 / 400 secondary |
@@ -188,35 +229,38 @@ The light values that the mockups do not draw (`warning-border`, `warning-body`,
 | Settings section heads (uppercase, 0.48 px tracking) | 12 / 600 secondary |
 | Password value | Menlo 14, 0.28 px tracking |
 | One-time code | Menlo 20 / 600, 1.6 px tracking, `accent-text` |
-| SAS code | Menlo 40 / 700, 4.8 px tracking |
+| SAS code (confirm side) | Menlo 40 / 700, 4.8 px tracking |
 | Generator value | Menlo 16 / 500, 0.48 px tracking |
 | Invite code | Menlo 13 |
 
-Letter spacing is a length in Slint: the values above are the mockups' em values converted.
-
-SF text is taller than Helvetica text at the same size (§11). Where the mockup gives a height by
-padding, the padding is the target, not the old height.
+- Letter spacing is a length in Slint: the values above are the mockups' em values converted.
+- Paragraphs (notes, dialog descriptions, wrapped help) set `line-height-factor: 1.25`. Slint
+  multiplies the font's natural line height (about 1.2 × the size for SF), so 1.25 gives the
+  mockups' 1.5 × the size; the builder checks the result in a golden.
+- SF text is taller than Helvetica text at the same size (§11). Where the mockup gives a height
+  by padding, the padding is the target, not the old height.
 
 ### 7.3 Icons
 
 - A new `ui/widgets/icons.slint` draws the mockup icons with Slint `Path` (24-unit viewbox,
   `fill: transparent`, round caps and joins), colour from a `Theme` token. Circles and rounded
   rectangles become path data (arcs). The stroke width is the mockup's stroke × size / 24 in
-  logical px. The ⋯ More icon is filled.
+  logical px. The "more" icon is filled. `Path` accepts a computed `commands` string
+  (`i-slint-compiler-1.18.1/passes/compile_paths.rs:63`), so one component can take the icon
+  as a property.
 - The set, with the recon §5 path data: search, plus, lock, vault, folder, the kinds (login,
   passkey, card, identity, SSH key, secret), check / pause / sync (status), chevron down, more,
-  copy, eye, eye-off, arrow right, Touch ID, timer, phone, warning, up, down, remove, and the
-  two Settings sections (General, Devices). The recon has no path for Secret, General, Devices,
-  warning, up, down or remove:
-  the builder takes them from `Main.dc.html` / `Desktop-Settings.dc.html` where they exist, or
+  copy, eye, eye-off, arrow right, Touch ID, timer, phone, warning, up, down, remove, and the two
+  Settings sections (General, Devices). The recon has no path for secret, warning, up, down,
+  remove, General or Devices: the builder takes them from the mockups where they exist, or
   draws a matching 24-unit stroke icon.
-- Text glyphs become icons: the sidebar "+", the vault rows' "…", the pickers' "▾", the status
-  dot, the banners' "!".
+- Text glyphs become icons: the sidebar "+", the vault rows' "…" (more), the pickers' "▾", the
+  status dot, the banners' "!".
 - Text buttons become icon buttons where the mockups draw icons: the detail's Copy / Show /
-  Hide (30×30, radius 7, borderless), the password field's Show / Hide (eye), the toolbar Lock,
-  the edit form's "Generate…" (34×34, `accent-soft`, the sync icon in `accent-text`), the
-  generator's Regenerate (30×30 refresh), the invite's Copy (28×28). "Save to file…" stays a
-  text button (no mockup).
+  Hide (30×30, radius 7, borderless), the password field's Show / Hide (eye / eye-off), the
+  toolbar Lock, the edit form's "Generate…" (34×34, `accent-soft`, the sync icon in
+  `accent-text`), the generator's Regenerate (30×30 sync icon), the invite's Copy (28×28), the
+  secret edit's Up / Down / Remove. "Save to file…" stays a text button (no mockup).
 
 ### 7.4 Logo, app icon, menu bar icon
 
@@ -225,10 +269,10 @@ padding, the padding is the target, not the old height.
   (1.8 at 64 px). This matches both mockup modes (white rings on light, `#062A22` on dark).
 - Toolbar: logo 22 + "p2pass" 14/600, gap 8. Lock screen and onboarding: logo 64 in place of
   the text wordmark. `widgets/wordmark.slint` goes.
-- App icon: `apps/desktop/bundle/AppIcon.icns`, made by `apps/desktop/bundle/icon/make-icons.swift`
-  (CoreGraphics; the 10 iconset PNGs, then `iconutil -c icns`). `Info.plist` gets
-  `CFBundleIconFile = AppIcon`. `make-app.sh` creates `Contents/Resources` and copies the icon
-  and the menu bar image there **before** `codesign`.
+- App icon: `apps/desktop/bundle/AppIcon.icns`, made by
+  `apps/desktop/bundle/icon/make-icons.swift` (CoreGraphics; the 10 iconset PNGs, then
+  `iconutil -c icns`). `Info.plist` gets `CFBundleIconFile = AppIcon`. `make-app.sh` creates
+  `Contents/Resources` and copies the icon and the menu bar image there **before** `codesign`.
 - Menu bar: `apps/desktop/bundle/StatusIcon.pdf` (C9), loaded in `src/platform/status_item.rs`
   with `NSImage imageNamed:` as a template image with the accessibility description "p2pass".
   With no bundle (`cargo run`), the image is not found: `key.fill` stays the fallback.
@@ -236,23 +280,29 @@ padding, the padding is the target, not the old height.
 ### 7.5 Shapes and controls
 
 - Radii: toolbar controls 8, list rows 8, sidebar rows 7, field icon buttons 7, cards 10,
-  detail tile 12, dialogs 14, popovers and menus 12 (menus 8 if the builder finds 12 too round
-  for a 28 px row list), kbd 4, small "+" 6.
+  detail tile 12, dialogs 14, menus 8, kbd 4, small "+" 6.
 - Buttons take their width from the content (padding 0 12–16) instead of fixed widths.
   Primary: `accent`, 600. Secondary: `button-bg`, 1 px `border-strong`, 500. Heights per
-  context (30 detail and edit header, 32 toolbar and dialogs, 34 form, 36 lock and SAS).
-- Inputs: 34 high in forms, 36 on the lock screen, 32 in the toolbar; radius 8; 1 px
-  `border-strong`; `field-bg`; 14 px text. Focus: 1 px `accent` border plus a 3 px `focus-halo`
-  ring outside it.
-- Shadows (`drop-shadow-*`, the app's Skia renderer only): dialogs `0 24 64 #00000047`,
-  popovers and menus `0 12 32 #14141E29`, the selected segment `0 1 2 #0000001F`, the switch
-  knob `0 1 2 #00000066`. The goldens do not show shadows.
+  context (30 detail header, 32 toolbar, dialogs and edit footer, 34 form, 36 lock and SAS).
+- Single-line inputs: 34 high in forms, 36 on the lock screen, 32 in the toolbar; radius 8;
+  1 px `border-strong`; `field-bg`; 14 px text. Multi-line controls keep their heights (text
+  areas 76, a revealed multi-line password field 120). Focus: 1 px `accent` border plus a 3 px
+  `focus-halo` ring outside it.
+- Sheets and dialogs: no resting border; the R131 focus ring stays (2 px `accent` on the card
+  while a wrap stop has the keyboard, `ui/widgets/sheet.slint:138-143`, tested by `ring_shows`).
+- Shadows (`drop-shadow-*`, the app's Skia renderer only): dialogs `0 24 64 #00000047`, menus
+  `0 12 32 #14141E29`, the selected segment `0 1 2 #0000001F`, the switch knob `0 1 2 #00000066`.
+  The goldens do not show shadows.
 - Segmented control: track `segment-track`, radius 8, padding 2; segments 28 high, radius 6;
   the selected one `card` + shadow, 600.
 - **Checkbox and slider**: the Cupertino ones take the system accent (blue), so the generator
   gets its own `widgets/checkbox.slint` (15 px, `accent`) and `widgets/slider.slint` (teal
-  track). Both keep the role, the label, the value and the keyboard of the Cupertino ones
-  (Space toggles; arrows, Page Up/Down, Home/End move the slider).
+  track). Each keeps exactly the Cupertino contract of Slint 1.18.1: the checkbox toggles on
+  Space and Return (`cupertino/checkbox.slint:148`); the slider moves with the arrow keys of its
+  orientation and Home / End (`common/slider-base.slint:78-95`), not Page Up / Down; both keep
+  their accessible role, label and value, and the slider its minimum, maximum, step and its
+  set / increment / decrement accessibility actions (`cupertino/slider.slint:23`), and the same
+  callbacks the generator uses now.
 
 ### 7.6 Screens
 
@@ -265,66 +315,86 @@ padding, the padding is the target, not the old height.
 - Sidebar: 232 wide, padding 14 10, 22 between sections, 2 between rows. Section labels with
   their 22×22 plus icon. Vault rows: padding 7 8, a 16 px vault icon, name 13/500, the count
   as now. Folder rows: a 16 px folder icon, left padding 30. Kind rows: a 16 px kind icon in
-  `accent`. The footer (D6): a top line, padding 10 8 2, "This Mac" 13/500 and the C6 line 12
-  secondary; the whole footer is one button with the accessible label "Settings".
-- List: 320 wide; header padding 16 16 12, title 18/600, under it the subtitle line (D4):
-  "N items · <status>" 12 secondary (status in `accent-text` when in sync), then the "?" About
-  sync button. The `divider` line under the header. Rows: tile 32 radius 8 with the C5 letter
-  and colour (14/600 white), row padding 8, pitch about 50.
-- The status `detail` line (relay and slow-sync explanations, R34) goes under the subtitle as
-  12 secondary text that wraps. The paused state shows the banner (D4): padding 12 18, the 18 px
-  pause icon, the device names + text as a 600 title in `warning-text`, the detail as the body
-  in `warning-body`, the relay label and switch at the right, a `warning-border` bottom line.
-  The paused devices keep their R39 rule (names elide, the sentence does not).
-- The other banners (LAN blocked, fork, damage, diagnostics) take the same banner drawing with
-  the warning icon.
+  `accent`. A vault (or folder) row and a kind row can both show selected, as now. The footer
+  (D6): a top line, padding 10 8 2, "This Mac" 13/500 and the C6 line 12 secondary; the whole
+  footer is one button with the accessible label "Settings".
+- List header: padding 16 16 12; the title 18/600; under it the app's line of today
+  (`list_place` and `list_count`: folder, kind filter, count, or "N items in all vaults"; R42:
+  the folder elides, the filter and the count do not), 12 secondary; then the status row (D4)
+  while the selected vault is not paused: the status icon (check in `accent-text` for in sync,
+  sync in `secondary` for syncing, none for no other device online), the status text 12 (in
+  sync: `accent-text`, else `secondary`), and the 22×22 "?" About sync button. The `divider`
+  line under the header.
+- Sync strip: pinned where the status line is now (across the list and the detail, outside the
+  banners' scroll area), shown when the vault is paused, or has a status detail (R34), or shows
+  the relay switch (`show-toggle`: paused, or relayed sync on, `vaults.rs:516`).
+  - Paused: the dark mockup's banner: `warning-bg`, padding 12 18, the 18 px pause icon in
+    `warning-text`, the paused text as the title 600 `warning-text` (R39: the device names
+    elide, the sentence does not), the "?" button, the relay label and switch at the right, a
+    `warning-border` bottom line. The list header has no status row then.
+  - Not paused: a neutral strip (`bg`, `divider` bottom line, padding 8 18) with the detail
+    text 12 secondary that wraps, and the relay label and switch at the right when shown.
+  So "?" exists once at a time, and the relay switch keeps every state it has now.
+- The other banners (LAN blocked, fork, damage, diagnostics) take the banner drawing (warning
+  icon 18, text in `warning-text` / `warning-body`, `warning-border` line) in their scroll area.
+- List rows: tile 32 radius 8 with the C5 letter and colour (14/600 white), row padding 8, pitch
+  about 50.
 
-**Detail** (`detail.slint`): padding 28 36, gap 18. Header: tile 52 radius 12 (letter 22/600),
-title 22/600, subtitle 12 secondary, gap 14; at the right "Edit" (secondary, 30 high) and the
-⋯ More button (C1). The fields go into cards as in the mockup: the credentials (username,
-password, one-time code and its secret), the website(s), the notes; other kinds keep one card
-per the same rule (the builder groups by the `field` key). Field rows: padding 12 16, label 11
-secondary, value 14 (mono where §7.2 says), 30×30 icon actions, `divider` lines. One-time
-code: §7.2 style, with the mockup's 22 px countdown ring if `Path` can follow the seconds;
-otherwise the seconds text stays. The lost-version notice becomes a warning card.
+**Detail** (`detail.slint`): padding 28 36 (C12), gap 18. Header: tile 52 radius 12 (letter
+22/600), title 22/600, subtitle 12 secondary, gap 14; at the right "Edit", "Move to vault…" and
+"Delete" as secondary buttons, 30 high (C2), with today's show and enable rules (Delete also
+for an unreadable item, R11). The rows go into cards, by the row's `field` key:
+
+| Card | Rows |
+|---|---|
+| 1 (main) | every row that is not in card 2 or 3, in today's order |
+| 2 (websites) | `url:*` (logins) |
+| 3 (notes) | `notes` |
+
+So a login has up to three cards, as in the mockup; a card, an identity or a Secret has the
+main card and its notes; an SSH key or a passkey has one card. A card with no rows is not drawn.
+The UI groups by the key; no bridge change. Field rows: padding 12 16, label 11 secondary,
+value 14 (Menlo where §7.2 says), 30×30 icon actions, `divider` lines. The one-time code: §7.2
+style with today's seconds text. The lost-version notice becomes a warning card.
 
 **Edit and secret edit** (`edit.slint`, `secret_edit.slint`, `generator.slint`, the input
-widgets): padding 32 36, form max width 560, gap 16; title 20/600 with Cancel (30, 500) and
-Save (30, 600) at the top right (C1); labels 12/500 `label` above the inputs, gap 5; inputs per
-§7.5; the password field with the 34×34 generator button; the generator inline as the mockup's
-card (C2): title "Password generator" 14/600, the segmented control full width, the value box
-(`fill-subtle`, radius 8, padding 12, Menlo 16/500) with a 30×30 refresh button, the length
-label and value above the teal slider, the character sets in 2 columns with the teal
-checkboxes, "Use password" full width 34 high. The secret edit's Up / Down / Remove become icon
-buttons with the same accessible labels.
+widgets): padding 32 36 (C12), form max width 560, gap 16; the title 20/600 at the top left;
+labels 12/500 `label` above the inputs, gap 5; inputs per §7.5; the password field with the
+34×34 generator button; the footer as now (C2), restyled. The generator card (C2): `card`,
+1 px `border-strong`, radius 12, padding 18; the title "Password generator" 14/600 with "Close"
+at the right; the segmented control full width; the value box (`fill-subtle`, radius 8,
+padding 12, Menlo 16/500; an error in `danger`) with the 30×30 Regenerate button; the length
+label and value above the teal slider; the character sets in 2 columns with the teal checkboxes;
+the Words-mode controls in the same style; "Use" full width, 34 high, primary.
 
 **Lock and onboarding** (`lock.slint`, `onboarding.slint`, `widgets/password_field.slint`):
-background `detail-bg`; a 360 px column, gap 16, centred; logo 64; title 22/600 and a 13
-secondary subtitle (lock: "Enter the master password for this Mac."); the label "Master
-password" 12/500 above the 36 px field with the 36×36 arrow button (C1); the error message 12 in
-`danger` under the field; "or" between two lines; Touch ID full width, 40 high, `field-bg`, 1 px
-`border-strong`, the fingerprint icon 18 in `accent`, text 500. Onboarding takes the same
-layout for its fields and its full-width primary button (36 high).
+background `detail-bg`; a column at most 360 px wide, gap 16, centred; logo 64; title 22/600 and
+the 13 secondary subtitle (C3); the label 12/500 above the 36 px field with the 36×36 arrow
+button (C1); the error message 12 in `danger` under the field; "or" between two `border` lines;
+Touch ID full width, 40 high, `field-bg`, 1 px `border-strong`, the fingerprint icon 18 in
+`accent`, text 500. Onboarding takes the same layout for its fields and its full-width primary
+button (36 high).
 
 **Sheets and dialogs** (`widgets/sheet.slint`, `invite.slint`, `join.slint`,
-`join_confirm.slint`, `dialogs.slint`): radius 14, no border, the dialog shadow, padding 28,
-title 18/600, description 13 secondary (line height 1.5 where supported). Buttons right-aligned,
-32 high; a two-choice decision (SAS) uses full-width 36 px buttons. Invite: 560 wide, the QR 188
-at the left (padding 10, 1 px `border`, radius 10), the right column with the description, the
-code label 12/500, the code box (`fill-subtle`, radius 8, padding 10 12, Menlo 13, a fixed
-height with a scroll, because the real code is much longer than the mockup's) with the copy
-icon button, and the timer icon + "Expires in m:ss" (the value 600). The footer button keeps the
-app's label and action. SAS confirm: 440 wide, centred, the 48 px phone tile in `accent-soft`,
-the title, the code box with the "CODE" label 11/600 uppercase and the Menlo 40/700 code, the
-warning line 12, the app's Decline / Allow full width. Join: the segmented control of §7.5, the
-code line as the SAS code.
+`join_confirm.slint`, `dialogs.slint`): radius 14, no resting border (§7.5), the dialog shadow,
+padding 28, title 18/600, description 13 secondary (`line-height-factor` 1.25). Buttons
+right-aligned, 32 high; a two-choice decision (SAS) uses full-width 36 px buttons.
+- Invite: 560 wide, the QR 188 at the left (padding 10, 1 px `border`, radius 10); the right
+  column with the vault line, the code label (C3), the code box (`fill-subtle`, radius 8,
+  padding 10 12, Menlo 13, a fixed height with a scroll, because the real code is much longer
+  than the mockup's) with the copy icon button, and the timer icon with today's
+  "Expires in m:ss" 12 secondary. The footer button keeps the app's label and action.
+- SAS confirm: 440 wide, centred, the 48 px phone tile in `accent-soft`, the title, the code box
+  with the label "Code" 11/600 uppercase and the Menlo 40/700 code, today's question line 12,
+  Decline / Allow full width.
+- Join: the segmented control of §7.5; the code line stays one sentence, 13.
 
 **Settings** (`settings.slint`, `widgets/choice_list.slint`): the sheet widens to fit a 200 px
 navigation (rows padding 7 8, radius 7, 16 px icons in `accent`, the selected row
-`sidebar-selected` + 600) and the content (padding 28 32, gap 18; H1 20/600 + description 13
-secondary; section heads 12/600 uppercase; groups in cards, padding 16, radius 10, 1 px
-`border`; switches at the right of their rows). The popup menus and pickers: `card`, 1 px
-`border-strong`, radius 8, the popover shadow, rows 28 radius 6.
+`sidebar-selected` + 600) and the content (padding 28 32, gap 18; the section name as H1 20/600;
+section heads 12/600 uppercase; groups in cards, padding 16, radius 10, 1 px `border`; switches
+at the right of their rows). The popup menus and pickers: `card`, 1 px `border-strong`,
+radius 8, the menu shadow, rows 28 radius 6.
 
 Toasts stay as they are. Long names keep their elide behaviour.
 
@@ -332,13 +402,17 @@ Toasts stay as they are. Long names keep their elide behaviour.
 
 `app.slint` keeps 1100×700 preferred and 860×520 minimum (D3). The goldens stay 1100×700.
 
-## 8. Display data (the only controller changes)
+## 8. Display data (the only changes outside the UI files)
 
-8.1 **Tile**: the row and detail view models get the C5 letter and palette index (or the
-colour) in place of today's kind letter. Display only; the kind still drives everything else.
+8.1 **Tile** (C5): the bridge makes the tile today (`src/bridge/mod.rs:1476` detail, `:1961`
+rows, `:1980` `kind_letter`). It changes to one pure function of (title, kind) → (letter,
+palette index), with unit tests for the C5 cases (ASCII, digits first, "ß", emoji-only, empty).
+The entry and detail Slint structs get the letter and the colour from it. `shows()`
+(`src/bridge/mod.rs:1889`) already compares the title and the kind, so it needs no change.
 
 8.2 **Footer line** (C6): the main view model gets the "This Mac" footer line from the
-controller's auto-lock value, and it updates when Settings changes the value.
+controller's auto-lock value; it updates when Settings changes the value. Controller tests cover
+it (15 min, 1 min, Never, after a set).
 
 ## 9. Constraints
 
@@ -363,11 +437,20 @@ The recon §9 groups, in this order, each one or more plan tasks:
    dialogs, E6 settings.
 
 For each task: the goldens it changes are regenerated with `P2PASS_UPDATE_SNAPSHOTS=1`, and the
-new PNGs are looked at against the mockups before the commit. The code probes in
-`tests/snapshots.rs` (element sizes and pixel probes, for example around lines 4675, 5199 and
-6200) change with the layout, each with a reason; a probe is never deleted to make a test pass.
-Tests that click a control that moved (the ⋯ menu, the toolbar New item, the footer) open it the
-new way. The controller tests cover §8.
+new PNGs are looked at against the mockups before the commit. Rules for the tests:
+
+- The code probes in `tests/snapshots.rs` (element sizes and pixel probes, for example around
+  lines 4675, 5199 and 6200) change with the layout, each with a reason; a probe is never
+  deleted to make a test pass.
+- `comparison_self_test` (`tests/snapshots.rs:562-617`, R19) finds the wordmark's accent bar in
+  `lock-light.png` and needs pixels above it. Task D removes the wordmark, so D redesigns the
+  test on the new lock screen and keeps its purpose: it proves that the comparison sees a lost
+  element.
+- `ring_shows` (R131), `move_picker_gives_the_focus_back` (R86) and
+  `generator_use_fills_password` keep their assertions.
+- Tests that click a control that moved (the toolbar "New item", the sidebar footer) open it
+  the new way.
+- §8.1 has bridge unit tests; §8.2 has controller tests.
 
 ## 11. Spike results (2026-11-08, Darwin 27.2, Slint 1.18.1, fontique 0.11.1)
 
@@ -385,22 +468,20 @@ new way. The controller tests cover §8.
   took it). So the mono family is Menlo (C4).
 - A CoreGraphics Swift script drew the mark; `iconutil` built a valid `AppIcon.icns`, and
   `CGPath.subtracting` (macOS 13+) made the template PDF with the rings cut out.
+- `Text` has `line-height-factor` (relative to the natural line height, not the size).
 - The spike changed no repository file.
 
 ## 12. Left to the builder
 
 - The component APIs (`Icon`, `Logo`, the type global) and how the icon paths are stored.
 - The stroke compensation (Slint fits the viewbox into size − stroke).
-- Whether `Path` commands can bind to a computed string (for the OTP ring); the fallback is in
-  §7.6.
-- The internals of the checkbox, the slider and the segmented control.
-- How the detail groups the fields into cards (§7.6 gives the rule).
+- The internals of the checkbox, the slider and the segmented control, within §7.5.
 - The plan's task split inside each group, and which goldens each task regenerates.
 
 ## 13. Checks for the user after install
 
 - The app icon in the Dock, Finder, ⌘Tab and the About panel, light and dark. macOS may draw a
-  legacy `.icns` inside its own squircle.
+  legacy `.icns` inside a grey tile (C10).
 - The menu bar icon in a light and a dark menu bar.
 - Text on a non-Retina display (scale 1), which the goldens do not cover.
 - VoiceOver names of the new icon buttons.
@@ -412,3 +493,9 @@ The plan adds these as manual checks to `docs/testing/desktop-manual.md`.
 - ADR 0025 gets a note: the font risk is closed ("System Font" for the UI, Menlo for secrets),
   and the logo is the app icon.
 - The execution notes of this work record the rulings, as for phase 1D.
+
+## 15. Residuals
+
+- Input borders below WCAG 1.4.11's 3:1 (C11), as today.
+- The legacy `.icns` in a possible grey Dock tile (C10).
+- The goldens do not show shadows or Skia text; the real app does.

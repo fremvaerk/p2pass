@@ -310,7 +310,7 @@ Slint drawing: `Rectangle { width/height: S; border-radius: S/4; background: The
 
 ## 7. Mockup features that the app does not have (leave out of the visual change)
 
-- **Categories filter combined with a vault.** In the mockup, "Personal" and "All items" are both selected (`Main:207`, `:215`). The app has one selection: a vault, a folder or a kind (`main.slint:300-346`). The name "Categories" vs. "Kinds" and the icons are visual. "All items" is a new row.
+- **An "All items" kind row.** Correction after review: the app already combines a kind filter with the selected vault or folder (`src/controller/vaults.rs:669`, `:677`, `:878`); both rows show selected. The name "Categories" vs. "Kinds" and the icons are visual.
 - **Sort control** "Name ▾" in the list header (`Main:92-95`).
 - **Sync status of every vault** in its sidebar row (In sync / Paused / Syncing) and **device names in the list subtitle** ("in sync with iPhone and Mac mini", "last sync with iPhone 2 h ago"). The app has the status of the selected vault only. This needs controller data.
 - **"This Mac" footer** with the device name and the auto-lock time (`Main:82-85`). The data exists elsewhere (Settings › Devices, auto-lock); it is a small feature.
