@@ -85,8 +85,11 @@ leaves the area as the app has it now, restyled.
 ## 5. Anti-goals
 
 - A behaviour change. Every action, shortcut, show and enable rule, focus return (R86, R113,
-  R131), dismissal and message stays as it is. Focus order stays, with one exception: "New item"
-  moves to the toolbar (C1), so its Tab position follows the toolbar.
+  R131), dismissal and message stays as it is. Focus order stays, with two exceptions:
+  - "New item" moves to the toolbar (C1), so its Tab position follows the toolbar;
+  - while a vault that is not paused shows the relay switch, the switch (in the sync strip)
+    now comes before "?" (in the list header); today "?" comes first.
+  The plan adds keyboard checks for both, and for the unchanged generator order.
 - A lost accessible name or role. The harness finds elements by them (`tests/snapshots.rs`), and
   VoiceOver users depend on them. An icon-only button carries the accessible label that its text
   button had.
@@ -177,7 +180,8 @@ My calls (the user can reverse any of them; each is cheap to undo):
   because a darker border departs from the mockups.
 - C12. **Narrow panes**: forms stay one column. The detail and edit panes use the mockup's 36 px
   side padding when the pane is at least 480 px wide, and 20 px below that (the 860 px minimum
-  window leaves a ~306 px pane).
+  window leaves a ~306 px pane). Below 480 px the detail header's buttons go on a row under the
+  tile and the title, in the same order, with the same rules.
 
 ## 7. The design
 
@@ -361,8 +365,9 @@ style with today's seconds text. The lost-version notice becomes a warning card.
 widgets): padding 32 36 (C12), form max width 560, gap 16; the title 20/600 at the top left;
 labels 12/500 `label` above the inputs, gap 5; inputs per §7.5; the password field with the
 34×34 generator button; the footer as now (C2), restyled. The generator card (C2): `card`,
-1 px `border-strong`, radius 12, padding 18; the title "Password generator" 14/600 with "Close"
-at the right; the segmented control full width; the value box (`fill-subtle`, radius 8,
+1 px `border-strong`, radius 12, padding 18; the title "Password generator" 14/600; under it
+the segmented control with "Close" at the right of the same row (so Close stays after the
+segments in the Tab order, as now); the value box (`fill-subtle`, radius 8,
 padding 12, Menlo 16/500; an error in `danger`) with the 30×30 Regenerate button; the length
 label and value above the teal slider; the character sets in 2 columns with the teal checkboxes;
 the Words-mode controls in the same style; "Use" full width, 34 high, primary.
