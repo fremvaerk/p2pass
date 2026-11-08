@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>p2pass desktop: edit login and password generator</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">
+<style>
+body{margin:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer}
+input,select,textarea{font:inherit}
+.mono{font-family:ui-monospace,'SF Mono','JetBrains Mono',Menlo,monospace}
+</style>
+</helmet>
+<div style="width: 1040px; height: 720px; box-sizing: border-box; padding: 32px 36px; background: #FAFAFB; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, system-ui, sans-serif; font-size: 13px; color: #1D1D1F; display: flex; gap: 28px; align-items: flex-start;">
+
+<form style="width: 560px; flex-shrink: 0; display: flex; flex-direction: column; gap: 16px;">
+<div style="display: flex; align-items: center; gap: 10px;">
+<h1 style="margin: 0; flex-grow: 1; font-size: 20px; font-weight: 600;">Edit login</h1>
+<button type="button" style="height: 30px; padding: 0 14px; border-radius: 8px; border: 1px solid #D4D4DA; background: #FFFFFF; font-weight: 500;">Cancel</button>
+<button type="submit" style="height: 30px; padding: 0 16px; border-radius: 8px; background: #0E7C66; color: #FFFFFF; font-weight: 600;">Save</button>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<label for="e-title" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Title</label>
+<input id="e-title" value="Hetzner Cloud" style="height: 34px; box-sizing: border-box; padding: 0 10px; border: 1px solid #D4D4DA; border-radius: 8px; background: #FFFFFF; font-size: 14px; color: #1D1D1F;">
+</div>
+
+<div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;">
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<label for="e-vault" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Vault</label>
+<select id="e-vault" style="height: 34px; box-sizing: border-box; padding: 0 8px; border: 1px solid #D4D4DA; border-radius: 8px; background: #FFFFFF; font-size: 14px; color: #1D1D1F;">
+<option>Personal</option>
+<option>Work</option>
+<option>Servers</option>
+</select>
+<span style="font-size: 12px; color: #636366;">Another vault syncs to other devices.</span>
+</div>
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<label for="e-folder" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Folder</label>
+<select id="e-folder" value="Dev" style="height: 34px; box-sizing: border-box; padding: 0 8px; border: 1px solid #D4D4DA; border-radius: 8px; background: #FFFFFF; font-size: 14px; color: #1D1D1F;">
+<option>No folder</option>
+<option>Dev</option>
+<option>Documents</option>
+<option>Finance</option>
+<option>New folder…</option>
+</select>
+</div>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<label for="e-user" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Username</label>
+<input id="e-user" value="you@example.com" style="height: 34px; box-sizing: border-box; padding: 0 10px; border: 1px solid #D4D4DA; border-radius: 8px; background: #FFFFFF; font-size: 14px; color: #1D1D1F;">
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<label for="e-pass" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Password</label>
+<div style="display: flex; gap: 8px;">
+<input id="e-pass" class="mono" value="kT7#vq2-Lm9x!Rw4pZ8s" style="flex-grow: 1; min-width: 0; height: 34px; box-sizing: border-box; padding: 0 10px; border: 1px solid #0E7C66; border-radius: 8px; background: #FFFFFF; font-size: 14px; color: #1D1D1F; outline: 3px solid rgba(14, 124, 102, 0.22);">
+<button type="button" aria-label="Open password generator" aria-expanded="true" style="width: 34px; height: 34px; flex-shrink: 0; border-radius: 8px; background: #E3F3EE; color: #0B5E4E; display: flex; align-items: center; justify-content: center;">
+<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9M18 3v4h-4M6 21v-4h4"></path></svg>
+</button>
+</div>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<label for="e-url" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Website</label>
+<div style="display: flex; gap: 8px;">
+<input id="e-url" value="https://console.hetzner.cloud" style="flex-grow: 1; min-width: 0; height: 34px; box-sizing: border-box; padding: 0 10px; border: 1px solid #D4D4DA; border-radius: 8px; background: #FFFFFF; font-size: 14px; color: #1D1D1F;">
+<select aria-label="How this website matches" style="height: 34px; box-sizing: border-box; padding: 0 8px; border: 1px solid #D4D4DA; border-radius: 8px; background: #FFFFFF; font-size: 13px; color: #1D1D1F;">
+<option>Base domain</option>
+<option>Exact host</option>
+</select>
+</div>
+<button type="button" style="align-self: flex-start; font-size: 12px; font-weight: 500; color: #0B5E4E;">+ Add website</button>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<span style="font-size: 12px; font-weight: 500; color: #3A3A3C;">One-time password</span>
+<button type="button" style="align-self: flex-start; height: 30px; padding: 0 12px; border-radius: 8px; border: 1px dashed #B8B8C0; background: #FFFFFF; font-size: 12px; font-weight: 500;">Add TOTP secret or scan QR code</button>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 5px;">
+<label for="e-notes" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Notes</label>
+<textarea id="e-notes" rows="3" style="box-sizing: border-box; padding: 8px 10px; border: 1px solid #D4D4DA; border-radius: 8px; background: #FFFFFF; font-size: 14px; color: #1D1D1F; resize: none;">Project: staging servers.</textarea>
+</div>
+</form>
+
+<section aria-label="Password generator" style="position: relative; width: 360px; margin-top: 290px; box-sizing: border-box; padding: 18px; background: #FFFFFF; border: 1px solid #D4D4DA; border-radius: 12px; box-shadow: 0 12px 32px rgba(20, 20, 30, 0.16); display: flex; flex-direction: column; gap: 16px;">
+<span aria-hidden="true" style="position: absolute; left: -7px; top: 22px; width: 12px; height: 12px; background: #FFFFFF; border-left: 1px solid #D4D4DA; border-bottom: 1px solid #D4D4DA; transform: rotate(45deg);"></span>
+<h2 style="margin: 0; font-size: 14px; font-weight: 600;">Password generator</h2>
+
+<div style="display: flex; padding: 2px; border-radius: 8px; background: #EDEDF0;">
+<button type="button" aria-pressed="true" style="flex-grow: 1; height: 28px; border-radius: 6px; background: #FFFFFF; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); font-weight: 600; text-align: center;">Random</button>
+<button type="button" aria-pressed="false" style="flex-grow: 1; height: 28px; border-radius: 6px; color: #3A3A3C; text-align: center;">Passphrase</button>
+</div>
+
+<div style="display: flex; align-items: center; gap: 8px; padding: 12px; border-radius: 8px; background: #F5F5F7;">
+<span class="mono" style="flex-grow: 1; font-size: 16px; font-weight: 500; letter-spacing: 0.03em; word-break: break-all;">
+<sc-for list="{{chars}}" as="ch" hint-placeholder-count="20"><span style="color: {{ch.color}};">{{ch.c}}</span></sc-for>
+</span>
+<button type="button" aria-label="Make a new password" style="width: 30px; height: 30px; flex-shrink: 0; border-radius: 7px; color: #636366; display: flex; align-items: center; justify-content: center;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9M18 3v4h-4M6 21v-4h4"></path></svg>
+</button>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 6px;">
+<div style="display: flex; justify-content: space-between;">
+<label for="g-len" style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Length</label>
+<span style="font-size: 12px; font-weight: 600;">20</span>
+</div>
+<input id="g-len" type="range" min="8" max="64" value="20" style="width: 100%; accent-color: #0E7C66;">
+</div>
+
+<fieldset style="margin: 0; padding: 0; border: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;">
+<legend style="padding: 0 0 8px; font-size: 12px; font-weight: 500; color: #3A3A3C;">Characters</legend>
+<label style="display: flex; align-items: center; gap: 8px;"><input type="checkbox" checked style="accent-color: #0E7C66; width: 15px; height: 15px;">A–Z</label>
+<label style="display: flex; align-items: center; gap: 8px;"><input type="checkbox" checked style="accent-color: #0E7C66; width: 15px; height: 15px;">a–z</label>
+<label style="display: flex; align-items: center; gap: 8px;"><input type="checkbox" checked style="accent-color: #0E7C66; width: 15px; height: 15px;"><span>0–9 <span style="color: #2F6FDE;">digits</span></span></label>
+<label style="display: flex; align-items: center; gap: 8px;"><input type="checkbox" checked style="accent-color: #0E7C66; width: 15px; height: 15px;"><span>!#- <span style="color: #B4461B;">symbols</span></span></label>
+</fieldset>
+
+<button type="button" style="height: 34px; border-radius: 8px; background: #0E7C66; color: #FFFFFF; font-weight: 600; text-align: center;">Use password</button>
+</section>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1040,"height":720}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var pw = 'kT7#vq2-Lm9x!Rw4pZ8s';
+    var chars = pw.split('').map(function (c) {
+      var color = '#1D1D1F';
+      if (/[0-9]/.test(c)) color = '#2F6FDE';
+      else if (/[^A-Za-z0-9]/.test(c)) color = '#B4461B';
+      return { c: c, color: color };
+    });
+    return { chars: chars };
+  }
+}
+</script>
+</body>
+</html>

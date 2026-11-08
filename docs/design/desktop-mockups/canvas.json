@@ -1,0 +1,43 @@
+{
+  "v": 3,
+  "createdOnFiles": {"v": 1, "at": "2026-10-31T08:17:32Z"},
+  "title": "p2pass App Design",
+  "launch": {"view": "canvas"},
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {"x": 0, "y": 0, "w": 1440, "h": 900, "title": "Desktop · Vault, light", "expand": "fill", "is_interactive": true},
+    "Desktop-Dark.dc.html": {"x": 1520, "y": 0, "w": 1440, "h": 900, "title": "Desktop · Vault, dark · sync paused", "expand": "fill"},
+    "Desktop-Lock.dc.html": {"x": 3040, "y": 0, "w": 1440, "h": 820, "title": "Desktop · Lock screen", "expand": "fill"},
+    "Desktop-Edit.dc.html": {"x": 0, "y": 1020, "w": 1040, "h": 720, "title": "Desktop · Edit item + generator"},
+    "Desktop-Pairing.dc.html": {"x": 1120, "y": 1020, "w": 1240, "h": 640, "title": "Desktop · Invite + SAS confirm"},
+    "Desktop-Settings.dc.html": {"x": 2440, "y": 1020, "w": 1440, "h": 900, "title": "Desktop · Settings › Browsers", "expand": "fill"},
+    "Ext-Popup.dc.html": {"x": 0, "y": 2340, "w": 360, "h": 560, "title": "Extension · Popup"},
+    "Ext-Fill.dc.html": {"x": 440, "y": 2340, "w": 960, "h": 600, "title": "Extension · In-page autofill"},
+    "Ext-States.dc.html": {"x": 1480, "y": 2340, "w": 840, "h": 460, "title": "Extension · Locked + passkey"},
+    "iOS-List.dc.html": {"x": 0, "y": 3360, "w": 390, "h": 844, "title": "iOS · Items"},
+    "iOS-Detail.dc.html": {"x": 470, "y": 3360, "w": 390, "h": 844, "title": "iOS · Item detail"},
+    "iOS-Join.dc.html": {"x": 940, "y": 3360, "w": 390, "h": 844, "title": "iOS · Join vault (SAS)"},
+    "iOS-AutoFill.dc.html": {"x": 1410, "y": 3360, "w": 390, "h": 844, "title": "iOS · AutoFill sheet"}
+  },
+  "order": [
+    "Main.dc.html",
+    "Desktop-Dark.dc.html",
+    "Desktop-Lock.dc.html",
+    "Desktop-Edit.dc.html",
+    "Desktop-Pairing.dc.html",
+    "Desktop-Settings.dc.html",
+    "Ext-Popup.dc.html",
+    "Ext-Fill.dc.html",
+    "Ext-States.dc.html",
+    "iOS-List.dc.html",
+    "iOS-Detail.dc.html",
+    "iOS-Join.dc.html",
+    "iOS-AutoFill.dc.html"
+  ],
+  "notes": {
+    "desktop": {"x": 0, "y": -300, "text": "macOS desktop app", "kind": "title1", "maxW": 4480},
+    "extension": {"x": 0, "y": 2040, "text": "Chrome extension", "kind": "title1", "maxW": 2320},
+    "ios": {"x": 0, "y": 3060, "text": "iOS app + AutoFill", "kind": "title1", "maxW": 1800}
+  },
+  "designSystems": []
+}

@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>p2pass desktop: vault, light</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap">
+<style>
+body{margin:0;background:#E9E9EE}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer;text-align:left}
+input{font:inherit}
+.mono{font-family:ui-monospace,'SF Mono','JetBrains Mono',Menlo,monospace}
+a{color:#0B5E4E}a:hover{color:#08463A}
+</style>
+</helmet>
+<div style="min-height: 900px; box-sizing: border-box; padding: 28px; background: #E9E9EE; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, system-ui, sans-serif; font-size: 13px; color: #1D1D1F;">
+<div style="max-width: 1384px; margin: 0 auto; min-height: 844px; display: flex; flex-direction: column; background: #FFFFFF; border: 1px solid #D4D4DA; border-radius: 12px; overflow: hidden; box-shadow: 0 16px 48px rgba(20, 20, 30, 0.14);">
+
+<header style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px 16px; background: #F7F7F9; border-bottom: 1px solid #E3E3E8;">
+<div aria-hidden="true" style="display: flex; gap: 8px; padding-right: 6px;">
+<span style="width: 12px; height: 12px; border-radius: 6px; background: #FF5F57;"></span>
+<span style="width: 12px; height: 12px; border-radius: 6px; background: #FEBC2E;"></span>
+<span style="width: 12px; height: 12px; border-radius: 6px; background: #28C840;"></span>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px;">
+<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#0E7C66"></rect><circle cx="9.5" cy="12" r="4" fill="none" stroke="#FFFFFF" stroke-width="2"></circle><circle cx="14.5" cy="12" r="4" fill="none" stroke="#FFFFFF" stroke-width="2"></circle></svg>
+<span>p2pass</span>
+</div>
+<div style="flex: 1 1 320px; display: flex; justify-content: center;">
+<label style="display: flex; align-items: center; gap: 8px; width: 100%; max-width: 460px; height: 32px; padding: 0 10px; box-sizing: border-box; background: #FFFFFF; border: 1px solid #D9D9DE; border-radius: 8px; color: #636366;">
+<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+<input type="search" aria-label="Search all vaults" placeholder="Search Personal, Work and Servers" style="flex-grow: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13px; color: #1D1D1F;">
+<kbd style="font-family: inherit; font-size: 11px; color: #636366; border: 1px solid #D9D9DE; border-radius: 4px; padding: 1px 5px;">⌘K</kbd>
+</label>
+</div>
+<button type="button" style="display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 8px; background: #0E7C66; color: #FFFFFF; font-weight: 600;">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+New item
+</button>
+<button type="button" aria-label="Lock p2pass" style="width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 8px; color: #636366; border: 1px solid #D9D9DE; background: #FFFFFF;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V7a4 4 0 0 1 8 0v4"></path></svg>
+</button>
+</header>
+
+<div style="display: flex; flex-wrap: wrap; flex-grow: 1; min-height: 790px;">
+
+<nav aria-label="Vaults and categories" style="flex: 1 1 232px; box-sizing: border-box; padding: 14px 10px; background: #F3F3F5; border-right: 1px solid #E3E3E8; display: flex; flex-direction: column; gap: 22px;">
+<div style="display: flex; flex-direction: column; gap: 2px;">
+<div style="display: flex; align-items: center; justify-content: space-between; padding: 0 8px 6px;">
+<span style="font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #636366;">Vaults</span>
+<button type="button" aria-label="Create or join a vault" style="width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; border-radius: 6px; color: #636366;">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+</button>
+</div>
+<sc-for list="{{vaults}}" as="v" hint-placeholder-count="3">
+<button type="button" style="display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box; padding: 7px 8px 7px {{v.pad}}; border-radius: 7px; background: {{v.bg}};">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="{{v.iconColor}}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{v.d}}"></path></svg>
+<span style="flex-grow: 1; font-weight: {{v.weight}};">{{v.name}}</span>
+<span style="display: flex; align-items: center; gap: 4px; font-size: 11px; color: {{v.statusColor}};">
+<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{v.statusD}}"></path></svg>
+{{v.status}}
+</span>
+</button>
+</sc-for>
+</div>
+
+<div style="display: flex; flex-direction: column; gap: 2px;">
+<span style="padding: 0 8px 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #636366;">Categories</span>
+<sc-for list="{{cats}}" as="c" hint-placeholder-count="6">
+<button type="button" style="display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 7px; background: {{c.bg}};">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0E7C66" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{c.d}}"></path></svg>
+<span style="flex-grow: 1;">{{c.name}}</span>
+<span style="font-size: 12px; color: #636366;">{{c.count}}</span>
+</button>
+</sc-for>
+</div>
+
+<div style="margin-top: auto; padding: 10px 8px 2px; border-top: 1px solid #E3E3E8; display: flex; flex-direction: column; gap: 2px;">
+<span style="font-weight: 500;">This Mac</span>
+<span style="font-size: 12px; color: #636366;">MacBook Pro · auto-lock after 15 min</span>
+</div>
+</nav>
+
+<section aria-label="Items in Personal" style="flex: 1 1 320px; min-width: 0; box-sizing: border-box; border-right: 1px solid #E3E3E8; display: flex; flex-direction: column;">
+<div style="padding: 16px 16px 12px; display: flex; flex-direction: column; gap: 4px; border-bottom: 1px solid #ECECF0;">
+<div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+<h1 style="margin: 0; font-size: 18px; font-weight: 600;">Personal</h1>
+<button type="button" style="display: flex; align-items: center; gap: 4px; font-size: 12px; color: #636366;">
+Name
+<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+</button>
+</div>
+<span style="font-size: 12px; color: #636366;">8 items · in sync with iPhone and Mac mini</span>
+</div>
+<div style="padding: 8px; display: flex; flex-direction: column; gap: 2px;">
+<sc-for list="{{items}}" as="it" hint-placeholder-count="8">
+<button type="button" style="display: flex; align-items: center; gap: 10px; width: 100%; box-sizing: border-box; padding: 8px; border-radius: 8px; background: {{it.bg}};">
+<span aria-hidden="true" style="width: 32px; height: 32px; flex-shrink: 0; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: #FFFFFF; font-weight: 600; font-size: 14px; background: {{it.tile}};">{{it.letter}}</span>
+<span style="display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+<span style="font-weight: 600;">{{it.title}}</span>
+<span style="font-size: 12px; color: #636366; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{it.sub}}</span>
+</span>
+</button>
+</sc-for>
+</div>
+</section>
+
+<main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 28px 36px; background: #FAFAFB; display: flex; flex-direction: column; gap: 18px;">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 14px;">
+<span aria-hidden="true" style="width: 52px; height: 52px; border-radius: 12px; background: #3A3A3C; color: #FFFFFF; display: flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 600;">G</span>
+<div style="flex-grow: 1; display: flex; flex-direction: column; gap: 3px;">
+<h2 style="margin: 0; font-size: 22px; font-weight: 600;">GitHub</h2>
+<span style="font-size: 12px; color: #636366;">Login · Personal › Dev</span>
+</div>
+<button type="button" style="height: 30px; padding: 0 14px; border-radius: 8px; border: 1px solid #D4D4DA; background: #FFFFFF; font-weight: 500;">Edit</button>
+<button type="button" aria-label="More actions" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 8px; border: 1px solid #D4D4DA; background: #FFFFFF; color: #636366;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg>
+</button>
+</div>
+
+<div style="background: #FFFFFF; border: 1px solid #E3E3E8; border-radius: 10px;">
+<div style="display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #ECECF0;">
+<div style="flex-grow: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px;">
+<label for="m-user" style="font-size: 11px; color: #636366;">username</label>
+<input id="m-user" value="your-handle" readonly style="border: 0; padding: 0; outline: none; background: transparent; font-size: 14px; color: #1D1D1F;">
+</div>
+<button type="button" aria-label="Copy username" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 7px; color: #636366;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V6a2 2 0 0 1 2-2h8"></path></svg>
+</button>
+</div>
+<div style="display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid #ECECF0;">
+<div style="flex-grow: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px;">
+<label for="m-pass" style="font-size: 11px; color: #636366;">password</label>
+<input id="m-pass" class="mono" type="{{pwType}}" value="kT7#vq2-Lm9x!Rw4pZ8s" readonly style="border: 0; padding: 0; outline: none; background: transparent; font-size: 14px; letter-spacing: 0.02em; color: #1D1D1F;">
+</div>
+<span style="font-size: 11px; color: #636366;">20 characters</span>
+<button type="button" aria-label="{{revealLabel}}" onClick="{{toggleReveal}}" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 7px; color: #636366;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{eyeD}}"></path></svg>
+</button>
+<button type="button" aria-label="Copy password" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 7px; color: #636366;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V6a2 2 0 0 1 2-2h8"></path></svg>
+</button>
+</div>
+<div style="display: flex; align-items: center; gap: 10px; padding: 12px 16px;">
+<div style="flex-grow: 1; display: flex; flex-direction: column; gap: 3px;">
+<span style="font-size: 11px; color: #636366;">one-time password</span>
+<span class="mono" style="font-size: 20px; font-weight: 600; letter-spacing: 0.08em; color: #0B5E4E;">284 913</span>
+</div>
+<span style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: #636366;">
+<svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="#E3E3E8" stroke-width="3"></circle><circle cx="12" cy="12" r="9" fill="none" stroke="#0E7C66" stroke-width="3" stroke-dasharray="33.9 56.5" stroke-linecap="round" transform="rotate(-90 12 12)"></circle></svg>
+18 s
+</span>
+<button type="button" aria-label="Copy one-time password" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 7px; color: #636366;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V6a2 2 0 0 1 2-2h8"></path></svg>
+</button>
+</div>
+</div>
+
+<div style="background: #FFFFFF; border: 1px solid #E3E3E8; border-radius: 10px; display: flex; align-items: center; gap: 10px; padding: 12px 16px;">
+<div style="flex-grow: 1; display: flex; flex-direction: column; gap: 3px;">
+<span style="font-size: 11px; color: #636366;">website</span>
+<a href="https://github.com" style="font-size: 14px; text-decoration: none;">https://github.com</a>
+<span style="font-size: 12px; color: #636366;">Fills on github.com and its subdomains</span>
+</div>
+<button type="button" aria-label="Open website" style="width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; border-radius: 7px; color: #636366;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"></path></svg>
+</button>
+</div>
+
+<div style="background: #FFFFFF; border: 1px solid #E3E3E8; border-radius: 10px; padding: 12px 16px; display: flex; flex-direction: column; gap: 4px;">
+<span style="font-size: 11px; color: #636366;">notes</span>
+<p style="margin: 0; font-size: 14px; line-height: 1.5;">Recovery codes are printed and kept in the desk drawer.</p>
+</div>
+
+<span style="font-size: 12px; color: #636366;">Changed 12 Oct 2026 on MacBook Pro · Created 3 Mar 2025</span>
+</main>
+
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { revealed: false };
+  }
+  renderVals() {
+    var CHECK = 'M12 3a9 9 0 1 0 0.01 0zM8 12l3 3 5-6';
+    var PAUSE = 'M12 3a9 9 0 1 0 0.01 0zM10 9v6M14 9v6';
+    var SYNC = 'M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9M18 3v4h-4M6 21v-4h4';
+    var VAULT = 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M12 9V7.5M7 20v1.5M17 20v1.5';
+    var FOLDER = 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z';
+    var EYE = 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0';
+    var EYE_OFF = 'M3 3l18 18M10.6 5.1A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.2M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7c1.7 0 3.2-.4 4.5-1.1';
+    var revealed = this.state.revealed;
+    return {
+      pwType: revealed ? 'text' : 'password',
+      revealLabel: revealed ? 'Hide password' : 'Show password',
+      eyeD: revealed ? EYE_OFF : EYE,
+      toggleReveal: () => this.setState({ revealed: !revealed }),
+      vaults: [
+        { name: 'Personal', d: VAULT, pad: '8px', weight: 500, status: 'In sync', statusD: CHECK, statusColor: '#0B5E4E', bg: '#E1E1E6', iconColor: '#0E7C66' },
+        { name: 'Dev', d: FOLDER, pad: '30px', weight: 400, status: '4', statusD: '', statusColor: '#636366', bg: 'transparent', iconColor: '#636366' },
+        { name: 'Documents', d: FOLDER, pad: '30px', weight: 400, status: '1', statusD: '', statusColor: '#636366', bg: 'transparent', iconColor: '#636366' },
+        { name: 'Finance', d: FOLDER, pad: '30px', weight: 400, status: '1', statusD: '', statusColor: '#636366', bg: 'transparent', iconColor: '#636366' },
+        { name: 'Work', d: VAULT, pad: '8px', weight: 500, status: 'Paused', statusD: PAUSE, statusColor: '#92400E', bg: 'transparent', iconColor: '#636366' },
+        { name: 'Servers', d: VAULT, pad: '8px', weight: 500, status: 'Syncing', statusD: SYNC, statusColor: '#636366', bg: 'transparent', iconColor: '#636366' }
+      ],
+      cats: [
+        { name: 'All items', count: 8, bg: '#E1E1E6', d: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z' },
+        { name: 'Logins', count: 4, bg: 'transparent', d: 'M4 15a4 4 0 1 0 8 0a4 4 0 1 0-8 0M10.8 12.2L19 4M16 7l2.5 2.5M13.5 9.5l2 2' },
+        { name: 'Passkeys', count: 1, bg: 'transparent', d: 'M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0M3 20a6 6 0 0 1 10-4.5M15 13.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M17.5 16v5M17.5 19h2' },
+        { name: 'Cards', count: 1, bg: 'transparent', d: 'M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM3 10h18M7 15h4' },
+        { name: 'Identities', count: 1, bg: 'transparent', d: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM6.5 11a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M5.5 17a3.5 3.5 0 0 1 7 0M15 9h3M15 13h3' },
+        { name: 'SSH keys', count: 1, bg: 'transparent', d: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 9l3 3-3 3M13 15h4' }
+      ],
+      items: [
+        { title: 'Debit card', sub: 'Visa •••• 4821', letter: 'D', tile: '#2F6FDE', bg: 'transparent' },
+        { title: 'Figma', sub: 'you@example.com', letter: 'F', tile: '#7A4FD0', bg: 'transparent' },
+        { title: 'GitHub', sub: 'your-handle', letter: 'G', tile: '#3A3A3C', bg: '#E3F3EE' },
+        { title: 'Google', sub: 'you@example.com', letter: 'G', tile: '#2F6FDE', bg: 'transparent' },
+        { title: 'Hetzner Cloud', sub: 'you@example.com', letter: 'H', tile: '#B4461B', bg: 'transparent' },
+        { title: 'id_ed25519 · laptop', sub: 'SSH key · ED25519', letter: 'S', tile: '#0E7C66', bg: 'transparent' },
+        { title: 'Linear', sub: 'Passkey · you@example.com', letter: 'L', tile: '#A3367A', bg: 'transparent' },
+        { title: 'Passport', sub: 'Identity · Your Name', letter: 'P', tile: '#0E7C66', bg: 'transparent' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

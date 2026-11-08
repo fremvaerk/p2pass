@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>p2pass desktop: invite and confirm a new device</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap">
+<style>
+body{margin:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer}
+.mono{font-family:ui-monospace,'SF Mono','JetBrains Mono',Menlo,monospace}
+</style>
+</helmet>
+<div style="width: 1240px; height: 640px; box-sizing: border-box; padding: 48px; background: #8E8E96; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, system-ui, sans-serif; font-size: 13px; color: #1D1D1F; display: flex; gap: 48px; align-items: center; justify-content: center;">
+
+<section role="dialog" aria-labelledby="inv-title" style="width: 560px; box-sizing: border-box; padding: 28px; background: #FFFFFF; border-radius: 14px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28); display: flex; flex-direction: column; gap: 18px;">
+<div style="display: flex; flex-direction: column; gap: 6px;">
+<h1 id="inv-title" style="margin: 0; font-size: 18px; font-weight: 600;">Invite a device to Personal</h1>
+<p style="margin: 0; font-size: 13px; line-height: 1.5; color: #636366;">On the other device, open p2pass, choose Join vault and scan this code.</p>
+</div>
+
+<div style="display: flex; gap: 22px; align-items: center;">
+<div role="img" aria-label="Invite QR code" style="width: 188px; height: 188px; flex-shrink: 0; box-sizing: border-box; padding: 10px; border: 1px solid #E3E3E8; border-radius: 10px; background: #FFFFFF; display: grid; grid-template-columns: repeat(25, minmax(0, 1fr));">
+<sc-for list="{{qr}}" as="q" hint-placeholder-count="625"><span style="aspect-ratio: 1; background: {{q.bg}};"></span></sc-for>
+</div>
+<div style="flex-grow: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px;">
+<span style="font-size: 12px; font-weight: 500; color: #3A3A3C;">Or send this invite code</span>
+<div style="display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 8px; background: #F5F5F7;">
+<span class="mono" style="flex-grow: 1; min-width: 0; font-size: 13px; line-height: 1.6; word-break: break-all;">P2P1-7KQ4-M2XD-9HFT-W3ZA-LC6R-T8NB-QE5V-J4UY-0GXP</span>
+<button type="button" aria-label="Copy invite code" style="width: 28px; height: 28px; flex-shrink: 0; border-radius: 7px; color: #636366; display: flex; align-items: center; justify-content: center;">
+<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"></rect><path d="M5 15V6a2 2 0 0 1 2-2h8"></path></svg>
+</button>
+</div>
+<div style="display: flex; align-items: center; gap: 8px; font-size: 12px; color: #636366;">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"></circle><path d="M12 9v4l2.5 2M9 2h6"></path></svg>
+<span>Works once · expires in <strong style="color: #1D1D1F;">9:41</strong></span>
+</div>
+<p style="margin: 0; font-size: 12px; line-height: 1.5; color: #636366;">Before the device joins, p2pass asks you to compare a 6-digit code.</p>
+</div>
+</div>
+
+<div style="display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; border-top: 1px solid #ECECF0;">
+<button type="button" style="height: 32px; margin-top: 14px; padding: 0 14px; border-radius: 8px; border: 1px solid #D4D4DA; background: #FFFFFF; font-weight: 500;">Cancel invite</button>
+</div>
+</section>
+
+<section role="alertdialog" aria-labelledby="sas-title" aria-describedby="sas-desc" style="width: 440px; box-sizing: border-box; padding: 28px; background: #FFFFFF; border-radius: 14px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28); display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center;">
+<span aria-hidden="true" style="width: 48px; height: 48px; border-radius: 12px; background: #E3F3EE; color: #0B5E4E; display: flex; align-items: center; justify-content: center;">
+<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2" width="10" height="20" rx="2.5"></rect><path d="M11 18h2"></path></svg>
+</span>
+<div style="display: flex; flex-direction: column; gap: 6px;">
+<h2 id="sas-title" style="margin: 0; font-size: 18px; font-weight: 600;">iPhone 16 wants to join Personal</h2>
+<p id="sas-desc" style="margin: 0; font-size: 13px; line-height: 1.5; color: #636366;">Does the joining device show the same code?</p>
+</div>
+<div style="width: 100%; box-sizing: border-box; padding: 16px; border-radius: 10px; background: #F5F5F7; display: flex; flex-direction: column; gap: 4px;">
+<span style="font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #636366;">Code</span>
+<span class="mono" style="font-size: 40px; font-weight: 700; letter-spacing: 0.12em; color: #1D1D1F;">123 456</span>
+</div>
+<p style="margin: 0; font-size: 12px; line-height: 1.5; color: #636366;">If the codes are different, choose Deny. Someone else may have the invite.</p>
+<div style="width: 100%; display: flex; gap: 10px;">
+<button type="button" style="flex-grow: 1; height: 36px; border-radius: 8px; border: 1px solid #D4D4DA; background: #FFFFFF; font-weight: 600; text-align: center;">Deny</button>
+<button type="button" style="flex-grow: 1; height: 36px; border-radius: 8px; background: #0E7C66; color: #FFFFFF; font-weight: 600; text-align: center;">Allow</button>
+</div>
+<span style="font-size: 12px; color: #636366;">This request closes in 1:52</span>
+</section>
+
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1240,"height":640}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var N = 25;
+    var seed = 20261031;
+    function rand() {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed / 2147483648;
+    }
+    function finder(r, c) {
+      var blocks = [[0, 0], [0, N - 7], [N - 7, 0]];
+      for (var i = 0; i < blocks.length; i++) {
+        var br = r - blocks[i][0], bc = c - blocks[i][1];
+        if (br >= -1 && br <= 7 && bc >= -1 && bc <= 7) {
+          if (br < 0 || br > 6 || bc < 0 || bc > 6) return 0;
+          if (br === 0 || br === 6 || bc === 0 || bc === 6) return 1;
+          if (br >= 2 && br <= 4 && bc >= 2 && bc <= 4) return 1;
+          return 0;
+        }
+      }
+      return -1;
+    }
+    var qr = [];
+    for (var r = 0; r < N; r++) {
+      for (var c = 0; c < N; c++) {
+        var f = finder(r, c);
+        var dark = f === -1 ? rand() < 0.5 : f === 1;
+        qr.push({ bg: dark ? '#1D1D1F' : '#FFFFFF' });
+      }
+    }
+    return { qr: qr };
+  }
+}
+</script>
+</body>
+</html>
