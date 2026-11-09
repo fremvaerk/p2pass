@@ -444,16 +444,32 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                if EditState.is-card: HorizontalLayout {
-                    spacing: 12px;
-                    Labelled {
+                // F1: side by side when the 120 + 12 + 160 px minimums fit, else one under the
+                // other (the minimum window's form is about 266 px wide). The same instances
+                // either way, so the focus order and the bindings do not change.
+                if EditState.is-card: card-row := Rectangle {
+                    property <bool> narrow: self.width < 120px + 12px + 160px;
+                    property <length> second: max(160px, (self.width - 12px) / 2);
+
+                    height: self.narrow ? expiry.preferred-height + 12px + cvv.preferred-height : max(expiry.preferred-height, cvv.preferred-height);
+
+                    expiry := Labelled {
+                        x: 0px;
+                        y: 0px;
+                        width: card-row.narrow ? card-row.width : card-row.width - 12px - card-row.second;
+                        height: self.preferred-height;
                         caption: "Expiry";
                         TextField {
                             label: "Expiry";
                             text <=> EditState.expiry;
                         }
                     }
-                    Labelled {
+
+                    cvv := Labelled {
+                        x: card-row.narrow ? 0px : expiry.width + 12px;
+                        y: card-row.narrow ? expiry.preferred-height + 12px : 0px;
+                        width: card-row.narrow ? card-row.width : card-row.second;
+                        height: self.preferred-height;
                         caption: "Security code";
                         PasswordField {
                             label: "Security code";
@@ -462,24 +478,42 @@ export component EditPane inherits Rectangle {
                     }
                 }
 
-                // Identity.
-                if EditState.is-identity: HorizontalLayout {
-                    spacing: 12px;
-                    Labelled {
+                // Identity: three names side by side when 3 x 120 + 2 x 12 px fit, else stacked.
+                if EditState.is-identity: name-row := Rectangle {
+                    property <bool> narrow: self.width < 3 * 120px + 2 * 12px;
+                    property <length> part: (self.width - 24px) / 3;
+
+                    height: self.narrow ? first.preferred-height + middle.preferred-height + last.preferred-height + 24px : max(first.preferred-height, middle.preferred-height, last.preferred-height);
+
+                    first := Labelled {
+                        x: 0px;
+                        y: 0px;
+                        width: name-row.narrow ? name-row.width : name-row.part;
+                        height: self.preferred-height;
                         caption: "First name";
                         TextField {
                             label: "First name";
                             text <=> EditState.first-name;
                         }
                     }
-                    Labelled {
+
+                    middle := Labelled {
+                        x: name-row.narrow ? 0px : name-row.part + 12px;
+                        y: name-row.narrow ? first.preferred-height + 12px : 0px;
+                        width: name-row.narrow ? name-row.width : name-row.part;
+                        height: self.preferred-height;
                         caption: "Middle name";
                         TextField {
                             label: "Middle name";
                             text <=> EditState.middle-name;
                         }
                     }
-                    Labelled {
+
+                    last := Labelled {
+                        x: name-row.narrow ? 0px : 2 * (name-row.part + 12px);
+                        y: name-row.narrow ? first.preferred-height + middle.preferred-height + 24px : 0px;
+                        width: name-row.narrow ? name-row.width : name-row.part;
+                        height: self.preferred-height;
                         caption: "Last name";
                         TextField {
                             label: "Last name";

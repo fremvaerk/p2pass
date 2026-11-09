@@ -116,11 +116,11 @@ component FieldRowView inherits Rectangle {
             spacing: 3px;
 
             Text {
-                text: root.item.label.to-uppercase();
+                // R15: as the mockup draws it: the app's own text, 11 px, not in upper case.
+                text: root.item.label;
                 color: Theme.secondary;
                 font-size: TypeScale.small;
-                letter-spacing: TypeScale.small-tracking;
-                // The text is drawn in upper case; the name stays the row's label.
+                font-weight: 400;
                 accessible-label: root.item.label;
             }
 

@@ -235,6 +235,31 @@ fn main() {
         bridge::render_edit(app, Some(&form), None, None);
         bridge::render_folder_picker(app, &personal_folders(), 1);
     });
+    // Final review F1: the Card and Identity forms at the minimum window; the rows stack.
+    // The Card form scrolled to its end, where the stacked Expiry and Security code are; the
+    // Identity form from its top, where its three names are.
+    for (name, identity) in [("edit-card-narrow", false), ("edit-identity-narrow", true)] {
+        snapshot_checked(
+            name,
+            860.0,
+            520.0,
+            |app| {
+                let vm = if identity {
+                    identity_vm()
+                } else {
+                    with_detail(2, card_detail())
+                };
+                show_card_or_identity_form(app, &vm, identity);
+            },
+            |app| {
+                if !identity {
+                    scroll_form_down(app);
+                }
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+    }
     snapshot("detail-card", |app| {
         show_main(app, &with_detail(2, card_detail()))
     });
@@ -543,6 +568,18 @@ fn main() {
         long_names_keep_sheet_buttons_in_the_window,
     );
     check(
+        "long_join_names_shrink_together",
+        long_join_names_shrink_together,
+    );
+    check(
+        "generator_heading_is_not_announced",
+        generator_heading_is_not_announced,
+    );
+    check(
+        "narrow_card_and_identity_forms_keep_their_inputs_in_the_pane",
+        narrow_card_and_identity_forms_keep_their_inputs_in_the_pane,
+    );
+    check(
         "move_picker_gives_the_focus_back",
         move_picker_gives_the_focus_back,
     );
@@ -552,6 +589,14 @@ fn main() {
     check(
         "settings_fits_the_smallest_window",
         settings_fits_the_smallest_window,
+    );
+    check(
+        "settings_general_fits_the_default_window",
+        settings_general_fits_the_default_window,
+    );
+    check(
+        "devices_vault_head_is_one_accessible_node",
+        devices_vault_head_is_one_accessible_node,
     );
     check(
         "long_rtl_vault_name_stays_in_the_settings_content",
@@ -1435,7 +1480,21 @@ fn toolbar_keeps_the_tab_order() -> Result<String, String> {
     if stops != [vec!["lock".to_owned()]] {
         return Err(format!("without New item the stops are {stops:?}"));
     }
-    Ok(" (search, New item, Lock; New item absent without a vault)".into())
+    // R11 (final review F3): a click on Lock does not give it the keyboard (the `PrimaryButton`
+    // that it replaces took no focus on a click): a Space after the click does not lock again.
+    let (app, calls) = make_with(true)();
+    click(&app, &one_button(&app, "Lock")?);
+    let clicked = calls.take();
+    if clicked != ["lock".to_owned()] {
+        return Err(format!("a click on Lock gave {clicked:?}"));
+    }
+    key(&app, " ");
+    settle();
+    let after = calls.take();
+    if !after.is_empty() {
+        return Err(format!("a Space after a click on Lock gave {after:?}"));
+    }
+    Ok(" (search, New item, Lock; New item absent without a vault; a click on Lock keeps no focus)".into())
 }
 
 /// §5 exception 2: while a vault that is not paused shows the relay switch, the switch (in the
@@ -2916,6 +2975,135 @@ fn narrow_generator_keeps_its_row_in_the_card() -> Result<String, String> {
         }
         report.push(format!("{mode}: card {:.0}..{:.0}", c.x, c.x + cs.width));
         let _ = app.hide();
+    }
+    Ok(format!(" ({})", report.join("; ")))
+}
+
+/// Final review F8 (R18): the generator's "Characters" heading duplicates the segment's name, so
+/// it is not in the accessibility tree: of the elements labelled "Characters" only the segment
+/// has a role, and the heading is on screen (it has the role none).
+fn generator_heading_is_not_announced() -> Result<String, String> {
+    let app = sized_window(Page::Main, 1100.0, 700.0);
+    bridge::render_main(&app, &with_detail(4, login_detail()));
+    bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
+    settle();
+    app.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(600.0, 300.0),
+        delta_x: 0.0,
+        delta_y: -230.0,
+    });
+    settle();
+    let roles: Vec<_> = ElementHandle::find_by_accessible_label(&app, "Characters")
+        .map(|e| e.accessible_role())
+        .collect();
+    let silent = roles
+        .iter()
+        .filter(|r| **r == Some(AccessibleRole::None))
+        .count();
+    if roles.len() != 2 || silent != 1 {
+        return Err(format!(
+            "the elements labelled \"Characters\" have the roles {roles:?}, expected the segment and the silent heading"
+        ));
+    }
+    Ok(" (the segment and the silent heading)".into())
+}
+
+/// The edit form of a new Card (`identity`: false) or Identity, in the main window of `vm`.
+fn show_card_or_identity_form(app: &AppWindow, vm: &MainVm, identity: bool) {
+    show_main(app, vm);
+    let kind = if identity {
+        KindForm::Identity(Default::default())
+    } else {
+        KindForm::Card(Default::default())
+    };
+    bridge::render_edit(
+        app,
+        Some(&EditForm::new(vault_id(1), None, None, kind)),
+        None,
+        None,
+    );
+    settle();
+}
+
+/// Final review F1: at the minimum window (860x520) the form is about 266 px wide. The Card's
+/// Expiry and Security code and the Identity's three names (minimums 120 + 12 + 160 and
+/// 3 x 120 + 2 x 12 px) have their right edge inside the pane and do not overlap; the row
+/// stacks. At 1100x700 they sit side by side in one row.
+fn narrow_card_and_identity_forms_keep_their_inputs_in_the_pane() -> Result<String, String> {
+    let mut report = Vec::new();
+    for (identity, labels) in [
+        (false, vec!["Expiry", "Security code"]),
+        (true, vec!["First name", "Middle name", "Last name"]),
+    ] {
+        let kind = if identity { "Identity" } else { "Card" };
+        for (width, height, stacked) in [(860.0_f32, 520.0_f32, true), (1100.0, 700.0, false)] {
+            let app = sized_window(Page::Main, width, height);
+            let vm = if identity {
+                identity_vm()
+            } else {
+                with_detail(2, card_detail())
+            };
+            show_card_or_identity_form(&app, &vm, identity);
+            let pane_right = f64::from(width) - 20.0;
+            // The search sees only what the form shows: scroll until every input is in view.
+            let mut boxes = Vec::new();
+            for _ in 0..40 {
+                boxes = Vec::new();
+                for label in &labels {
+                    let found: Vec<_> = ElementHandle::find_by_accessible_label(&app, label)
+                        .filter(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+                        .collect();
+                    if let [e] = found.as_slice() {
+                        let (at, size) = (e.absolute_position(), e.size());
+                        boxes.push((*label, at.x, at.y, at.x + size.width, at.y + size.height));
+                    }
+                }
+                if boxes.len() == labels.len() {
+                    break;
+                }
+                app.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(750.0, 300.0),
+                    delta_x: 0.0,
+                    delta_y: -60.0,
+                });
+                settle();
+            }
+            if boxes.len() != labels.len() {
+                return Err(format!("{kind} at {width}: only {boxes:?} came into view"));
+            }
+            for (i, a) in boxes.iter().enumerate() {
+                if f64::from(a.3) > pane_right {
+                    return Err(format!(
+                        "{kind} at {width}: {:?} ends at {} > {pane_right}",
+                        a.0, a.3
+                    ));
+                }
+                for b in &boxes[i + 1..] {
+                    if a.1 < b.3 && b.1 < a.3 && a.2 < b.4 && b.2 < a.4 {
+                        return Err(format!(
+                            "{kind} at {width}: {:?} and {:?} overlap",
+                            a.0, b.0
+                        ));
+                    }
+                }
+            }
+            // The inputs differ in height (the text field's element is its inner input), so a
+            // row is: the vertical ranges of every pair overlap.
+            let one_row = boxes
+                .iter()
+                .all(|a| boxes.iter().all(|b| a.2 < b.4 && b.2 < a.4));
+            if one_row == stacked {
+                return Err(format!(
+                    "{kind} at {width}: expected {}, got {boxes:?}",
+                    if stacked { "a stack" } else { "one row" }
+                ));
+            }
+            report.push(format!(
+                "{kind} {width}: {}",
+                if stacked { "stacked" } else { "one row" }
+            ));
+            let _ = app.hide();
+        }
     }
     Ok(format!(" ({})", report.join("; ")))
 }
@@ -5308,6 +5496,51 @@ fn long_names_keep_sheet_buttons_in_the_window() -> Result<String, String> {
     )
 }
 
+/// Final review F6: in the SAS confirm dialog, a device name and a vault name of 256 bytes each
+/// stay inside the card, and they shrink together: neither sits at its 24 px minimum while the
+/// other has more than its share (the widths differ by at most 8 px: the full stop shares the vault's box).
+fn long_join_names_shrink_together() -> Result<String, String> {
+    let (device, vault) = ("W".repeat(256), "M".repeat(256));
+    let label = format!("{device} wants to join {vault}.");
+    let app = sized_window(Page::Main, 1100.0, 700.0);
+    bridge::render_join_confirm(
+        &app,
+        Some(&JoinConfirmVm {
+            device: device.clone(),
+            vault: vault.clone(),
+            label: label.clone(),
+            ..join_confirm_vm()
+        }),
+        None,
+    );
+    settle();
+    let card = sheet_card(&app, &label)?;
+    let (card_at, card_size) = (card.absolute_position(), card.size());
+    let text = |name: &str| -> Result<(f32, f32), String> {
+        let found: Vec<_> = ElementHandle::find_by_accessible_label(&app, name)
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Text))
+            .collect();
+        let [e] = found.as_slice() else {
+            return Err(format!("{} texts show a name", found.len()));
+        };
+        let (at, size) = (e.absolute_position(), e.size());
+        if at.x < card_at.x || at.x + size.width > card_at.x + card_size.width {
+            return Err(format!("a name at {at:?}, {size:?} is outside the card"));
+        }
+        Ok((at.x, size.width))
+    };
+    let (_, device_width) = text(&device)?;
+    let (_, vault_width) = text(&vault)?;
+    if (device_width - vault_width).abs() > 8.0 || device_width.min(vault_width) <= 24.0 {
+        return Err(format!(
+            "the device name is {device_width} px wide, the vault name {vault_width} px"
+        ));
+    }
+    Ok(format!(
+        " (256-byte names: {device_width} and {vault_width} px, inside the card)"
+    ))
+}
+
 /// The real controller with "Work" selected (one item) and a second vault "Home": the detail
 /// shows "Move to vault…". Returns the controller, its runtime and the settled window.
 fn move_fixture(dir: &Path) -> Result<(Arc<Mutex<Ctl>>, Rt, AppWindow), String> {
@@ -7406,6 +7639,74 @@ fn settings_fits_the_smallest_window() -> Result<String, String> {
         report.push(format!("{name} fits"));
     }
     Ok(report.join(", "))
+}
+
+/// Final review F2: at the default window (1100x700) Settings → General shows all of its
+/// controls with no scrolling: "Change password" lies inside the card, above "Done".
+fn settings_general_fits_the_default_window() -> Result<String, String> {
+    let app = sized_window(Page::Main, 1100.0, 700.0);
+    show_main(&app, &two_vaults_vm());
+    let vm = general_vm(GeneralVm {
+        touch_id_on: true,
+        touch_id_enabled: true,
+        ..auto_lock_vm()
+    });
+    bridge::render_settings(&app, Some(&vm));
+    settle();
+    let card = sheet_card(&app, "Settings")?;
+    let card_at = card.absolute_position();
+    let done_at = one_button(&app, "Done")?.absolute_position();
+    let button = one_button(&app, "Change password")?;
+    let (at, size) = (button.absolute_position(), button.size());
+    // Its card ends 14 px of padding and a 1 px border below it.
+    if at.y < card_at.y || at.y + size.height + 15.0 > done_at.y {
+        return Err(format!(
+            "\"Change password\" ({} to {}) is not inside the sheet body ({} to {}) without scrolling",
+            at.y,
+            at.y + size.height,
+            card_at.y,
+            done_at.y
+        ));
+    }
+    Ok(format!(
+        " (\"Change password\" ends at {}, Done starts at {})",
+        at.y + size.height,
+        done_at.y
+    ))
+}
+
+/// Final review F9: a vault head in Settings → Devices is drawn in upper case and has today's
+/// text as its accessible label, in exactly one node: no element is labelled with the upper-case
+/// text, and exactly one element inside the Settings card is labelled "Personal" (and one
+/// "Work").
+fn devices_vault_head_is_one_accessible_node() -> Result<String, String> {
+    let app = sized_window(Page::Main, 1100.0, 700.0);
+    show_main(&app, &two_vaults_vm());
+    bridge::render_settings(&app, Some(&settings_vm()));
+    settle();
+    let card = sheet_card(&app, "Settings")?;
+    let (card_at, card_size) = (card.absolute_position(), card.size());
+    let in_card = |e: &ElementHandle| {
+        let at = e.absolute_position();
+        at.x >= card_at.x
+            && at.x < card_at.x + card_size.width
+            && at.y >= card_at.y
+            && at.y < card_at.y + card_size.height
+    };
+    for head in ["Personal", "Work"] {
+        let upper = head.to_uppercase();
+        let shouted = ElementHandle::find_by_accessible_label(&app, &upper).count();
+        if shouted != 0 {
+            return Err(format!("{shouted} elements are labelled {upper:?}"));
+        }
+        let nodes = ElementHandle::find_by_accessible_label(&app, head)
+            .filter(|e| in_card(e) && e.accessible_role() != Some(AccessibleRole::None))
+            .count();
+        if nodes != 1 {
+            return Err(format!("{nodes} nodes in the card are labelled {head:?}"));
+        }
+    }
+    Ok(" (one node for Personal, one for Work; none in upper case)".into())
 }
 
 /// Task 13 review: a vault name of 200 right-to-left letters, as a head in Settings → Devices,

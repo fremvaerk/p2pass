@@ -4,6 +4,8 @@
 // asks for its text's width and can shrink to `min-width`.
 export component ClippedText inherits Rectangle {
     in property <string> text;
+    // The accessible name when it is not the drawn text (a head drawn in upper case).
+    in property <string> label;
     in property <color> text-color;
     in property <length> font-size: 13px;
     in property <string> font-family;
@@ -28,5 +30,6 @@ export component ClippedText inherits Rectangle {
         horizontal-alignment: root.horizontal-alignment;
         vertical-alignment: center;
         overflow: elide;
+        accessible-label: root.label != "" ? root.label : root.text;
     }
 }

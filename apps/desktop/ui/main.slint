@@ -247,6 +247,8 @@ export component MainPage inherits Rectangle {
                                 icon-size: 16px;
                                 radius: 8px;
                                 bordered: true;
+                                // R11: no focus on a click, as the button it replaced.
+                                focus-on-click: false;
                                 clicked => {
                                     root.lock();
                                 }
@@ -257,7 +259,8 @@ export component MainPage inherits Rectangle {
 
                 // R82: the keyboard works in it (`ChoiceList`).
                 new-menu := PopupWindow {
-                    x: parent.width - 16px - 180px;
+                    // Its right edge is the "New item" button's: 16 padding, Lock 32, gap 12.
+                    x: parent.width - 16px - 32px - 12px - 180px;
                     y: 46px;
                     width: 180px;
                     height: kind-choices.preferred-height;
@@ -785,9 +788,11 @@ export component MainPage inherits Rectangle {
             "After a device leaves a vault over a relayed path, it can still show as 'reachable only via relay' until a direct path appears.",
         ]: Text {
             text: paragraph;
-            color: Theme.text;
-            font-size: 13px;
+            // F10: as the description of the other sheets (§7.2 wrapped help text).
+            color: Theme.secondary;
+            font-size: TypeScale.body;
             wrap: word-wrap;
+            line-height-factor: TypeScale.paragraph;
         }
     }
 

@@ -114,6 +114,7 @@ component PartTitle inherits Text {
 // A group of rows: `card`, padding 16, radius 10, 1 px `border`.
 component Card inherits Rectangle {
     in property <length> gap: 12px;
+    in property <length> pad: 16px;
 
     background: Theme.card;
     border-radius: 10px;
@@ -121,7 +122,7 @@ component Card inherits Rectangle {
     border-color: Theme.border;
 
     VerticalLayout {
-        padding: 16px;
+        padding: root.pad;
         spacing: root.gap;
 
         @children
@@ -130,7 +131,7 @@ component Card inherits Rectangle {
 
 // A part of a section: its head over its card.
 component Part inherits VerticalLayout {
-    spacing: 8px;
+    spacing: 6px;
 }
 
 // A message under a field or a picker.
@@ -147,11 +148,12 @@ component AutoLockPicker inherits Rectangle {
     property <string> current: SettingsState.auto-lock-index >= 0 && SettingsState.auto-lock-index < SettingsState.auto-lock-choices.length ? SettingsState.auto-lock-choices[SettingsState.auto-lock-index].label : "";
     property <bool> enabled: !SettingsState.auto-lock-saving;
 
-    height: 32px;
+    // F7: the input style of §7.5, as the Folder picker: 34 high, 1 px border, `field-bg`.
+    height: 34px;
     border-radius: 8px;
-    border-width: keys.has-focus ? 2px : 1px;
+    border-width: 1px;
     border-color: keys.has-focus ? Theme.accent : Theme.border-strong;
-    background: Theme.card;
+    background: Theme.field-bg;
     opacity: root.enabled ? 1 : 0.5;
     accessible-role: combobox;
     accessible-label: "Lock after";
@@ -163,6 +165,17 @@ component AutoLockPicker inherits Rectangle {
         }
     }
     forward-focus: keys;
+
+    // Focus: the 3 px halo outside the 1 px border.
+    if keys.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 11px;
+        border-width: 3px;
+        border-color: Theme.focus-halo;
+    }
 
     // R113: a join request or the no-ack message comes: the menu closes, and the focus that it
     // gives back here goes to the dialog.
@@ -200,7 +213,7 @@ component AutoLockPicker inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 12px;
         padding-right: 10px;
         spacing: 6px;
 
@@ -209,7 +222,7 @@ component AutoLockPicker inherits Rectangle {
             min-width: 24px;
             text: root.current;
             text-color: Theme.text;
-            font-size: 13px;
+            font-size: TypeScale.value;
         }
 
         VerticalLayout {
@@ -266,10 +279,11 @@ component GeneralSection inherits VerticalLayout {
         SettingsState.change-password(current.text, new-password.text, confirm.text);
     }
 
-    spacing: 18px;
+    spacing: 14px;
 
     Card {
-        gap: 8px;
+        gap: 6px;
+        pad: 14px;
 
         HorizontalLayout {
             spacing: 10px;
@@ -306,7 +320,8 @@ component GeneralSection inherits VerticalLayout {
         }
 
         Card {
-            gap: 8px;
+            gap: 6px;
+            pad: 14px;
 
             HorizontalLayout {
                 spacing: 10px;
@@ -345,7 +360,8 @@ component GeneralSection inherits VerticalLayout {
         }
 
         Card {
-            gap: 8px;
+            gap: 6px;
+            pad: 14px;
 
             HorizontalLayout {
                 spacing: 10px;
@@ -389,7 +405,8 @@ component GeneralSection inherits VerticalLayout {
         }
 
         Card {
-            gap: 8px;
+            gap: 6px;
+            pad: 14px;
 
             current := PasswordField {
                 label: "Current master password";
@@ -490,8 +507,7 @@ component DevicesSection inherits VerticalLayout {
                     font-size: TypeScale.caption;
                     font-weight: 600;
                     letter-spacing: TypeScale.section-tracking;
-                    accessible-role: text;
-                    accessible-label: row.text;
+                    label: row.text;
                 }
 
                 if !row.heading: ClippedText {

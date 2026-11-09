@@ -136,12 +136,14 @@ export component JoinConfirmDialog inherits Sheet {
             font-weight: 600;
         }
 
+        // F6: the vault name and its full stop share the room with the device name: both
+        // shrink together, and the centred title stays centred.
         HorizontalLayout {
-            horizontal-stretch: 0;
+            horizontal-stretch: 1;
+            max-width: self.preferred-width;
 
             ClippedText {
-                horizontal-stretch: 0;
-                max-width: self.preferred-width;
+                horizontal-stretch: 1;
                 min-width: 24px;
                 text: JoinConfirmState.vault;
                 text-color: Theme.text;
