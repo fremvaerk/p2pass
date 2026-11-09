@@ -25,7 +25,7 @@ import { Icons } from "widgets/icons.slint";
 import { Logo } from "widgets/logo.slint";
 import { EntryRowView, SidebarRowView } from "widgets/rows.slint";
 import { Sheet, SheetFocus } from "widgets/sheet.slint";
-import { StatusLine } from "widgets/status_line.slint";
+import { StatusLine, StatusRow } from "widgets/status_line.slint";
 import { TextField } from "widgets/text_field.slint";
 
 // The heading of a sidebar section.
@@ -420,62 +420,70 @@ export component MainPage inherits Rectangle {
                         }
 
                         // The footer (D6): "This Mac" and the auto-lock line; the whole of it is
-                        // the button of Settings.
-                        Rectangle {
-                            height: 1px;
-                            background: Theme.divider;
-                        }
+                        // the button of Settings. It sits inside the sidebar's gutters (§7.6).
+                        VerticalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-bottom: 14px;
 
-                        footer := Rectangle {
-                            background: footer-touch.has-hover || footer-keys.has-focus ? Theme.row-hover : transparent;
-                            accessible-role: button;
-                            accessible-label: "Settings";
-                            accessible-action-default => {
-                                MainState.open-settings();
-                            }
-                            forward-focus: footer-keys;
-
-                            footer-keys := FocusScope {
-                                key-pressed(event) => {
-                                    if event.text == " " || event.text == "\n" {
-                                        MainState.open-settings();
-                                        return accept;
-                                    }
-                                    reject
-                                }
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.divider;
                             }
 
-                            footer-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    // R82: the sheet gives the keyboard back to this button.
-                                    footer-keys.focus();
+                            footer := Rectangle {
+                                height: footer-text.preferred-height;
+                                border-radius: 6px;
+                                background: footer-touch.has-hover || footer-keys.has-focus ? Theme.row-hover : transparent;
+                                accessible-role: button;
+                                accessible-label: "Settings";
+                                accessible-action-default => {
                                     MainState.open-settings();
                                 }
-                            }
+                                forward-focus: footer-keys;
 
-                            VerticalLayout {
-                                padding-left: 18px;
-                                padding-right: 18px;
-                                padding-top: 10px;
-                                padding-bottom: 12px;
-                                spacing: 2px;
-
-                                Text {
-                                    text: "This Mac";
-                                    color: Theme.text;
-                                    font-size: 13px;
-                                    font-weight: 500;
-                                    overflow: elide;
-                                    accessible-role: none;
+                                footer-keys := FocusScope {
+                                    key-pressed(event) => {
+                                        if event.text == " " || event.text == "\n" {
+                                            MainState.open-settings();
+                                            return accept;
+                                        }
+                                        reject
+                                    }
                                 }
 
-                                Text {
-                                    text: MainState.auto-lock-line;
-                                    color: Theme.secondary;
-                                    font-size: TypeScale.caption;
-                                    overflow: elide;
-                                    accessible-role: none;
+                                footer-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        // R82: the sheet gives the keyboard back to this button.
+                                        footer-keys.focus();
+                                        MainState.open-settings();
+                                    }
+                                }
+
+                                footer-text := VerticalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    padding-top: 10px;
+                                    padding-bottom: 2px;
+                                    spacing: 2px;
+
+                                    Text {
+                                        text: "This Mac";
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 500;
+                                        overflow: elide;
+                                        accessible-role: none;
+                                    }
+
+                                    Text {
+                                        text: MainState.auto-lock-line;
+                                        color: Theme.secondary;
+                                        font-size: TypeScale.caption;
+                                        overflow: elide;
+                                        accessible-role: none;
+                                    }
                                 }
                             }
                         }
@@ -509,7 +517,7 @@ export component MainPage inherits Rectangle {
                         }
                     }
 
-                    if MainState.status.shown: StatusLine {
+                    if MainState.status.shown && (MainState.status.warning || MainState.status.detail != "" || MainState.status.show-toggle): StatusLine {
                         status: MainState.status;
                         help => {
                             MainState.about-open = true;
@@ -531,8 +539,8 @@ export component MainPage inherits Rectangle {
                                 VerticalLayout {
                                     padding-left: 16px;
                                     padding-right: 16px;
-                                    padding-top: 14px;
-                                    padding-bottom: 10px;
+                                    padding-top: 16px;
+                                    padding-bottom: 12px;
                                     spacing: 3px;
 
                                     HorizontalLayout {
@@ -543,7 +551,7 @@ export component MainPage inherits Rectangle {
                                             min-width: 24px;
                                             text: MainState.list-title;
                                             text-color: Theme.text;
-                                            font-size: 18px;
+                                            font-size: TypeScale.heading;
                                             font-weight: 600;
                                         }
                                     }
@@ -579,11 +587,20 @@ export component MainPage inherits Rectangle {
                                             horizontal-stretch: 1;
                                         }
                                     }
+
+                                    // D4: the sync status of the selected vault, while it is not
+                                    // paused (the paused banner carries its own "?").
+                                    if MainState.status.shown && !MainState.status.warning: StatusRow {
+                                        status: MainState.status;
+                                        help => {
+                                            MainState.about-open = true;
+                                        }
+                                    }
                                 }
 
                                 Rectangle {
                                     height: 1px;
-                                    background: Theme.border;
+                                    background: Theme.divider;
                                 }
 
                                 if MainState.entries.length == 0: VerticalLayout {
@@ -624,7 +641,7 @@ export component MainPage inherits Rectangle {
                                 if MainState.entries.length > 0: ListView {
                                     vertical-stretch: 1;
                                     for entry in MainState.entries: Rectangle {
-                                        height: 54px;
+                                        height: 50px;
                                         // R71: the payload is the row's key. It is bound to the
                                         // key, not to the row index: a row updated in place
                                         // keeps its index.
@@ -635,6 +652,7 @@ export component MainPage inherits Rectangle {
                                             EntryRowView {
                                                 x: 8px;
                                                 y: 1px;
+                                                height: 48px;
                                                 width: parent.width - 16px;
                                                 item: entry;
                                                 selected: entry.key == MainState.selected-entry;

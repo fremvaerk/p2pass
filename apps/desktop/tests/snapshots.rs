@@ -176,6 +176,7 @@ fn main() {
     snapshot("main-empty", |app| show_main(app, &empty_vm()));
     snapshot("main-two-vaults", |app| show_main(app, &two_vaults_vm()));
     snapshot("main-paused", |app| show_main(app, &paused_vm()));
+    snapshot("main-relay-on", |app| show_main(app, &relay_on_vm()));
     snapshot("main-forked", |app| show_main(app, &forked_vm()));
     snapshot("main-lan-blocked", |app| show_main(app, &lan_blocked_vm()));
     snapshot("main-diagnostics", |app| show_main(app, &diagnostics_vm()));
@@ -415,6 +416,10 @@ fn main() {
     );
     check("command_k_focuses_search", command_k_focuses_search);
     check("toolbar_keeps_the_tab_order", toolbar_keeps_the_tab_order);
+    check(
+        "relay_switch_comes_before_about_sync",
+        relay_switch_comes_before_about_sync,
+    );
     check("main_state_clears_on_lock", main_state_clears_on_lock);
     check("sheets_close_on_escape", sheets_close_on_escape);
     check(
@@ -811,6 +816,18 @@ fn two_vaults_vm() -> MainVm {
         confirm: None,
         folder_sheet: None,
         move_sheet: None,
+    }
+}
+
+/// `two_vaults_vm` in sync over a relay: the neutral sync strip shows the relay switch.
+fn relay_on_vm() -> MainVm {
+    MainVm {
+        status: Some(VaultStatusVm {
+            show_relay_toggle: true,
+            allow_relay: true,
+            ..status("In sync")
+        }),
+        ..two_vaults_vm()
     }
 }
 
@@ -1336,6 +1353,64 @@ fn toolbar_keeps_the_tab_order() -> Result<String, String> {
         return Err(format!("without New item the stops are {stops:?}"));
     }
     Ok(" (search, New item, Lock; New item absent without a vault)".into())
+}
+
+/// §5 exception 2: while a vault that is not paused shows the relay switch, the switch (in the
+/// sync strip) comes before "?" (in the list header); while paused, "?" comes first, as in the
+/// banner today. "?" exists once either way.
+fn relay_switch_comes_before_about_sync() -> Result<String, String> {
+    let observe = |app: &AppWindow, calls: &Calls| -> Vec<String> {
+        let mut seen = calls.take();
+        if one_button(app, "Done").is_ok() {
+            seen.push("about".into());
+        }
+        seen
+    };
+    let make_with = |vm: fn() -> MainVm| {
+        move || {
+            let app = shown_window(Page::Main);
+            let calls = Calls::new();
+            app.global::<MainState>()
+                .on_set_allow_relay(calls.log_bool("relay"));
+            bridge::render_main(&app, &vm());
+            settle();
+            (app, calls)
+        }
+    };
+    let start = |app: &AppWindow| command(app, "k");
+    let order = |vm: fn() -> MainVm| -> Result<(usize, usize), String> {
+        let (app, _) = make_with(vm)();
+        let helps = ElementHandle::find_by_accessible_label(&app, "About sync").count();
+        let _ = app.hide();
+        if helps != 1 {
+            return Err(format!("{helps} elements are labelled About sync"));
+        }
+        let stops = tab_stops(&make_with(vm), &start, &observe, 60);
+        let at = |what: &str| {
+            stops
+                .iter()
+                .position(|seen| seen.iter().any(|s| s.starts_with(what)))
+                .ok_or_else(|| format!("no Tab stop gives {what:?}: {stops:?}"))
+        };
+        Ok((at("relay")?, at("about")?))
+    };
+    let (relay, about) = order(relay_on_vm)?;
+    if relay + 1 != about {
+        return Err(format!(
+            "not paused: the switch is stop {} and \"?\" stop {} (want the switch just before)",
+            relay + 1,
+            about + 1
+        ));
+    }
+    let (relay, about) = order(paused_vm)?;
+    if about + 1 != relay {
+        return Err(format!(
+            "paused: \"?\" is stop {} and the switch stop {} (want \"?\" just before)",
+            about + 1,
+            relay + 1
+        ));
+    }
+    Ok(" (in sync over a relay: switch, then \"?\"; paused: \"?\", then the switch)".into())
 }
 
 /// The bridge renders the controller's query back into `MainState.query` inside the field's own
@@ -6057,6 +6132,11 @@ impl Calls {
     }
 
     fn log(&self, prefix: &'static str) -> impl Fn(SharedString) + 'static {
+        let calls = Rc::clone(&self.0);
+        move |arg| calls.borrow_mut().push(format!("{prefix} {arg}"))
+    }
+
+    fn log_bool(&self, prefix: &'static str) -> impl Fn(bool) + 'static {
         let calls = Rc::clone(&self.0);
         move |arg| calls.borrow_mut().push(format!("{prefix} {arg}"))
     }

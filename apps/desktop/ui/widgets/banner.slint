@@ -16,10 +16,10 @@ export component BannerView inherits Rectangle {
     accessible-label: root.item.text;
 
     HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        padding-top: 9px;
-        padding-bottom: 9px;
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: 12px;
+        padding-bottom: 12px;
         spacing: 12px;
 
         VerticalLayout {
@@ -75,7 +75,7 @@ export component BannerView inherits Rectangle {
 
             Text {
                 text: root.item.text;
-                color: Theme.warning-text;
+                color: Theme.warning-body;
                 font-size: 12px;
                 wrap: word-wrap;
             }
@@ -98,6 +98,6 @@ export component BannerView inherits Rectangle {
     Rectangle {
         y: parent.height - 1px;
         height: 1px;
-        background: Theme.border;
+        background: Theme.warning-border;
     }
 }

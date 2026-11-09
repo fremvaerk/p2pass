@@ -134,7 +134,6 @@ const ITEMS_FAILED: &str = "Could not load the items. Try again.";
 const NAME_EMPTY: &str = "Enter a vault name.";
 pub(super) const NO_FOLDER: &str = "No folder";
 
-/// The "Kinds" section, in this order.
 /// The footer line of the sidebar (C6).
 fn auto_lock_line(minutes: u32) -> String {
     if minutes == 0 {
@@ -144,6 +143,7 @@ fn auto_lock_line(minutes: u32) -> String {
     }
 }
 
+/// The "Kinds" section, in this order.
 const KINDS: [(Kind, &str); 6] = [
     (Kind::Login, "Logins"),
     (Kind::Passkey, "Passkeys"),

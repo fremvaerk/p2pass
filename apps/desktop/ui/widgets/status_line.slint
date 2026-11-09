@@ -1,44 +1,100 @@
-import { Theme } from "../theme.slint";
+import { Theme, TypeScale } from "../theme.slint";
 import { StatusItem } from "../main_model.slint";
 import { IconButton } from "buttons.slint";
 import { Icon, Icons } from "icons.slint";
 import { ClippedText } from "clipped_text.slint";
 import { Toggle } from "toggle.slint";
 
-// The sync status line of the selected vault (§2, §8): a status icon, the status text, "?" for the
-// "About sync" sheet, the relayed-sync toggle while it applies, and the detail line under it.
-// While paused the text names the devices first: they come from other devices (plain text that
-// elides), and the rest of the sentence never elides (R39).
+// The status row of the list header (D4, §7.6) while the selected vault is not paused: the status
+// icon (a check while in sync; the view has no "syncing" flag, so no icon else), the status text,
+// and "?" for the "About sync" sheet. Plain text names the state, so it never elides (R39).
+export component StatusRow inherits HorizontalLayout {
+    in property <StatusItem> status;
+    callback help();
+
+    spacing: 6px;
+    min-height: 22px;
+
+    if root.status.in-sync: VerticalLayout {
+        alignment: center;
+        Icon {
+            commands: Icons.check;
+            size: 12px;
+            stroke: 2.4;
+            tint: Theme.accent-text;
+        }
+    }
+
+    if root.status.devices != "": ClippedText {
+        horizontal-stretch: 0;
+        max-width: self.preferred-width;
+        min-width: 40px;
+        text: root.status.devices;
+        text-color: Theme.secondary;
+        font-size: TypeScale.caption;
+    }
+
+    Text {
+        min-width: self.preferred-width;
+        text: root.status.text;
+        color: root.status.in-sync ? Theme.accent-text : Theme.secondary;
+        font-size: TypeScale.caption;
+        vertical-alignment: center;
+    }
+
+    VerticalLayout {
+        alignment: center;
+        IconButton {
+            text: "?";
+            label: "About sync";
+            clicked => {
+                root.help();
+            }
+        }
+    }
+
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+}
+
+// The sync strip (D4, §7.6), pinned over the list and the detail, outside the banners' scroll
+// area. Paused: the dark mockup's banner (the pause icon, the devices and the sentence as the
+// title, "?", the relay switch at the right). Not paused: a neutral strip with the status detail
+// and, while it applies, the relay switch. So "?" exists once at a time. While paused the text
+// names the devices first: they come from other devices (plain text that elides), and the rest
+// of the sentence never elides (R39).
 export component StatusLine inherits Rectangle {
     in property <StatusItem> status;
     callback help();
     callback set-allow-relay(bool);
 
+    property <bool> plain-detail: !root.status.warning && root.status.detail != "";
+
     background: root.status.warning ? Theme.warning-bg : Theme.bg;
 
     VerticalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        padding-top: 8px;
-        padding-bottom: 8px;
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: root.status.warning ? 12px : 8px;
+        padding-bottom: root.status.warning ? 12px : 8px;
         spacing: 4px;
 
         HorizontalLayout {
-            spacing: 8px;
-            min-height: 24px;
+            spacing: 10px;
+            min-height: 22px;
 
-            // Paused: pause; in sync: check; the view has no "syncing" flag, so no icon else.
-            if root.status.warning || root.status.in-sync: VerticalLayout {
+            if root.status.warning: VerticalLayout {
                 alignment: center;
                 Icon {
-                    commands: root.status.warning ? Icons.pause : Icons.check;
-                    size: 12px;
-                    stroke: 2.4;
-                    tint: root.status.warning ? Theme.warning-text : Theme.accent-text;
+                    commands: Icons.pause;
+                    size: 18px;
+                    stroke: 2.2;
+                    tint: Theme.warning-text;
                 }
             }
 
-            HorizontalLayout {
+            if root.status.warning: HorizontalLayout {
                 horizontal-stretch: 1;
                 max-width: self.preferred-width;
                 spacing: 4px;
@@ -49,21 +105,21 @@ export component StatusLine inherits Rectangle {
                     min-width: 40px;
                     text: root.status.devices;
                     text-color: Theme.warning-text;
-                    font-size: 13px;
-                    font-weight: 500;
+                    font-size: TypeScale.body;
+                    font-weight: 600;
                 }
 
                 Text {
                     min-width: self.preferred-width;
                     text: root.status.text;
-                    color: root.status.warning ? Theme.warning-text : Theme.text;
-                    font-size: 13px;
-                    font-weight: 500;
+                    color: Theme.warning-text;
+                    font-size: TypeScale.body;
+                    font-weight: 600;
                     vertical-alignment: center;
                 }
             }
 
-            VerticalLayout {
+            if root.status.warning: VerticalLayout {
                 alignment: center;
                 IconButton {
                     text: "?";
@@ -74,7 +130,17 @@ export component StatusLine inherits Rectangle {
                 }
             }
 
-            Rectangle {
+            if root.plain-detail: Text {
+                horizontal-stretch: 1;
+                min-width: 80px;
+                text: root.status.detail;
+                color: Theme.secondary;
+                font-size: TypeScale.caption;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+
+            if !root.plain-detail: Rectangle {
                 horizontal-stretch: 1;
             }
 
@@ -86,7 +152,7 @@ export component StatusLine inherits Rectangle {
                     min-width: 80px;
                     text: "Allow relayed sync (still end-to-end encrypted)";
                     text-color: root.status.warning ? Theme.warning-text : Theme.text;
-                    font-size: 12px;
+                    font-size: TypeScale.caption;
                 }
 
                 VerticalLayout {
@@ -102,10 +168,10 @@ export component StatusLine inherits Rectangle {
             }
         }
 
-        if root.status.detail != "": Text {
+        if root.status.warning && root.status.detail != "": Text {
             text: root.status.detail;
-            color: root.status.warning ? Theme.warning-text : Theme.secondary;
-            font-size: 12px;
+            color: Theme.warning-body;
+            font-size: TypeScale.caption;
             wrap: word-wrap;
         }
     }
@@ -113,6 +179,6 @@ export component StatusLine inherits Rectangle {
     Rectangle {
         y: parent.height - 1px;
         height: 1px;
-        background: Theme.border;
+        background: root.status.warning ? Theme.warning-border : Theme.divider;
     }
 }
