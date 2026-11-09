@@ -10,6 +10,7 @@
 //! thread, so UI calls show `busy` and never block the UI thread.
 
 mod scan;
+mod tile;
 mod tray;
 
 pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
@@ -1473,7 +1474,9 @@ fn render_detail(app: &AppWindow, detail: Option<&DetailVm>) {
     state.set_title(detail.map_or("", |d| d.title.as_str()).into());
     let kind = detail.map(|d| d.kind);
     state.set_kind(kind.map_or(0, |k| i32::from(k.as_u8())));
-    state.set_letter(kind.map_or("", kind_letter).into());
+    let tile = detail.map(|d| tile::tile(&d.title, d.kind));
+    state.set_tile(tile.as_ref().map_or(0, |t| t.colour));
+    state.set_letter(tile.map_or_else(String::new, |t| t.letter).into());
     let subtitle = detail.map_or_else(String::new, |d| match &d.folder_name {
         Some(folder) => format!("{} · {folder}", kind_name(d.kind)),
         None => kind_name(d.kind).to_owned(),
@@ -1953,12 +1956,14 @@ fn update_entries(main: &MainState<'_>, rows: &[EntryRow]) {
 }
 
 fn entry_item(row: &EntryRow) -> EntryItem {
+    let tile = tile::tile(&row.title, row.kind);
     EntryItem {
         key: entry_key(row),
         title: row.title.as_str().into(),
         subtitle: row.subtitle.as_str().into(),
         kind: i32::from(row.kind.as_u8()),
-        letter: kind_letter(row.kind).into(),
+        tile: tile.colour,
+        letter: tile.letter.into(),
         lost_version: row.lost_version,
     }
 }

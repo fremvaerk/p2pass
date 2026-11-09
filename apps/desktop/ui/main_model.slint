@@ -20,14 +20,15 @@ export struct SidebarItem {
     leaving: bool,
 }
 
-// One row of the entry list (`controller::EntryRow`). `kind` is `Kind::as_u8()` (it picks the
-// tile colour), `letter` the tile's letter. The selected row is `MainState.selected-entry`, not
+// One row of the entry list (`controller::EntryRow`). `kind` is `Kind::as_u8()`, `tile` the
+// index of the tile colour (`TilePalette`), `letter` the tile's letter. The selected row is `MainState.selected-entry`, not
 // a field here: a new selection does not rebuild the list (R42).
 export struct EntryItem {
     key: string,
     title: string,
     subtitle: string,
     kind: int,
+    tile: int,
     letter: string,
     lost-version: bool,
 }

@@ -13,7 +13,7 @@ import { FrontDialog } from "join_confirm.slint";
 import { MainState } from "main_model.slint";
 import { PrimaryButton, RowButton } from "widgets/buttons.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
-import { KindTile } from "widgets/rows.slint";
+import { ItemTile } from "widgets/rows.slint";
 
 // One field of the detail (`controller::FieldRow`). `field` names it for reveal and copy.
 export struct FieldItem {
@@ -35,8 +35,9 @@ export global DetailState {
     // An item shows: loaded, or with the message of a failed read.
     in property <bool> shown;
     in property <string> title;
-    // `Kind::as_u8()` and the tile's letter.
+    // `Kind::as_u8()`, the tile's palette index and its letter.
     in property <int> kind;
+    in property <int> tile;
     in property <string> letter;
     // The kind, and the folder when the item is in one: "Login · Finance".
     in property <string> subtitle;
@@ -226,10 +227,11 @@ export component DetailPane inherits Rectangle {
 
                 VerticalLayout {
                     alignment: center;
-                    KindTile {
-                        kind: DetailState.kind;
+                    ItemTile {
+                        colour: DetailState.tile;
                         letter: DetailState.letter;
-                        size: 44px;
+                        size: 52px;
+                        radius: 12px;
                     }
                 }
 

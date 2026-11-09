@@ -6,43 +6,45 @@ import { Icon, Icons } from "icons.slint";
 import { ChoiceItem, ChoiceList } from "choice_list.slint";
 import { ClippedText } from "clipped_text.slint";
 
-// The colour of an item's tile by kind (`Kind::as_u8`). White text on each is at least 4.5:1.
-export global KindColours {
-    public pure function tile(kind: int) -> color {
-        if kind == 2 {
-            return #0E7C66; // Login
+// The palette of the item tiles (spec C5): the bridge picks an index from a hash of the title.
+// White text on each is at least 4.5:1.
+export global TilePalette {
+    public pure function colour(index: int) -> color {
+        if index == 0 {
+            return #2F6FDE;
         }
-        if kind == 3 {
-            return #3A3A3C; // SshKey
+        if index == 1 {
+            return #7A4FD0;
         }
-        if kind == 4 {
-            return #2F63C8; // Card
+        if index == 2 {
+            return #3A3A3C;
         }
-        if kind == 5 {
-            return #7A4FD0; // Identity
+        if index == 3 {
+            return #B4461B;
         }
-        if kind == 6 {
-            return #A3367A; // Passkey
+        if index == 4 {
+            return #0E7C66;
         }
-        #B4461B // Secret
+        #A3367A
     }
 }
 
-// The square tile of an item: its kind's colour and letter.
-export component KindTile inherits Rectangle {
-    in property <int> kind;
+// The square tile of an item: the first letter of its title on a palette colour.
+export component ItemTile inherits Rectangle {
+    in property <int> colour;
     in property <string> letter;
     in property <length> size: 32px;
+    in property <length> radius: 8px;
 
     width: root.size;
     height: root.size;
-    border-radius: root.size / 4;
-    background: KindColours.tile(root.kind);
+    border-radius: root.radius;
+    background: TilePalette.colour(root.colour);
 
     Text {
         text: root.letter;
         color: #FFFFFF;
-        // 14px on the 32px tile of a list row.
+        // 14px on the 32px tile of a list row, 22px on the 52px tile of the detail.
         font-size: root.size * 0.4375;
         font-weight: 600;
         horizontal-alignment: center;
@@ -242,8 +244,8 @@ export component EntryRowView inherits Rectangle {
         padding: 8px;
         spacing: 10px;
 
-        KindTile {
-            kind: root.item.kind;
+        ItemTile {
+            colour: root.item.tile;
             letter: root.item.letter;
         }
 
