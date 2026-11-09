@@ -222,6 +222,9 @@ Remaining risks (FINDINGS §11):
   master password field, paste menu, dictation — untested.
 - **macOS font fidelity**: with no `font-family` set, macOS text looked like
   Helvetica, not SF Pro (iOS looked like SF Pro). Check with a designer.
+  *Closed 2026-11-09:* `AppWindow` sets `default-font-family: "System Font"` (SF with real
+  weights) for the UI, and secrets use `"Menlo"`. Do not use `".SF NS Mono"`: it draws
+  italic in Slint 1.18.1.
 - **Tray, menu bar, global hotkey**: untested.
 - **Slint iOS is a tech preview**; expect API changes and smaller-community
   issues.

@@ -4,7 +4,7 @@
 // shows instead). "Use" puts the value into the password field. Layout and bindings only.
 
 import { CheckBox, Slider } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { TextField } from "widgets/text_field.slint";
 
@@ -294,6 +294,7 @@ export component GeneratorPanel inherits Rectangle {
                 Text {
                     text: root.error != "" ? root.error : root.value;
                     color: root.error != "" ? Theme.danger : Theme.text;
+                    font-family: root.error != "" ? "" : TypeScale.mono;
                     font-size: 13px;
                     wrap: char-wrap;
                     vertical-alignment: center;

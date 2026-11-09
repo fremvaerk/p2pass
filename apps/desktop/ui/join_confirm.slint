@@ -12,7 +12,7 @@
 //
 // R95: the no-ack message, the same way: its names apart, the sentence as the accessible label.
 
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { Sheet, SheetFocus } from "widgets/sheet.slint";
 
@@ -136,6 +136,7 @@ export component JoinConfirmDialog inherits Sheet {
         Text {
             text: JoinConfirmState.code;
             color: Theme.text;
+            font-family: TypeScale.mono;
             font-size: 22px;
             font-weight: 700;
             vertical-alignment: center;

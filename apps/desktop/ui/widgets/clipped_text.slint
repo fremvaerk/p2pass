@@ -6,6 +6,7 @@ export component ClippedText inherits Rectangle {
     in property <string> text;
     in property <color> text-color;
     in property <length> font-size: 13px;
+    in property <string> font-family;
     in property <int> font-weight: 400;
     in property <TextHorizontalAlignment> horizontal-alignment: left;
 
@@ -20,6 +21,7 @@ export component ClippedText inherits Rectangle {
         text: root.text;
         color: root.text-color;
         font-size: root.font-size;
+        font-family: root.font-family;
         font-weight: root.font-weight;
         horizontal-alignment: root.horizontal-alignment;
         vertical-alignment: center;

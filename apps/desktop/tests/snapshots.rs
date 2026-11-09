@@ -64,7 +64,7 @@ use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClip
 use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{
     AppWindow, DetailState, EditState, InviteState, JoinConfirmState, JoinState, MainState, Page,
-    SecretEditState, Session, SettingsState,
+    SecretEditState, Session, SettingsState, Theme,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
@@ -535,6 +535,10 @@ fn main() {
         the_sleep_hook_locks_at_once_on_the_main_thread,
     );
     check("a_due_lock_opens_no_panel", a_due_lock_opens_no_panel);
+    check(
+        "theme_text_pairs_keep_contrast",
+        theme_text_pairs_keep_contrast,
+    );
     check(
         "an_activation_of_a_shown_window_runs_the_idle_check",
         an_activation_of_a_shown_window_runs_the_idle_check,
@@ -2844,6 +2848,82 @@ fn luminance(px: &[u8]) -> f64 {
 fn contrast(a: &[u8], b: &[u8]) -> f64 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Every text and background pair of the `Theme` tokens keeps WCAG AA (4.5:1), in light and dark
+/// (restyle Task 1). The mockups do not draw some dark values and the light banner values: they
+/// are checked here.
+fn theme_text_pairs_keep_contrast() -> Result<String, String> {
+    let app = new_window();
+    let mut checked = 0;
+    for dark in [false, true] {
+        app.invoke_set_dark(dark);
+        let t = app.global::<Theme>();
+        let px = |c: slint::Color| [c.red(), c.green(), c.blue()];
+        let pairs: [(&str, slint::Color, &str, slint::Color); 20] = [
+            ("text", t.get_text(), "bg", t.get_bg()),
+            ("text", t.get_text(), "card", t.get_card()),
+            ("text", t.get_text(), "field-bg", t.get_field_bg()),
+            ("secondary", t.get_secondary(), "bg", t.get_bg()),
+            ("secondary", t.get_secondary(), "sidebar", t.get_sidebar()),
+            (
+                "secondary",
+                t.get_secondary(),
+                "detail-bg",
+                t.get_detail_bg(),
+            ),
+            ("secondary", t.get_secondary(), "card", t.get_card()),
+            (
+                "secondary",
+                t.get_secondary(),
+                "fill-subtle",
+                t.get_fill_subtle(),
+            ),
+            ("secondary", t.get_secondary(), "toolbar", t.get_toolbar()),
+            ("label", t.get_label(), "bg", t.get_bg()),
+            ("label", t.get_label(), "card", t.get_card()),
+            (
+                "warning-text",
+                t.get_warning_text(),
+                "warning-bg",
+                t.get_warning_bg(),
+            ),
+            (
+                "warning-body",
+                t.get_warning_body(),
+                "warning-bg",
+                t.get_warning_bg(),
+            ),
+            ("danger", t.get_danger(), "bg", t.get_bg()),
+            ("danger", t.get_danger(), "fill-subtle", t.get_fill_subtle()),
+            ("danger", t.get_danger(), "detail-bg", t.get_detail_bg()),
+            (
+                "accent-text",
+                t.get_accent_text(),
+                "accent-soft",
+                t.get_accent_soft(),
+            ),
+            ("accent-text", t.get_accent_text(), "bg", t.get_bg()),
+            (
+                "accent-text",
+                t.get_accent_text(),
+                "detail-bg",
+                t.get_detail_bg(),
+            ),
+            ("on-accent", t.get_on_accent(), "accent", t.get_accent()),
+        ];
+        for (fg_name, fg, bg_name, bg) in pairs {
+            let ratio = contrast(&px(fg), &px(bg));
+            if ratio < 4.5 {
+                return Err(format!(
+                    "{fg_name} on {bg_name} in {} mode: {ratio:.2}:1, under 4.5:1",
+                    if dark { "dark" } else { "light" }
+                ));
+            }
+            checked += 1;
+        }
+    }
+    Ok(format!("{checked} pairs at 4.5:1 or more"))
 }
 
 /// The text cursor of a focused, empty field is visible: Slint on macOS draws it in the

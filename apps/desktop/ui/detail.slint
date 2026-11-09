@@ -8,7 +8,7 @@
 // controller (R26), which clears the clipboard after 90 s. A Secret's bytes value (Task 7) shows
 // its size and "Save to file…", never its content (R65): the bridge opens the save panel.
 
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { FrontDialog } from "join_confirm.slint";
 import { MainState } from "main_model.slint";
 import { PrimaryButton, RowButton } from "widgets/buttons.slint";
@@ -81,6 +81,8 @@ component FieldRowView inherits Rectangle {
 
     property <bool> revealed: root.item.concealed && DetailState.revealed-field == root.item.field;
     property <bool> code: root.item.is-code;
+    // Secrets in Menlo (C4): a concealed value, a code, a value that wraps anywhere (a key).
+    property <bool> mono: root.item.concealed || root.item.is-code || root.item.wrap-anywhere;
 
     VerticalLayout {
         HorizontalLayout {
@@ -106,6 +108,7 @@ component FieldRowView inherits Rectangle {
                     Text {
                         text: DetailState.totp-code;
                         color: Theme.text;
+                        font-family: TypeScale.mono;
                         font-size: 15px;
                         font-weight: 600;
                     }
@@ -123,6 +126,7 @@ component FieldRowView inherits Rectangle {
                 if !root.code && (root.item.multiline || root.revealed): Text {
                     text: root.revealed ? DetailState.revealed-value : root.item.value;
                     color: Theme.text;
+                    font-family: root.mono ? TypeScale.mono : "";
                     font-size: 13px;
                     wrap: root.item.wrap-anywhere ? char-wrap : word-wrap;
                 }
@@ -131,6 +135,7 @@ component FieldRowView inherits Rectangle {
                     min-width: 24px;
                     text: root.item.value;
                     text-color: Theme.text;
+                    font-family: root.mono ? TypeScale.mono : "";
                     font-size: 13px;
                 }
             }

@@ -10,7 +10,7 @@
 // has one): one ⌘L is one `lock()` (R123).
 
 import { Palette } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { LockPage } from "lock.slint";
 import { MainPage } from "main.slint";
 import { BannerItem, EntryItem, MainState, SidebarItem, StatusItem } from "main_model.slint";
@@ -27,6 +27,7 @@ import { Session } from "session.slint";
 import { SettingsRow, SettingsState } from "settings.slint";
 
 // For the bridge (`bridge::render`).
+export { Theme }
 export { Session, MainState, SidebarItem, EntryItem, StatusItem, BannerItem, ChoiceItem }
 export { DetailState, FieldItem, EditState, GeneratorItem, SecretEditState, SecretFieldItem }
 export { InviteState, JoinState, JoinConfirmState, SettingsState, SettingsRow }
@@ -45,6 +46,7 @@ export component AppWindow inherits Window {
     min-width: 860px;
     min-height: 520px;
     background: Theme.bg;
+    default-font-family: "System Font";
     default-font-size: 13px;
 
     // Set by the bridge (`bridge::render`). The lock screen until the first render: no other

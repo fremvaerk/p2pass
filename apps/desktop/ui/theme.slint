@@ -6,25 +6,25 @@ export global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     out property <color> bg: dark ? #1C1C1E : #FFFFFF;
     out property <color> grouped-bg: dark ? #000000 : #F2F2F7;
-    out property <color> card: dark ? #2C2C2E : #FFFFFF;
-    out property <color> sidebar: dark ? #252527 : #F3F3F5;
+    out property <color> card: dark ? #252528 : #FFFFFF;
+    out property <color> sidebar: dark ? #232326 : #F3F3F5;
     out property <color> text: dark ? #F5F5F7 : #1D1D1F;
     out property <color> secondary: dark ? #A1A1A6 : #636366;
-    out property <color> border: dark ? #3A3A3C : #E3E3E8;
-    out property <color> border-strong: dark ? #48484A : #D4D4DA;
+    out property <color> border: dark ? #3A3A3D : #E3E3E8;
+    out property <color> border-strong: dark ? #48484C : #D4D4DA;
     out property <color> accent: dark ? #3CCBA8 : #0E7C66;
-    out property <color> accent-text: dark ? #3CCBA8 : #0B5E4E;
-    out property <color> accent-soft: dark ? #17352E : #E3F3EE;
+    out property <color> accent-text: dark ? #7FE0C6 : #0B5E4E;
+    out property <color> accent-soft: dark ? #173A33 : #E3F3EE;
     // Text selection. Slint draws the macOS text cursor in the selection color at full alpha, so
     // the cursor is the accent (`#3CCBA8` / `#0E7C66`: 6.8:1 on `card` `#2C2C2E` and 5.1:1 on
     // white, above the 3:1 of WCAG 1.4.11) and the selection is a translucent accent (40 % /
     // 25 %). `text` on the blended selection over `card`: 5.6:1 dark, 11.8:1 light.
     out property <color> selection: dark ? #3CCBA866 : #0E7C6640;
     out property <color> on-accent: dark ? #062A22 : #FFFFFF;
-    out property <color> warning-bg: dark ? #3A2E14 : #FDF0D5;
+    out property <color> warning-bg: dark ? #3A2A10 : #FDF0D5;
     out property <color> warning-text: dark ? #F5C26B : #92400E;
-    // Form errors ("Wrong password"): 4.9:1 on `bg` in light, 6.6:1 in dark.
-    out property <color> danger: dark ? #FF6B60 : #D93025;
+    // Form errors ("Wrong password"): 5.5:1 on `bg` in light, 6.6:1 in dark.
+    out property <color> danger: dark ? #FF6B60 : #C0362C;
     // The main window (Task 5): toolbar, selected and hovered rows, detail pane, switch track,
     // the dimmed window behind a sheet.
     out property <color> toolbar: dark ? #242427 : #F7F7F9;
@@ -33,4 +33,47 @@ export global Theme {
     out property <color> detail-bg: dark ? #19191B : #FAFAFB;
     out property <color> switch-off: dark ? #5A5A5E : #D4D4DA;
     out property <color> scrim: dark ? #00000099 : #0000004D;
+
+    // Restyle tokens (spec 7.1). The mockups do not draw light `warning-border` and
+    // `warning-body`, dark `fill-subtle` and `segment-track`: those are tuned for 4.5:1 text
+    // (`theme_text_pairs_keep_contrast`).
+    out property <color> divider: dark ? #303033 : #ECECF0;
+    out property <color> label: dark ? #D1D1D6 : #3A3A3C;
+    out property <color> field-bg: dark ? #1C1C1E : #FFFFFF;
+    out property <color> control-border: dark ? #48484C : #D9D9DE;
+    out property <color> button-bg: dark ? #2C2C2F : #FFFFFF;
+    out property <color> fill-subtle: dark ? #2C2C2F : #F5F5F7;
+    out property <color> segment-track: dark ? #2A2A2D : #EDEDF0;
+    out property <color> focus-halo: dark ? #3CCBA838 : #0E7C6638;
+    out property <color> warning-border: dark ? #5C4317 : #F0D9A8;
+    out property <color> warning-body: dark ? #EDE3D0 : #5C3A0A;
+    // Shadows (spec 7.5): the same in both modes.
+    out property <color> shadow-dialog: #00000047;
+    out property <color> shadow-menu: #14141E29;
+    out property <color> shadow-segment: #0000001F;
+    out property <color> shadow-knob: #00000066;
+}
+
+// The type scale (spec 7.2) and the mono family. "Menlo", never ".SF NS Mono": that family draws
+// italic in Slint 1.18.1. The screens apply the sizes in the restyle tasks that follow.
+export global TypeScale {
+    out property <string> mono: "Menlo";
+    out property <length> title-large: 22px;   // detail, lock, onboarding titles (600)
+    out property <length> title: 20px;         // edit title, Settings H1 (600)
+    out property <length> heading: 18px;       // list title, dialog title (600)
+    out property <length> brand: 14px;         // "p2pass" next to the logo (600)
+    out property <length> value: 14px;         // values, single-line inputs, notes
+    out property <length> body: 13px;          // body, rows, buttons
+    out property <length> caption: 12px;       // form labels (500), captions, help
+    out property <length> small: 11px;         // field labels, sidebar section labels
+    out property <length> small-tracking: 0.44px;
+    out property <length> section-tracking: 0.48px;   // Settings section heads, 12/600
+    out property <length> password-tracking: 0.28px;  // Menlo 14
+    out property <length> code: 20px;                 // one-time code, Menlo 600
+    out property <length> code-tracking: 1.6px;
+    out property <length> sas: 40px;                  // SAS code, Menlo 700
+    out property <length> sas-tracking: 4.8px;
+    out property <length> generator: 16px;            // generator value, Menlo 500
+    out property <length> generator-tracking: 0.48px;
+    out property <float> paragraph: 1.25;             // line-height-factor of paragraphs
 }
