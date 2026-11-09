@@ -8258,10 +8258,8 @@ fn lock_keeps_the_tab_order_and_the_field_focus() -> Result<String, String> {
         let app = shown_window(Page::Lock);
         app.set_touch_id(true);
         let calls = Calls::new();
-        app.on_unlock_password({
-            let log = calls.log("unlock");
-            move |_| log("".into())
-        });
+        // The log records the password argument (a test value): "unlock x".
+        app.on_unlock_password(calls.log("unlock"));
         app.on_unlock_touch_id(calls.mark("touch-id"));
         settle();
         (app, calls)
@@ -8287,14 +8285,13 @@ fn lock_keeps_the_tab_order_and_the_field_focus() -> Result<String, String> {
     if calls.take() != ["unlock "] {
         return Err("a click on the arrow did not unlock".into());
     }
-    let field = one_field(&app, "Master password")?;
-    // The text goes to the field only if it still has the keyboard.
+    // The text goes to the field only if it still has the keyboard; Return in the field then
+    // sends it. If the click had focused the arrow, Return would send an empty password.
     type_text(&app, "x");
     press(&app, Key::Return);
     settle();
     let seen = calls.take();
-    let _ = field;
-    if seen != ["unlock "] {
+    if seen != ["unlock x"] {
         return Err(format!(
             "after the click the typing did not reach the field: {seen:?}"
         ));

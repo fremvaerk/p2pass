@@ -124,7 +124,7 @@ export component LockPage inherits Rectangle {
                 }
 
                 Rectangle {
-                    height: 16px;
+                    height: 14px;
                     if root.error != "" || root.toast != "": Text {
                         x: 0px;
                         width: parent.width;
@@ -134,34 +134,34 @@ export component LockPage inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-            }
 
-            if root.touch-id: HorizontalLayout {
-                spacing: 12px;
-                alignment: stretch;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    Rectangle {
-                        height: 1px;
-                        background: Theme.border;
+                if root.touch-id: HorizontalLayout {
+                    spacing: 12px;
+                    alignment: stretch;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
                     }
-                }
 
-                Text {
-                    text: "or";
-                    color: Theme.secondary;
-                    font-size: TypeScale.caption;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
+                    Text {
+                        text: "or";
+                        color: Theme.secondary;
+                        font-size: TypeScale.caption;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
 
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    Rectangle {
-                        height: 1px;
-                        background: Theme.border;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Rectangle {
+                            height: 1px;
+                            background: Theme.border;
+                        }
                     }
                 }
             }
