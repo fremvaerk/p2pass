@@ -4,7 +4,7 @@
 // list and the detail. Layout, styling and bindings only: `MainState` comes from the controller.
 // Task 8: a list row drags onto a folder row of the sidebar (R71), and the sheets of the folders
 // and of "Move to vault…" (`dialogs.slint`). Task 9 (R87): the "+" menu of the sidebar (New vault…,
-// Join a vault…), the vault rows' Invite and Leave, the gear button (Settings), and their sheets;
+// Join a vault…), the vault rows' Invite and Leave, the footer (Settings), and their sheets;
 // a join request and the no-ack message go in front of everything.
 
 import { ListView } from "std-widgets.slint";
@@ -31,9 +31,9 @@ import { TextField } from "widgets/text_field.slint";
 // The heading of a sidebar section.
 component SectionTitle inherits Text {
     color: Theme.secondary;
-    font-size: 11px;
+    font-size: TypeScale.small;
     font-weight: 600;
-    letter-spacing: 0.4px;
+    letter-spacing: TypeScale.small-tracking;
     vertical-alignment: center;
 }
 
@@ -158,7 +158,7 @@ export component MainPage inherits Rectangle {
         }
 
         VerticalLayout {
-            // The toolbar.
+            // The toolbar (§7.6): the brand, the search, "New item" and Lock (C1).
             Rectangle {
                 height: 52px;
                 background: Theme.toolbar;
@@ -166,6 +166,8 @@ export component MainPage inherits Rectangle {
                 HorizontalLayout {
                     padding-left: 16px;
                     padding-right: 16px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
                     spacing: 12px;
 
                     HorizontalLayout {
@@ -191,10 +193,13 @@ export component MainPage inherits Rectangle {
                         horizontal-stretch: 1;
                     }
 
+                    // The search takes the room up to 460 px; the spacers share the rest.
                     VerticalLayout {
+                        horizontal-stretch: 100;
+                        max-width: 460px;
                         alignment: center;
                         search := TextField {
-                            width: 420px;
+                            icon: Icons.search;
                             label: "Search all vaults";
                             hint: "⌘K";
                             text <=> MainState.query;
@@ -211,15 +216,68 @@ export component MainPage inherits Rectangle {
                     HorizontalLayout {
                         width: 200px;
                         alignment: end;
-                        VerticalLayout {
+                        spacing: 12px;
+
+                        // Task 6: the new-item menu (no passkey, SQ12).
+                        if MainState.can-create: VerticalLayout {
                             alignment: center;
                             PrimaryButton {
-                                width: 72px;
-                                text: "Lock";
-                                secondary: true;
+                                icon: Icons.plus;
+                                text: "New item";
+                                height: 32px;
+                                focus-on-click: true;
+                                // R113, as the "+" of the sidebar.
+                                changed has-focus => {
+                                    if self.has-focus && FrontDialog.shown {
+                                        FrontDialog.take-keyboard();
+                                    }
+                                }
+                                clicked => {
+                                    new-menu.show();
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                icon: Icons.lock;
+                                label: "Lock";
+                                size: 32px;
+                                icon-size: 16px;
+                                radius: 8px;
+                                bordered: true;
                                 clicked => {
                                     root.lock();
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // R82: the keyboard works in it (`ChoiceList`).
+                new-menu := PopupWindow {
+                    x: parent.width - 16px - 180px;
+                    y: 46px;
+                    width: 180px;
+                    height: kind-choices.preferred-height;
+                    forward-focus: kind-choices;
+
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border-strong;
+                        background: Theme.card;
+
+                        kind-choices := ChoiceList {
+                            items: MainState.new-kinds;
+                            accessible-prefix: "New ";
+                            chosen(i) => {
+                                new-menu.close();
+                                MainState.new-entry(MainState.new-kinds[i].key);
+                            }
+                            cancelled => {
+                                new-menu.close();
                             }
                         }
                     }
@@ -233,7 +291,7 @@ export component MainPage inherits Rectangle {
             }
 
             HorizontalLayout {
-                // The sidebar: the vaults and the kinds, the gear button at its foot.
+                // The sidebar: the vaults and the kinds, the "This Mac" footer at its foot.
                 sidebar := Rectangle {
                     width: 232px;
                     background: Theme.sidebar;
@@ -254,7 +312,8 @@ export component MainPage inherits Rectangle {
 
                                 HorizontalLayout {
                                     padding-left: 8px;
-                                    padding-bottom: 4px;
+                                    padding-right: 3px;
+                                    height: 22px;
                                     SectionTitle {
                                         horizontal-stretch: 1;
                                         text: "VAULTS";
@@ -262,6 +321,7 @@ export component MainPage inherits Rectangle {
                                     add-button := IconButton {
                                         icon: Icons.plus;
                                         stroke: 2.2;
+                                        radius: 6px;
                                         label: "Add a vault";
                                         // R113: the focus that its menu gives back goes to a
                                         // dialog in front.
@@ -344,8 +404,7 @@ export component MainPage inherits Rectangle {
 
                                 HorizontalLayout {
                                     padding-left: 8px;
-                                    padding-bottom: 4px;
-                                    height: 26px;
+                                    height: 22px;
                                     SectionTitle {
                                         text: "KINDS";
                                     }
@@ -360,25 +419,63 @@ export component MainPage inherits Rectangle {
                             }
                         }
 
+                        // The footer (D6): "This Mac" and the auto-lock line; the whole of it is
+                        // the button of Settings.
                         Rectangle {
                             height: 1px;
-                            background: Theme.border;
+                            background: Theme.divider;
                         }
 
-                        HorizontalLayout {
-                            height: 40px;
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            alignment: start;
+                        footer := Rectangle {
+                            background: footer-touch.has-hover || footer-keys.has-focus ? Theme.row-hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "Settings";
+                            accessible-action-default => {
+                                MainState.open-settings();
+                            }
+                            forward-focus: footer-keys;
+
+                            footer-keys := FocusScope {
+                                key-pressed(event) => {
+                                    if event.text == " " || event.text == "\n" {
+                                        MainState.open-settings();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+
+                            footer-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    // R82: the sheet gives the keyboard back to this button.
+                                    footer-keys.focus();
+                                    MainState.open-settings();
+                                }
+                            }
 
                             VerticalLayout {
-                                alignment: center;
-                                IconButton {
-                                    gear: true;
-                                    label: "Settings";
-                                    clicked => {
-                                        MainState.open-settings();
-                                    }
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                padding-top: 10px;
+                                padding-bottom: 12px;
+                                spacing: 2px;
+
+                                Text {
+                                    text: "This Mac";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    overflow: elide;
+                                    accessible-role: none;
+                                }
+
+                                Text {
+                                    text: MainState.auto-lock-line;
+                                    color: Theme.secondary;
+                                    font-size: TypeScale.caption;
+                                    overflow: elide;
+                                    accessible-role: none;
                                 }
                             }
                         }
@@ -448,53 +545,6 @@ export component MainPage inherits Rectangle {
                                             text-color: Theme.text;
                                             font-size: 18px;
                                             font-weight: 600;
-                                        }
-
-                                        // Task 6: the new-item menu (no passkey, SQ12).
-                                        if MainState.can-create: VerticalLayout {
-                                            alignment: center;
-                                            IconButton {
-                                                icon: Icons.plus;
-                                                stroke: 2.4;
-                                                label: "New item";
-                                                // R113, as the "+" of the sidebar.
-                                                changed has-focus => {
-                                                    if self.has-focus && FrontDialog.shown {
-                                                        FrontDialog.take-keyboard();
-                                                    }
-                                                }
-                                                clicked => {
-                                                    new-menu.show();
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // R82: the keyboard works in it (`ChoiceList`).
-                                    new-menu := PopupWindow {
-                                        x: 320px - 16px - 180px;
-                                        y: 34px;
-                                        width: 180px;
-                                        height: kind-choices.preferred-height;
-                                        forward-focus: kind-choices;
-
-                                        Rectangle {
-                                            border-radius: 8px;
-                                            border-width: 1px;
-                                            border-color: Theme.border-strong;
-                                            background: Theme.card;
-
-                                            kind-choices := ChoiceList {
-                                                items: MainState.new-kinds;
-                                                accessible-prefix: "New ";
-                                                chosen(i) => {
-                                                    new-menu.close();
-                                                    MainState.new-entry(MainState.new-kinds[i].key);
-                                                }
-                                                cancelled => {
-                                                    new-menu.close();
-                                                }
-                                            }
                                         }
                                     }
 

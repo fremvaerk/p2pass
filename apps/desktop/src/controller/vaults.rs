@@ -135,6 +135,15 @@ const NAME_EMPTY: &str = "Enter a vault name.";
 pub(super) const NO_FOLDER: &str = "No folder";
 
 /// The "Kinds" section, in this order.
+/// The footer line of the sidebar (C6).
+fn auto_lock_line(minutes: u32) -> String {
+    if minutes == 0 {
+        "Auto-lock off".to_owned()
+    } else {
+        format!("Auto-lock after {minutes} min")
+    }
+}
+
 const KINDS: [(Kind, &str); 6] = [
     (Kind::Login, "Logins"),
     (Kind::Passkey, "Passkeys"),
@@ -276,6 +285,8 @@ pub struct MainVm {
     pub detail: Option<DetailVm>,
     /// A vault is selected, so "New item" has a target (Task 6).
     pub can_create: bool,
+    /// The footer line of the sidebar (C6): "Auto-lock after N min", or "Auto-lock off".
+    pub auto_lock_line: String,
     /// The front dialog when it is a confirmation (the delete of an item, Task 6).
     pub confirm: Option<ConfirmVm>,
     /// Task 8: the "New folder" or "Rename folder" sheet.
@@ -742,6 +753,7 @@ impl<T: Transport> AppController<T> {
             create_vault: ui.create_vault.clone(),
             detail: self.detail_vm(unix_now()),
             can_create: ui.selected_vault.is_some(),
+            auto_lock_line: auto_lock_line(self.auto_lock_minutes),
             confirm: self.confirm_vm(),
             folder_sheet: self.folder_sheet_vm(),
             move_sheet: self.move_sheet_vm(),

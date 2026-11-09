@@ -9,6 +9,9 @@ export component PrimaryButton inherits Rectangle {
     in property <string> icon;
     in property <bool> enabled: true;
     in property <bool> secondary: false;
+    // A click gives it the keyboard focus (R82: a popup that it opens gives the focus back).
+    in property <bool> focus-on-click: false;
+    out property <bool> has-focus: keys.has-focus;
     callback clicked();
 
     property <length> icon-room: root.icon != "" ? 20px : 0px;
@@ -49,6 +52,9 @@ export component PrimaryButton inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
+            if root.focus-on-click {
+                keys.focus();
+            }
             root.clicked();
         }
     }
@@ -81,14 +87,12 @@ export component PrimaryButton inherits Rectangle {
 }
 
 // A small square button: an icon (`icon`, an `Icons.*` value), or a one-character label
-// (`text`: "?"), or a gear (`gear`, Task 6 removes it: the system fonts of the snapshot renderer
-// have no gear character); `label` is its accessible name. `has-focus`: it has the keyboard
+// (`text`: "?"); `label` is its accessible name. `has-focus`: it has the keyboard
 // focus (a sidebar row shows its hidden actions then). A click gives it the keyboard focus too
 // (R82): a popup that it opens gives the focus back to it.
 export component IconButton inherits Rectangle {
     in property <string> text;
     in property <string> icon;
-    in property <bool> gear;
     in property <string> label;
     in property <color> tint: Theme.secondary;
     in property <length> size: 22px;
@@ -156,7 +160,7 @@ export component IconButton inherits Rectangle {
         filled: root.icon == Icons.more;
     }
 
-    if root.icon == "" && !root.gear: Text {
+    if root.icon == "": Text {
         text: root.text;
         color: root.tint;
         font-size: 15px;
@@ -164,20 +168,6 @@ export component IconButton inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
         accessible-role: none;
-    }
-
-    // Eight teeth around a hole, in a 24 × 24 box.
-    if root.gear: Path {
-        x: 3px;
-        y: 3px;
-        width: 16px;
-        height: 16px;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        fill: root.tint;
-        fill-rule: evenodd;
-        accessible-role: none;
-        commands: "M 9.60 5.00 L 10.28 2.15 L 13.72 2.15 L 14.40 5.00 L 15.26 5.35 L 17.75 3.82 L 20.18 6.25 L 18.65 8.74 L 19.00 9.60 L 21.85 10.28 L 21.85 13.72 L 19.00 14.40 L 18.65 15.26 L 20.18 17.75 L 17.75 20.18 L 15.26 18.65 L 14.40 19.00 L 13.72 21.85 L 10.28 21.85 L 9.60 19.00 L 8.74 18.65 L 6.25 20.18 L 3.82 17.75 L 5.35 15.26 L 5.00 14.40 L 2.15 13.72 L 2.15 10.28 L 5.00 9.60 L 5.35 8.74 L 3.82 6.25 L 6.25 3.82 L 8.74 5.35 Z M 15.40 12.00 A 3.4 3.4 0 1 0 8.60 12.00 A 3.4 3.4 0 1 0 15.40 12.00 Z";
     }
 }
 

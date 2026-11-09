@@ -83,6 +83,8 @@ export global MainState {
     in-out property <string> query;
     // Task 6: "New item" (a vault is selected) and its menu.
     in property <bool> can-create;
+    // The footer line of the sidebar (C6): "Auto-lock after 15 min" or "Auto-lock off".
+    in property <string> auto-lock-line;
     // Each: `key` is `Kind::as_u8()`, `label` the kind's name.
     in property <[ChoiceItem]> new-kinds;
     // The confirmation of an action (the delete of an item): title, text and button.

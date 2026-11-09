@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { SessionReset } from "session_reset.slint";
 import { SheetFocus } from "sheet.slint";
+import { Icon } from "icons.slint";
 
 // A one-line text input: the search field, the vault name and the plain fields of the edit
 // forms. Not for passwords: those use `PasswordField` (R8). The inner `TextInput` is the
@@ -15,6 +16,9 @@ export component TextField inherits Rectangle {
     in property <string> label;
     // A short hint at the right end ("⌘K"); empty for none.
     in property <string> hint;
+    // The toolbar's search (Task 6): an `Icons.*` value drawn before the text, on `field-bg`
+    // with the `control-border`; empty for the plain field.
+    in property <string> icon;
     in property <bool> enabled: true;
     in property <bool> has-error: false;
     in-out property <string> text <=> input.text;
@@ -44,8 +48,8 @@ export component TextField inherits Rectangle {
     height: 32px;
     border-radius: 8px;
     border-width: input.has-focus ? 2px : 1px;
-    border-color: root.has-error ? Theme.danger : (input.has-focus ? Theme.accent : Theme.border-strong);
-    background: Theme.card;
+    border-color: root.has-error ? Theme.danger : (input.has-focus ? Theme.accent : (root.icon != "" ? Theme.control-border : Theme.border-strong));
+    background: root.icon != "" ? Theme.field-bg : Theme.card;
     opacity: root.enabled ? 1 : 0.5;
 
     HorizontalLayout {
@@ -54,6 +58,16 @@ export component TextField inherits Rectangle {
         padding-top: 4px;
         padding-bottom: 4px;
         spacing: 6px;
+
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: root.icon;
+                size: 14px;
+                stroke: 2;
+                tint: Theme.secondary;
+            }
+        }
 
         // The visible part of the input: a long text scrolls inside it.
         Rectangle {

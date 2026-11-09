@@ -8336,6 +8336,34 @@ fn should_lock_table() {
     assert!(should_lock(u64::MAX, 1440));
 }
 
+/// C6: the footer line of the main window says the default auto-lock.
+#[test]
+fn auto_lock_line_shows_the_default() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    assert_eq!(vm(&rig.guard(d)).auto_lock_line, "Auto-lock after 15 min");
+}
+
+/// C6: the footer line follows a set of the auto-lock minutes.
+#[test]
+fn auto_lock_line_follows_a_set() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    set_minutes(&rig, d, 1);
+    assert_eq!(vm(&rig.guard(d)).auto_lock_line, "Auto-lock after 1 min");
+    set_minutes(&rig, d, 60);
+    assert_eq!(vm(&rig.guard(d)).auto_lock_line, "Auto-lock after 60 min");
+}
+
+/// C6: Never says the auto-lock is off.
+#[test]
+fn auto_lock_line_says_off_for_never() {
+    let mut rig = TestRig::new();
+    let d = add_settled_unlocked(&mut rig, "Mac A");
+    set_minutes(&rig, d, 0);
+    assert_eq!(vm(&rig.guard(d)).auto_lock_line, "Auto-lock off");
+}
+
 /// R124, R130: a pick goes to the store, and the picker shows what is stored; it is still there
 /// after a lock and an unlock; one set runs at a time; the check uses the cached minutes (a set
 /// writes them); Never turns the idle lock off.

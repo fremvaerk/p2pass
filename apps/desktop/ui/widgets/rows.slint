@@ -80,7 +80,18 @@ export component SidebarRowView inherits Rectangle {
     property <bool> action-focused;
     property <bool> action-shown: root.has-action && (touch.has-hover || root.action-focused);
 
-    height: 28px;
+    // The row's icon: the vault, the folder (also "No folder"), or the kind's (`k:<Kind::as_u8()>`).
+    property <string> icon: root.item.vault-row ? Icons.vault : (
+        root.item.key == "k:2" ? Icons.login : (
+        root.item.key == "k:3" ? Icons.ssh-key : (
+        root.item.key == "k:4" ? Icons.card : (
+        root.item.key == "k:5" ? Icons.identity : (
+        root.item.key == "k:6" ? Icons.passkey : (
+        root.item.key == "k:7" ? Icons.secret : Icons.folder))))));
+    // The kinds in the accent colour, a vault and a folder in the secondary one (the mockups).
+    property <color> icon-tint: root.item.vault-row || root.item.depth > 0 ? Theme.secondary : Theme.accent;
+
+    height: 30px;
     border-radius: 7px;
     background: drop.has-drag ? Theme.accent-soft : (root.item.selected ? Theme.sidebar-selected : (touch.has-hover ? Theme.row-hover : transparent));
 
@@ -111,9 +122,19 @@ export component SidebarRowView inherits Rectangle {
                 }
 
                 HorizontalLayout {
-                    padding-left: 8px + root.item.depth * 16px;
+                    padding-left: root.item.depth == 0 ? 8px : 30px;
                     padding-right: 8px;
                     spacing: 8px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            commands: root.icon;
+                            size: 16px;
+                            stroke: 1.8;
+                            tint: root.icon-tint;
+                        }
+                    }
 
                     ClippedText {
                         horizontal-stretch: 1;

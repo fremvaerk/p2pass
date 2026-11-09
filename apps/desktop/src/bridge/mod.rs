@@ -1410,6 +1410,7 @@ pub fn render_main(app: &AppWindow, vm: &MainVm) {
     );
     // Task 6: the new-item menu, the confirmation and the detail pane.
     main.set_can_create(vm.can_create);
+    main.set_auto_lock_line(vm.auto_lock_line.as_str().into());
     let kinds = if vm.can_create {
         NEW_ITEM_KINDS
             .iter()

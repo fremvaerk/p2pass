@@ -414,6 +414,7 @@ fn main() {
         text_inputs_forget_their_history_on_new_session,
     );
     check("command_k_focuses_search", command_k_focuses_search);
+    check("toolbar_keeps_the_tab_order", toolbar_keeps_the_tab_order);
     check("main_state_clears_on_lock", main_state_clears_on_lock);
     check("sheets_close_on_escape", sheets_close_on_escape);
     check(
@@ -759,6 +760,7 @@ fn empty_vm() -> MainVm {
         create_vault: None,
         detail: None,
         can_create: false,
+        auto_lock_line: "Auto-lock after 15 min".into(),
         confirm: None,
         folder_sheet: None,
         move_sheet: None,
@@ -805,6 +807,7 @@ fn two_vaults_vm() -> MainVm {
         create_vault: None,
         detail: None,
         can_create: false,
+        auto_lock_line: "Auto-lock after 15 min".into(),
         confirm: None,
         folder_sheet: None,
         move_sheet: None,
@@ -840,6 +843,7 @@ fn paused_vm() -> MainVm {
         create_vault: None,
         detail: None,
         can_create: false,
+        auto_lock_line: "Auto-lock after 15 min".into(),
         confirm: None,
         folder_sheet: None,
         move_sheet: None,
@@ -989,6 +993,7 @@ fn long_names_vm() -> MainVm {
         create_vault: None,
         detail: None,
         can_create: false,
+        auto_lock_line: "Auto-lock after 15 min".into(),
         confirm: None,
         folder_sheet: None,
         move_sheet: None,
@@ -1265,6 +1270,74 @@ fn command_k_focuses_search() -> Result<String, String> {
     Ok(" (no edit before ⌘K; after it each key edits the search)".into())
 }
 
+/// For n in 1..=max: a fresh window from `make`, then `start`, n Tabs and one Space; what
+/// `observe` saw after the Space. Entry n−1 is the n-th Tab stop after the start.
+fn tab_stops(
+    make: &dyn Fn() -> (AppWindow, Calls),
+    start: &dyn Fn(&AppWindow),
+    observe: &dyn Fn(&AppWindow, &Calls) -> Vec<String>,
+    max: usize,
+) -> Vec<Vec<String>> {
+    (1..=max)
+        .map(|n| {
+            let (app, calls) = make();
+            start(&app);
+            for _ in 0..n {
+                press(&app, Key::Tab);
+            }
+            key(&app, " ");
+            settle();
+            let seen = observe(&app, &calls);
+            let _ = app.hide();
+            seen
+        })
+        .collect()
+}
+
+/// C1: "New item" sits in the toolbar after the search and before Lock: from the search, the
+/// first Tab stop opens the new-item menu, the second runs `lock`. Without "New item" (no vault
+/// selected) the first stop is Lock.
+fn toolbar_keeps_the_tab_order() -> Result<String, String> {
+    let observe = |app: &AppWindow, calls: &Calls| -> Vec<String> {
+        let mut seen = calls.take();
+        if one_button(app, "New Login").is_ok() {
+            seen.push("menu".into());
+        }
+        seen
+    };
+    let make_with = |can_create: bool| {
+        move || {
+            let app = shown_window(Page::Main);
+            let calls = Calls::new();
+            app.on_lock(calls.mark("lock"));
+            let vm = MainVm {
+                can_create,
+                ..two_vaults_vm()
+            };
+            bridge::render_main(&app, &vm);
+            settle();
+            (app, calls)
+        }
+    };
+    let start = |app: &AppWindow| command(app, "k");
+    let stops = tab_stops(&make_with(true), &start, &observe, 2);
+    if stops != [vec!["menu".to_owned()], vec!["lock".to_owned()]] {
+        return Err(format!("with New item the stops are {stops:?}"));
+    }
+    let (app, _) = make_with(false)();
+    let shown = ElementHandle::find_by_accessible_label(&app, "New item").count();
+    if shown != 0 {
+        return Err(format!(
+            "{shown} elements are labelled New item without a vault"
+        ));
+    }
+    let stops = tab_stops(&make_with(false), &start, &observe, 1);
+    if stops != [vec!["lock".to_owned()]] {
+        return Err(format!("without New item the stops are {stops:?}"));
+    }
+    Ok(" (search, New item, Lock; New item absent without a vault)".into())
+}
+
 /// The bridge renders the controller's query back into `MainState.query` inside the field's own
 /// `edited` call (`Link::call` renders after the controller method). That set must not move the
 /// cursor or lose a key: typing in the middle of the text still lands there.
@@ -1400,6 +1473,7 @@ fn with_detail(n: u8, detail: DetailVm) -> MainVm {
         selected_entry: Some(entry_id(n)),
         detail: Some(detail),
         can_create: true,
+        auto_lock_line: "Auto-lock after 15 min".into(),
         ..two_vaults_vm()
     }
 }
@@ -3591,6 +3665,7 @@ fn folders_vm() -> MainVm {
         ],
         selected_entry: None,
         can_create: true,
+        auto_lock_line: "Auto-lock after 15 min".into(),
         ..two_vaults_vm()
     }
 }
