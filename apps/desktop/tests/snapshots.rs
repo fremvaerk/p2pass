@@ -554,6 +554,10 @@ fn main() {
         settings_fits_the_smallest_window,
     );
     check(
+        "long_rtl_vault_name_stays_in_the_settings_content",
+        long_rtl_vault_name_stays_in_the_settings_content,
+    );
+    check(
         "invite_code_box_keeps_the_sheet_in_the_window",
         invite_code_box_keeps_the_sheet_in_the_window,
     );
@@ -7402,6 +7406,63 @@ fn settings_fits_the_smallest_window() -> Result<String, String> {
         report.push(format!("{name} fits"));
     }
     Ok(report.join(", "))
+}
+
+/// Task 13 review: a vault name of 200 right-to-left letters, as a head in Settings → Devices,
+/// stays inside the content: the pixels left of the content (the navigation column and the card's
+/// padding) are the same as with a short name.
+fn long_rtl_vault_name_stays_in_the_settings_content() -> Result<String, String> {
+    let (width, height) = (1100.0_f32, 700.0_f32);
+    // The pixels, the card's middle y, the content's left x and the card's left x.
+    type Shot = (Vec<[u8; 3]>, f32, f32, f32);
+    let shot = |name: &str| -> Result<Shot, String> {
+        let app = sized_window(Page::Main, width, height);
+        show_main(&app, &two_vaults_vm());
+        let mut vm = settings_vm();
+        vm.rows[0].text = name.into();
+        bridge::render_settings(&app, Some(&vm));
+        settle();
+        let card = sheet_card(&app, "Settings")?;
+        let (at, size) = (card.absolute_position(), card.size());
+        let content = ElementHandle::find_by_accessible_label(&app, "Devices")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Text))
+            .map(|e| e.absolute_position().x)
+            .fold(0.0_f32, f32::max);
+        let image = app
+            .window()
+            .take_snapshot()
+            .map_err(|e| format!("take_snapshot: {e}"))?;
+        let px: Vec<[u8; 3]> = image.as_slice().iter().map(|p| [p.r, p.g, p.b]).collect();
+        Ok((px, at.y + size.height / 2.0, content, at.x))
+    };
+    let (short, mid, content, card_x) = shot("Personal")?;
+    let long: String = "ש".repeat(200);
+    let (long, ..) = shot(&long)?;
+    let w = (width * SCALE) as usize;
+    // From the card's left edge to 4 px before the content's left edge, over the card's height
+    // around the heads (the navigation rows are the same in both).
+    let (x0, x1) = (
+        ((card_x + 4.0) * SCALE) as usize,
+        ((content - 4.0) * SCALE) as usize,
+    );
+    let (y0, y1) = (
+        ((mid - 150.0) * SCALE) as usize,
+        ((mid + 150.0) * SCALE) as usize,
+    );
+    let mut differing = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if short[y * w + x] != long[y * w + x] {
+                differing += 1;
+            }
+        }
+    }
+    if differing > 0 {
+        return Err(format!(
+            "{differing} pixels left of the content differ with a long right-to-left name"
+        ));
+    }
+    Ok("no pixel left of the content changes".into())
 }
 
 /// Task 12 (Review Focus 4): the invite sheet with a real-length code (568 characters) keeps its

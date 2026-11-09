@@ -479,10 +479,19 @@ component DevicesSection inherits VerticalLayout {
                 padding-top: row.heading && i > 0 ? 12px : 0px;
                 spacing: 8px;
 
-                if row.heading: PartTitle {
+                // A vault name comes from the user or another device: it can be 512 bytes or
+                // right-to-left, so it is drawn in a clipping box (Review Focus 5). Upper case,
+                // as a head; today's text is the accessible label.
+                if row.heading: ClippedText {
                     horizontal-stretch: 1;
-                    label: row.text;
-                    vertical-alignment: center;
+                    min-width: 24px;
+                    text: row.text.to-uppercase();
+                    text-color: Theme.secondary;
+                    font-size: TypeScale.caption;
+                    font-weight: 600;
+                    letter-spacing: TypeScale.section-tracking;
+                    accessible-role: text;
+                    accessible-label: row.text;
                 }
 
                 if !row.heading: ClippedText {
