@@ -2,6 +2,9 @@
 
 Date: 2026-11-08. Status: approved by the user on 2026-11-09 ("I just want it to look like on
 mockups, so go on"); plan `docs/superpowers/plans/2026-11-09-desktop-visual-restyle.md`.
+Amended during execution (C12 header rule, §7.2 detail labels, §7.5 icon-button keyboard and slider keys,
+§7.6 Settings padding, C3 "Characters"): see "Spec amendments these rulings make" in
+`docs/superpowers/plans/2026-11-09-desktop-visual-restyle-execution-notes.md`.
 Companion file: `2026-11-08-desktop-visual-restyle-recon.md` (the recon): the mockup-vs-app
 measurements, with mockup and app line references. This document decides; the recon measures.
 Revision 2: after a builder check and a Codex review of revision 1 (433cdae).
