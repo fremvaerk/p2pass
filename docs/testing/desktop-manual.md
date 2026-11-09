@@ -484,6 +484,31 @@ records.
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
 
+## V1–V4 — the visual restyle (to run by hand)
+
+Added with the visual restyle (2026-11-09). Not run yet: the implementer does not launch the app.
+
+What it checks: the snapshot goldens cover the layout at scale 2 in light and dark. They cannot see
+the app icon (Dock, Finder, ⌘Tab, About), the menu bar icon, text at scale 1, or the VoiceOver
+names. Use the signed bundle of "Before the run".
+
+1. **The app icon.** Pass: the p2pass logo (white rings on a teal rounded square) shows in the
+   Dock, in Finder (`p2pass.app`, Get Info), in the ⌘Tab switcher and in the About panel, in a
+   light and in a dark appearance (System Settings → Appearance). macOS may draw this legacy
+   `.icns` inside a grey tile in the Dock (spec C10): record it. It is not a failure.
+2. **The menu bar icon.** Pass: the icon is the logo as a rounded square with the two rings cut
+   out, and it follows the menu bar: dark on a light menu bar, white on a dark one (change the
+   wallpaper or the appearance to see both). The VoiceOver name of the icon is "p2pass".
+3. **Text at scale 1.** On a non-Retina display (or an Apple display set to a low-resolution
+   mode), open the main window, an item and Settings. Pass: the text is readable, not blurred or
+   cut, and the buttons and fields keep their size. The goldens do not cover scale 1.
+4. **VoiceOver names of the icon buttons.** Turn VoiceOver on (⌘F5). Pass: VoiceOver says
+   "Lock" (toolbar), "Unlock" (lock screen), "Settings", "Copy …" and "Show …" or "Hide …" on a
+   field, and "Regenerate" in the generator; none says only "button".
+
+| Date | macOS | Build | Result |
+|------|-------|-------|--------|
+
 ## Step 1 — measurements (ADR 0025 asks for Skia numbers)
 
 Added by plan 1D Task 13. The ADR 0025 prototype used FemtoVG (OpenGL) and the software renderer;

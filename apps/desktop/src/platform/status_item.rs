@@ -1,4 +1,4 @@
-//! The menu bar icon (`NSStatusItem`): the p2pass key in the macOS menu bar while p2pass runs. A
+//! The menu bar icon (`NSStatusItem`): the p2pass logo in the macOS menu bar while p2pass runs. A
 //! left click opens the main window; a right click, or a Control + left click, shows a menu: "Open
 //! main window", then "Lock" or "Unlock" (or neither), a separator, "Quit".
 //!
@@ -185,7 +185,7 @@ impl StatusItem {
             unsafe { entry.setTarget(Some(receiver)) };
         }
         if let Some(button) = item.button(mtm) {
-            match key_image() {
+            match status_image() {
                 Some(image) => button.setImage(Some(&image)),
                 None => button.setTitle(&NSString::from_str(NAME)),
             }
@@ -221,6 +221,18 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSMenu
             &NSString::new(),
         )
     }
+}
+
+/// The bundle's `StatusIcon` (the p2pass logo, `bundle/StatusIcon.pdf`) as a template image, with
+/// [`NAME`] as its accessible description. Without a bundle (`cargo run`, tests) it is not found,
+/// and the key of [`key_image`] stands in.
+fn status_image() -> Option<Retained<NSImage>> {
+    let Some(image) = NSImage::imageNamed(&NSString::from_str("StatusIcon")) else {
+        return key_image();
+    };
+    image.setTemplate(true);
+    image.setAccessibilityDescription(Some(&NSString::from_str(NAME)));
+    Some(image)
 }
 
 /// The SF Symbol `key.fill` as a template image (macOS draws it in the menu bar's colours).

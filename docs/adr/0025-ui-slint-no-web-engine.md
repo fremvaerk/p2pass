@@ -225,6 +225,10 @@ Remaining risks (FINDINGS §11):
   *Closed 2026-11-09:* `AppWindow` sets `default-font-family: "System Font"` (SF with real
   weights) for the UI, and secrets use `"Menlo"`. Do not use `".SF NS Mono"`: it draws
   italic in Slint 1.18.1.
+- **Logo, app icon and menu bar icon** (note, 2026-11-09): the p2pass logo (two rings) is the
+  app icon and the menu bar icon. They are committed assets, `apps/desktop/bundle/AppIcon.icns`
+  and `StatusIcon.pdf`, made by `apps/desktop/bundle/icon/make-icons.swift`; `make-app.sh`
+  copies them into the bundle and does not run Swift. The menu bar icon is a template image.
 - **Tray, menu bar, global hotkey**: untested.
 - **Slint iOS is a tech preview**; expect API changes and smaller-community
   issues.

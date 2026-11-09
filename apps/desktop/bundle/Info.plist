@@ -8,6 +8,8 @@
 	<string>p2pass</string>
 	<key>CFBundleExecutable</key>
 	<string>p2pass-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>dk.fremvaerk.p2pass.desktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>

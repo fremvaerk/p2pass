@@ -86,6 +86,9 @@ cp "$here/Info.plist" "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
 cp "$executable" "$app/Contents/MacOS/p2pass-desktop"
+# The icons are committed assets (made by icon/make-icons.swift); this script does not run Swift.
+mkdir -p "$app/Contents/Resources"
+cp "$here/AppIcon.icns" "$here/StatusIcon.pdf" "$app/Contents/Resources/"
 
 if [[ -n "$identity" ]]; then
     cp "$profile" "$app/Contents/embedded.provisionprofile"
