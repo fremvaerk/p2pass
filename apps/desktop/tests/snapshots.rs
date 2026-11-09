@@ -410,6 +410,18 @@ fn main() {
         "narrow_detail_keeps_its_buttons_in_the_pane",
         narrow_detail_keeps_its_buttons_in_the_pane,
     );
+    check(
+        "detail_values_follow_the_window_width",
+        detail_values_follow_the_window_width,
+    );
+    check(
+        "detail_copy_show_hide_stay_out_of_the_tab_order",
+        detail_copy_show_hide_stay_out_of_the_tab_order,
+    );
+    check(
+        "detail_buttons_keep_the_keyboard_across_the_breakpoint",
+        detail_buttons_keep_the_keyboard_across_the_breakpoint,
+    );
     check("text_cursor_is_visible", text_cursor_is_visible);
     check("password_field_refuses_copy", password_field_refuses_copy);
     check(
@@ -2704,7 +2716,213 @@ fn narrow_detail_keeps_its_buttons_in_the_pane() -> Result<String, String> {
             }
         }
     }
-    Ok("the three header buttons lie inside the window, apart, below the title".into())
+    // R10: at the default window the pane is about 547 px; with three buttons the title would
+    // get about 120 px, so the buttons go under it and the title keeps its room. A wide window
+    // puts them beside the title again (the two layouts share one instance of the buttons).
+    for (w, h, beside) in [(1100.0, 700.0, false), (1600.0, 800.0, true)] {
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        settle();
+        let title = ElementHandle::find_by_accessible_label(&app, "GitHub")
+            .max_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x))
+            .ok_or("no element is labelled \"GitHub\"")?;
+        if title.size().width < 200.0 {
+            return Err(format!(
+                "at {w}x{h} the title is {} px wide",
+                title.size().width
+            ));
+        }
+        let edit = one_button(&app, "Edit")?;
+        let below = edit.absolute_position().y >= title.absolute_position().y + title.size().height;
+        if below == beside {
+            return Err(format!(
+                "at {w}x{h} Edit is {} the title, expected {}",
+                if below { "below" } else { "beside" },
+                if beside { "beside" } else { "below" }
+            ));
+        }
+    }
+    Ok(
+        "the three header buttons lie inside the window, apart, below the title; at 1100 the \
+        title keeps 200 px or more and the buttons are under it, at 1600 beside it"
+            .into(),
+    )
+}
+
+/// A login whose notes and revealed password are long (many words, so they wrap in any pane).
+fn long_values_vm() -> MainVm {
+    let notes = "Recovery codes are in the fire safe, envelope 3. Rotate the token every quarter. \
+                 The spare key is with the neighbour; ask before you use it, and write the date \
+                 on the envelope when you do.";
+    with_detail(
+        4,
+        DetailVm {
+            rows: vec![
+                field("username", "Username", "your-handle"),
+                concealed("password", "Password"),
+                multiline("notes", "Notes", notes),
+            ],
+            ..login_detail_movable()
+        },
+    )
+}
+
+/// I2: a wrapped value (a revealed password, long notes) keeps inside its card, and its right
+/// edge inside the window, when the window gets wider, narrower and wider again.
+fn detail_values_follow_the_window_width() -> Result<String, String> {
+    let app = sized_window(Page::Main, 1100.0, 700.0);
+    bridge::render_main(&app, &long_values_vm());
+    let revealed = "a very long revealed password that is made of many separate words so that it \
+                    has to wrap into several lines in a narrow detail pane";
+    bridge::render_revealed(&app, Some(("password", revealed)));
+    settle();
+    let mut seen = Vec::new();
+    for (w, h) in [
+        (1100.0, 700.0),
+        (860.0, 520.0),
+        (1100.0, 700.0),
+        (1600.0, 800.0),
+        (860.0, 520.0),
+    ] {
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        settle();
+        let cards: Vec<_> = ElementHandle::find_by_element_id(&app, "DetailCard::card")
+            .filter(|c| c.size().height > 4.0)
+            .collect();
+        if cards.len() != 2 {
+            return Err(format!(
+                "at {w}x{h} {} cards are drawn, expected 2",
+                cards.len()
+            ));
+        }
+        let mut lines = 0;
+        for text in [revealed, "Recovery codes are in the fire safe"] {
+            let found: Vec<_> = ElementHandle::find_by_accessible_label(&app, text).collect();
+            let found: Vec<_> = if found.is_empty() {
+                // The notes text starts with `text`: find it by the label prefix.
+                ElementHandle::find_by_element_type_name(&app, "Text")
+                    .filter(|e| e.accessible_label().is_some_and(|l| l.starts_with(text)))
+                    .collect()
+            } else {
+                found
+            };
+            let [value] = found.as_slice() else {
+                return Err(format!("at {w}x{h} {} elements show {text:?}", found.len()));
+            };
+            let (at, size) = (value.absolute_position(), value.size());
+            let card = cards
+                .iter()
+                .find(|c| {
+                    let cp = c.absolute_position();
+                    at.y >= cp.y && at.y <= cp.y + c.size().height
+                })
+                .ok_or_else(|| format!("at {w}x{h} {text:?} is in no card"))?;
+            let cp = card.absolute_position();
+            if at.y + size.height > cp.y + card.size().height {
+                return Err(format!(
+                    "at {w}x{h} the value {text:?} ends at {} below its card's end {}",
+                    at.y + size.height,
+                    cp.y + card.size().height
+                ));
+            }
+            if at.x + size.width > w || at.x + size.width > cp.x + card.size().width {
+                return Err(format!(
+                    "at {w}x{h} the value {text:?} ends at x {} (card end {}, window {w})",
+                    at.x + size.width,
+                    cp.x + card.size().width
+                ));
+            }
+            if size.height > 20.0 {
+                lines += 1;
+            }
+        }
+        seen.push(format!("{w}x{h}: {lines} wrapped"));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(format!(" ({})", seen.join(", ")))
+}
+
+/// I3: the detail's Copy, Show and Hide were text buttons with no focus: they are no Tab stops
+/// now either. From the search, Tab through the window and press Space at each stop: Edit,
+/// Move to vault… and Delete are reached, "Copy …" and "Show …" never.
+fn detail_copy_show_hide_stay_out_of_the_tab_order() -> Result<String, String> {
+    let make = || {
+        let app = shown_window(Page::Main);
+        let calls = Calls::new();
+        let detail = app.global::<DetailState>();
+        detail.on_edit(calls.mark("edit"));
+        detail.on_delete(calls.mark("delete"));
+        detail.on_move_to_vault(calls.mark("move"));
+        detail.on_hide(calls.mark("hide"));
+        detail.on_copy(calls.log("copy"));
+        detail.on_reveal(calls.log("reveal"));
+        bridge::render_main(&app, &with_detail(4, login_detail_movable()));
+        settle();
+        (app, calls)
+    };
+    let observe = |_: &AppWindow, calls: &Calls| calls.take();
+    let start = |app: &AppWindow| command(app, "k");
+    let seen: Vec<String> = tab_stops(&make, &start, &observe, 30)
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Some(bad) = seen
+        .iter()
+        .find(|c| c.starts_with("copy") || c.starts_with("reveal") || *c == "hide")
+    {
+        return Err(format!("Tab reached {bad:?}: {seen:?}"));
+    }
+    for want in ["edit", "move", "delete"] {
+        if !seen.iter().any(|c| c == want) {
+            return Err(format!("Tab never reached {want}: {seen:?}"));
+        }
+    }
+    Ok(format!(
+        " (callbacks that Space ran at the first 30 stops: {seen:?})"
+    ))
+}
+
+/// I4: the header's buttons are one instance: when the window is resized across the point where
+/// they move, the keyboard stays on "Move to vault…" (R86 gave it back there), and Space opens
+/// the picker again, in both directions.
+fn detail_buttons_keep_the_keyboard_across_the_breakpoint() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (ctl, rt, app) = move_fixture(dir.path())?;
+    let open = |app: &AppWindow| one_button(app, "Move to Home").is_ok();
+    let result = (|| {
+        // 1100: stacked. Open and close the picker: the focus is on the button (R86).
+        click(&app, &one_button(&app, "Move to vault…")?);
+        press(&app, Key::Escape);
+        let mut seen = Vec::new();
+        for (w, h) in [
+            (1600.0, 800.0),
+            (1100.0, 700.0),
+            (860.0, 520.0),
+            (1600.0, 800.0),
+        ] {
+            app.window().set_size(slint::LogicalSize::new(w, h));
+            settle();
+            key(&app, " ");
+            settle();
+            if !open(&app) {
+                return Err(format!(
+                    "after the resize to {w}x{h}, Space did not open the picker"
+                ));
+            }
+            press(&app, Key::Escape);
+            if open(&app) {
+                return Err(format!("at {w}x{h} Escape did not close the picker"));
+            }
+            seen.push(format!("{w}x{h}"));
+        }
+        Ok(seen.join(", "))
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    drop(ctl);
+    drop(rt);
+    Ok(format!(
+        " (Space opens the picker after each resize: {})",
+        result?
+    ))
 }
 
 /// Each new control of Task 6 calls its callback with the right argument: a list row, the
@@ -4600,12 +4818,10 @@ fn long_names_keep_sheet_buttons_in_the_window() -> Result<String, String> {
     )
 }
 
-/// R86 (amends R82): Escape or Cancel on the move picker closes it through the bridge's own
-/// handlers (`bridge::install_move_callbacks`) and the real `cancel_move`, and the keyboard is
-/// back on the detail's "Move to vault…" button, its opener: Space there opens the picker again.
-fn move_picker_gives_the_focus_back() -> Result<String, String> {
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let (mut c, rt, core) = real_controller(dir.path())?;
+/// The real controller with "Work" selected (one item) and a second vault "Home": the detail
+/// shows "Move to vault…". Returns the controller, its runtime and the settled window.
+fn move_fixture(dir: &Path) -> Result<(Arc<Mutex<Ctl>>, Rt, AppWindow), String> {
+    let (mut c, rt, core) = real_controller(dir)?;
     let e = |e: p2pass_desktop::core_api::Error| e.to_string();
     let work = core.vault().create("Work").map_err(e)?;
     let home = core.vault().create("Home").map_err(e)?;
@@ -4634,6 +4850,16 @@ fn move_picker_gives_the_focus_back() -> Result<String, String> {
     bridge::install_move_callbacks(&app, &ctl, &rt.handle());
     bridge::render(&app, &lock(&ctl));
     settle();
+
+    Ok((ctl, rt, app))
+}
+
+/// R86 (amends R82): Escape or Cancel on the move picker closes it through the bridge's own
+/// handlers (`bridge::install_move_callbacks`) and the real `cancel_move`, and the keyboard is
+/// back on the detail's "Move to vault…" button, its opener: Space there opens the picker again.
+fn move_picker_gives_the_focus_back() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (ctl, rt, app) = move_fixture(dir.path())?;
 
     let open = |app: &AppWindow| one_button(app, "Move to Home").is_ok();
     let closed = |app: &AppWindow| !open(app) && lock(&ctl).ui.move_sheet.is_none();

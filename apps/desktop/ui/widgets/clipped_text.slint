@@ -8,6 +8,7 @@ export component ClippedText inherits Rectangle {
     in property <length> font-size: 13px;
     in property <string> font-family;
     in property <int> font-weight: 400;
+    in property <length> letter-spacing: 0px;
     in property <TextHorizontalAlignment> horizontal-alignment: left;
 
     clip: true;
@@ -23,6 +24,7 @@ export component ClippedText inherits Rectangle {
         font-size: root.font-size;
         font-family: root.font-family;
         font-weight: root.font-weight;
+        letter-spacing: root.letter-spacing;
         horizontal-alignment: root.horizontal-alignment;
         vertical-alignment: center;
         overflow: elide;

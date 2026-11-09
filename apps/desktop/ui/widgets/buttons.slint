@@ -103,6 +103,10 @@ export component IconButton inherits Rectangle {
     in property <bool> soft: false;
     in property <bool> primary: false;
     in property <bool> enabled: true;
+    // false: no Tab stop, no focus on a click, no Space/Return (as a `RowButton`); the role, the
+    // label and the default action stay. The detail's Copy, Show and Hide keep their focus
+    // order of before the restyle (spec §5).
+    in property <bool> keyboard: true;
     out property <bool> has-focus: keys.has-focus;
     callback clicked();
 
@@ -131,7 +135,7 @@ export component IconButton inherits Rectangle {
     forward-focus: keys;
 
     keys := FocusScope {
-        enabled: root.enabled;
+        enabled: root.enabled && root.keyboard;
         key-pressed(event) => {
             if event.text == " " || event.text == "\n" {
                 root.clicked();
@@ -145,7 +149,9 @@ export component IconButton inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
-            keys.focus();
+            if root.keyboard {
+                keys.focus();
+            }
             root.clicked();
         }
     }

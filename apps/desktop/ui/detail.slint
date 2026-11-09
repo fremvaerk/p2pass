@@ -80,6 +80,9 @@ export global DetailState {
 // The row paints `card` over the lines of its card (`DetailCard`).
 component FieldRowView inherits Rectangle {
     in property <FieldItem> item;
+    // The width of the row, from the pane (not from this row: a text with a width of its own
+    // sets its row's minimum, so the width must not come from the row).
+    in property <length> row-width;
 
     property <bool> revealed: root.item.concealed && DetailState.revealed-field == root.item.field;
     property <bool> code: root.item.is-code;
@@ -145,12 +148,14 @@ component FieldRowView inherits Rectangle {
             // The width is fixed from the row's: a layout gives a wrapped text no height for
             // its width, so the text would be cut off at its first line's height.
             if !root.code && (root.item.multiline || root.revealed): Text {
-                width: max(24px, root.width - 32px
+                width: max(24px, root.row-width - 32px
                     - (root.item.concealed ? 40px : 0px) - (root.item.copyable ? 40px : 0px));
                 text: root.revealed ? DetailState.revealed-value : root.item.value;
                 color: Theme.text;
                 font-family: root.mono ? TypeScale.mono : "";
                 font-size: TypeScale.value;
+                letter-spacing: root.item.concealed ? TypeScale.password-tracking : 0px;
+                line-height-factor: TypeScale.paragraph;
                 wrap: root.item.wrap-anywhere ? char-wrap : word-wrap;
             }
 
@@ -160,6 +165,7 @@ component FieldRowView inherits Rectangle {
                 text-color: Theme.text;
                 font-family: root.mono ? TypeScale.mono : "";
                 font-size: TypeScale.value;
+                letter-spacing: root.item.concealed ? TypeScale.password-tracking : 0px;
             }
         }
 
@@ -168,6 +174,7 @@ component FieldRowView inherits Rectangle {
             IconButton {
                 icon: root.revealed ? Icons.eye-off : Icons.eye;
                 label: (root.revealed ? "Hide " : "Show ") + root.item.label;
+                keyboard: false;
                 size: 30px;
                 icon-size: 16px;
                 radius: 7px;
@@ -186,6 +193,7 @@ component FieldRowView inherits Rectangle {
             IconButton {
                 icon: Icons.copy;
                 label: "Copy " + root.item.label;
+                keyboard: false;
                 size: 30px;
                 icon-size: 16px;
                 radius: 7px;
@@ -211,11 +219,16 @@ component FieldRowView inherits Rectangle {
 // One card of rows (§7.6): `group` 0 the main card (every row that is in no other card),
 // 1 the websites (`url:*`), 2 the notes. Each row draws a `divider` line on top; a strip of the
 // card's colour over the first row hides its line. A card without rows is not drawn and adds
-// no gap.
+// no gap; `gap-above` is the space to the card before it (0 for the first card drawn).
 component DetailCard inherits VerticalLayout {
     in property <int> group;
+    in property <length> card-width;
+    in property <length> gap-above: 0px;
+    out property <bool> has-rows: lines.preferred-height > 2 * root.pad;
 
-    property <bool> has-rows: lines.preferred-height > 2px;
+    // The card's own padding, inside its 1 px border: the rows' first line and the empty
+    // test depend on it.
+    property <length> pad: 1px;
 
     pure function member(field: string) -> bool {
         if (root.group == 1) {
@@ -227,9 +240,9 @@ component DetailCard inherits VerticalLayout {
         return !field.starts-with("url:") && field != "notes";
     }
 
-    padding-bottom: root.has-rows ? 18px : 0px;
+    padding-top: root.has-rows ? root.gap-above : 0px;
 
-    Rectangle {
+    card := Rectangle {
         visible: root.has-rows;
         max-height: root.has-rows ? 100000px : 0px;
         border-radius: 10px;
@@ -239,20 +252,21 @@ component DetailCard inherits VerticalLayout {
         clip: true;
 
         lines := VerticalLayout {
-            padding: 1px;
+            padding: root.pad;
 
             for row in DetailState.rows: VerticalLayout {
                 if root.member(row.field): FieldRowView {
+                    row-width: root.card-width - 2 * root.pad;
                     item: row;
                 }
             }
         }
 
-        // The line over the first row (it is 1 px below the top, inside the border).
+        // The line over the first row (it is `pad` below the top, inside the border).
         Rectangle {
-            x: 1px;
-            y: 1px;
-            width: parent.width - 2px;
+            x: root.pad;
+            y: root.pad;
+            width: parent.width - 2 * root.pad;
             height: 1px;
             background: Theme.card;
         }
@@ -298,10 +312,8 @@ component DetailTitle inherits HorizontalLayout {
 
 // Edit, Move to vault… and Delete (C2): buttons, with the show and enable rules of before.
 component DetailActions inherits HorizontalLayout {
-    in property <bool> at-end: true;
-
     spacing: 8px;
-    alignment: root.at-end ? end : start;
+    alignment: start;
 
     if DetailState.can-edit: PrimaryButton {
         height: 30px;
@@ -372,34 +384,43 @@ export component DetailPane inherits Rectangle {
         content-height: max(self.height, column.preferred-height);
 
         column := VerticalLayout {
-            // C12: under 480 px the side padding is 20 px and the buttons go under the title.
-            property <bool> narrow: pane.width < 480px;
+            // C12: under 480 px the side padding is 20 px.
+            property <length> pad-x: pane.width < 480px ? 20px : 36px;
+            // The width of the content, from the pane only.
+            property <length> inner: pane.width - 2 * self.pad-x;
+            // R10: the buttons go on a row under the tile and the title when the title would
+            // get less than 200 px beside them. `actions.preferred-width` does not depend on
+            // where the one instance of the buttons sits.
+            property <bool> stacked: self.inner - 52px - 14px - 14px - actions.preferred-width
+                < 200px;
 
             width: pane.width;
             alignment: start;
-            padding-left: column.narrow ? 20px : 36px;
-            padding-right: column.narrow ? 20px : 36px;
+            padding-left: self.pad-x;
+            padding-right: self.pad-x;
             padding-top: 28px;
             padding-bottom: 28px;
             spacing: 18px;
 
-            // The header: tile, title, kind and folder; Edit, Move to vault… and Delete.
-            if !column.narrow: HorizontalLayout {
-                spacing: 14px;
-                DetailTitle {
-                    horizontal-stretch: 1;
-                }
-                VerticalLayout {
-                    alignment: center;
-                    DetailActions {}
-                }
-            }
+            // The header: tile, title, kind and folder; Edit, Move to vault… and Delete. The
+            // buttons are one instance that moves (a re-created button would lose the keyboard).
+            Rectangle {
+                height: column.stacked ? title.preferred-height + 14px + 30px
+                    : max(title.preferred-height, 30px);
 
-            if column.narrow: VerticalLayout {
-                spacing: 14px;
-                DetailTitle {}
-                DetailActions {
-                    at-end: false;
+                title := DetailTitle {
+                    x: 0px;
+                    y: 0px;
+                    width: column.stacked ? column.inner : column.inner - actions.width - 14px;
+                    height: title.preferred-height;
+                }
+
+                actions := DetailActions {
+                    width: self.preferred-width;
+                    height: 30px;
+                    x: column.stacked ? 0px : column.inner - self.width;
+                    y: column.stacked ? title.preferred-height + 14px
+                        : (title.preferred-height - 30px) / 2;
                 }
             }
 
@@ -458,14 +479,19 @@ export component DetailPane inherits Rectangle {
             // Three cards by the key of the row; one without rows is not drawn.
             VerticalLayout {
                 spacing: 0px;
-                DetailCard {
+                c0 := DetailCard {
                     group: 0;
+                    card-width: column.inner;
                 }
-                DetailCard {
+                c1 := DetailCard {
                     group: 1;
+                    card-width: column.inner;
+                    gap-above: c0.has-rows ? 18px : 0px;
                 }
-                DetailCard {
+                c2 := DetailCard {
                     group: 2;
+                    card-width: column.inner;
+                    gap-above: (c0.has-rows || c1.has-rows) ? 18px : 0px;
                 }
             }
 
