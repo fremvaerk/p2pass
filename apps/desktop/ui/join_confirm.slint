@@ -14,6 +14,7 @@
 
 import { Theme, TypeScale } from "theme.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
+import { Icon, Icons } from "widgets/icons.slint";
 import { Sheet, SheetFocus } from "widgets/sheet.slint";
 
 export global JoinConfirmState {
@@ -64,6 +65,8 @@ component Words inherits Text {
 
 export component JoinConfirmDialog inherits Sheet {
     front: true;
+    card-width: 440px;
+    wide-buttons: true;
     accessible-text: JoinConfirmState.label;
     cancel-text: "Decline";
     confirm-text: "Allow";
@@ -88,8 +91,34 @@ export component JoinConfirmDialog inherits Sheet {
         JoinConfirmState.allow(JoinConfirmState.request);
     }
 
+    // Spec 7.6: the 48 px phone tile, the names as the title (18/600, centred), the code box
+    // with the label and the code, the question line, then Decline / Allow full width.
+    HorizontalLayout {
+        alignment: center;
+
+        Rectangle {
+            width: 48px;
+            height: 48px;
+            border-radius: 12px;
+            background: Theme.accent-soft;
+
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: Icons.phone;
+                size: 26px;
+                stroke: 1.9;
+                tint: Theme.accent-text;
+            }
+        }
+    }
+
     HorizontalLayout {
         spacing: 4px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
 
         ClippedText {
             horizontal-stretch: 1;
@@ -97,27 +126,33 @@ export component JoinConfirmDialog inherits Sheet {
             min-width: 24px;
             text: JoinConfirmState.device;
             text-color: Theme.text;
-            font-size: 13px;
+            font-size: TypeScale.heading;
+            font-weight: 600;
         }
 
         Words {
             text: "wants to join";
+            font-size: TypeScale.heading;
+            font-weight: 600;
         }
 
         HorizontalLayout {
-            horizontal-stretch: 1;
+            horizontal-stretch: 0;
 
             ClippedText {
-                horizontal-stretch: 1;
+                horizontal-stretch: 0;
                 max-width: self.preferred-width;
                 min-width: 24px;
                 text: JoinConfirmState.vault;
                 text-color: Theme.text;
-                font-size: 13px;
+                font-size: TypeScale.heading;
+                font-weight: 600;
             }
 
             Words {
                 text: ".";
+                font-size: TypeScale.heading;
+                font-weight: 600;
             }
         }
 
@@ -126,33 +161,45 @@ export component JoinConfirmDialog inherits Sheet {
         }
     }
 
-    HorizontalLayout {
-        spacing: 8px;
+    Rectangle {
+        height: code-column.preferred-height + 32px;
+        border-radius: 10px;
+        background: Theme.fill-subtle;
 
-        Words {
-            text: "Code:";
-        }
+        code-column := VerticalLayout {
+            padding: 16px;
+            spacing: 4px;
 
-        Text {
-            text: JoinConfirmState.code;
-            color: Theme.text;
-            font-family: TypeScale.mono;
-            font-size: 22px;
-            font-weight: 700;
-            vertical-alignment: center;
-            accessible-role: none;
-        }
+            Text {
+                text: "CODE";
+                color: Theme.secondary;
+                font-size: TypeScale.small;
+                font-weight: 600;
+                letter-spacing: TypeScale.small-tracking;
+                horizontal-alignment: center;
+                accessible-role: none;
+            }
 
-        Rectangle {
-            horizontal-stretch: 1;
+            Text {
+                text: JoinConfirmState.code;
+                color: Theme.text;
+                font-family: TypeScale.mono;
+                font-size: TypeScale.sas;
+                font-weight: 700;
+                letter-spacing: TypeScale.sas-tracking;
+                horizontal-alignment: center;
+                accessible-role: none;
+            }
         }
     }
 
     Text {
         text: "— does the joining device show the same code? Allow?";
-        color: Theme.text;
-        font-size: 13px;
+        color: Theme.secondary;
+        font-size: TypeScale.caption;
+        horizontal-alignment: center;
         wrap: word-wrap;
+        line-height-factor: TypeScale.paragraph;
         accessible-role: none;
     }
 

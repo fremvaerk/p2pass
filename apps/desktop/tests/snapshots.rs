@@ -550,6 +550,10 @@ fn main() {
     check("join_field_refuses_copy", join_field_refuses_copy);
     check("joined_name_elides", joined_name_elides);
     check(
+        "invite_code_box_keeps_the_sheet_in_the_window",
+        invite_code_box_keeps_the_sheet_in_the_window,
+    );
+    check(
         "join_requests_keep_the_keyboard",
         join_requests_keep_the_keyboard,
     );
@@ -3775,7 +3779,7 @@ fn theme_text_pairs_keep_contrast() -> Result<String, String> {
         app.invoke_set_dark(dark);
         let t = app.global::<Theme>();
         let px = |c: slint::Color| [c.red(), c.green(), c.blue()];
-        let pairs: [(&str, slint::Color, &str, slint::Color); 20] = [
+        let pairs: [(&str, slint::Color, &str, slint::Color); 22] = [
             ("text", t.get_text(), "bg", t.get_bg()),
             ("text", t.get_text(), "card", t.get_card()),
             ("text", t.get_text(), "field-bg", t.get_field_bg()),
@@ -3826,6 +3830,20 @@ fn theme_text_pairs_keep_contrast() -> Result<String, String> {
                 t.get_detail_bg(),
             ),
             ("on-accent", t.get_on_accent(), "accent", t.get_accent()),
+            // Task 12: the segmented control's faces (dark: the selected face is lighter than
+            // the track).
+            (
+                "text",
+                t.get_text(),
+                "segment-selected",
+                t.get_segment_selected(),
+            ),
+            (
+                "label",
+                t.get_label(),
+                "segment-track",
+                t.get_segment_track(),
+            ),
         ];
         for (fg_name, fg, bg_name, bg) in pairs {
             let ratio = contrast(&px(fg), &px(bg));
@@ -6000,7 +6018,19 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         bridge::render_invite(&app, Some(&invite_vm()));
         settle();
         one_button(&app, "Copy invite code")?.invoke_accessible_default_action();
-        click(&app, &one_field(&app, "Invite code")?);
+        // Task 12: the code box scrolls, so the field is taller than the box and its middle is
+        // outside the box: click its first line (the helper clicks the middle of an element).
+        let field = one_field(&app, "Invite code")?;
+        let at = field.absolute_position();
+        let position = LogicalPosition::new(at.x + 12.0, at.y + 8.0);
+        let button = PointerEventButton::Left;
+        app.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        app.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        app.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle();
         command(&app, "c");
         one_button(&app, "Close")?.invoke_accessible_default_action();
         // From the code field (it has the keyboard): Escape reaches the sheet.
@@ -7225,6 +7255,44 @@ fn ring_shows(app: &AppWindow, title: &str) -> Result<bool, String> {
         .zip(accent)
         .all(|(a, b)| a.abs_diff(b) <= 24);
     Ok(near)
+}
+
+/// Task 12 (Review Focus 4): the invite sheet with a real-length code (568 characters) keeps its
+/// card and its footer button inside the window at 1100x700 and at 860x520, and the code's box
+/// (fixed height, scrolling) is at most 120 px high.
+fn invite_code_box_keeps_the_sheet_in_the_window() -> Result<String, String> {
+    let mut report = Vec::new();
+    for (width, height) in [(1100.0_f32, 700.0_f32), (860.0, 520.0)] {
+        let app = sized_window(Page::Main, width, height);
+        bridge::render_main(&app, &folders_vm());
+        bridge::render_invite(&app, Some(&invite_vm()));
+        settle();
+        let inside = |what: &str, e: &ElementHandle| -> Result<(), String> {
+            let (at, size) = (e.absolute_position(), e.size());
+            if at.x < 0.0 || at.y < 0.0 || at.x + size.width > width || at.y + size.height > height
+            {
+                return Err(format!(
+                    "{what} is outside the {width}x{height} window: at {at:?}, size {size:?}"
+                ));
+            }
+            Ok(())
+        };
+        inside("the sheet card", &sheet_card(&app, "Invite a device")?)?;
+        inside("the Close button", &one_button(&app, "Close")?)?;
+        let boxes: Vec<_> =
+            ElementHandle::find_by_element_id(&app, "InviteSheet::code-box").collect();
+        let [code_box] = boxes.as_slice() else {
+            return Err(format!("{} code boxes at {width}x{height}", boxes.len()));
+        };
+        let high = code_box.size().height;
+        if !(high > 0.0 && high <= 120.0) {
+            return Err(format!(
+                "the code box is {high} px high at {width}x{height}"
+            ));
+        }
+        report.push(format!("{width}x{height}: box {high} px"));
+    }
+    Ok(report.join(", "))
 }
 
 /// R126, R131 (R43): Tab and Shift+Tab stay in the open sheet, and the wrap stop is usable. The

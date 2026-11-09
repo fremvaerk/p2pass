@@ -43,7 +43,9 @@ export global Theme {
     out property <color> control-border: dark ? #48484C : #D9D9DE;
     out property <color> button-bg: dark ? #2C2C2F : #FFFFFF;
     out property <color> fill-subtle: dark ? #2C2C2F : #F5F5F7;
-    out property <color> segment-track: dark ? #2A2A2D : #EDEDF0;
+    out property <color> segment-track: dark ? #1E1E20 : #EDEDF0;
+    // The selected segment: lighter than the track in dark mode (Task 12), `card` in light.
+    out property <color> segment-selected: dark ? #3A3A3E : #FFFFFF;
     out property <color> focus-halo: dark ? #3CCBA838 : #0E7C6638;
     out property <color> warning-border: dark ? #5C4317 : #F0D9A8;
     out property <color> warning-body: dark ? #EDE3D0 : #5C3A0A;

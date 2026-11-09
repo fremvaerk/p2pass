@@ -1,4 +1,4 @@
-import { Theme } from "../theme.slint";
+import { Theme, TypeScale } from "../theme.slint";
 import { PrimaryButton } from "buttons.slint";
 
 // Task 9 (R101): the keyboard follows the topmost dialog. When a dialog in front (a join request,
@@ -37,6 +37,10 @@ export global SheetFocus {
 export component Sheet inherits Rectangle {
     // Shown over the children; no title line when empty.
     in property <string> title;
+    // Spec 7.6: 13 `secondary` under the title; none when empty.
+    in property <string> description;
+    // A two-choice decision (the SAS confirm): full-width buttons, 36 high.
+    in property <bool> wide-buttons: false;
     // The card's accessible label when it is not the title (Task 9: the whole sentence of a
     // join request).
     in property <string> accessible-text;
@@ -135,22 +139,39 @@ export component Sheet inherits Rectangle {
                 }
             }
 
+            // Spec 7.5: radius 14, no resting border, the dialog shadow; the R131 ring (2 px
+            // `accent`) is the only border.
             Rectangle {
-                border-radius: 12px;
-                border-width: root.ring ? 2px : 1px;
-                border-color: root.ring ? Theme.accent : Theme.border-strong;
+                border-radius: 14px;
+                border-width: root.ring ? 2px : 0px;
+                border-color: Theme.accent;
                 background: Theme.card;
+                drop-shadow-color: Theme.shadow-dialog;
+                drop-shadow-blur: 64px;
+                drop-shadow-offset-y: 24px;
             }
 
             column := VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
+                padding: 28px;
+                spacing: 18px;
 
-                if root.title != "": Text {
-                    text: root.title;
-                    color: Theme.text;
-                    font-size: 15px;
-                    font-weight: 600;
+                if root.title != "" || root.description != "": VerticalLayout {
+                    spacing: 6px;
+
+                    if root.title != "": Text {
+                        text: root.title;
+                        color: Theme.text;
+                        font-size: TypeScale.heading;
+                        font-weight: 600;
+                    }
+
+                    if root.description != "": Text {
+                        text: root.description;
+                        color: Theme.secondary;
+                        font-size: TypeScale.body;
+                        wrap: word-wrap;
+                        line-height-factor: TypeScale.paragraph;
+                    }
                 }
 
                 // As tall as the children; shorter, and scrolling, when the card is bounded.
@@ -169,11 +190,14 @@ export component Sheet inherits Rectangle {
                 }
 
                 if root.cancel-text != "" || root.confirm-text != "": HorizontalLayout {
-                    alignment: end;
-                    spacing: 8px;
+                    alignment: root.wide-buttons ? stretch : end;
+                    spacing: root.wide-buttons ? 10px : 8px;
 
                     if root.cancel-text != "": PrimaryButton {
-                        width: 96px;
+                        min-width: 96px;
+                        max-width: root.wide-buttons ? 100000px : 96px;
+                        horizontal-stretch: root.wide-buttons ? 1 : 0;
+                        height: root.wide-buttons ? 36px : 32px;
                         text: root.cancel-text;
                         secondary: true;
                         enabled: root.cancel-enabled;
@@ -183,7 +207,10 @@ export component Sheet inherits Rectangle {
                     }
 
                     if root.confirm-text != "": PrimaryButton {
-                        width: 96px;
+                        min-width: 96px;
+                        max-width: root.wide-buttons ? 100000px : 96px;
+                        horizontal-stretch: root.wide-buttons ? 1 : 0;
+                        height: root.wide-buttons ? 36px : 32px;
                         text: root.confirm-text;
                         enabled: root.confirm-enabled;
                         clicked => {

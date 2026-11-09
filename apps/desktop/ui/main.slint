@@ -764,9 +764,10 @@ export component MainPage inherits Rectangle {
 
         Text {
             text: MainState.confirm-text;
-            color: Theme.text;
-            font-size: 13px;
+            color: Theme.secondary;
+            font-size: TypeScale.body;
             wrap: word-wrap;
+            line-height-factor: TypeScale.paragraph;
         }
     }
 

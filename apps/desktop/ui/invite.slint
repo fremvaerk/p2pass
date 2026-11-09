@@ -8,8 +8,9 @@
 // goes and the message says so. Close and Escape cancel the invite.
 
 import { Theme, TypeScale } from "theme.slint";
-import { RowButton } from "widgets/buttons.slint";
+import { IconButton } from "widgets/buttons.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
+import { Icon, Icons } from "widgets/icons.slint";
 import { Sheet } from "widgets/sheet.slint";
 
 export global InviteState {
@@ -35,7 +36,9 @@ export global InviteState {
 
 export component InviteSheet inherits Sheet {
     title: "Invite a device";
-    card-width: 460px;
+    // Spec 7.6: the sentence under the title, with a valid invite.
+    description: InviteState.code != "" ? "On the other Mac, choose “Join a vault…”, then scan this QR code or paste the code." : "";
+    card-width: 560px;
     confirm-text: "Close";
     init => {
         self.focus();
@@ -47,98 +50,141 @@ export component InviteSheet inherits Sheet {
         InviteState.close();
     }
 
-    ClippedText {
+    // Without a code the vault line is the first line; with one it heads the right column.
+    if InviteState.code == "": ClippedText {
         text: InviteState.vault;
         text-color: Theme.secondary;
-        font-size: 13px;
+        font-size: TypeScale.body;
     }
 
     if InviteState.message != "": Text {
         text: InviteState.message;
         color: Theme.text;
-        font-size: 13px;
+        font-size: TypeScale.body;
         wrap: word-wrap;
     }
 
-    // The parts of a valid invite are children of the sheet's body each (its spacing is 12 px):
-    // a wrapped text inside a nested layout under `if` gets the preferred height of one line, so
-    // the two-line hint (R185) pushed the countdown row out of the card.
+    // The QR code at the left, the code and the countdown at the right. The row is one child of
+    // the sheet's body: the code box has a fixed height (the real code has 568 characters) and
+    // scrolls, so the footer button stays in the card.
     if InviteState.code != "": HorizontalLayout {
-        alignment: center;
-
-        Image {
-            width: 220px;
-            height: 220px;
-            source: InviteState.qr;
-            image-fit: contain;
-            image-rendering: pixelated;
-            accessible-role: image;
-            accessible-label: "QR code of the invite";
-        }
-    }
-
-    if InviteState.code != "": Text {
-        text: "On the other Mac, choose “Join a vault…”, then scan this QR code or paste the code.";
-        color: Theme.secondary;
-        font-size: 12px;
-        wrap: word-wrap;
-    }
-
-    // The code: selectable, read only. ⌘C and ⌘X copy it through the controller (R26 shape: no
-    // copy of the secret outside the copy path).
-    if InviteState.code != "": Rectangle {
-        height: code.preferred-height + 16px;
-        border-radius: 8px;
-        border-width: 1px;
-        border-color: Theme.border-strong;
-        background: Theme.bg;
-
-        FocusScope {
-            capture-key-pressed(event) => {
-                if event.modifiers.control && (event.text == "c" || event.text == "C" || event.text == "x" || event.text == "X") {
-                    InviteState.copy();
-                    return accept;
-                }
-                reject
-            }
-
-            code := TextInput {
-                x: 10px;
-                y: 8px;
-                width: parent.width - 20px;
-                text: InviteState.code;
-                read-only: true;
-                single-line: false;
-                wrap: char-wrap;
-                font-family: TypeScale.mono;
-                font-size: 12px;
-                color: Theme.text;
-                selection-background-color: Theme.selection;
-                selection-foreground-color: Theme.text;
-                accessible-label: "Invite code";
-            }
-        }
-    }
-
-    if InviteState.code != "": HorizontalLayout {
-        spacing: 8px;
-
-        Text {
-            text: InviteState.countdown;
-            color: Theme.secondary;
-            font-size: 12px;
-            vertical-alignment: center;
-        }
+        spacing: 22px;
 
         Rectangle {
-            horizontal-stretch: 1;
+            width: 188px;
+            height: 188px;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.border;
+            // The image has its own light quiet zone (`qr.rs`), in both modes.
+            background: Theme.card;
+
+            Image {
+                x: 10px;
+                y: 10px;
+                width: parent.width - 20px;
+                height: parent.height - 20px;
+                source: InviteState.qr;
+                image-fit: contain;
+                image-rendering: pixelated;
+                accessible-role: image;
+                accessible-label: "QR code of the invite";
+            }
         }
 
-        RowButton {
-            text: "Copy";
-            label: "Copy invite code";
-            clicked => {
-                InviteState.copy();
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 10px;
+
+            ClippedText {
+                text: InviteState.vault;
+                text-color: Theme.secondary;
+                font-size: TypeScale.body;
+            }
+
+            Text {
+                text: "Or send this invite code";
+                color: Theme.label;
+                font-size: TypeScale.caption;
+                font-weight: 500;
+            }
+
+            // The code: selectable, read only. ⌘C and ⌘X copy it through the controller (R26
+            // shape: no copy of the secret outside the copy path).
+            code-box := Rectangle {
+                height: 104px;
+                border-radius: 8px;
+                background: Theme.fill-subtle;
+
+                FocusScope {
+                    capture-key-pressed(event) => {
+                        if event.modifiers.control && (event.text == "c" || event.text == "C" || event.text == "x" || event.text == "X") {
+                            InviteState.copy();
+                            return accept;
+                        }
+                        reject
+                    }
+
+                    scroll := Flickable {
+                        x: 12px;
+                        y: 10px;
+                        width: parent.width - 12px - 8px - 28px - 12px;
+                        height: parent.height - 20px;
+                        content-height: code.preferred-height;
+
+                        code := TextInput {
+                            width: scroll.width;
+                            text: InviteState.code;
+                            read-only: true;
+                            single-line: false;
+                            wrap: char-wrap;
+                            font-family: TypeScale.mono;
+                            font-size: TypeScale.body;
+                            color: Theme.text;
+                            selection-background-color: Theme.selection;
+                            selection-foreground-color: Theme.text;
+                            accessible-label: "Invite code";
+                        }
+                    }
+                }
+
+                // R11: as the "Copy" it replaces, no Tab stop and no focus on a click.
+                IconButton {
+                    x: parent.width - self.width - 12px;
+                    y: 10px;
+                    icon: Icons.copy;
+                    label: "Copy invite code";
+                    size: 28px;
+                    icon-size: 16px;
+                    radius: 7px;
+                    keyboard: false;
+                    clicked => {
+                        InviteState.copy();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    Icon {
+                        commands: Icons.timer;
+                        size: 14px;
+                        stroke: 2.2;
+                        tint: Theme.secondary;
+                    }
+                }
+
+                Text {
+                    text: InviteState.countdown;
+                    color: Theme.secondary;
+                    font-size: TypeScale.caption;
+                    vertical-alignment: center;
+                }
             }
         }
     }

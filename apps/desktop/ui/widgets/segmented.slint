@@ -14,7 +14,7 @@ export component SegmentTrack inherits Rectangle {
     }
 }
 
-// One segment, look only: 28 high, radius 6; the selected one is `card` with the segment shadow
+// One segment, look only: 28 high, radius 6; the selected one is `segment-selected` with the segment shadow
 // and weight 600. It takes no input: the switch lays a `TouchArea` and the accessible role over it.
 export component SegmentFace inherits Rectangle {
     in property <string> text;
@@ -23,7 +23,7 @@ export component SegmentFace inherits Rectangle {
     height: 28px;
     min-width: caption.preferred-width + 16px;
     border-radius: 6px;
-    background: root.selected ? Theme.card : transparent;
+    background: root.selected ? Theme.segment-selected : transparent;
     drop-shadow-color: root.selected ? Theme.shadow-segment : transparent;
     drop-shadow-blur: 2px;
     drop-shadow-offset-y: 1px;
