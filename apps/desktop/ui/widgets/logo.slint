@@ -1,0 +1,42 @@
+import { Theme } from "../theme.slint";
+
+// The p2pass logo: two linked rings in `Theme.on-accent` on an accent square (mockups
+// Main.dc.html:30, Desktop-Lock.dc.html:30). The rings are r 4 at (9.5, 12) and (14.5, 12) in a
+// 24-unit box, stroke 2 units (1.8 from 64 px up, as the mockups draw the large one).
+// `labelled`: the logo is the app's name (lock, onboarding); otherwise the brand text next to
+// it is (toolbar).
+export component Logo inherits Rectangle {
+    in property <length> size: 22px;
+    in property <bool> labelled: false;
+
+    // The drawn stroke width, as in `Icon`: stroke units × size / 24.
+    property <length> w: (root.size >= 64px ? 1.8 : 2) * root.size / 24;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 4;
+    background: Theme.accent;
+    // The role must be a constant, so the image element exists only when labelled.
+    accessible-role: none;
+
+    if root.labelled: Rectangle {
+        accessible-role: image;
+        accessible-label: "p2pass";
+    }
+
+    Path {
+        x: -root.w / 2;
+        y: -root.w / 2;
+        width: root.size + root.w;
+        height: root.size + root.w;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M5.5 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0M10.5 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0";
+        fill: transparent;
+        stroke: Theme.on-accent;
+        stroke-width: root.w;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        accessible-role: none;
+    }
+}

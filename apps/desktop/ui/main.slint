@@ -8,7 +8,7 @@
 // a join request and the no-ack message go in front of everything.
 
 import { ListView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { MainState } from "main_model.slint";
 import { DetailPane, DetailState } from "detail.slint";
 import { FolderSheet, MoveToVaultSheet } from "dialogs.slint";
@@ -22,6 +22,7 @@ import { ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { IconButton, PrimaryButton } from "widgets/buttons.slint";
 import { Icons } from "widgets/icons.slint";
+import { Logo } from "widgets/logo.slint";
 import { EntryRowView, SidebarRowView } from "widgets/rows.slint";
 import { Sheet, SheetFocus } from "widgets/sheet.slint";
 import { StatusLine } from "widgets/status_line.slint";
@@ -167,13 +168,23 @@ export component MainPage inherits Rectangle {
                     padding-right: 16px;
                     spacing: 12px;
 
-                    Text {
+                    HorizontalLayout {
                         width: 200px;
-                        text: "p2pass";
-                        color: Theme.text;
-                        font-size: 15px;
-                        font-weight: 600;
-                        vertical-alignment: center;
+                        spacing: 8px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Logo { }
+                        }
+
+                        Text {
+                            text: "p2pass";
+                            color: Theme.text;
+                            font-size: TypeScale.brand;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
                     }
 
                     Rectangle {

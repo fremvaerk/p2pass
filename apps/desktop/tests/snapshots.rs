@@ -558,15 +558,15 @@ fn main() {
     finish();
 }
 
-/// R19: the comparison sees small content of `lock-light` (the main window's placeholder that
-/// this check used before is gone since Task 5): its wordmark's accent bar (96×6 pixels)
-/// recoloured, and the text of its wordmark removed (only the rows above the bar change: the
-/// wordmark is the only thing there, so the check is about removed text alone). The recolour
-/// keeps to the rows of the bar: the Unlock button below it has the accent colour too.
+/// R19: the comparison sees a lost element of `lock-light`. Changed in the restyle: the
+/// wordmark (text over an accent bar) is gone, the lock screen now has the logo (an accent
+/// square with two rings) over the title "p2pass is locked". The check recolours the logo's
+/// accent pixels and removes the title's pixels. The background is the golden's pixel (0, 0), so
+/// a new lock background does not break it. The recolour keeps to the logo's rows: the Unlock
+/// button below has the accent colour too.
 fn comparison_self_test() -> Result<String, String> {
     let (width, height, golden) = read_png(&golden_path("lock-light"))?;
     let accent = [0x0E, 0x7C, 0x66];
-    let background = [0xFF, 0xFF, 0xFF];
     let near = |px: &[u8; 4], rgb: [u8; 3]| {
         px.iter()
             .zip(rgb)
@@ -574,49 +574,78 @@ fn comparison_self_test() -> Result<String, String> {
     };
     let has_accent = |line: &[u8]| line.as_chunks::<4>().0.iter().any(|px| near(px, accent));
 
+    // 1. The golden differs from itself in no pixel.
     let same = differing_pixels(&golden, &golden);
     if same != 0 {
         return Err(format!("the golden differs from itself in {same} pixels"));
     }
 
+    // 2. The background is the pixel (0, 0); the logo is the first run of rows with an accent
+    // pixel.
     let row = width as usize * 4;
-    let Some(bar_top) = golden.chunks(row).position(has_accent) else {
-        return Err("the golden has no accent bar".into());
+    let background = [golden[0], golden[1], golden[2]];
+    let Some(logo_top) = golden.chunks(row).position(has_accent) else {
+        return Err("the golden has no logo".into());
     };
-    let bar_rows = golden[bar_top * row..]
+    let logo_rows = golden[logo_top * row..]
         .chunks(row)
         .take_while(|line| has_accent(line))
         .count();
-    let bar_bytes = bar_top * row..(bar_top + bar_rows) * row;
+    let logo_end = logo_top + logo_rows;
 
+    // 3. The logo's accent pixels recoloured: the comparison sees it.
     let mut recoloured = golden.clone();
     let mut accent_pixels = 0;
-    for px in recoloured[bar_bytes].as_chunks_mut::<4>().0 {
+    for px in recoloured[logo_top * row..logo_end * row]
+        .as_chunks_mut::<4>()
+        .0
+    {
         if near(px, accent) {
             px[..3].copy_from_slice(&[0xFF, 0x00, 0x00]);
             accent_pixels += 1;
         }
     }
-    let bar = differing_pixels(&golden, &recoloured);
-    if accent_pixels <= MAX_DIFFERING_PIXELS || bar <= MAX_DIFFERING_PIXELS {
+    let logo = differing_pixels(&golden, &recoloured);
+    if accent_pixels <= MAX_DIFFERING_PIXELS || logo <= MAX_DIFFERING_PIXELS {
         return Err(format!(
-            "a recoloured accent bar ({accent_pixels} pixels) passes: {bar} differ"
+            "a recoloured logo ({accent_pixels} pixels) passes: {logo} differ"
         ));
     }
 
-    let mut no_text = golden.clone();
-    for px in no_text[..bar_top * row].as_chunks_mut::<4>().0 {
-        if !near(px, background) {
-            px[..3].copy_from_slice(&background);
-        }
+    // 4. The title is the first run of rows under the logo with a pixel that is not the
+    // background; those rows set to the background: the comparison sees it.
+    let not_background = |line: &[u8]| {
+        line.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| !near(px, background))
+    };
+    let below = &golden[logo_end * row..];
+    let Some(gap) = below.chunks(row).position(not_background) else {
+        return Err("the golden has no title under the logo".into());
+    };
+    let title_top = logo_end + gap;
+    let title_rows = golden[title_top * row..]
+        .chunks(row)
+        .take_while(|line| not_background(line))
+        .count();
+    let mut no_title = golden.clone();
+    for px in no_title[title_top * row..(title_top + title_rows) * row]
+        .as_chunks_mut::<4>()
+        .0
+    {
+        px[..3].copy_from_slice(&background);
     }
-    let text = differing_pixels(&golden, &no_text);
-    if text <= MAX_DIFFERING_PIXELS {
-        return Err(format!("a removed wordmark text passes: {text} differ"));
+    let title = differing_pixels(&golden, &no_title);
+    if title <= MAX_DIFFERING_PIXELS {
+        return Err(format!("a removed title passes: {title} differ"));
     }
+
+    // 5. The note.
     Ok(format!(
-        " ({width}x{height} golden: recoloured accent bar {bar} pixels in {bar_rows} rows, \
-         removed wordmark text above row {bar_top} {text} pixels > {MAX_DIFFERING_PIXELS})"
+        " ({width}x{height} golden: recoloured logo {logo} pixels in rows {logo_top}..{logo_end}, \
+         removed title {title} pixels in rows {title_top}..{} > {MAX_DIFFERING_PIXELS})",
+        title_top + title_rows
     ))
 }
 

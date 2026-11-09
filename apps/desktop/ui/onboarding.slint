@@ -6,7 +6,7 @@
 import { Theme } from "theme.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { PasswordField } from "widgets/password_field.slint";
-import { Wordmark } from "widgets/wordmark.slint";
+import { Logo } from "widgets/logo.slint";
 
 export component OnboardingPage inherits Rectangle {
     // The setup is in progress (Argon2id): the fields and the button are disabled.
@@ -42,7 +42,13 @@ export component OnboardingPage inherits Rectangle {
         alignment: center;
         spacing: 12px;
 
-        Wordmark { }
+        HorizontalLayout {
+            alignment: center;
+            Logo {
+                size: 64px;
+                labelled: true;
+            }
+        }
 
         Text {
             text: "Set a master password";
