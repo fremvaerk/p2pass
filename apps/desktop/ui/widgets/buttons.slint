@@ -9,21 +9,27 @@ export component PrimaryButton inherits Rectangle {
     in property <string> icon;
     in property <bool> enabled: true;
     in property <bool> secondary: false;
+    // The lock screen's Touch ID button: the input's fill, a strong border, an accent icon (size
+    // `icon-size`), text weight 500.
+    in property <bool> outlined: false;
+    in property <length> icon-size: 14px;
     // A click gives it the keyboard focus (R82: a popup that it opens gives the focus back).
     in property <bool> focus-on-click: false;
     out property <bool> has-focus: keys.has-focus;
     callback clicked();
 
-    property <length> icon-room: root.icon != "" ? 20px : 0px;
+    property <length> icon-room: root.icon != "" ? root.icon-size + 6px : 0px;
 
     min-width: caption.preferred-width + 24px + root.icon-room;
     preferred-width: caption.preferred-width + 28px + root.icon-room;
     height: 32px;
     border-radius: 8px;
-    background: root.secondary
+    background: root.outlined
+        ? (touch.has-hover ? Theme.row-hover : Theme.field-bg)
+        : root.secondary
         ? (touch.has-hover ? Theme.row-hover : Theme.button-bg)
         : (touch.pressed ? Theme.accent.darker(15%) : Theme.accent);
-    border-width: root.secondary ? 1px : 0px;
+    border-width: root.secondary || root.outlined ? 1px : 0px;
     border-color: Theme.border-strong;
     opacity: root.enabled ? 1 : 0.5;
 
@@ -67,17 +73,17 @@ export component PrimaryButton inherits Rectangle {
             alignment: center;
             Icon {
                 commands: root.icon;
-                size: 14px;
-                stroke: 2.4;
-                tint: root.secondary ? Theme.text : Theme.on-accent;
+                size: root.icon-size;
+                stroke: root.outlined ? 1.8 : 2.4;
+                tint: root.outlined ? Theme.accent : (root.secondary ? Theme.text : Theme.on-accent);
             }
         }
 
         caption := Text {
             text: root.text;
-            color: root.secondary ? Theme.text : Theme.on-accent;
+            color: root.secondary || root.outlined ? Theme.text : Theme.on-accent;
             font-size: 13px;
-            font-weight: root.secondary ? 500 : 600;
+            font-weight: root.secondary || root.outlined ? 500 : 600;
             horizontal-alignment: center;
             vertical-alignment: center;
             // The button is labelled already.

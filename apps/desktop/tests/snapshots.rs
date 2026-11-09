@@ -625,6 +625,10 @@ fn main() {
         touch_id_controls_reach_their_callbacks,
     );
     check(
+        "lock_keeps_the_tab_order_and_the_field_focus",
+        lock_keeps_the_tab_order_and_the_field_focus,
+    );
+    check(
         "keep_running_switch_reaches_its_callback",
         keep_running_switch_reaches_its_callback,
     );
@@ -8244,4 +8248,60 @@ fn touch_id_controls_reach_their_callbacks() -> Result<String, String> {
         return Err(format!("the calls were {seen:?}"));
     }
     Ok(" (Unlock with Touch ID; the switch asks for on; a disabled switch calls nothing)".into())
+}
+
+/// Task 11, R11: on the lock screen (Touch ID shown) the Tab order is the field, the Unlock
+/// arrow, then Touch ID (the eye is no stop); and a click on the arrow does not take the keyboard
+/// from the field.
+fn lock_keeps_the_tab_order_and_the_field_focus() -> Result<String, String> {
+    let make = || {
+        let app = shown_window(Page::Lock);
+        app.set_touch_id(true);
+        let calls = Calls::new();
+        app.on_unlock_password({
+            let log = calls.log("unlock");
+            move |_| log("".into())
+        });
+        app.on_unlock_touch_id(calls.mark("touch-id"));
+        settle();
+        (app, calls)
+    };
+    let start = |app: &AppWindow| {
+        if let Ok(field) = one_field(app, "Master password") {
+            click(app, &field);
+        }
+    };
+    let observe = |_: &AppWindow, calls: &Calls| calls.take();
+    let stops = tab_stops(&make, &start, &observe, 2);
+    if stops != [vec!["unlock ".to_owned()], vec!["touch-id".to_owned()]] {
+        return Err(format!(
+            "from the field the Tab stops are {stops:?}, expected the Unlock arrow, then Touch ID"
+        ));
+    }
+
+    let (app, calls) = make();
+    start(&app);
+    let arrow = one_button(&app, "Unlock")?;
+    click(&app, &arrow);
+    settle();
+    if calls.take() != ["unlock "] {
+        return Err("a click on the arrow did not unlock".into());
+    }
+    let field = one_field(&app, "Master password")?;
+    // The text goes to the field only if it still has the keyboard.
+    type_text(&app, "x");
+    press(&app, Key::Return);
+    settle();
+    let seen = calls.take();
+    let _ = field;
+    if seen != ["unlock "] {
+        return Err(format!(
+            "after the click the typing did not reach the field: {seen:?}"
+        ));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(
+        " (field, Unlock arrow, Touch ID; a click on the arrow leaves the keyboard in the field)"
+            .into(),
+    )
 }

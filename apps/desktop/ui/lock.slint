@@ -2,8 +2,9 @@
 // Touch ID" when Touch ID is set up (the controller decides, R145); while its prompt shows, the
 // button says so and the field and "Unlock" are disabled.
 
-import { Theme } from "theme.slint";
-import { PrimaryButton } from "widgets/buttons.slint";
+import { Theme, TypeScale } from "theme.slint";
+import { IconButton, PrimaryButton } from "widgets/buttons.slint";
+import { Icons } from "widgets/icons.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { Logo } from "widgets/logo.slint";
 
@@ -22,7 +23,7 @@ export component LockPage inherits Rectangle {
     callback unlock-password(string);
     callback unlock-touch-id();
 
-    background: Theme.bg;
+    background: Theme.detail-bg;
 
     // The typed text leaves the field at once: the field is empty while Argon2id runs, after a
     // wrong password, and after a lock.
@@ -42,71 +43,134 @@ export component LockPage inherits Rectangle {
         }
     }
 
-    VerticalLayout {
+    HorizontalLayout {
         alignment: center;
-        spacing: 12px;
 
-        HorizontalLayout {
+        VerticalLayout {
+            width: min(360px, root.width - 48px);
             alignment: center;
-            Logo {
-                size: 64px;
-                labelled: true;
-            }
-        }
+            spacing: 16px;
 
-        Text {
-            text: "p2pass is locked";
-            color: Theme.secondary;
-            font-size: 13px;
-            horizontal-alignment: center;
-        }
-
-        Rectangle {
-            height: 4px;
-        }
-
-        HorizontalLayout {
-            alignment: center;
-            field := PasswordField {
-                width: 280px;
-                label: "Master password";
-                enabled: root.idle;
-                has-error: root.error != "";
-                accepted => {
-                    root.submit();
+            HorizontalLayout {
+                alignment: center;
+                Logo {
+                    size: 64px;
+                    labelled: true;
                 }
             }
-        }
 
-        // The message row keeps its height, so the button does not move.
-        Rectangle {
-            height: 16px;
-            if root.error != "" || root.toast != "": Text {
-                text: root.error != "" ? root.error : root.toast;
-                color: Theme.danger;
-                font-size: 12px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "p2pass is locked";
+                    color: Theme.text;
+                    font-size: TypeScale.title-large;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
 
-        HorizontalLayout {
-            alignment: center;
-            PrimaryButton {
-                width: 280px;
-                text: root.busy ? "Unlocking…" : "Unlock";
-                enabled: root.idle;
-                clicked => {
-                    root.submit();
+                Text {
+                    text: "Enter the master password for this Mac.";
+                    color: Theme.secondary;
+                    font-size: TypeScale.body;
+                    horizontal-alignment: center;
                 }
             }
-        }
 
-        if root.touch-id: HorizontalLayout {
-            alignment: center;
-            PrimaryButton {
-                width: 280px;
-                secondary: true;
+            // The label, the field and the arrow; the message row keeps its height, so the
+            // buttons below do not move.
+            VerticalLayout {
+                spacing: 6px;
+
+                Text {
+                    text: "Master password";
+                    color: Theme.label;
+                    font-size: TypeScale.caption;
+                    font-weight: 500;
+                    // The field carries the accessible label.
+                    accessible-role: none;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    field := PasswordField {
+                        horizontal-stretch: 1;
+                        line-height: 36px;
+                        placeholder: false;
+                        label: "Master password";
+                        enabled: root.idle;
+                        has-error: root.error != "";
+                        accepted => {
+                            root.submit();
+                        }
+                    }
+
+                    // The arrow replaces the "Unlock" button: a Tab stop after the field, Space
+                    // and Return click it, a click does not take the keyboard from the field.
+                    IconButton {
+                        icon: Icons.arrow-right;
+                        label: root.busy ? "Unlocking…" : "Unlock";
+                        size: 36px;
+                        icon-size: 16px;
+                        stroke: 2.4;
+                        radius: 8px;
+                        primary: true;
+                        focus-on-click: false;
+                        enabled: root.idle;
+                        clicked => {
+                            root.submit();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 16px;
+                    if root.error != "" || root.toast != "": Text {
+                        x: 0px;
+                        width: parent.width;
+                        text: root.error != "" ? root.error : root.toast;
+                        color: Theme.danger;
+                        font-size: TypeScale.caption;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            if root.touch-id: HorizontalLayout {
+                spacing: 12px;
+                alignment: stretch;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                }
+
+                Text {
+                    text: "or";
+                    color: Theme.secondary;
+                    font-size: TypeScale.caption;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                }
+            }
+
+            if root.touch-id: PrimaryButton {
+                height: 40px;
+                outlined: true;
+                icon: Icons.touch-id;
+                icon-size: 18px;
                 text: root.touch-id-busy ? "Waiting for Touch ID…" : "Unlock with Touch ID";
                 enabled: root.idle;
                 clicked => {

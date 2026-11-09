@@ -3,7 +3,7 @@
 // can be set up, the main window offers "Use Touch ID to unlock" once (a confirmation of the main
 // window, `controller::lock`), so this page has no Touch ID control of its own.
 
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { Logo } from "widgets/logo.slint";
@@ -18,7 +18,7 @@ export component OnboardingPage inherits Rectangle {
     in property <string> toast;
     callback setup(string, string);
 
-    background: Theme.bg;
+    background: Theme.detail-bg;
 
     // Both texts leave the fields at once, also when the controller refuses the pair.
     function submit() {
@@ -38,83 +38,99 @@ export component OnboardingPage inherits Rectangle {
         }
     }
 
-    VerticalLayout {
+    HorizontalLayout {
         alignment: center;
-        spacing: 12px;
 
-        HorizontalLayout {
+        VerticalLayout {
+            width: min(360px, root.width - 48px);
             alignment: center;
-            Logo {
-                size: 64px;
-                labelled: true;
-            }
-        }
+            spacing: 16px;
 
-        Text {
-            text: "Set a master password";
-            color: Theme.text;
-            font-size: 17px;
-            font-weight: 600;
-            horizontal-alignment: center;
-        }
-
-        HorizontalLayout {
-            alignment: center;
-            Text {
-                width: 320px;
-                text: "It unlocks p2pass on this Mac. Nobody can recover it: if you forget it, only your other devices still hold your vaults.";
-                color: Theme.secondary;
-                font-size: 13px;
-                wrap: word-wrap;
-                horizontal-alignment: center;
-            }
-        }
-
-        Rectangle {
-            height: 4px;
-        }
-
-        HorizontalLayout {
-            alignment: center;
-            password := PasswordField {
-                width: 280px;
-                label: "Master password";
-                enabled: !root.busy;
-                has-error: root.error != "";
-                accepted => {
-                    confirm.focus();
+            HorizontalLayout {
+                alignment: center;
+                Logo {
+                    size: 64px;
+                    labelled: true;
                 }
             }
-        }
 
-        HorizontalLayout {
-            alignment: center;
-            confirm := PasswordField {
-                width: 280px;
-                label: "Confirm master password";
-                enabled: !root.busy;
-                has-error: root.error != "";
-                accepted => {
-                    root.submit();
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Set a master password";
+                    color: Theme.text;
+                    font-size: TypeScale.title-large;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "It unlocks p2pass on this Mac. Nobody can recover it: if you forget it, only your other devices still hold your vaults.";
+                    color: Theme.secondary;
+                    font-size: TypeScale.body;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
                 }
             }
-        }
 
-        Rectangle {
-            height: 16px;
-            if root.error != "" || root.toast != "": Text {
-                text: root.error != "" ? root.error : root.toast;
-                color: Theme.danger;
-                font-size: 12px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Master password";
+                    color: Theme.label;
+                    font-size: TypeScale.caption;
+                    font-weight: 500;
+                    accessible-role: none;
+                }
+
+                password := PasswordField {
+                    line-height: 36px;
+                    placeholder: false;
+                    label: "Master password";
+                    enabled: !root.busy;
+                    has-error: root.error != "";
+                    accepted => {
+                        confirm.focus();
+                    }
+                }
             }
-        }
 
-        HorizontalLayout {
-            alignment: center;
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Confirm master password";
+                    color: Theme.label;
+                    font-size: TypeScale.caption;
+                    font-weight: 500;
+                    accessible-role: none;
+                }
+
+                confirm := PasswordField {
+                    line-height: 36px;
+                    placeholder: false;
+                    label: "Confirm master password";
+                    enabled: !root.busy;
+                    has-error: root.error != "";
+                    accepted => {
+                        root.submit();
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 16px;
+                if root.error != "" || root.toast != "": Text {
+                    x: 0px;
+                    width: parent.width;
+                    text: root.error != "" ? root.error : root.toast;
+                    color: Theme.danger;
+                    font-size: TypeScale.caption;
+                    vertical-alignment: center;
+                }
+            }
+
             PrimaryButton {
-                width: 280px;
+                height: 36px;
                 text: root.busy ? "Setting up…" : "Continue";
                 enabled: !root.busy;
                 clicked => {
