@@ -215,6 +215,14 @@ fn main() {
         // Task 8: the Folder picker shows the item's folder.
         bridge::render_folder_picker(app, &personal_folders(), 1);
     });
+    // Task 9: the same form with the generator closed: the 34×34 "Generate…" icon button.
+    snapshot("edit-login", |app| {
+        show_main(app, &with_detail(4, login_detail()));
+        let mut form = login_form_with_generator();
+        form.generator = None;
+        bridge::render_edit(app, Some(&form), None, None);
+        bridge::render_folder_picker(app, &personal_folders(), 1);
+    });
     snapshot("detail-card", |app| {
         show_main(app, &with_detail(2, card_detail()))
     });
@@ -475,6 +483,10 @@ fn main() {
     check(
         "secret_actions_reach_their_callbacks",
         secret_actions_reach_their_callbacks,
+    );
+    check(
+        "edit_form_keeps_the_tab_order_of_its_icon_buttons",
+        edit_form_keeps_the_tab_order_of_its_icon_buttons,
     );
     check(
         "shown_multiline_value_scrolls_to_its_cursor",
@@ -1920,11 +1932,21 @@ fn secret_actions_reach_their_callbacks() -> Result<String, String> {
         "Move field 2 down",
         "Remove field 3",
         "Load a file into field 3",
-        "Add text field",
-        "Add file field…",
     ] {
         one_button(&app, label)?.invoke_accessible_default_action();
     }
+    // The taller form puts the two Add buttons below the window (the accessibility tree has
+    // only what the window shows): scroll to them, then back.
+    scroll_form_down(&app);
+    for label in ["Add text field", "Add file field…"] {
+        one_button(&app, label)?.invoke_accessible_default_action();
+    }
+    app.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(750.0, 300.0),
+        delta_x: 0.0,
+        delta_y: 2000.0,
+    });
+    settle();
     switch(&app, "Concealed (field 2)")?.invoke_accessible_default_action();
     // The first field and the last cannot move further.
     let up = one_button(&app, "Move field 1 up")?;
@@ -2669,6 +2691,118 @@ fn edit_form_keeps_typing_across_renders() -> Result<String, String> {
     }
     app.hide().map_err(|e| e.to_string())?;
     Ok(" (a render of the same form keeps the typing; a new form replaces it)".into())
+}
+
+/// R11: the icon buttons of the edit forms keep the keyboard behaviour of the controls they
+/// replace. Login form, from the Title field: the Tab stops reach the Password field and then
+/// "Generate…" (Space opens the generator), and never the password eye; a click on "Generate…"
+/// takes no focus (a Space after it opens nothing a second time). Secret form: Up, Down and
+/// Remove are never a stop, while the field's name input is.
+fn edit_form_keeps_the_tab_order_of_its_icon_buttons() -> Result<String, String> {
+    let make_login = || {
+        let app = shown_window(Page::Main);
+        let calls = Calls::new();
+        bridge::render_main(&app, &with_detail(4, login_detail()));
+        let mut form = login_form_with_generator();
+        form.generator = None;
+        bridge::render_edit(&app, Some(&form), None, None);
+        app.global::<EditState>()
+            .on_open_generator(calls.mark("generate"));
+        settle();
+        (app, calls)
+    };
+    let observe = |app: &AppWindow, calls: &Calls| -> Vec<String> {
+        let mut seen = calls.take();
+        // The field that has the keyboard takes this letter.
+        type_text(app, "~");
+        let edit = app.global::<EditState>();
+        for (name, text) in [
+            ("username", edit.get_username()),
+            ("password", edit.get_password()),
+        ] {
+            if text.contains('~') {
+                seen.push(name.into());
+            }
+        }
+        if ElementHandle::find_by_accessible_label(app, "Hide password").count() > 0 {
+            seen.push("eye".into());
+        }
+        seen
+    };
+    let start = |app: &AppWindow| {
+        if let Ok(title) = one_field(app, "Title") {
+            click(app, &title);
+        }
+    };
+    let stops = tab_stops(&make_login, &start, &observe, 10);
+    let at = |what: &str| stops.iter().position(|seen| seen.iter().any(|s| s == what));
+    let (Some(password), Some(generate)) = (at("password"), at("generate")) else {
+        return Err(format!(
+            "no stop reaches the Password field and Generate…: {stops:?}"
+        ));
+    };
+    if generate != password + 1 {
+        return Err(format!(
+            "Generate… is stop {} and the Password field stop {}: {stops:?}",
+            generate + 1,
+            password + 1
+        ));
+    }
+    if at("eye").is_some() {
+        return Err(format!("a Tab stop is the password eye: {stops:?}"));
+    }
+
+    let (app, calls) = make_login();
+    start(&app);
+    click(&app, &one_button(&app, "Generate…")?);
+    key(&app, " ");
+    settle();
+    let seen = observe(&app, &calls);
+    let _ = app.hide();
+    if seen != ["generate"] {
+        return Err(format!(
+            "a click on Generate… and a Space gave {seen:?}, want one call (no focus on click)"
+        ));
+    }
+
+    let make_secret = || {
+        let app = shown_window(Page::Main);
+        let calls = Calls::new();
+        bridge::render_main(&app, &with_detail(3, secret_detail()));
+        show_secret_form(&app, &secret_edit_form(1_234, Vec::new()));
+        let secret = app.global::<SecretEditState>();
+        secret.on_move_field({
+            let calls = Rc::clone(&calls.0);
+            move |from, to| calls.borrow_mut().push(format!("move {from} {to}"))
+        });
+        secret.on_remove_field({
+            let calls = Rc::clone(&calls.0);
+            move |i| calls.borrow_mut().push(format!("remove {i}"))
+        });
+        secret.on_rename_field({
+            let calls = Rc::clone(&calls.0);
+            move |i, _| calls.borrow_mut().push(format!("name {i}"))
+        });
+        settle();
+        (app, calls)
+    };
+    let observe = |_: &AppWindow, calls: &Calls| calls.take();
+    let seen: Vec<String> = tab_stops(&make_secret, &start, &observe, 24)
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Some(bad) = seen
+        .iter()
+        .find(|c| c.starts_with("move") || c.starts_with("remove"))
+    {
+        return Err(format!("Tab reached {bad:?}: {seen:?}"));
+    }
+    if !seen.iter().any(|c| c.starts_with("name")) {
+        return Err(format!("Tab never reached a field name: {seen:?}"));
+    }
+    Ok(format!(
+        " (Title, Folder, Username, Password, Generate…; no eye; Up, Down and Remove: no stop; Secret stops gave {seen:?})"
+    ))
 }
 
 /// The one button labelled `label`.

@@ -12,11 +12,11 @@
 // Task 8: every form has a Folder picker (R70). Its choice is the controller's: a pick goes there
 // at once (`pick-folder`), and the bridge renders `folder-index` back.
 
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { GeneratorItem, GeneratorPanel } from "generator.slint";
 import { FrontDialog } from "join_confirm.slint";
 import { SecretConfirm, SecretEditState, SecretFields, SecretMeter } from "secret_edit.slint";
-import { PrimaryButton } from "widgets/buttons.slint";
+import { IconButton, PrimaryButton } from "widgets/buttons.slint";
 import { Icon, Icons } from "widgets/icons.slint";
 import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
@@ -105,16 +105,16 @@ export global EditState {
 
 // A field's caption over it.
 component Caption inherits Text {
-    color: Theme.secondary;
-    font-size: 11px;
-    font-weight: 600;
+    color: Theme.label;
+    font-size: TypeScale.caption;
+    font-weight: 500;
     // The field below carries the same label.
     accessible-role: none;
 }
 
 component Labelled inherits VerticalLayout {
     in property <string> caption;
-    spacing: 4px;
+    spacing: 5px;
 
     Caption {
         text: root.caption;
@@ -129,11 +129,11 @@ component Labelled inherits VerticalLayout {
 component FolderPicker inherits Rectangle {
     property <string> current: EditState.folder-index >= 0 && EditState.folder-index < EditState.folders.length ? EditState.folders[EditState.folder-index].label : "";
 
-    height: 32px;
+    height: 34px;
     border-radius: 8px;
-    border-width: keys.has-focus ? 2px : 1px;
+    border-width: 1px;
     border-color: keys.has-focus ? Theme.accent : Theme.border-strong;
-    background: Theme.card;
+    background: Theme.field-bg;
     opacity: EditState.busy ? 0.5 : 1;
     accessible-role: combobox;
     accessible-label: "Folder";
@@ -145,6 +145,17 @@ component FolderPicker inherits Rectangle {
         }
     }
     forward-focus: keys;
+
+    // Focus: the 3 px halo outside the 1 px border.
+    if keys.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 11px;
+        border-width: 3px;
+        border-color: Theme.focus-halo;
+    }
 
     // R113: a join request or the no-ack message comes: the menu closes, and the focus that it
     // gives back here goes to the dialog.
@@ -182,7 +193,7 @@ component FolderPicker inherits Rectangle {
     }
 
     HorizontalLayout {
-        padding-left: 10px;
+        padding-left: 12px;
         padding-right: 10px;
         spacing: 6px;
 
@@ -191,7 +202,7 @@ component FolderPicker inherits Rectangle {
             min-width: 24px;
             text: root.current;
             text-color: Theme.text;
-            font-size: 13px;
+            font-size: TypeScale.value;
         }
 
         VerticalLayout {
@@ -237,19 +248,27 @@ component FolderPicker inherits Rectangle {
 }
 
 export component EditPane inherits Rectangle {
+    // C12: under 480 px the side padding is 20 px; one column, at most 560 px wide.
+    property <length> pad-x: root.width < 480px ? 20px : 36px;
+
     background: Theme.detail-bg;
 
     VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: min(root.width, 560px + 2 * root.pad-x);
+        height: root.height;
+
         HorizontalLayout {
-            padding-left: 24px;
-            padding-right: 24px;
-            padding-top: 20px;
+            padding-left: root.pad-x;
+            padding-right: root.pad-x;
+            padding-top: 32px;
             padding-bottom: 8px;
 
             Text {
                 text: EditState.heading;
                 color: Theme.text;
-                font-size: 18px;
+                font-size: TypeScale.title;
                 font-weight: 600;
                 overflow: elide;
             }
@@ -262,11 +281,11 @@ export component EditPane inherits Rectangle {
             column := VerticalLayout {
                 width: form.width;
                 alignment: start;
-                padding-left: 24px;
-                padding-right: 24px;
+                padding-left: root.pad-x;
+                padding-right: root.pad-x;
                 padding-top: 8px;
                 padding-bottom: 16px;
-                spacing: 10px;
+                spacing: 16px;
 
                 if !EditState.is-passkey: Labelled {
                     caption: "Title";
@@ -315,10 +334,17 @@ export component EditPane inherits Rectangle {
                             label: "Password";
                             text <=> EditState.password;
                         }
-                        if !EditState.generator-open: PrimaryButton {
-                            width: 104px;
-                            text: "Generate…";
-                            secondary: true;
+                        // R11: a Tab stop with Space and Return, no focus on a click: as the
+                        // text button it replaces.
+                        if !EditState.generator-open: IconButton {
+                            icon: Icons.sync;
+                            label: "Generate…";
+                            size: 34px;
+                            icon-size: 16px;
+                            radius: 8px;
+                            soft: true;
+                            tint: Theme.accent-text;
+                            focus-on-click: false;
                             clicked => {
                                 EditState.open-generator();
                             }
@@ -591,10 +617,10 @@ export component EditPane inherits Rectangle {
 
         // The warnings and the buttons stay under the fields.
         VerticalLayout {
-            padding-left: 24px;
-            padding-right: 24px;
+            padding-left: root.pad-x;
+            padding-right: root.pad-x;
             padding-top: 10px;
-            padding-bottom: 16px;
+            padding-bottom: 24px;
             spacing: 8px;
 
             if EditState.is-secret: SecretMeter { }
@@ -629,7 +655,6 @@ export component EditPane inherits Rectangle {
 
                 // R58: a save that runs cannot be cancelled.
                 PrimaryButton {
-                    width: 96px;
                     text: "Cancel";
                     secondary: true;
                     enabled: !EditState.busy;
@@ -640,7 +665,6 @@ export component EditPane inherits Rectangle {
 
                 // R64: a Secret form with a message does not save; R77: nor while a file loads.
                 PrimaryButton {
-                    width: 96px;
                     text: EditState.busy ? "Saving…" : "Save";
                     enabled: !EditState.busy && (!EditState.is-secret || (SecretEditState.errors == "" && !SecretEditState.loading));
                     clicked => {
