@@ -10,6 +10,8 @@ import { SessionReset } from "session_reset.slint";
 export component TextArea inherits Rectangle {
     // The accessible label, also the placeholder.
     in property <string> label;
+    // Empty: the window font. A Secret value sets `TypeScale.mono`.
+    in property <string> font-family;
     in property <bool> enabled: true;
     // Task 9 (R97, the R26 shape of `PasswordField`): the text is a secret (an invite code):
     // ⌘C and ⌘X do nothing; paste and typing stay.
@@ -54,6 +56,7 @@ export component TextArea inherits Rectangle {
             height: max(scroll.height, self.preferred-height);
             single-line: false;
             wrap: word-wrap;
+            font-family: root.font-family;
             font-size: 13px;
             color: Theme.text;
             selection-background-color: Theme.selection;

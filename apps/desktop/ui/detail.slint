@@ -82,7 +82,11 @@ component FieldRowView inherits Rectangle {
     property <bool> revealed: root.item.concealed && DetailState.revealed-field == root.item.field;
     property <bool> code: root.item.is-code;
     // Secrets in Menlo (C4): a concealed value, a code, a value that wraps anywhere (a key).
-    property <bool> mono: root.item.concealed || root.item.is-code || root.item.wrap-anywhere;
+    // A Secret (kind 7, `Kind::as_u8`) keeps its text values in Menlo too, also the plain ones
+    // (`AWS_ACCESS_KEY_ID`): all but the notes row (`field` "notes", the user's words) and a
+    // bytes value (`file`, only its size).
+    property <bool> mono: root.item.concealed || root.item.is-code || root.item.wrap-anywhere
+        || (DetailState.kind == 7 && root.item.field != "notes" && !root.item.file);
 
     VerticalLayout {
         HorizontalLayout {
