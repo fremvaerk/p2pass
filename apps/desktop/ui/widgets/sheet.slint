@@ -194,8 +194,9 @@ export component Sheet inherits Rectangle {
                     spacing: root.wide-buttons ? 10px : 8px;
 
                     if root.cancel-text != "": PrimaryButton {
-                        min-width: 96px;
-                        max-width: root.wide-buttons ? 100000px : 96px;
+                        // Task 13 (Task 12 review m1, spec 7.5): ordinary buttons take the width of
+                        // their text (`PrimaryButton`'s own minimum and preferred width); the SAS
+                        // pair stretches.
                         horizontal-stretch: root.wide-buttons ? 1 : 0;
                         height: root.wide-buttons ? 36px : 32px;
                         text: root.cancel-text;
@@ -207,8 +208,6 @@ export component Sheet inherits Rectangle {
                     }
 
                     if root.confirm-text != "": PrimaryButton {
-                        min-width: 96px;
-                        max-width: root.wide-buttons ? 100000px : 96px;
                         horizontal-stretch: root.wide-buttons ? 1 : 0;
                         height: root.wide-buttons ? 36px : 32px;
                         text: root.confirm-text;

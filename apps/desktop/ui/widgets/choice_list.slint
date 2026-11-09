@@ -1,5 +1,18 @@
 import { Theme } from "../theme.slint";
 import { ClippedText } from "clipped_text.slint";
+import { Icon } from "icons.slint";
+
+// Task 13 (spec 7.5): the surface of a popup menu or picker: `card`, 1 px `border-strong`,
+// radius 8, the menu shadow (the app's Skia renderer draws it; the goldens do not).
+export component MenuCard inherits Rectangle {
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    background: Theme.card;
+    drop-shadow-color: Theme.shadow-menu;
+    drop-shadow-blur: 32px;
+    drop-shadow-offset-y: 12px;
+}
 
 // One choice of a `ChoiceList`: `key` is what the caller acts on (a hex id, a kind number; it can
 // be empty), `label` the text that shows (it elides). `disabled` (Task 9, R93): it shows dimmed,
@@ -16,10 +29,14 @@ component ChoiceRow inherits Rectangle {
     in property <bool> focused;
     in property <bool> enabled: true;
     in property <int> font-weight: 400;
+    // Task 13: the Settings navigation draws a 16 px icon in `accent` before the label, radius 7,
+    // and `sidebar-selected` for the chosen row.
+    in property <string> icon;
+    in property <bool> selected;
     callback clicked();
 
-    border-radius: 6px;
-    background: root.focused ? Theme.accent-soft : (touch.has-hover && root.enabled ? Theme.row-hover : transparent);
+    border-radius: root.icon != "" ? 7px : 6px;
+    background: root.focused ? Theme.accent-soft : (root.selected ? Theme.sidebar-selected : (touch.has-hover && root.enabled ? Theme.row-hover : transparent));
     opacity: root.enabled ? 1 : 0.4;
 
     touch := TouchArea {
@@ -30,9 +47,18 @@ component ChoiceRow inherits Rectangle {
         }
     }
 
+    if root.icon != "": Icon {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        commands: root.icon;
+        size: 16px;
+        stroke: 1.9;
+        tint: Theme.accent;
+    }
+
     ClippedText {
-        x: 10px;
-        width: parent.width - 20px;
+        x: root.icon != "" ? 32px : 10px;
+        width: parent.width - self.x - (root.icon != "" ? 8px : 10px);
         height: parent.height;
         text: root.label;
         text-color: Theme.text;
@@ -83,6 +109,9 @@ export component ChoiceList inherits Rectangle {
     in property <string> accessible-prefix;
     in property <length> row-height: 28px;
     in property <length> inset: 4px;
+    // Task 13: the icon of each choice (the Settings navigation), and the gap between rows.
+    in property <[string]> icons;
+    in property <length> row-gap: 0px;
     in property <length> scroll-after: 100000px;
     in-out property <int> current: max(0, root.checked);
     callback chosen(int);
@@ -94,6 +123,12 @@ export component ChoiceList inherits Rectangle {
 
     // The focused choice into view.
     function reveal() {
+        // Task 13: a list that fits its bound has nothing to scroll. Before the first layout the
+        // Flickable is 0 high, and this reveal would scroll the first row out of view (the
+        // Settings navigation at the minimum window).
+        if column.preferred-height <= root.scroll-after {
+            return;
+        }
         let top = root.inset + root.current * root.row-height;
         let bottom = top + root.row-height;
         if top < -flick.content-y {
@@ -144,9 +179,12 @@ export component ChoiceList inherits Rectangle {
                     height: root.row-height;
 
                     if root.radio: RadioChoice {
+                        y: root.row-gap / 2;
                         width: 100%;
-                        height: 100%;
+                        height: parent.height - root.row-gap;
                         label: item.label;
+                        icon: i < root.icons.length ? root.icons[i] : "";
+                        selected: root.icons.length > 0 && i == root.checked;
                         checked: i == root.checked;
                         focused: keys.has-focus && i == root.current;
                         font-weight: i == root.checked ? 600 : 400;

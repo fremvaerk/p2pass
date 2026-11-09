@@ -550,6 +550,10 @@ fn main() {
     check("join_field_refuses_copy", join_field_refuses_copy);
     check("joined_name_elides", joined_name_elides);
     check(
+        "settings_fits_the_smallest_window",
+        settings_fits_the_smallest_window,
+    );
+    check(
         "invite_code_box_keeps_the_sheet_in_the_window",
         invite_code_box_keeps_the_sheet_in_the_window,
     );
@@ -7140,6 +7144,16 @@ fn change_password_fields_reach_the_callback_and_clear() -> Result<String, Strin
         ];
         assert_fields_hidden(&app, &fields.iter().collect::<Vec<_>>())?;
         press(&app, Key::Return);
+        // Task 13: the cards make the section taller than the 700 px window, and the element
+        // search sees only what the body shows: the wheel scrolls to the end, where the button is.
+        for _ in 0..10 {
+            app.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(550.0, 350.0),
+                delta_x: 0.0,
+                delta_y: -400.0,
+            });
+            settle();
+        }
         one_button(&app, "Change password")?.invoke_accessible_default_action();
         settle();
 
@@ -7255,6 +7269,139 @@ fn ring_shows(app: &AppWindow, title: &str) -> Result<bool, String> {
         .zip(accent)
         .all(|(a, b)| a.abs_diff(b) <= 24);
     Ok(near)
+}
+
+/// Task 13 (Review Focus 3): at the minimum window (860x520) Settings → General and Devices keep
+/// the card, "Done" and every element of the section inside the window, and the navigation is
+/// 200 px wide (its rows are 180 px wide with 10 px on each side). The sheet body scrolls (the
+/// card is bounded and the search sees only what the body shows), so the wheel scrolls from the
+/// top down until each element is in view: it lies inside the card horizontally, and between the
+/// card's top and "Done" vertically.
+fn settings_fits_the_smallest_window() -> Result<String, String> {
+    let (width, height) = (860.0_f32, 520.0_f32);
+    let cases = [
+        (
+            "General",
+            general_vm(GeneralVm {
+                touch_id_on: true,
+                touch_id_enabled: true,
+                ..auto_lock_vm()
+            }),
+            vec![
+                "Keep running in the menu bar when the window closes",
+                "Lock after",
+                "Unlock with Touch ID",
+                "Current master password",
+                "New master password",
+                "Confirm new master password",
+                "Change password",
+            ],
+        ),
+        (
+            "Devices",
+            settings_vm(),
+            vec!["Personal", "Mac A", "Mac B", "3f2a9c1e", "Work"],
+        ),
+    ];
+    let mut report = Vec::new();
+    for (name, vm, labels) in cases {
+        let app = sized_window(Page::Main, width, height);
+        show_main(&app, &two_vaults_vm());
+        bridge::render_settings(&app, Some(&vm));
+        settle();
+        let card = sheet_card(&app, "Settings")?;
+        let (card_at, card_size) = (card.absolute_position(), card.size());
+        if card_at.x < 0.0
+            || card_at.y < 0.0
+            || card_at.x + card_size.width > width
+            || card_at.y + card_size.height > height
+        {
+            return Err(format!(
+                "{name}: the card is outside the window: {card_at:?} {card_size:?}"
+            ));
+        }
+        let inside_x = |label: &str, at: LogicalPosition, w: f32| -> Result<(), String> {
+            if at.x < card_at.x || at.x + w > card_at.x + card_size.width {
+                return Err(format!(
+                    "{name}: {label:?} is outside the card horizontally"
+                ));
+            }
+            Ok(())
+        };
+        // The navigation: the radio button of each section, 180 px wide with a 10 px inset.
+        let radios: Vec<_> = ["General", "Devices"]
+            .iter()
+            .map(|l| {
+                ElementHandle::find_by_accessible_label(&app, l)
+                    .find(|e| e.accessible_role() == Some(AccessibleRole::RadioButton))
+                    .ok_or_else(|| {
+                        format!(
+                            "{name}: no radio button {l:?}; found {:?}",
+                            ElementHandle::find_by_accessible_label(&app, l)
+                                .map(|e| (e.accessible_role(), e.absolute_position(), e.size()))
+                                .collect::<Vec<_>>()
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        for r in &radios {
+            let nav = r.size().width + 20.0;
+            if (nav - 200.0).abs() > 0.5 {
+                return Err(format!("{name}: the navigation is {nav} px wide, not 200"));
+            }
+        }
+        let done = one_button(&app, "Done")?;
+        let (done_at, done_size) = (done.absolute_position(), done.size());
+        if done_at.y + done_size.height > height || done_at.x + done_size.width > width {
+            return Err(format!("{name}: Done is outside the window"));
+        }
+        let find = |label: &str| -> Result<ElementHandle, String> {
+            let found: Vec<_> = ElementHandle::find_by_accessible_label(&app, label)
+                .filter(|e| e.accessible_role() != Some(AccessibleRole::None))
+                .collect();
+            // A device row's text can show in the list behind too: the sheet's is the one
+            // furthest to the right.
+            found
+                .into_iter()
+                .max_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x))
+                .ok_or(format!("{name}: no element is labelled {label:?}"))
+        };
+        let wheel = |dy: f32| {
+            app.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(width / 2.0, height / 2.0),
+                delta_x: 0.0,
+                delta_y: dy,
+            });
+            settle();
+        };
+        // The search sees only what the body shows: each element must come into view between the
+        // card's top and "Done" while the wheel scrolls from the top down, and lie inside the
+        // card horizontally.
+        for _ in 0..40 {
+            wheel(400.0);
+        }
+        for label in &labels {
+            let mut shown = None;
+            for _ in 0..60 {
+                if let Ok(e) = find(label) {
+                    let (at, size) = (e.absolute_position(), e.size());
+                    inside_x(label, at, size.width)?;
+                    if at.y >= card_at.y && at.y + size.height <= done_at.y {
+                        shown = Some(e);
+                        break;
+                    }
+                }
+                wheel(-40.0);
+            }
+            if shown.is_none() {
+                return Err(format!(
+                    "{name}: {label:?} never comes inside the card above Done"
+                ));
+            }
+        }
+        report.push(format!("{name} fits"));
+    }
+    Ok(report.join(", "))
 }
 
 /// Task 12 (Review Focus 4): the invite sheet with a real-length code (568 characters) keeps its

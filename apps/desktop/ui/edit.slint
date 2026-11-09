@@ -18,7 +18,7 @@ import { FrontDialog } from "join_confirm.slint";
 import { SecretConfirm, SecretEditState, SecretFields, SecretMeter } from "secret_edit.slint";
 import { IconButton, PrimaryButton } from "widgets/buttons.slint";
 import { Icon, Icons } from "widgets/icons.slint";
-import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
+import { ChoiceItem, ChoiceList, MenuCard } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { TextArea } from "widgets/text_area.slint";
@@ -224,11 +224,7 @@ component FolderPicker inherits Rectangle {
         height: picker-choices.preferred-height;
         forward-focus: picker-choices;
 
-        Rectangle {
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            background: Theme.card;
+        MenuCard {
 
             picker-choices := ChoiceList {
                 items: EditState.folders;

@@ -18,7 +18,7 @@ import { JoinSheet, JoinState } from "join.slint";
 import { FrontDialog, JoinConfirmDialog, JoinConfirmState, NoAckDialog } from "join_confirm.slint";
 import { SettingsSheet, SettingsState } from "settings.slint";
 import { BannerView } from "widgets/banner.slint";
-import { ChoiceList } from "widgets/choice_list.slint";
+import { ChoiceList, MenuCard } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { IconButton, PrimaryButton } from "widgets/buttons.slint";
 import { Icons } from "widgets/icons.slint";
@@ -263,11 +263,7 @@ export component MainPage inherits Rectangle {
                     height: kind-choices.preferred-height;
                     forward-focus: kind-choices;
 
-                    Rectangle {
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Theme.border-strong;
-                        background: Theme.card;
+                    MenuCard {
 
                         kind-choices := ChoiceList {
                             items: MainState.new-kinds;
@@ -344,11 +340,7 @@ export component MainPage inherits Rectangle {
                                     height: add-choices.preferred-height;
                                     forward-focus: add-choices;
 
-                                    Rectangle {
-                                        border-radius: 8px;
-                                        border-width: 1px;
-                                        border-color: Theme.border-strong;
-                                        background: Theme.card;
+                                    MenuCard {
 
                                         add-choices := ChoiceList {
                                             items: [

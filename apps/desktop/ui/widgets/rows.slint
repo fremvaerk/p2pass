@@ -3,7 +3,7 @@ import { FrontDialog } from "../join_confirm.slint";
 import { EntryItem, SidebarItem } from "../main_model.slint";
 import { IconButton } from "buttons.slint";
 import { Icon, Icons } from "icons.slint";
-import { ChoiceItem, ChoiceList } from "choice_list.slint";
+import { ChoiceItem, ChoiceList, MenuCard } from "choice_list.slint";
 import { ClippedText } from "clipped_text.slint";
 
 // The palette of the item tiles (spec C5): the bridge picks an index from a hash of the title.
@@ -207,11 +207,7 @@ export component SidebarRowView inherits Rectangle {
         forward-focus: menu-choices;
         close-policy: close-on-click-outside;
 
-        Rectangle {
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            background: Theme.card;
+        MenuCard {
 
             menu-choices := ChoiceList {
                 items: root.actions;

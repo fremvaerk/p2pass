@@ -23,11 +23,11 @@
 // Devices: per vault, in sidebar order, its name, then its member devices; this Mac has the label
 // "This Mac". Names come from other devices: plain text that elides. Read only.
 
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { FrontDialog } from "join_confirm.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { Icon, Icons } from "widgets/icons.slint";
-import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
+import { ChoiceItem, ChoiceList, MenuCard } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { Sheet } from "widgets/sheet.slint";
@@ -97,11 +97,40 @@ export global SettingsState {
     callback set-keep-running(bool);
 }
 
-// The heading of a part of a section.
+// Task 13 (spec 7.6): the head of a part of a section, drawn in upper case (12/600, tracked).
+// `label` is today's text and the accessible name.
 component PartTitle inherits Text {
-    color: Theme.text;
-    font-size: 13px;
+    in property <string> label;
+
+    text: root.label.to-uppercase();
+    color: Theme.secondary;
+    font-size: TypeScale.caption;
     font-weight: 600;
+    letter-spacing: TypeScale.section-tracking;
+    overflow: elide;
+    accessible-label: root.label;
+}
+
+// A group of rows: `card`, padding 16, radius 10, 1 px `border`.
+component Card inherits Rectangle {
+    in property <length> gap: 12px;
+
+    background: Theme.card;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: root.gap;
+
+        @children
+    }
+}
+
+// A part of a section: its head over its card.
+component Part inherits VerticalLayout {
+    spacing: 8px;
 }
 
 // A message under a field or a picker.
@@ -202,11 +231,7 @@ component AutoLockPicker inherits Rectangle {
         height: choices.preferred-height;
         forward-focus: choices;
 
-        Rectangle {
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            background: Theme.card;
+        MenuCard {
 
             choices := ChoiceList {
                 items: SettingsState.auto-lock-choices;
@@ -225,7 +250,8 @@ component AutoLockPicker inherits Rectangle {
     }
 }
 
-// Settings → General.
+// Settings → General: the parts are cards with an upper-case head (the first, the menu bar
+// switch, has none: its row says what it is).
 component GeneralSection inherits VerticalLayout {
     property <bool> busy: SettingsState.password-busy;
     // R125: a success empties the three fields.
@@ -240,221 +266,240 @@ component GeneralSection inherits VerticalLayout {
         SettingsState.change-password(current.text, new-password.text, confirm.text);
     }
 
-    spacing: 8px;
+    spacing: 18px;
 
-    HorizontalLayout {
-        spacing: 10px;
+    Card {
+        gap: 8px;
 
-        Text {
-            horizontal-stretch: 1;
-            text: "Keep running in the menu bar when the window closes";
-            color: Theme.text;
-            font-size: 13px;
-            vertical-alignment: center;
-            wrap: word-wrap;
-            // The switch carries the same label.
-            accessible-role: none;
+        HorizontalLayout {
+            spacing: 10px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: "Keep running in the menu bar when the window closes";
+                color: Theme.text;
+                font-size: TypeScale.body;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                // The switch carries the same label.
+                accessible-role: none;
+            }
+
+            Toggle {
+                label: "Keep running in the menu bar when the window closes";
+                checked: SettingsState.keep-running-on;
+                enabled: SettingsState.keep-running-enabled;
+                toggled(on) => {
+                    SettingsState.set-keep-running(on);
+                }
+            }
         }
 
-        Toggle {
-            label: "Keep running in the menu bar when the window closes";
-            checked: SettingsState.keep-running-on;
-            enabled: SettingsState.keep-running-enabled;
-            toggled(on) => {
-                SettingsState.set-keep-running(on);
+        if SettingsState.keep-running-error != "": Problem {
+            text: SettingsState.keep-running-error;
+        }
+    }
+
+    Part {
+        PartTitle {
+            label: "Auto-lock";
+        }
+
+        Card {
+            gap: 8px;
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Lock after";
+                    color: Theme.text;
+                    font-size: TypeScale.body;
+                    vertical-alignment: center;
+                    // The picker carries the same label.
+                    accessible-role: none;
+                }
+
+                AutoLockPicker {
+                    width: 180px;
+                }
+            }
+
+            Text {
+                text: "p2pass also locks when the Mac goes to sleep.";
+                color: Theme.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            if SettingsState.auto-lock-error != "": Problem {
+                text: SettingsState.auto-lock-error;
             }
         }
     }
 
-    if SettingsState.keep-running-error != "": Problem {
-        text: SettingsState.keep-running-error;
-    }
-
-    Rectangle {
-        height: 8px;
-    }
-
-    PartTitle {
-        text: "Auto-lock";
-    }
-
-    HorizontalLayout {
-        spacing: 10px;
-        alignment: start;
-
-        Text {
-            text: "Lock after";
-            color: Theme.text;
-            font-size: 13px;
-            vertical-alignment: center;
-            // The picker carries the same label.
-            accessible-role: none;
+    Part {
+        PartTitle {
+            label: "Touch ID";
         }
 
-        AutoLockPicker {
-            width: 180px;
-        }
-    }
+        Card {
+            gap: 8px;
 
-    Text {
-        text: "p2pass also locks when the Mac goes to sleep.";
-        color: Theme.secondary;
-        font-size: 12px;
-        wrap: word-wrap;
-    }
+            HorizontalLayout {
+                spacing: 10px;
 
-    if SettingsState.auto-lock-error != "": Problem {
-        text: SettingsState.auto-lock-error;
-    }
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Unlock with Touch ID";
+                    color: Theme.text;
+                    font-size: TypeScale.body;
+                    vertical-alignment: center;
+                    // The switch carries the same label.
+                    accessible-role: none;
+                }
 
-    Rectangle {
-        height: 8px;
-    }
+                Toggle {
+                    label: "Unlock with Touch ID";
+                    checked: SettingsState.touch-id-on;
+                    enabled: SettingsState.touch-id-enabled;
+                    toggled(on) => {
+                        SettingsState.set-touch-id(on);
+                    }
+                }
+            }
 
-    PartTitle {
-        text: "Touch ID";
-    }
+            if SettingsState.touch-id-line != "": Text {
+                text: SettingsState.touch-id-line;
+                color: Theme.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
 
-    HorizontalLayout {
-        spacing: 10px;
-
-        Text {
-            horizontal-stretch: 1;
-            text: "Unlock with Touch ID";
-            color: Theme.text;
-            font-size: 13px;
-            vertical-alignment: center;
-            // The switch carries the same label.
-            accessible-role: none;
-        }
-
-        Toggle {
-            label: "Unlock with Touch ID";
-            checked: SettingsState.touch-id-on;
-            enabled: SettingsState.touch-id-enabled;
-            toggled(on) => {
-                SettingsState.set-touch-id(on);
+            if SettingsState.touch-id-error != "": Problem {
+                text: SettingsState.touch-id-error;
             }
         }
     }
 
-    if SettingsState.touch-id-line != "": Text {
-        text: SettingsState.touch-id-line;
-        color: Theme.secondary;
-        font-size: 12px;
-        wrap: word-wrap;
-    }
-
-    if SettingsState.touch-id-error != "": Problem {
-        text: SettingsState.touch-id-error;
-    }
-
-    Rectangle {
-        height: 8px;
-    }
-
-    PartTitle {
-        text: "Change master password";
-    }
-
-    current := PasswordField {
-        label: "Current master password";
-        enabled: !root.busy;
-        has-error: SettingsState.current-error != "";
-        accepted => {
-            new-password.focus();
+    Part {
+        PartTitle {
+            label: "Change master password";
         }
-    }
 
-    if SettingsState.current-error != "": Problem {
-        text: SettingsState.current-error;
-    }
+        Card {
+            gap: 8px;
 
-    new-password := PasswordField {
-        label: "New master password";
-        enabled: !root.busy;
-        has-error: SettingsState.new-error != "";
-        accepted => {
-            confirm.focus();
-        }
-    }
+            current := PasswordField {
+                label: "Current master password";
+                enabled: !root.busy;
+                has-error: SettingsState.current-error != "";
+                accepted => {
+                    new-password.focus();
+                }
+            }
 
-    if SettingsState.new-error != "": Problem {
-        text: SettingsState.new-error;
-    }
+            if SettingsState.current-error != "": Problem {
+                text: SettingsState.current-error;
+            }
 
-    confirm := PasswordField {
-        label: "Confirm new master password";
-        enabled: !root.busy;
-        has-error: SettingsState.confirm-error != "";
-        accepted => {
-            root.submit();
-        }
-    }
+            new-password := PasswordField {
+                label: "New master password";
+                enabled: !root.busy;
+                has-error: SettingsState.new-error != "";
+                accepted => {
+                    confirm.focus();
+                }
+            }
 
-    if SettingsState.confirm-error != "": Problem {
-        text: SettingsState.confirm-error;
-    }
+            if SettingsState.new-error != "": Problem {
+                text: SettingsState.new-error;
+            }
 
-    if SettingsState.password-done != "": Text {
-        text: SettingsState.password-done;
-        color: Theme.accent-text;
-        font-size: 12px;
-        wrap: word-wrap;
-    }
+            confirm := PasswordField {
+                label: "Confirm new master password";
+                enabled: !root.busy;
+                has-error: SettingsState.confirm-error != "";
+                accepted => {
+                    root.submit();
+                }
+            }
 
-    if SettingsState.password-failure != "": Problem {
-        text: SettingsState.password-failure;
-    }
+            if SettingsState.confirm-error != "": Problem {
+                text: SettingsState.confirm-error;
+            }
 
-    HorizontalLayout {
-        alignment: end;
+            if SettingsState.password-done != "": Text {
+                text: SettingsState.password-done;
+                color: Theme.accent-text;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
 
-        PrimaryButton {
-            width: 160px;
-            text: root.busy ? "Changing…" : "Change password";
-            secondary: true;
-            enabled: !root.busy;
-            clicked => {
-                root.submit();
+            if SettingsState.password-failure != "": Problem {
+                text: SettingsState.password-failure;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+
+                PrimaryButton {
+                    width: 160px;
+                    text: root.busy ? "Changing…" : "Change password";
+                    secondary: true;
+                    enabled: !root.busy;
+                    clicked => {
+                        root.submit();
+                    }
+                }
             }
         }
     }
 }
 
-// Settings → Devices.
+// Settings → Devices: one card; each vault's name is an upper-case head (today's text is its
+// accessible label), then its member devices.
 component DevicesSection inherits VerticalLayout {
-    spacing: 2px;
-
     if SettingsState.message != "": Text {
         text: SettingsState.message;
         color: Theme.secondary;
-        font-size: 13px;
+        font-size: TypeScale.body;
         wrap: word-wrap;
     }
 
-    for row in SettingsState.rows: Rectangle {
-        height: row.heading ? 30px : 26px;
+    if SettingsState.rows.length > 0: Card {
+        gap: 2px;
 
-        HorizontalLayout {
-            padding-left: row.heading ? 0px : 12px;
-            spacing: 8px;
+        for row[i] in SettingsState.rows: Rectangle {
+            height: row.heading ? (i > 0 ? 36px : 22px) : 26px;
 
-            ClippedText {
-                horizontal-stretch: 1;
-                min-width: 24px;
-                text: row.text;
-                text-color: row.heading ? Theme.secondary : Theme.text;
-                font-size: row.heading ? 12px : 13px;
-                font-weight: row.heading ? 600 : 400;
-            }
+            HorizontalLayout {
+                padding-left: row.heading ? 0px : 12px;
+                padding-top: row.heading && i > 0 ? 12px : 0px;
+                spacing: 8px;
 
-            if row.detail != "": Text {
-                text: row.detail;
-                color: Theme.secondary;
-                font-size: 12px;
-                vertical-alignment: center;
-                min-width: self.preferred-width;
+                if row.heading: PartTitle {
+                    horizontal-stretch: 1;
+                    label: row.text;
+                    vertical-alignment: center;
+                }
+
+                if !row.heading: ClippedText {
+                    horizontal-stretch: 1;
+                    min-width: 24px;
+                    text: row.text;
+                    text-color: Theme.text;
+                    font-size: TypeScale.body;
+                }
+
+                if !row.heading && row.detail != "": Text {
+                    text: row.detail;
+                    color: Theme.secondary;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    min-width: self.preferred-width;
+                }
             }
         }
     }
@@ -462,7 +507,8 @@ component DevicesSection inherits VerticalLayout {
 
 export component SettingsSheet inherits Sheet {
     title: "Settings";
-    card-width: 620px;
+    // Task 13: the 200 px navigation, a 28 px gap and the content (spec 7.6).
+    card-width: 800px;
     confirm-text: "Done";
     // R58: no close while the master password changes.
     confirm-enabled: !SettingsState.password-busy;
@@ -477,20 +523,26 @@ export component SettingsSheet inherits Sheet {
     }
 
     HorizontalLayout {
-        spacing: 16px;
+        spacing: 28px;
 
+        // The navigation: 200 px, rows 180 wide (padding 10), 16 px icons in `accent`.
         Rectangle {
-            width: 150px;
-            border-radius: 8px;
+            width: 200px;
+            border-radius: 10px;
             background: Theme.sidebar;
 
             VerticalLayout {
                 alignment: start;
+                padding: 10px;
 
                 ChoiceList {
                     items: SettingsState.sections;
+                    icons: [Icons.general, Icons.devices];
                     radio: true;
                     checked: SettingsState.section;
+                    row-height: 34px;
+                    row-gap: 4px;
+                    inset: 0px;
                     chosen(i) => {
                         SettingsState.select-section(i);
                     }
@@ -501,9 +553,19 @@ export component SettingsSheet inherits Sheet {
             }
         }
 
+        // The content: the section's name as the H1 (20/600; no description), gap 18. The sheet
+        // already pads the card by 28, so only the 28 px beside the navigation is added.
         VerticalLayout {
             horizontal-stretch: 1;
             alignment: start;
+            spacing: 18px;
+
+            Text {
+                text: SettingsState.section >= 0 && SettingsState.section < SettingsState.sections.length ? SettingsState.sections[SettingsState.section].label : "";
+                color: Theme.text;
+                font-size: TypeScale.title;
+                font-weight: 600;
+            }
 
             if SettingsState.general-shown: GeneralSection { }
 

@@ -2,7 +2,7 @@
 // "Move to vault…". Layout, styling and bindings only: `MainState` comes from the controller
 // (`bridge::render_main`), and no `changed` handler here calls back into Rust (Task 3 m7).
 
-import { Theme } from "theme.slint";
+import { Theme, TypeScale } from "theme.slint";
 import { MainState } from "main_model.slint";
 import { ChoiceList } from "widgets/choice_list.slint";
 import { Sheet } from "widgets/sheet.slint";
@@ -68,9 +68,10 @@ export component MoveToVaultSheet inherits Sheet {
 
     Text {
         text: MainState.move-text;
-        color: Theme.text;
-        font-size: 13px;
+        color: Theme.secondary;
+        font-size: TypeScale.body;
         wrap: word-wrap;
+        line-height-factor: TypeScale.paragraph;
     }
 
     // Task 8 review m11: the look of the Folder picker's menu (`edit.slint`): its border, its
