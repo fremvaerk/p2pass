@@ -485,6 +485,14 @@ fn main() {
         generator_keeps_the_tab_order,
     );
     check(
+        "generator_slider_maps_pointer_like_cupertino",
+        generator_slider_maps_pointer_like_cupertino,
+    );
+    check(
+        "narrow_generator_keeps_its_row_in_the_card",
+        narrow_generator_keeps_its_row_in_the_card,
+    );
+    check(
         "edit_form_keeps_typing_across_renders",
         edit_form_keeps_typing_across_renders,
     );
@@ -2756,6 +2764,144 @@ fn generator_keeps_the_tab_order() -> Result<String, String> {
         return Err(format!("the sets and Use are not in order: {stops:?}"));
     }
     Ok(" (Close, Regenerate, Length, a–z, A–Z, 0–9, !#$%, Use)".into())
+}
+
+/// §7.5: the generator's slider maps the pointer as the Cupertino one of Slint 1.18.1
+/// (`common/slider-base.slint`): a press off the thumb sets `mouse-x * (max - min) / width + min`
+/// (the whole width, not the rail), a drag adds `dx * (max - min) / (width - thumb)` to the value
+/// at the press. Length is 4..128, 20 now (thumb 16 px wide). The controller gets the rounded value.
+fn generator_slider_maps_pointer_like_cupertino() -> Result<String, String> {
+    let (min, max) = (4.0_f32, 128.0_f32);
+    let make = || {
+        let app = shown_window(Page::Main);
+        bridge::render_main(&app, &with_detail(4, login_detail()));
+        bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
+        let lengths = Rc::new(RefCell::new(Vec::<i32>::new()));
+        app.global::<EditState>().on_generate({
+            let lengths = Rc::clone(&lengths);
+            move |o| lengths.borrow_mut().push(o.length)
+        });
+        settle();
+        (app, lengths)
+    };
+    let slider = |app: &AppWindow| -> Result<ElementHandle, String> {
+        let found: Vec<_> = ElementHandle::find_by_accessible_label(app, "Length")
+            .filter(|e| e.accessible_role() == Some(AccessibleRole::Slider))
+            .collect();
+        match found.as_slice() {
+            [s] => Ok(s.clone()),
+            _ => Err(format!("{} sliders are labelled Length", found.len())),
+        }
+    };
+    let button = PointerEventButton::Left;
+    let mut seen = Vec::new();
+    for fraction in [0.25_f32, 0.5, 0.9] {
+        let (app, lengths) = make();
+        let s = slider(&app)?;
+        let (at, size) = (s.absolute_position(), s.size());
+        let mx = size.width * fraction;
+        let position = LogicalPosition::new(at.x + mx, at.y + size.height / 2.0);
+        let window = app.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle();
+        let want = (mx * (max - min) / size.width + min).round() as i32;
+        let got = lengths.borrow().clone();
+        if got != [want] {
+            return Err(format!(
+                "a click at {fraction} of the width gave {got:?}, want [{want}]"
+            ));
+        }
+        seen.push(want);
+        let _ = app.hide();
+    }
+    // A drag from the thumb (value 20): dx * range / (width - 16) on top of 20.
+    let (app, lengths) = make();
+    let s = slider(&app)?;
+    let (at, size) = (s.absolute_position(), s.size());
+    let thumb_x = (size.width - 16.0) * (20.0 - min) / (max - min) + 8.0;
+    let dx = size.width * 0.4;
+    let y = at.y + size.height / 2.0;
+    let window = app.window();
+    let from = LogicalPosition::new(at.x + thumb_x, y);
+    let to = LogicalPosition::new(at.x + thumb_x + dx, y);
+    window.dispatch_event(WindowEvent::PointerMoved { position: from });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: from,
+        button,
+    });
+    for step in 1..=4 {
+        let position = LogicalPosition::new(at.x + thumb_x + dx * step as f32 / 4.0, y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        settle();
+    }
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: to,
+        button,
+    });
+    settle();
+    let want = (20.0 + dx * (max - min) / (size.width - 16.0)).round() as i32;
+    let got = lengths.borrow().last().copied();
+    if got != Some(want) {
+        return Err(format!("a drag of {dx} px gave {got:?}, want {want}"));
+    }
+    let _ = app.hide();
+    Ok(format!(
+        " (clicks at 25, 50, 90 % gave {seen:?}; a drag gave {want})"
+    ))
+}
+
+/// C12: at the minimum window (860x520) the generator card keeps its Characters / Words segments
+/// and "Close" inside the card, and the card inside the window with the 20 px form margin, in both
+/// modes.
+fn narrow_generator_keeps_its_row_in_the_card() -> Result<String, String> {
+    let (width, height) = (860.0_f32, 520.0_f32);
+    let mut report = Vec::new();
+    for passphrase in [false, true] {
+        let app = sized_window(Page::Main, width, height);
+        bridge::render_main(&app, &with_detail(4, login_detail()));
+        let mut form = login_form_with_generator();
+        if let Some(g) = form.generator.as_mut() {
+            g.options.passphrase = passphrase;
+        }
+        bridge::render_edit(&app, Some(&form), None, None);
+        settle();
+        // The card starts below the window's fold: the wheel brings its first row into view.
+        app.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(600.0, 300.0),
+            delta_x: 0.0,
+            delta_y: -230.0,
+        });
+        settle();
+        let mode = if passphrase { "Words" } else { "Characters" };
+        let card = ElementHandle::find_by_accessible_label(&app, "Password generator")
+            .find(|e| e.accessible_role() == Some(AccessibleRole::Groupbox))
+            .ok_or("no generator card")?;
+        let (c, cs) = (card.absolute_position(), card.size());
+        if c.x + cs.width > width - 20.0 {
+            return Err(format!(
+                "{mode}: the card ends at {} of {width}",
+                c.x + cs.width
+            ));
+        }
+        for label in ["Characters", "Words", "Close"] {
+            let b = one_button(&app, label)?;
+            let (at, size) = (b.absolute_position(), b.size());
+            if at.x < c.x || at.x + size.width > c.x + cs.width - 18.0 + 0.5 {
+                return Err(format!(
+                    "{mode}: {label:?} spans {}..{} in a card {}..{}",
+                    at.x,
+                    at.x + size.width,
+                    c.x,
+                    c.x + cs.width
+                ));
+            }
+        }
+        report.push(format!("{mode}: card {:.0}..{:.0}", c.x, c.x + cs.width));
+        let _ = app.hide();
+    }
+    Ok(format!(" ({})", report.join("; ")))
 }
 
 /// The bridge writes a form's fields once (its number): a render of the same form, as after any

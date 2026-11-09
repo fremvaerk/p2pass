@@ -119,10 +119,10 @@ export component Slider inherits Rectangle {
             if event.button != PointerEventButton.left || event.kind != PointerEventKind.down {
                 return;
             }
-            // A press off the thumb jumps there; the drag then moves from this value.
+            // A press off the thumb jumps to mouse-x / width of the range (as Cupertino); the drag then moves from this value.
             let on-thumb = self.mouse-x >= thumb.x && self.mouse-x <= thumb.x + thumb.width;
             if !on-thumb {
-                root.set-value(root.size-to-value(self.mouse-x - thumb.width / 2, root.width - thumb.width) + root.minimum);
+                root.set-value(root.size-to-value(self.mouse-x, root.width) + root.minimum);
             }
             self.pressed-value = root.value;
             keys.focus();
