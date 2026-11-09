@@ -35,6 +35,8 @@ export component ItemTile inherits Rectangle {
     in property <string> letter;
     in property <length> size: 32px;
     in property <length> radius: 8px;
+    // The letter: 14px on the 32px tile of a list row; the detail's 52px tile sets 22px.
+    in property <length> letter-size: root.size * 0.4375;
 
     width: root.size;
     height: root.size;
@@ -44,8 +46,7 @@ export component ItemTile inherits Rectangle {
     Text {
         text: root.letter;
         color: #FFFFFF;
-        // 14px on the 32px tile of a list row, 22px on the 52px tile of the detail.
-        font-size: root.size * 0.4375;
+        font-size: root.letter-size;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;

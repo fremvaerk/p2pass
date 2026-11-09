@@ -11,8 +11,9 @@
 import { Theme, TypeScale } from "theme.slint";
 import { FrontDialog } from "join_confirm.slint";
 import { MainState } from "main_model.slint";
-import { PrimaryButton, RowButton } from "widgets/buttons.slint";
+import { IconButton, PrimaryButton, RowButton } from "widgets/buttons.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
+import { Icon, Icons } from "widgets/icons.slint";
 import { ItemTile } from "widgets/rows.slint";
 
 // One field of the detail (`controller::FieldRow`). `field` names it for reveal and copy.
@@ -75,10 +76,10 @@ export global DetailState {
     callback totp-tick();
 }
 
-// One field: its label over its value, and the Show / Copy buttons.
+// One field: its label over its value, and the Show / Copy buttons (Task 8: 30 px icon buttons).
+// The row paints `card` over the lines of its card (`DetailCard`).
 component FieldRowView inherits Rectangle {
     in property <FieldItem> item;
-    in property <bool> last;
 
     property <bool> revealed: root.item.concealed && DetailState.revealed-field == root.item.field;
     property <bool> code: root.item.is-code;
@@ -89,103 +90,258 @@ component FieldRowView inherits Rectangle {
     property <bool> mono: root.item.concealed || root.item.is-code || root.item.wrap-anywhere
         || (DetailState.kind == 7 && root.item.field != "notes" && !root.item.file);
 
-    VerticalLayout {
-        HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 8px;
-            padding-top: 8px;
-            padding-bottom: 8px;
-            spacing: 6px;
+    background: Theme.card;
 
-            VerticalLayout {
-                horizontal-stretch: 1;
-                alignment: center;
-                spacing: 2px;
+    // The line above the row; the card hides the one above its first row.
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.divider;
+    }
 
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        // 1 px more on top: the row's `divider` line.
+        padding-top: 13px;
+        padding-bottom: 12px;
+        spacing: 10px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            Text {
+                text: root.item.label.to-uppercase();
+                color: Theme.secondary;
+                font-size: TypeScale.small;
+                letter-spacing: TypeScale.small-tracking;
+                // The text is drawn in upper case; the name stays the row's label.
+                accessible-label: root.item.label;
+            }
+
+            if root.code: HorizontalLayout {
+                spacing: 10px;
                 Text {
-                    text: root.item.label;
+                    text: DetailState.totp-code;
+                    color: Theme.accent-text;
+                    font-family: TypeScale.mono;
+                    font-size: TypeScale.code;
+                    font-weight: 600;
+                    letter-spacing: TypeScale.code-tracking;
+                }
+                Text {
+                    text: DetailState.totp-left;
                     color: Theme.secondary;
-                    font-size: 11px;
+                    font-size: TypeScale.caption;
+                    vertical-alignment: center;
                 }
-
-                if root.code: HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: DetailState.totp-code;
-                        color: Theme.text;
-                        font-family: TypeScale.mono;
-                        font-size: 15px;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: DetailState.totp-left;
-                        color: Theme.secondary;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                    }
-                    Rectangle {
-                        horizontal-stretch: 1;
-                    }
-                }
-
-                if !root.code && (root.item.multiline || root.revealed): Text {
-                    text: root.revealed ? DetailState.revealed-value : root.item.value;
-                    color: Theme.text;
-                    font-family: root.mono ? TypeScale.mono : "";
-                    font-size: 13px;
-                    wrap: root.item.wrap-anywhere ? char-wrap : word-wrap;
-                }
-
-                if !root.code && !root.item.multiline && !root.revealed: ClippedText {
-                    min-width: 24px;
-                    text: root.item.value;
-                    text-color: Theme.text;
-                    font-family: root.mono ? TypeScale.mono : "";
-                    font-size: 13px;
+                Rectangle {
+                    horizontal-stretch: 1;
                 }
             }
 
-            if root.item.concealed: VerticalLayout {
-                alignment: center;
-                RowButton {
-                    text: root.revealed ? "Hide" : "Show";
-                    label: (root.revealed ? "Hide " : "Show ") + root.item.label;
-                    clicked => {
-                        if root.revealed {
-                            DetailState.hide();
-                        } else {
-                            DetailState.reveal(root.item.field);
-                        }
-                    }
-                }
+            // The width is fixed from the row's: a layout gives a wrapped text no height for
+            // its width, so the text would be cut off at its first line's height.
+            if !root.code && (root.item.multiline || root.revealed): Text {
+                width: max(24px, root.width - 32px
+                    - (root.item.concealed ? 40px : 0px) - (root.item.copyable ? 40px : 0px));
+                text: root.revealed ? DetailState.revealed-value : root.item.value;
+                color: Theme.text;
+                font-family: root.mono ? TypeScale.mono : "";
+                font-size: TypeScale.value;
+                wrap: root.item.wrap-anywhere ? char-wrap : word-wrap;
             }
 
-            if root.item.copyable: VerticalLayout {
-                alignment: center;
-                RowButton {
-                    text: "Copy";
-                    label: "Copy " + root.item.label;
-                    clicked => {
-                        DetailState.copy(root.item.field);
-                    }
-                }
+            if !root.code && !root.item.multiline && !root.revealed: ClippedText {
+                min-width: 24px;
+                text: root.item.value;
+                text-color: Theme.text;
+                font-family: root.mono ? TypeScale.mono : "";
+                font-size: TypeScale.value;
             }
+        }
 
-            if root.item.file: VerticalLayout {
-                alignment: center;
-                RowButton {
-                    text: "Save to file…";
-                    label: "Save " + root.item.label + " to file";
-                    clicked => {
-                        DetailState.save-file(root.item.field, root.item.label);
+        if root.item.concealed: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: root.revealed ? Icons.eye-off : Icons.eye;
+                label: (root.revealed ? "Hide " : "Show ") + root.item.label;
+                size: 30px;
+                icon-size: 16px;
+                radius: 7px;
+                clicked => {
+                    if root.revealed {
+                        DetailState.hide();
+                    } else {
+                        DetailState.reveal(root.item.field);
                     }
                 }
             }
         }
 
-        if !root.last: Rectangle {
+        if root.item.copyable: VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.copy;
+                label: "Copy " + root.item.label;
+                size: 30px;
+                icon-size: 16px;
+                radius: 7px;
+                clicked => {
+                    DetailState.copy(root.item.field);
+                }
+            }
+        }
+
+        if root.item.file: VerticalLayout {
+            alignment: center;
+            RowButton {
+                text: "Save to file…";
+                label: "Save " + root.item.label + " to file";
+                clicked => {
+                    DetailState.save-file(root.item.field, root.item.label);
+                }
+            }
+        }
+    }
+}
+
+// One card of rows (§7.6): `group` 0 the main card (every row that is in no other card),
+// 1 the websites (`url:*`), 2 the notes. Each row draws a `divider` line on top; a strip of the
+// card's colour over the first row hides its line. A card without rows is not drawn and adds
+// no gap.
+component DetailCard inherits VerticalLayout {
+    in property <int> group;
+
+    property <bool> has-rows: lines.preferred-height > 2px;
+
+    pure function member(field: string) -> bool {
+        if (root.group == 1) {
+            return field.starts-with("url:");
+        }
+        if (root.group == 2) {
+            return field == "notes";
+        }
+        return !field.starts-with("url:") && field != "notes";
+    }
+
+    padding-bottom: root.has-rows ? 18px : 0px;
+
+    Rectangle {
+        visible: root.has-rows;
+        max-height: root.has-rows ? 100000px : 0px;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.border;
+        background: Theme.card;
+        clip: true;
+
+        lines := VerticalLayout {
+            padding: 1px;
+
+            for row in DetailState.rows: VerticalLayout {
+                if root.member(row.field): FieldRowView {
+                    item: row;
+                }
+            }
+        }
+
+        // The line over the first row (it is 1 px below the top, inside the border).
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
             height: 1px;
-            background: Theme.border;
+            background: Theme.card;
+        }
+    }
+}
+
+// The header's tile, title and subtitle.
+component DetailTitle inherits HorizontalLayout {
+    spacing: 14px;
+
+    VerticalLayout {
+        alignment: center;
+        ItemTile {
+            colour: DetailState.tile;
+            letter: DetailState.letter;
+            size: 52px;
+            radius: 12px;
+            letter-size: 22px;
+        }
+    }
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 3px;
+
+        ClippedText {
+            min-width: 24px;
+            text: DetailState.title;
+            text-color: Theme.text;
+            font-size: TypeScale.title-large;
+            font-weight: 600;
+        }
+
+        ClippedText {
+            min-width: 24px;
+            text: DetailState.subtitle;
+            text-color: Theme.secondary;
+            font-size: TypeScale.caption;
+        }
+    }
+}
+
+// Edit, Move to vault… and Delete (C2): buttons, with the show and enable rules of before.
+component DetailActions inherits HorizontalLayout {
+    in property <bool> at-end: true;
+
+    spacing: 8px;
+    alignment: root.at-end ? end : start;
+
+    if DetailState.can-edit: PrimaryButton {
+        height: 30px;
+        text: "Edit";
+        secondary: true;
+        enabled: !DetailState.moving;
+        clicked => {
+            DetailState.edit();
+        }
+    }
+
+    if DetailState.can-move: PrimaryButton {
+        height: 30px;
+        text: "Move to vault…";
+        secondary: true;
+        enabled: !DetailState.moving;
+        // R86: the picker that this button opened closed with Cancel or Escape:
+        // the keyboard comes back here (Slint only, no Rust callback). A chosen
+        // target opens the confirmation instead, which takes the keyboard.
+        // R113: not while a join request or the no-ack message shows: the dialog
+        // keeps the keyboard.
+        property <bool> picker-open: MainState.move-open;
+        changed picker-open => {
+            if !self.picker-open && !MainState.confirm-open && !FrontDialog.shown {
+                self.focus();
+            }
+        }
+        clicked => {
+            DetailState.move-to-vault();
+        }
+    }
+
+    // Also for an item that could not be read (R11): it can still go.
+    PrimaryButton {
+        height: 30px;
+        text: "Delete";
+        secondary: true;
+        enabled: !DetailState.moving;
+        clicked => {
+            DetailState.delete();
         }
     }
 }
@@ -216,114 +372,64 @@ export component DetailPane inherits Rectangle {
         content-height: max(self.height, column.preferred-height);
 
         column := VerticalLayout {
+            // C12: under 480 px the side padding is 20 px and the buttons go under the title.
+            property <bool> narrow: pane.width < 480px;
+
             width: pane.width;
             alignment: start;
-            padding: 24px;
-            spacing: 16px;
+            padding-left: column.narrow ? 20px : 36px;
+            padding-right: column.narrow ? 20px : 36px;
+            padding-top: 28px;
+            padding-bottom: 28px;
+            spacing: 18px;
 
             // The header: tile, title, kind and folder; Edit, Move to vault… and Delete.
-            HorizontalLayout {
-                spacing: 12px;
-
-                VerticalLayout {
-                    alignment: center;
-                    ItemTile {
-                        colour: DetailState.tile;
-                        letter: DetailState.letter;
-                        size: 52px;
-                        radius: 12px;
-                    }
-                }
-
-                VerticalLayout {
+            if !column.narrow: HorizontalLayout {
+                spacing: 14px;
+                DetailTitle {
                     horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 2px;
-
-                    ClippedText {
-                        min-width: 24px;
-                        text: DetailState.title;
-                        text-color: Theme.text;
-                        font-size: 20px;
-                        font-weight: 600;
-                    }
-
-                    ClippedText {
-                        min-width: 24px;
-                        text: DetailState.subtitle;
-                        text-color: Theme.secondary;
-                        font-size: 12px;
-                    }
                 }
-
-                if DetailState.can-edit: VerticalLayout {
-                    alignment: center;
-                    PrimaryButton {
-                        width: 72px;
-                        text: "Edit";
-                        secondary: true;
-                        enabled: !DetailState.moving;
-                        clicked => {
-                            DetailState.edit();
-                        }
-                    }
-                }
-
-                if DetailState.can-move: VerticalLayout {
-                    alignment: center;
-                    PrimaryButton {
-                        width: 128px;
-                        text: "Move to vault…";
-                        secondary: true;
-                        enabled: !DetailState.moving;
-                        // R86: the picker that this button opened closed with Cancel or Escape:
-                        // the keyboard comes back here (Slint only, no Rust callback). A chosen
-                        // target opens the confirmation instead, which takes the keyboard.
-                        // R113: not while a join request or the no-ack message shows: the dialog
-                        // keeps the keyboard.
-                        property <bool> picker-open: MainState.move-open;
-                        changed picker-open => {
-                            if !self.picker-open && !MainState.confirm-open && !FrontDialog.shown {
-                                self.focus();
-                            }
-                        }
-                        clicked => {
-                            DetailState.move-to-vault();
-                        }
-                    }
-                }
-
-                // Also for an item that could not be read (R11): it can still go.
                 VerticalLayout {
                     alignment: center;
-                    PrimaryButton {
-                        width: 72px;
-                        text: "Delete";
-                        secondary: true;
-                        enabled: !DetailState.moving;
-                        clicked => {
-                            DetailState.delete();
-                        }
-                    }
+                    DetailActions {}
+                }
+            }
+
+            if column.narrow: VerticalLayout {
+                spacing: 14px;
+                DetailTitle {}
+                DetailActions {
+                    at-end: false;
                 }
             }
 
             // §4.4, SQ27: a parallel edit on another device was lost here.
             if DetailState.lost-version != "": Rectangle {
-                border-radius: 8px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.warning-border;
                 background: Theme.warning-bg;
                 accessible-role: groupbox;
                 accessible-label: DetailState.lost-version;
 
                 HorizontalLayout {
                     padding: 12px;
-                    spacing: 12px;
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Icon {
+                            commands: Icons.warning;
+                            size: 16px;
+                            tint: Theme.warning-text;
+                        }
+                    }
 
                     Text {
                         horizontal-stretch: 1;
                         text: DetailState.lost-version;
                         color: Theme.warning-text;
-                        font-size: 12px;
+                        font-size: TypeScale.caption;
                         wrap: word-wrap;
                         vertical-alignment: center;
                     }
@@ -331,7 +437,7 @@ export component DetailPane inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         PrimaryButton {
-                            width: 88px;
+                            height: 30px;
                             text: "Dismiss";
                             secondary: true;
                             clicked => {
@@ -349,24 +455,24 @@ export component DetailPane inherits Rectangle {
                 wrap: word-wrap;
             }
 
-            if DetailState.rows.length > 0: Rectangle {
-                border-radius: 10px;
-                border-width: 1px;
-                border-color: Theme.border;
-                background: Theme.card;
-
-                VerticalLayout {
-                    for row[i] in DetailState.rows: FieldRowView {
-                        item: row;
-                        last: i == DetailState.rows.length - 1;
-                    }
+            // Three cards by the key of the row; one without rows is not drawn.
+            VerticalLayout {
+                spacing: 0px;
+                DetailCard {
+                    group: 0;
+                }
+                DetailCard {
+                    group: 1;
+                }
+                DetailCard {
+                    group: 2;
                 }
             }
 
             if DetailState.confirm-line != "": Text {
                 text: DetailState.confirm-line;
                 color: Theme.secondary;
-                font-size: 12px;
+                font-size: TypeScale.caption;
                 wrap: word-wrap;
             }
         }

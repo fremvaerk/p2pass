@@ -201,6 +201,10 @@ fn main() {
     snapshot("detail-login", |app| {
         show_main(app, &with_detail(4, login_detail()))
     });
+    // Task 8 (C12): the detail at the minimum window; the header buttons go under the title.
+    snapshot_sized("detail-login-narrow", 860.0, 520.0, |app| {
+        show_main(app, &with_detail(4, login_detail_movable()))
+    });
     snapshot("detail-login-revealed", |app| {
         show_main(app, &with_detail(4, login_detail()));
         bridge::render_revealed(app, Some(("password", REVEALED)));
@@ -330,6 +334,8 @@ fn main() {
     // with the text of a camera that is off (R110).
     snapshot_checked(
         "join-scan",
+        WIDTH,
+        HEIGHT,
         |app| {
             show_main(app, &two_vaults_vm());
             bridge::render_join(app, Some(&join_scan_vm(true, CAMERA_RUNNING)));
@@ -399,6 +405,10 @@ fn main() {
     check(
         "password_field_hides_text_from_accessibility",
         password_field_hides_text_from_accessibility,
+    );
+    check(
+        "narrow_detail_keeps_its_buttons_in_the_pane",
+        narrow_detail_keeps_its_buttons_in_the_pane,
     );
     check("text_cursor_is_visible", text_cursor_is_visible);
     check("password_field_refuses_copy", password_field_refuses_copy);
@@ -1516,6 +1526,14 @@ fn login_detail() -> DetailVm {
         confirm_on_use: None,
         can_move: false,
         moving: false,
+    }
+}
+
+/// `login_detail` with "Move to vault…" shown (R72): all three header buttons.
+fn login_detail_movable() -> DetailVm {
+    DetailVm {
+        can_move: true,
+        ..login_detail()
     }
 }
 
@@ -2652,6 +2670,43 @@ fn one_button(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
     }
 }
 
+/// C12: at the minimum window (860x520) the detail pane is about 306 px wide. "Edit", "Move to
+/// vault…" and "Delete" lie inside the window, do not overlap, and sit below the detail title.
+fn narrow_detail_keeps_its_buttons_in_the_pane() -> Result<String, String> {
+    let (width, height) = (860.0, 520.0);
+    let app = sized_window(Page::Main, width, height);
+    bridge::render_main(&app, &with_detail(4, login_detail_movable()));
+    settle();
+    // The list row carries the title too: the header title is the one furthest to the right.
+    let title = ElementHandle::find_by_accessible_label(&app, "GitHub")
+        .max_by(|a, b| a.absolute_position().x.total_cmp(&b.absolute_position().x))
+        .ok_or("no element is labelled \"GitHub\"")?;
+    let title_bottom = title.absolute_position().y + title.size().height;
+    let mut boxes = Vec::new();
+    for label in ["Edit", "Move to vault…", "Delete"] {
+        let button = one_button(&app, label)?;
+        let (at, size) = (button.absolute_position(), button.size());
+        if at.x < 0.0 || at.y < 0.0 || at.x + size.width > width || at.y + size.height > height {
+            return Err(format!("{label:?} is outside the window: {at:?}, {size:?}"));
+        }
+        if at.y < title_bottom {
+            return Err(format!(
+                "{label:?} (top {}) is not below the title (bottom {title_bottom})",
+                at.y
+            ));
+        }
+        boxes.push((label, at.x, at.y, at.x + size.width, at.y + size.height));
+    }
+    for (i, a) in boxes.iter().enumerate() {
+        for b in &boxes[i + 1..] {
+            if a.1 < b.3 && b.1 < a.3 && a.2 < b.4 && b.2 < a.4 {
+                return Err(format!("{:?} and {:?} overlap", a.0, b.0));
+            }
+        }
+    }
+    Ok("the three header buttons lie inside the window, apart, below the title".into())
+}
+
 /// Each new control of Task 6 calls its callback with the right argument: a list row, the
 /// row buttons (Show, Hide, Copy), Edit, Delete, Dismiss, and the new-item menu.
 fn actions_reach_their_callbacks() -> Result<String, String> {
@@ -3484,6 +3539,15 @@ fn shown_window(page: Page) -> AppWindow {
     app.set_page(page);
     app.invoke_set_dark(false);
     app.show().expect("show the headless window");
+    settle();
+    app
+}
+
+/// `shown_window` at the logical size `width` x `height`.
+fn sized_window(page: Page, width: f32, height: f32) -> AppWindow {
+    let app = shown_window(page);
+    app.window()
+        .set_size(slint::LogicalSize::new(width, height));
     settle();
     app
 }
@@ -7107,6 +7171,11 @@ fn snapshot(name: &str, setup: impl FnOnce(&AppWindow)) {
     snapshot_with(name, setup, |_| Ok(()));
 }
 
+/// `snapshot` at the logical size `width` x `height` (the goldens of the minimum window).
+fn snapshot_sized(name: &str, width: f32, height: f32, setup: impl FnOnce(&AppWindow)) {
+    snapshot_checked(name, width, height, setup, |_| Ok(()), |_, _| Ok(()));
+}
+
 /// `snapshot`, with `shown` run once after the window is shown (for input: clicks, typing). An
 /// `Err` of `shown` fails both variants.
 fn snapshot_with(
@@ -7114,13 +7183,15 @@ fn snapshot_with(
     setup: impl FnOnce(&AppWindow),
     shown: impl FnOnce(&AppWindow) -> Result<(), String>,
 ) {
-    snapshot_checked(name, setup, shown, |_, _| Ok(()));
+    snapshot_checked(name, WIDTH, HEIGHT, setup, shown, |_, _| Ok(()));
 }
 
 /// `snapshot_with`, and `content` checks each variant's shot before it is compared with (or, in
 /// update mode, written as) its golden (R117: a golden must show what the case draws).
 fn snapshot_checked(
     name: &str,
+    width: f32,
+    height: f32,
     setup: impl FnOnce(&AppWindow),
     shown: impl FnOnce(&AppWindow) -> Result<(), String>,
     content: impl Fn(&AppWindow, &SharedPixelBuffer<Rgba8Pixel>) -> Result<(), String>,
@@ -7135,7 +7206,7 @@ fn snapshot_checked(
             scale_factor: SCALE,
         });
     app.window()
-        .set_size(slint::LogicalSize::new(WIDTH, HEIGHT));
+        .set_size(slint::LogicalSize::new(width, height));
     setup(&app);
     app.invoke_set_dark(false);
     app.show().expect("show the headless window");
@@ -7156,7 +7227,7 @@ fn snapshot_checked(
             .map_err(|e| format!("take_snapshot failed: {e}"))
             .and_then(|shot| {
                 content(&app, &shot)?;
-                compare(&file, &shot)
+                compare(&file, &shot, (width, height))
             });
         record(&file, outcome);
     }
@@ -7222,9 +7293,13 @@ fn differing_pixels(expected: &[u8], actual: &[u8]) -> usize {
 }
 
 /// `Ok` carries a note for the log line.
-fn compare(file: &str, shot: &SharedPixelBuffer<Rgba8Pixel>) -> Result<String, String> {
+fn compare(
+    file: &str,
+    shot: &SharedPixelBuffer<Rgba8Pixel>,
+    logical: (f32, f32),
+) -> Result<String, String> {
     let (width, height) = (shot.width(), shot.height());
-    let expected = ((WIDTH * SCALE) as u32, (HEIGHT * SCALE) as u32);
+    let expected = ((logical.0 * SCALE) as u32, (logical.1 * SCALE) as u32);
     if (width, height) != expected {
         return Err(format!(
             "snapshot is {width}x{height}, expected {}x{}; {}",
