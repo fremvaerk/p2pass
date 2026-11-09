@@ -1,6 +1,7 @@
 # Desktop visual restyle to the design mockups — design
 
-Date: 2026-11-08. Status: draft, waits for the user's approval.
+Date: 2026-11-08. Status: approved by the user on 2026-11-09 ("I just want it to look like on
+mockups, so go on"); plan `docs/superpowers/plans/2026-11-09-desktop-visual-restyle.md`.
 Companion file: `2026-11-08-desktop-visual-restyle-recon.md` (the recon): the mockup-vs-app
 measurements, with mockup and app line references. This document decides; the recon measures.
 Revision 2: after a builder check and a Codex review of revision 1 (433cdae).
@@ -88,8 +89,11 @@ leaves the area as the app has it now, restyled.
   R131), dismissal and message stays as it is. Focus order stays, with two exceptions:
   - "New item" moves to the toolbar (C1), so its Tab position follows the toolbar;
   - while a vault that is not paused shows the relay switch, the switch (in the sync strip)
-    now comes before "?" (in the list header); today "?" comes first.
-  The plan adds keyboard checks for both, and for the unchanged generator order.
+    now comes before "?" (in the list header); today "?" comes first;
+  - the generator's Regenerate moves with the value box above the length slider (as in the
+    mockup), so it comes after Close and before Length; today it comes after the character
+    sets. (Added with the plan, 2026-11-09.)
+  The plan adds keyboard checks for the three.
 - A lost accessible name or role. The harness finds elements by them (`tests/snapshots.rs`), and
   VoiceOver users depend on them. An icon-only button carries the accessible label that its text
   button had.
@@ -325,9 +329,10 @@ on its background (WCAG AA). The tile blue becomes `#2F6FDE` (`rows.slint:18`); 
 - List header: padding 16 16 12; the title 18/600; under it the app's line of today
   (`list_place` and `list_count`: folder, kind filter, count, or "N items in all vaults"; R42:
   the folder elides, the filter and the count do not), 12 secondary; then the status row (D4)
-  while the selected vault is not paused: the status icon (check in `accent-text` for in sync,
-  sync in `secondary` for syncing, none for no other device online), the status text 12 (in
-  sync: `accent-text`, else `secondary`), and the 22×22 "?" About sync button. The `divider`
+  while the selected vault is not paused: the status icon (check in `accent-text` while in
+  sync; no icon in the other states, because the view has no flag for "syncing" and §5 adds no
+  display data; the text names the state — amended with the plan, 2026-11-09), the status text
+  12 (in sync: `accent-text`, else `secondary`), and the 22×22 "?" About sync button. The `divider`
   line under the header.
 - Sync strip: pinned where the status line is now (across the list and the detail, outside the
   banners' scroll area), shown when the vault is paused, or has a status detail (R34), or shows
