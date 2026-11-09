@@ -1,10 +1,11 @@
 import { Theme } from "../theme.slint";
 import { StatusItem } from "../main_model.slint";
 import { IconButton } from "buttons.slint";
+import { Icon, Icons } from "icons.slint";
 import { ClippedText } from "clipped_text.slint";
 import { Toggle } from "toggle.slint";
 
-// The sync status line of the selected vault (§2, §8): a dot, the status text, "?" for the
+// The sync status line of the selected vault (§2, §8): a status icon, the status text, "?" for the
 // "About sync" sheet, the relayed-sync toggle while it applies, and the detail line under it.
 // While paused the text names the devices first: they come from other devices (plain text that
 // elides), and the rest of the sentence never elides (R39).
@@ -26,13 +27,14 @@ export component StatusLine inherits Rectangle {
             spacing: 8px;
             min-height: 24px;
 
-            VerticalLayout {
+            // Paused: pause; in sync: check; the view has no "syncing" flag, so no icon else.
+            if root.status.warning || root.status.in-sync: VerticalLayout {
                 alignment: center;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: root.status.warning ? Theme.warning-text : (root.status.in-sync ? Theme.accent : Theme.secondary);
+                Icon {
+                    commands: root.status.warning ? Icons.pause : Icons.check;
+                    size: 12px;
+                    stroke: 2.4;
+                    tint: root.status.warning ? Theme.warning-text : Theme.accent-text;
                 }
             }
 

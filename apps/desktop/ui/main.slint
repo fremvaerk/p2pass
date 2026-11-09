@@ -21,6 +21,7 @@ import { BannerView } from "widgets/banner.slint";
 import { ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { IconButton, PrimaryButton } from "widgets/buttons.slint";
+import { Icons } from "widgets/icons.slint";
 import { EntryRowView, SidebarRowView } from "widgets/rows.slint";
 import { Sheet, SheetFocus } from "widgets/sheet.slint";
 import { StatusLine } from "widgets/status_line.slint";
@@ -248,7 +249,8 @@ export component MainPage inherits Rectangle {
                                         text: "VAULTS";
                                     }
                                     add-button := IconButton {
-                                        text: "+";
+                                        icon: Icons.plus;
+                                        stroke: 2.2;
                                         label: "Add a vault";
                                         // R113: the focus that its menu gives back goes to a
                                         // dialog in front.
@@ -441,7 +443,8 @@ export component MainPage inherits Rectangle {
                                         if MainState.can-create: VerticalLayout {
                                             alignment: center;
                                             IconButton {
-                                                text: "+";
+                                                icon: Icons.plus;
+                                                stroke: 2.4;
                                                 label: "New item";
                                                 // R113, as the "+" of the sidebar.
                                                 changed has-focus => {

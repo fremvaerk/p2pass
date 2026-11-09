@@ -17,6 +17,7 @@ import { GeneratorItem, GeneratorPanel } from "generator.slint";
 import { FrontDialog } from "join_confirm.slint";
 import { SecretConfirm, SecretEditState, SecretFields, SecretMeter } from "secret_edit.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
+import { Icon, Icons } from "widgets/icons.slint";
 import { ChoiceItem, ChoiceList } from "widgets/choice_list.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { PasswordField } from "widgets/password_field.slint";
@@ -193,12 +194,14 @@ component FolderPicker inherits Rectangle {
             font-size: 13px;
         }
 
-        Text {
-            text: "▾";
-            color: Theme.secondary;
-            font-size: 15px;
-            vertical-alignment: center;
-            accessible-role: none;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: Icons.chevron-down;
+                size: 12px;
+                stroke: 2.4;
+                tint: Theme.secondary;
+            }
         }
     }
 

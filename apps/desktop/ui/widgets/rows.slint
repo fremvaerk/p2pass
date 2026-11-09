@@ -2,6 +2,7 @@ import { Theme } from "../theme.slint";
 import { FrontDialog } from "../join_confirm.slint";
 import { EntryItem, SidebarItem } from "../main_model.slint";
 import { IconButton } from "buttons.slint";
+import { Icon, Icons } from "icons.slint";
 import { ChoiceItem, ChoiceList } from "choice_list.slint";
 import { ClippedText } from "clipped_text.slint";
 
@@ -136,7 +137,8 @@ export component SidebarRowView inherits Rectangle {
             if root.has-action: IconButton {
                 x: parent.width - self.width - 3px;
                 y: (parent.height - self.height) / 2;
-                text: "…";
+                icon: Icons.more;
+                icon-size: 16px;
                 label: "Actions for " + root.item.label;
                 opacity: root.action-shown ? 1 : 0;
                 changed has-focus => {
@@ -270,14 +272,13 @@ export component EntryRowView inherits Rectangle {
                     accessible-role: image;
                     accessible-label: "Another version was saved on another device";
 
-                    Text {
-                        text: "!";
-                        color: Theme.warning-text;
-                        font-size: 11px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        accessible-role: none;
+                    Icon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        commands: Icons.warning;
+                        size: 11px;
+                        stroke: 2.4;
+                        tint: Theme.warning-text;
                     }
                 }
             }

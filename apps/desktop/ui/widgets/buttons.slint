@@ -1,18 +1,24 @@
 import { Theme } from "../theme.slint";
+import { Icon, Icons } from "icons.slint";
 
-// The button of a form: filled with the accent colour, or outlined (`secondary`). Space and
-// Return click it when it has the keyboard focus.
+// The button of a form: filled with the accent colour, or outlined (`secondary`). Its width
+// comes from the caption (and the icon); the call site sets the height. Space and Return click it
+// when it has the keyboard focus. `icon`: an `Icons.*` value, drawn before the caption.
 export component PrimaryButton inherits Rectangle {
     in property <string> text;
+    in property <string> icon;
     in property <bool> enabled: true;
     in property <bool> secondary: false;
     callback clicked();
 
-    min-width: 120px;
+    property <length> icon-room: root.icon != "" ? 20px : 0px;
+
+    min-width: caption.preferred-width + 24px + root.icon-room;
+    preferred-width: caption.preferred-width + 28px + root.icon-room;
     height: 32px;
     border-radius: 8px;
     background: root.secondary
-        ? (touch.has-hover ? Theme.border : transparent)
+        ? (touch.has-hover ? Theme.row-hover : Theme.button-bg)
         : (touch.pressed ? Theme.accent.darker(15%) : Theme.accent);
     border-width: root.secondary ? 1px : 0px;
     border-color: Theme.border-strong;
@@ -47,43 +53,81 @@ export component PrimaryButton inherits Rectangle {
         }
     }
 
-    Text {
-        text: root.text;
-        color: root.secondary ? Theme.text : Theme.on-accent;
-        font-size: 13px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        // The button is labelled already.
-        accessible-role: none;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: root.icon;
+                size: 14px;
+                stroke: 2.4;
+                tint: root.secondary ? Theme.text : Theme.on-accent;
+            }
+        }
+
+        caption := Text {
+            text: root.text;
+            color: root.secondary ? Theme.text : Theme.on-accent;
+            font-size: 13px;
+            font-weight: root.secondary ? 500 : 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            // The button is labelled already.
+            accessible-role: none;
+        }
     }
 }
 
-// A small square button with a one-character label ("+", "?"), or a gear (`gear`, Task 9: the
-// system fonts of the snapshot renderer have no gear character); `label` is its accessible name.
-// `has-focus`: it has the keyboard focus (a sidebar row shows its hidden actions then). A click
-// gives it the keyboard focus too (R82): a popup that it opens gives the focus back to it.
+// A small square button: an icon (`icon`, an `Icons.*` value), or a one-character label
+// (`text`: "?"), or a gear (`gear`, Task 6 removes it: the system fonts of the snapshot renderer
+// have no gear character); `label` is its accessible name. `has-focus`: it has the keyboard
+// focus (a sidebar row shows its hidden actions then). A click gives it the keyboard focus too
+// (R82): a popup that it opens gives the focus back to it.
 export component IconButton inherits Rectangle {
     in property <string> text;
+    in property <string> icon;
     in property <bool> gear;
     in property <string> label;
     in property <color> tint: Theme.secondary;
+    in property <length> size: 22px;
+    in property <length> icon-size: 14px;
+    in property <float> stroke: 2;
+    in property <length> radius: 6px;
+    in property <bool> bordered: false;
+    in property <bool> soft: false;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
     out property <bool> has-focus: keys.has-focus;
     callback clicked();
 
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    background: touch.has-hover ? Theme.border : transparent;
+    width: root.size;
+    height: root.size;
+    border-radius: root.radius;
+    border-width: root.bordered ? 1px : 0px;
+    border-color: Theme.control-border;
+    background: root.primary
+        ? (touch.pressed ? Theme.accent.darker(15%) : Theme.accent)
+        : (root.bordered
+            ? (touch.has-hover ? Theme.row-hover : Theme.button-bg)
+            : (root.soft
+                ? (touch.has-hover ? Theme.accent-soft.darker(5%) : Theme.accent-soft)
+                : (touch.has-hover ? Theme.border : transparent)));
+    opacity: root.enabled ? 1 : 0.4;
 
     accessible-role: button;
     accessible-label: root.label;
+    accessible-enabled: root.enabled;
     accessible-action-default => {
-        root.clicked();
+        if root.enabled {
+            root.clicked();
+        }
     }
     forward-focus: keys;
 
     keys := FocusScope {
+        enabled: root.enabled;
         key-pressed(event) => {
             if event.text == " " || event.text == "\n" {
                 root.clicked();
@@ -94,6 +138,7 @@ export component IconButton inherits Rectangle {
     }
 
     touch := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
             keys.focus();
@@ -101,7 +146,17 @@ export component IconButton inherits Rectangle {
         }
     }
 
-    if !root.gear: Text {
+    if root.icon != "": Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: root.icon;
+        size: root.icon-size;
+        stroke: root.stroke;
+        tint: root.primary ? Theme.on-accent : root.tint;
+        filled: root.icon == Icons.more;
+    }
+
+    if root.icon == "" && !root.gear: Text {
         text: root.text;
         color: root.tint;
         font-size: 15px;

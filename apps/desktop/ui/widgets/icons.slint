@@ -1,0 +1,72 @@
+import { Theme } from "../theme.slint";
+
+// SVG path data in a 24-unit box (circles and rounded rectangles as arcs). Most come from the
+// mockups (recon §5); `secret`, `warning`, `up`, `down` and `remove` are drawn to match their
+// stroke style (the mockups have no icon for them).
+export global Icons {
+    out property <string> search: "M18 11a7 7 0 1 0 -14 0a7 7 0 1 0 14 0M20 20l-3.5-3.5";
+    out property <string> plus: "M12 5v14M5 12h14";
+    out property <string> lock: "M7 11h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM8 11V7a4 4 0 0 1 8 0v4";
+    out property <string> vault: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0M12 9V7.5M7 20v1.5M17 20v1.5";
+    out property <string> folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z";
+    out property <string> login: "M4 15a4 4 0 1 0 8 0a4 4 0 1 0-8 0M10.8 12.2L19 4M16 7l2.5 2.5M13.5 9.5l2 2";
+    out property <string> passkey: "M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0M3 20a6 6 0 0 1 10-4.5M15 13.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M17.5 16v5M17.5 19h2";
+    out property <string> card: "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM3 10h18M7 15h4";
+    out property <string> identity: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM6.5 11a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M5.5 17a3.5 3.5 0 0 1 7 0M15 9h3M15 13h3";
+    out property <string> ssh-key: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 9l3 3-3 3M13 15h4";
+    // A secure note: a page with a folded corner and two text lines (drawn).
+    out property <string> secret: "M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM14 3v5h5M9 13h6M9 17h4";
+    out property <string> check: "M12 3a9 9 0 1 0 0.01 0zM8 12l3 3 5-6";
+    out property <string> pause: "M12 3a9 9 0 1 0 0.01 0zM10 9v6M14 9v6";
+    out property <string> sync: "M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9M18 3v4h-4M6 21v-4h4";
+    out property <string> chevron-down: "M6 9l6 6 6-6";
+    // Filled: three circles r 1.8.
+    out property <string> more: "M3.2 12a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M10.2 12a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0M17.2 12a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0-3.6 0";
+    out property <string> copy: "M11 9h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM5 15V6a2 2 0 0 1 2-2h8";
+    out property <string> eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0";
+    out property <string> eye-off: "M3 3l18 18M10.6 5.1A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.2M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7c1.7 0 3.2-.4 4.5-1.1";
+    out property <string> arrow-right: "M5 12h14M13 6l6 6-6 6";
+    out property <string> touch-id: "M6.8 5.6A8 8 0 0 1 20 12v1M4 9.5A8 8 0 0 0 4 12v2M8 12a4 4 0 0 1 8 0v2a10 10 0 0 1-1.2 4.8M12 12v2a12 12 0 0 1-2 6.6M8 16a14 14 0 0 1-1.5 4M19.5 16.5a16 16 0 0 1-1 3.5";
+    out property <string> timer: "M20 13a8 8 0 1 0 -16 0a8 8 0 1 0 16 0M12 9v4l2.5 2M9 2h6";
+    out property <string> phone: "M9.5 2h5a2.5 2.5 0 0 1 2.5 2.5v15a2.5 2.5 0 0 1-2.5 2.5h-5A2.5 2.5 0 0 1 7 19.5v-15A2.5 2.5 0 0 1 9.5 2zM11 18h2";
+    // A triangle with an exclamation mark (drawn; the stem and the dot are two short strokes).
+    out property <string> warning: "M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17v0.5";
+    out property <string> up: "M6 15l6-6 6 6";
+    out property <string> down: "M6 9l6 6 6-6";
+    out property <string> remove: "M6 6l12 12M18 6L6 18";
+    out property <string> general: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0M8 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M16 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0";
+    out property <string> devices: "M4 6h12a1 1 0 0 1 1 1v8H3V7a1 1 0 0 1 1-1zM1 18h17M19 9h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z";
+}
+
+// One icon of side `size`. `stroke` is the mockup's stroke in 24 units; the drawn width is
+// stroke × size / 24 px. `filled`: drawn filled, no stroke (`more`). Slint fits the viewbox into
+// the path box minus the stroke width, so the box is `size + w` at (-w/2, -w/2): the glyph has
+// the size that a browser draws.
+export component Icon inherits Rectangle {
+    in property <string> commands;
+    in property <length> size: 16px;
+    in property <color> tint: Theme.secondary;
+    in property <float> stroke: 2;
+    in property <bool> filled: false;
+
+    property <length> w: root.filled ? 0px : root.stroke * root.size / 24;
+
+    width: root.size;
+    height: root.size;
+
+    Path {
+        x: -root.w / 2;
+        y: -root.w / 2;
+        width: root.size + root.w;
+        height: root.size + root.w;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.commands;
+        fill: root.filled ? root.tint : transparent;
+        stroke: root.filled ? transparent : root.tint;
+        stroke-width: root.w;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        accessible-role: none;
+    }
+}

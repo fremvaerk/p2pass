@@ -1,6 +1,7 @@
 import { Theme } from "../theme.slint";
 import { BannerItem } from "../main_model.slint";
 import { PrimaryButton } from "buttons.slint";
+import { Icon, Icons } from "icons.slint";
 import { ClippedText } from "clipped_text.slint";
 
 // A warning banner over the list: an optional line with the vault and the device names (names
@@ -23,22 +24,11 @@ export component BannerView inherits Rectangle {
 
         VerticalLayout {
             alignment: center;
-            Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 9px;
-                border-width: 2px;
-                border-color: Theme.warning-text;
-
-                Text {
-                    text: "!";
-                    color: Theme.warning-text;
-                    font-size: 11px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
+            Icon {
+                commands: Icons.warning;
+                size: 18px;
+                stroke: 2.2;
+                tint: Theme.warning-text;
             }
         }
 
