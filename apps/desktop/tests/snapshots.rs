@@ -256,6 +256,11 @@ fn main() {
         show_main(app, &with_detail(3, secret_detail()));
         show_secret_form(app, &secret_edit_form(1_234, Vec::new()));
     });
+    // C12: the minimum window; the field rows wrap their controls under the name.
+    snapshot_sized("secret-edit-narrow", 860.0, 520.0, |app| {
+        show_main(app, &with_detail(3, secret_detail()));
+        show_secret_form(app, &secret_edit_form(1_234, Vec::new()));
+    });
     // Scrolled to the end of the form: the notes and the confirm toggle over the message.
     snapshot_with(
         "secret-edit-over-limit",
@@ -487,6 +492,10 @@ fn main() {
     check(
         "edit_form_keeps_the_tab_order_of_its_icon_buttons",
         edit_form_keeps_the_tab_order_of_its_icon_buttons,
+    );
+    check(
+        "narrow_secret_form_keeps_its_controls_in_the_pane",
+        narrow_secret_form_keeps_its_controls_in_the_pane,
     );
     check(
         "shown_multiline_value_scrolls_to_its_cursor",
@@ -2802,6 +2811,87 @@ fn edit_form_keeps_the_tab_order_of_its_icon_buttons() -> Result<String, String>
     }
     Ok(format!(
         " (Title, Folder, Username, Password, Generate…; no eye; Up, Down and Remove: no stop; Secret stops gave {seen:?})"
+    ))
+}
+
+/// C12: at the minimum window (860x520) the edit pane is about 306 px wide, 266 px inside its
+/// padding. Every control of a Secret field row (name, switch, Up, Down, Remove, Load) and both
+/// Add buttons have their right edge inside the pane and do not overlap another control of
+/// their row. The form is scrolled to its top and then to its end: the accessibility tree has
+/// only what the window shows.
+fn narrow_secret_form_keeps_its_controls_in_the_pane() -> Result<String, String> {
+    let (width, height) = (860.0_f32, 520.0_f32);
+    let app = sized_window(Page::Main, width, height);
+    bridge::render_main(&app, &with_detail(3, secret_detail()));
+    show_secret_form(&app, &secret_edit_form(1_234, Vec::new()));
+    settle();
+    let pane_right = width as f64 - 20.0;
+    let mut seen = 0;
+    type Edges = (String, f32, f32, f32, f32);
+    let mut rows: Vec<Vec<Edges>> = Vec::new();
+    for scrolled in [false, true] {
+        if scrolled {
+            scroll_form_down(&app);
+        }
+        for n in 1..=3 {
+            let mut row = Vec::new();
+            for (label, role) in [
+                (format!("Field {n} name"), AccessibleRole::TextInput),
+                (format!("Concealed (field {n})"), AccessibleRole::Switch),
+                (format!("Move field {n} up"), AccessibleRole::Button),
+                (format!("Move field {n} down"), AccessibleRole::Button),
+                (format!("Remove field {n}"), AccessibleRole::Button),
+                (
+                    format!("Load a file into field {n}"),
+                    AccessibleRole::Button,
+                ),
+            ] {
+                let found: Vec<_> = ElementHandle::find_by_accessible_label(&app, &label)
+                    .filter(|e| e.accessible_role() == Some(role))
+                    .collect();
+                if let [e] = found.as_slice() {
+                    let (at, size) = (e.absolute_position(), e.size());
+                    row.push((label, at.x, at.y, at.x + size.width, at.y + size.height));
+                }
+            }
+            rows.push(row);
+        }
+        let mut adds = Vec::new();
+        for label in ["Add text field", "Add file field…"] {
+            if let Ok(b) = one_button(&app, label) {
+                let (at, size) = (b.absolute_position(), b.size());
+                adds.push((
+                    label.to_owned(),
+                    at.x,
+                    at.y,
+                    at.x + size.width,
+                    at.y + size.height,
+                ));
+            }
+        }
+        if scrolled && adds.len() != 2 {
+            return Err(format!("{} Add buttons found after the scroll", adds.len()));
+        }
+        rows.push(adds);
+    }
+    for row in &rows {
+        for (i, a) in row.iter().enumerate() {
+            seen += 1;
+            if f64::from(a.3) > pane_right {
+                return Err(format!("{:?} ends at {} > {pane_right}", a.0, a.3));
+            }
+            for b in &row[i + 1..] {
+                if a.1 < b.3 && b.1 < a.3 && a.2 < b.4 && b.2 < a.4 {
+                    return Err(format!("{:?} and {:?} overlap", a.0, b.0));
+                }
+            }
+        }
+    }
+    if seen < 12 {
+        return Err(format!("only {seen} controls were found"));
+    }
+    Ok(format!(
+        " ({seen} controls inside the pane at {width}x{height}, none overlapping)"
     ))
 }
 
