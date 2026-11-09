@@ -1,0 +1,40 @@
+import { Theme } from "../theme.slint";
+
+// The look of a segmented control (spec §7.5): the track (`segment-track`, radius 8, padding 2)
+// holds the segments in a row. A switch puts its `SegmentFace`s (or its own faces) inside; the
+// switch keeps its own input, accessibility and focus code.
+export component SegmentTrack inherits Rectangle {
+    background: Theme.segment-track;
+    border-radius: 8px;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        @children
+    }
+}
+
+// One segment, look only: 28 high, radius 6; the selected one is `card` with the segment shadow
+// and weight 600. It takes no input: the switch lays a `TouchArea` and the accessible role over it.
+export component SegmentFace inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+
+    height: 28px;
+    min-width: caption.preferred-width + 24px;
+    border-radius: 6px;
+    background: root.selected ? Theme.card : transparent;
+    drop-shadow-color: root.selected ? Theme.shadow-segment : transparent;
+    drop-shadow-blur: 2px;
+    drop-shadow-offset-y: 1px;
+
+    caption := Text {
+        text: root.text;
+        color: root.selected ? Theme.text : Theme.label;
+        font-size: 13px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}

@@ -1,11 +1,15 @@
 // The password generator panel of the Login form (§8, SQ14, Task 6): characters (length 4 to
 // 128, the four sets) or a passphrase (3 to 20 words, separator, capitals). Each change asks the
 // controller for a new value (`changed`); core generates it, or refuses the choices (the message
-// shows instead). "Use" puts the value into the password field. Layout and bindings only.
+// shows instead). "Use" puts the value into the password field. Layout and bindings only: the card
+// look of the restyle (§7.6), with the teal check boxes and sliders of `widgets/`.
 
-import { CheckBox, Slider } from "std-widgets.slint";
 import { Theme, TypeScale } from "theme.slint";
-import { PrimaryButton } from "widgets/buttons.slint";
+import { IconButton, PrimaryButton } from "widgets/buttons.slint";
+import { Checkbox } from "widgets/checkbox.slint";
+import { Icons } from "widgets/icons.slint";
+import { SegmentFace, SegmentTrack } from "widgets/segmented.slint";
+import { Slider } from "widgets/slider.slint";
 import { TextField } from "widgets/text_field.slint";
 
 // The choices (`controller::GeneratorOptions`).
@@ -21,18 +25,12 @@ export struct GeneratorItem {
     capitalize: bool,
 }
 
-// One half of the "Characters | Words" switch.
-component ModeButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> selected;
+// One half of the "Characters | Words" switch: the shared segment look plus the input. Not a Tab
+// stop (as before the restyle).
+component ModeButton inherits SegmentFace {
     callback clicked();
 
-    width: caption.preferred-width + 24px;
-    height: 24px;
-    border-radius: 6px;
-    background: root.selected ? Theme.card : (touch.has-hover ? Theme.row-hover : transparent);
-    border-width: root.selected ? 1px : 0px;
-    border-color: Theme.border-strong;
+    horizontal-stretch: 1;
     accessible-role: button;
     accessible-label: root.text;
     accessible-checkable: true;
@@ -41,22 +39,19 @@ component ModeButton inherits Rectangle {
         root.clicked();
     }
 
-    touch := TouchArea {
+    TouchArea {
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
         }
     }
+}
 
-    caption := Text {
-        text: root.text;
-        color: Theme.text;
-        font-size: 12px;
-        font-weight: root.selected ? 600 : 400;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: none;
-    }
+// A label above a control: 12/500.
+component FieldLabel inherits Text {
+    color: Theme.label;
+    font-size: TypeScale.caption;
+    font-weight: 500;
 }
 
 export component GeneratorPanel inherits Rectangle {
@@ -72,54 +67,51 @@ export component GeneratorPanel inherits Rectangle {
     // A copy of the choices with one change, for `changed`.
     property <GeneratorItem> draft;
 
-    border-radius: 10px;
+    border-radius: 12px;
     border-width: 1px;
-    border-color: Theme.border;
+    border-color: Theme.border-strong;
     background: Theme.card;
     accessible-role: groupbox;
     accessible-label: "Password generator";
 
     VerticalLayout {
-        padding: 12px;
-        spacing: 10px;
+        padding: 18px;
+        spacing: 16px;
+
+        Text {
+            text: "Password generator";
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 600;
+            // The card is labelled already.
+            accessible-role: none;
+        }
 
         HorizontalLayout {
-            spacing: 4px;
+            spacing: 8px;
 
-            Rectangle {
-                width: modes.preferred-width + 4px;
-                height: 28px;
-                border-radius: 8px;
-                background: Theme.sidebar;
+            SegmentTrack {
+                horizontal-stretch: 1;
 
-                modes := HorizontalLayout {
-                    padding: 2px;
-                    spacing: 2px;
-
-                    ModeButton {
-                        text: "Characters";
-                        selected: !root.options.passphrase;
-                        clicked => {
-                            root.draft = root.options;
-                            root.draft.passphrase = false;
-                            root.changed(root.draft);
-                        }
-                    }
-
-                    ModeButton {
-                        text: "Words";
-                        selected: root.options.passphrase;
-                        clicked => {
-                            root.draft = root.options;
-                            root.draft.passphrase = true;
-                            root.changed(root.draft);
-                        }
+                ModeButton {
+                    text: "Characters";
+                    selected: !root.options.passphrase;
+                    clicked => {
+                        root.draft = root.options;
+                        root.draft.passphrase = false;
+                        root.changed(root.draft);
                     }
                 }
-            }
 
-            Rectangle {
-                horizontal-stretch: 1;
+                ModeButton {
+                    text: "Words";
+                    selected: root.options.passphrase;
+                    clicked => {
+                        root.draft = root.options;
+                        root.draft.passphrase = true;
+                        root.changed(root.draft);
+                    }
+                }
             }
 
             PrimaryButton {
@@ -132,19 +124,66 @@ export component GeneratorPanel inherits Rectangle {
             }
         }
 
-        if !root.options.passphrase: HorizontalLayout {
-            spacing: 10px;
+        // The value, or why core refused the choices; "Regenerate" beside it.
+        Rectangle {
+            border-radius: 8px;
+            background: Theme.fill-subtle;
 
-            Text {
-                width: 56px;
-                text: "Length";
-                color: Theme.text;
-                font-size: 12px;
-                vertical-alignment: center;
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.error != "" ? root.error : root.value;
+                    color: root.error != "" ? Theme.danger : Theme.text;
+                    font-family: root.error != "" ? "" : TypeScale.mono;
+                    font-size: root.error != "" ? 13px : TypeScale.generator;
+                    font-weight: root.error != "" ? 400 : 500;
+                    letter-spacing: root.error != "" ? 0px : TypeScale.generator-tracking;
+                    wrap: char-wrap;
+                    vertical-alignment: center;
+                    accessible-label: root.error != "" ? "Generator message" : "Generated password";
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    IconButton {
+                        icon: Icons.sync;
+                        label: "Regenerate";
+                        size: 30px;
+                        icon-size: 16px;
+                        radius: 7px;
+                        enabled: root.error == "";
+                        // R11: as the text button it replaces, no focus on a click.
+                        focus-on-click: false;
+                        clicked => {
+                            root.changed(root.options);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !root.options.passphrase: VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                FieldLabel {
+                    text: "Length";
+                }
+
+                Text {
+                    text: root.options.length;
+                    color: Theme.text;
+                    font-size: TypeScale.caption;
+                    font-weight: 600;
+                    horizontal-alignment: right;
+                }
             }
 
             Slider {
-                horizontal-stretch: 1;
                 minimum: 4;
                 maximum: 128;
                 step: 1;
@@ -156,78 +195,82 @@ export component GeneratorPanel inherits Rectangle {
                     root.changed(root.draft);
                 }
             }
+        }
 
-            Text {
-                width: 32px;
-                text: root.options.length;
-                color: Theme.text;
-                font-size: 12px;
-                horizontal-alignment: right;
-                vertical-alignment: center;
+        if !root.options.passphrase: VerticalLayout {
+            spacing: 8px;
+
+            FieldLabel {
+                text: "Characters";
+            }
+
+            GridLayout {
+                spacing: 10px;
+
+                Row {
+                    Checkbox {
+                        text: "a–z";
+                        checked: root.options.lower;
+                        toggled => {
+                            root.draft = root.options;
+                            root.draft.lower = self.checked;
+                            root.changed(root.draft);
+                        }
+                    }
+
+                    Checkbox {
+                        text: "A–Z";
+                        checked: root.options.upper;
+                        toggled => {
+                            root.draft = root.options;
+                            root.draft.upper = self.checked;
+                            root.changed(root.draft);
+                        }
+                    }
+                }
+
+                Row {
+                    Checkbox {
+                        text: "0–9";
+                        checked: root.options.digits;
+                        toggled => {
+                            root.draft = root.options;
+                            root.draft.digits = self.checked;
+                            root.changed(root.draft);
+                        }
+                    }
+
+                    Checkbox {
+                        text: "!#$%";
+                        checked: root.options.symbols;
+                        toggled => {
+                            root.draft = root.options;
+                            root.draft.symbols = self.checked;
+                            root.changed(root.draft);
+                        }
+                    }
+                }
             }
         }
 
-        if !root.options.passphrase: HorizontalLayout {
-            spacing: 16px;
+        if root.options.passphrase: VerticalLayout {
+            spacing: 6px;
 
-            CheckBox {
-                text: "a–z";
-                checked: root.options.lower;
-                toggled => {
-                    root.draft = root.options;
-                    root.draft.lower = self.checked;
-                    root.changed(root.draft);
+            HorizontalLayout {
+                FieldLabel {
+                    text: "Words";
                 }
-            }
 
-            CheckBox {
-                text: "A–Z";
-                checked: root.options.upper;
-                toggled => {
-                    root.draft = root.options;
-                    root.draft.upper = self.checked;
-                    root.changed(root.draft);
+                Text {
+                    text: root.options.words;
+                    color: Theme.text;
+                    font-size: TypeScale.caption;
+                    font-weight: 600;
+                    horizontal-alignment: right;
                 }
-            }
-
-            CheckBox {
-                text: "0–9";
-                checked: root.options.digits;
-                toggled => {
-                    root.draft = root.options;
-                    root.draft.digits = self.checked;
-                    root.changed(root.draft);
-                }
-            }
-
-            CheckBox {
-                text: "!#$%";
-                checked: root.options.symbols;
-                toggled => {
-                    root.draft = root.options;
-                    root.draft.symbols = self.checked;
-                    root.changed(root.draft);
-                }
-            }
-
-            Rectangle {
-                horizontal-stretch: 1;
-            }
-        }
-
-        if root.options.passphrase: HorizontalLayout {
-            spacing: 10px;
-
-            Text {
-                width: 56px;
-                text: "Words";
-                color: Theme.text;
-                font-size: 12px;
-                vertical-alignment: center;
             }
 
             Slider {
-                horizontal-stretch: 1;
                 minimum: 3;
                 maximum: 20;
                 step: 1;
@@ -238,15 +281,6 @@ export component GeneratorPanel inherits Rectangle {
                     root.draft.words = Math.round(words);
                     root.changed(root.draft);
                 }
-            }
-
-            Text {
-                width: 32px;
-                text: root.options.words;
-                color: Theme.text;
-                font-size: 12px;
-                horizontal-alignment: right;
-                vertical-alignment: center;
             }
         }
 
@@ -264,13 +298,17 @@ export component GeneratorPanel inherits Rectangle {
                 }
             }
 
-            CheckBox {
-                text: "Capitalize";
-                checked: root.options.capitalize;
-                toggled => {
-                    root.draft = root.options;
-                    root.draft.capitalize = self.checked;
-                    root.changed(root.draft);
+            VerticalLayout {
+                alignment: center;
+
+                Checkbox {
+                    text: "Capitalize";
+                    checked: root.options.capitalize;
+                    toggled => {
+                        root.draft = root.options;
+                        root.draft.capitalize = self.checked;
+                        root.changed(root.draft);
+                    }
                 }
             }
 
@@ -279,51 +317,12 @@ export component GeneratorPanel inherits Rectangle {
             }
         }
 
-        // The value, or why core refused the choices.
-        Rectangle {
-            min-height: 36px;
-            border-radius: 6px;
-            background: Theme.sidebar;
-
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-
-                Text {
-                    text: root.error != "" ? root.error : root.value;
-                    color: root.error != "" ? Theme.danger : Theme.text;
-                    font-family: root.error != "" ? "" : TypeScale.mono;
-                    font-size: 13px;
-                    wrap: char-wrap;
-                    vertical-alignment: center;
-                    accessible-label: root.error != "" ? "Generator message" : "Generated password";
-                }
-            }
-        }
-
-        HorizontalLayout {
-            alignment: end;
-            spacing: 8px;
-
-            PrimaryButton {
-                width: 104px;
-                text: "Regenerate";
-                secondary: true;
-                enabled: root.error == "";
-                clicked => {
-                    root.changed(root.options);
-                }
-            }
-
-            PrimaryButton {
-                width: 72px;
-                text: "Use";
-                enabled: root.value != "";
-                clicked => {
-                    root.use-value();
-                }
+        PrimaryButton {
+            height: 34px;
+            text: "Use";
+            enabled: root.value != "";
+            clicked => {
+                root.use-value();
             }
         }
     }

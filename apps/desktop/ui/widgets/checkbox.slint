@@ -1,0 +1,98 @@
+import { Theme } from "../theme.slint";
+import { Icon } from "icons.slint";
+
+// A check box with the teal accent (the Cupertino one takes the system blue). The contract of
+// Slint 1.18.1 `cupertino/checkbox.slint`: a click, Space and Return flip `checked` and call
+// `toggled`; role checkbox, label `text`, checked state; one Tab stop. A click does not focus it.
+export component Checkbox inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    out property <bool> has-focus: keys.has-focus;
+    callback toggled();
+
+    min-height: 20px;
+    min-width: layout.min-width;
+    opacity: root.enabled ? 1 : 0.5;
+
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked <=> root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+    forward-focus: keys;
+
+    // The focus ring around the box.
+    Rectangle {
+        x: box.x - 3px;
+        y: box.y - 3px;
+        width: box.width + 6px;
+        height: box.height + 6px;
+        border-radius: 7px;
+        border-width: root.has-focus ? 3px : 0px;
+        border-color: Theme.focus-halo;
+    }
+
+    layout := HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            box := Rectangle {
+                width: 15px;
+                height: 15px;
+                border-radius: 4px;
+                background: root.checked ? Theme.accent : Theme.card;
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent : Theme.border-strong;
+
+                if root.checked: Icon {
+                    commands: "M5 12.5l4.5 4.5L19 7.5";
+                    size: 11px;
+                    stroke: 3.2;
+                    tint: Theme.on-accent;
+                }
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 13px;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    keys := FocusScope {
+        x: 0;
+        width: 0; // Do not react on clicks.
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" {
+                if root.enabled {
+                    root.checked = !root.checked;
+                    root.toggled();
+                }
+                return accept;
+            }
+            reject
+        }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}

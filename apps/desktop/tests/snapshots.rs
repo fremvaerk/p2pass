@@ -215,6 +215,18 @@ fn main() {
         // Task 8: the Folder picker shows the item's folder.
         bridge::render_folder_picker(app, &personal_folders(), 1);
     });
+    // Task 10: the form scrolled to its end: the teal check boxes, the card and "Use".
+    snapshot_with(
+        "edit-login-generator-end",
+        |app| {
+            show_main(app, &with_detail(4, login_detail()));
+            bridge::render_edit(app, Some(&login_form_with_generator()), None, None);
+        },
+        |app| {
+            scroll_form_down(app);
+            Ok(())
+        },
+    );
     // Task 9: the same form with the generator closed: the 34×34 "Generate…" icon button.
     snapshot("edit-login", |app| {
         show_main(app, &with_detail(4, login_detail()));
@@ -468,6 +480,10 @@ fn main() {
     );
     check("select_keeps_entries_model", select_keeps_entries_model);
     check("generator_use_fills_password", generator_use_fills_password);
+    check(
+        "generator_keeps_the_tab_order",
+        generator_keeps_the_tab_order,
+    );
     check(
         "edit_form_keeps_typing_across_renders",
         edit_form_keeps_typing_across_renders,
@@ -2640,6 +2656,8 @@ fn generator_use_fills_password() -> Result<String, String> {
     bridge::render_main(&app, &with_detail(4, login_detail()));
     bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
     settle();
+    // The card is taller than the window now: "Use" is at the end of the scrolled form.
+    scroll_form_down(&app);
     let edit = app.global::<EditState>();
     let closes = Rc::new(RefCell::new(0));
     edit.on_close_generator({
@@ -2666,6 +2684,78 @@ fn generator_use_fills_password() -> Result<String, String> {
     }
     app.hide().map_err(|e| e.to_string())?;
     Ok(" (the value is in the password field; the panel closes)".into())
+}
+
+/// Spec §5 exception 3: the generator card's Tab order is Close, Regenerate, Length, the four
+/// character sets, "Use" (Regenerate moved above Length with the value box). From the Title field:
+/// Space on Close closes (the password stays), on Regenerate asks for a new value with the options
+/// unchanged, on Length does nothing, on a set toggles that set, on "Use" fills the password.
+fn generator_keeps_the_tab_order() -> Result<String, String> {
+    let make = || {
+        let app = shown_window(Page::Main);
+        let calls = Calls::new();
+        bridge::render_main(&app, &with_detail(4, login_detail()));
+        bridge::render_edit(&app, Some(&login_form_with_generator()), None, None);
+        let edit = app.global::<EditState>();
+        edit.on_close_generator(calls.mark("close"));
+        let log = Rc::clone(&calls.0);
+        edit.on_generate(move |o| {
+            let on = |b: bool| if b { "on" } else { "off" };
+            log.borrow_mut().push(format!(
+                "changed len={} a-z={} A-Z={} 0-9={} sym={}",
+                o.length,
+                on(o.lower),
+                on(o.upper),
+                on(o.digits),
+                on(o.symbols)
+            ));
+        });
+        settle();
+        (app, calls)
+    };
+    let observe = |app: &AppWindow, calls: &Calls| -> Vec<String> {
+        let mut seen = calls.take();
+        if app.global::<EditState>().get_password() == GENERATED {
+            seen.push("use".into());
+        }
+        seen
+    };
+    let start = |app: &AppWindow| {
+        if let Ok(title) = one_field(app, "Title") {
+            click(app, &title);
+        }
+    };
+    let stops = tab_stops(&make, &start, &observe, 60);
+    let first = |what: &str| {
+        stops
+            .iter()
+            .position(|seen| seen.iter().any(|s| s == what))
+            .ok_or_else(|| format!("no Tab stop gives {what:?}: {stops:?}"))
+    };
+    let close = first("close")?;
+    let regenerate = first("changed len=20 a-z=on A-Z=on 0-9=on sym=on")?;
+    let lower = first("changed len=20 a-z=off A-Z=on 0-9=on sym=on")?;
+    let upper = first("changed len=20 a-z=on A-Z=off 0-9=on sym=on")?;
+    let digits = first("changed len=20 a-z=on A-Z=on 0-9=off sym=on")?;
+    let symbols = first("changed len=20 a-z=on A-Z=on 0-9=on sym=off")?;
+    let use_stop = first("use")?;
+    if regenerate != close + 1 {
+        return Err(format!(
+            "Regenerate is stop {} and Close stop {}: {stops:?}",
+            regenerate + 1,
+            close + 1
+        ));
+    }
+    // Length: one stop between Regenerate and the first set, and Space does nothing there.
+    if lower != regenerate + 2 || !stops[regenerate + 1].is_empty() {
+        return Err(format!(
+            "Length is not the one silent stop between Regenerate and a–z: {stops:?}"
+        ));
+    }
+    if [upper, digits, symbols] != [lower + 1, lower + 2, lower + 3] || use_stop != symbols + 1 {
+        return Err(format!("the sets and Use are not in order: {stops:?}"));
+    }
+    Ok(" (Close, Regenerate, Length, a–z, A–Z, 0–9, !#$%, Use)".into())
 }
 
 /// The bridge writes a form's fields once (its number): a render of the same form, as after any
