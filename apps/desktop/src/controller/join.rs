@@ -43,6 +43,8 @@ const RELAY_ONLY: &str =
 const UNREACHABLE: &str = "Could not reach the other Mac. Keep its invite open and try again.";
 const LOST: &str = "The connection to the other Mac was lost. Create a new invite and try again.";
 const JOIN_FAILED: &str = "Join failed. Try again with a new invite.";
+/// The consent view: only a relayed path to the inviter exists (design §4.8 step 2).
+const RELAY_CONSENT: &str = "Only a relayed path to the other Mac is available. Continue through a relay? The data stays end-to-end encrypted; the relay sees the IP addresses and the time. This also turns on relayed sync for this vault on this Mac.";
 const WAITING: &str = "Waiting for the other Mac…";
 // Task 10 (R110: the brief's texts, verbatim; no OS text, R85).
 const CAMERA_OFF: &str = "Camera access is off. Allow it in System Settings → Privacy & Security → \
@@ -247,6 +249,9 @@ impl JoinSheet {
 pub enum JoinStage {
     /// The field can be edited; the text of the last join that failed, if any.
     Edit { error: Option<&'static str> },
+    /// `accept` found only a relayed path and sent no join request: the sheet asks the user to
+    /// continue through a relay ("Continue" / "Cancel"). The code stays in `JoinSheet::code`.
+    RelayConsent,
     /// `accept` runs: it connects to the inviter.
     Connecting,
     /// `finish` runs: the inviter's dialog shows the same code.
@@ -273,6 +278,9 @@ pub struct JoinVm {
     /// R102: with `done`, the joined vault's name as the sidebar shows it (untrusted: it elides
     /// after the fixed word "Joined").
     pub joined: String,
+    /// The consent view shows instead of the field: `status` holds its text, and the buttons are
+    /// "Continue" and "Cancel".
+    pub relay_consent: bool,
     /// Task 10: the camera shows instead of the field (a scan asks, starts or runs).
     pub scanning: bool,
     /// The line under the camera while `scanning`; else the text of a scan that could not start
@@ -293,17 +301,16 @@ pub enum JoinEnd {
 /// `Locked` (the lock takes the sheet).
 pub fn join_text(end: &JoinEnd) -> Option<&'static str> {
     Some(match end {
-        JoinEnd::Accept(Error::Locked) | JoinEnd::Finish(Err(Error::Locked) | Ok(_)) => {
+        // The consent outcome has no text: it leads to `JoinStage::RelayConsent`.
+        JoinEnd::Accept(Error::Locked | Error::RelayConsentRequired)
+        | JoinEnd::Finish(Err(Error::Locked) | Ok(_)) => {
             return None;
         }
         JoinEnd::Accept(Error::Schema(_)) => NOT_INVITE,
         JoinEnd::Accept(Error::JoinRejected) | JoinEnd::Finish(Err(Error::JoinRejected)) => {
             REJECTED
         }
-        // Until the relay consent dialog exists, the consent outcome shows the relay-only text.
-        JoinEnd::Accept(
-            Error::RelayConsentRequired | Error::Transport(TransportError::RelayOnly),
-        )
+        JoinEnd::Accept(Error::Transport(TransportError::RelayOnly))
         | JoinEnd::Finish(Err(Error::Transport(TransportError::RelayOnly))) => RELAY_ONLY,
         JoinEnd::Accept(Error::Transport(_)) => UNREACHABLE,
         JoinEnd::Finish(Err(Error::Transport(_))) => LOST,
@@ -347,20 +354,49 @@ impl<T: Transport> AppController<T> {
     /// the session to the sheet, then `finish`. Nothing without the sheet, while a join runs, or
     /// for a field of white space only.
     pub fn join_with_code(this: &Arc<Mutex<Self>>, rt: &RtHandle, code: Zeroizing<String>) {
+        Self::run_join(this, rt, Some(code));
+    }
+
+    /// "Continue" on the consent view: the same task as `join_with_code`, with `accept_relayed`
+    /// and the code that the sheet kept. Nothing outside the consent view.
+    pub fn continue_relayed(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        Self::run_join(this, rt, None);
+    }
+
+    /// "Cancel" on the consent view: back to the field, with the code kept; no join ran.
+    pub fn cancel_relay(&mut self) {
+        if let Some(sheet) = self
+            .ui
+            .join
+            .as_mut()
+            .filter(|s| s.stage == JoinStage::RelayConsent)
+        {
+            sheet.stage = JoinStage::Edit { error: None };
+        }
+    }
+
+    /// The join task. `code`: the field's text (`accept`, from the `Edit` stage); none: the kept
+    /// code of the consent view (`accept_relayed`).
+    fn run_join(this: &Arc<Mutex<Self>>, rt: &RtHandle, code: Option<Zeroizing<String>>) {
+        let relayed = code.is_none();
         let (node, accepted, serial, epoch) = {
             let mut c = Self::guard(this);
             let epoch = c.epoch;
             c.join_serial += 1;
             let serial = c.join_serial;
             let node = c.node.clone();
-            let Some(sheet) =
-                c.ui.join
-                    .as_mut()
-                    .filter(|s| matches!(s.stage, JoinStage::Edit { .. }))
-            else {
+            let Some(sheet) = c.ui.join.as_mut().filter(|s| {
+                if relayed {
+                    s.stage == JoinStage::RelayConsent
+                } else {
+                    matches!(s.stage, JoinStage::Edit { .. })
+                }
+            }) else {
                 return;
             };
-            sheet.code = code;
+            if let Some(code) = code {
+                sheet.code = code;
+            }
             if sheet.code.trim().is_empty() {
                 return;
             }
@@ -374,7 +410,12 @@ impl<T: Transport> AppController<T> {
         let post = rt.clone();
         let join = async move {
             // `accept` decodes the code here, on the runtime.
-            let session = match node.invite().accept(&accepted).await {
+            let accepting = if relayed {
+                node.invite().accept_relayed(&accepted).await
+            } else {
+                node.invite().accept(&accepted).await
+            };
+            let session = match accepting {
                 Ok(session) => session,
                 Err(e) => return JoinEnd::Accept(e),
             };
@@ -456,7 +497,10 @@ impl<T: Transport> AppController<T> {
             }
             return followups;
         }
-        if let Some(text) = join_text(&end) {
+        if matches!(end, JoinEnd::Accept(Error::RelayConsentRequired)) {
+            // No join request was sent: ask first. The code stays in the sheet.
+            sheet.stage = JoinStage::RelayConsent;
+        } else if let Some(text) = join_text(&end) {
             sheet.stage = JoinStage::Edit { error: Some(text) };
         }
         Vec::new()
@@ -794,6 +838,7 @@ impl<T: Transport> AppController<T> {
             can_join: false,
             done: false,
             joined: String::new(),
+            relay_consent: sheet.stage == JoinStage::RelayConsent,
             scanning: sheet.scanning(),
             scan_text: match &sheet.scan {
                 ScanState::Off(text) => text.unwrap_or_default(),
@@ -811,6 +856,7 @@ impl<T: Transport> AppController<T> {
                 // While the camera shows, "Join" waits for its code.
                 vm.can_join = !vm.scanning && !sheet.code.trim().is_empty();
             }
+            JoinStage::RelayConsent => vm.status = RELAY_CONSENT.to_owned(),
             JoinStage::Connecting => vm.busy = true,
             JoinStage::Waiting(sas) => {
                 vm.code_line =

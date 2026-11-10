@@ -38,6 +38,9 @@ export global JoinState {
     // only "Done".
     in property <bool> done;
     in property <string> joined;
+    // The relay consent view: `status` holds its text; the switch and the field are hidden (the
+    // code stays in the controller), and the buttons are "Continue" and "Cancel".
+    in property <bool> relay-consent;
     // Task 10: the camera shows instead of the field (a scan asks, starts or runs).
     in property <bool> scanning;
     // The line under the camera, or the text of a scan that could not start (R110).
@@ -51,6 +54,9 @@ export global JoinState {
     callback code-edited(string);
     callback join(string);
     callback cancel();
+    // "Continue" and "Cancel" on the relay consent view.
+    callback continue-relayed();
+    callback cancel-relay();
     // "Scan QR code" and "Paste code".
     callback scan();
     callback paste();
@@ -108,17 +114,24 @@ export component JoinSheet inherits Sheet {
     title: "Join a vault";
     card-width: 460px;
     cancel-text: JoinState.done ? "" : "Cancel";
-    confirm-text: JoinState.done ? "Done" : (JoinState.busy ? "Joining…" : "Join");
-    confirm-enabled: JoinState.done || JoinState.can-join;
+    confirm-text: JoinState.done ? "Done" : (JoinState.relay-consent ? "Continue" : (JoinState.busy ? "Joining…" : "Join"));
+    confirm-enabled: JoinState.done || JoinState.can-join || JoinState.relay-consent;
     dismissed => {
         JoinState.cancel();
     }
     cancel => {
-        JoinState.cancel();
+        // On the consent view "Cancel" goes back to the field; Escape (`dismissed`) closes.
+        if JoinState.relay-consent {
+            JoinState.cancel-relay();
+        } else {
+            JoinState.cancel();
+        }
     }
     confirm => {
         if JoinState.done {
             JoinState.cancel();
+        } else if JoinState.relay-consent {
+            JoinState.continue-relayed();
         } else {
             JoinState.join(field.text);
         }
@@ -136,8 +149,8 @@ export component JoinSheet inherits Sheet {
     // The switch, and under it the field or the camera: one child of the sheet, so the one that
     // is hidden adds no gap; all of it goes once the join succeeded.
     Rectangle {
-        visible: !JoinState.done;
-        height: JoinState.done ? 0px : top.preferred-height;
+        visible: !JoinState.done && !JoinState.relay-consent;
+        height: JoinState.done || JoinState.relay-consent ? 0px : top.preferred-height;
 
         top := VerticalLayout {
             spacing: 12px;

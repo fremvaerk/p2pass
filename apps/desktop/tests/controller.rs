@@ -7172,7 +7172,6 @@ fn join_outcome_table() {
         ),
         (accept(Error::JoinRejected), Some(REJECTED)),
         (finish(Error::JoinRejected), Some(REJECTED)),
-        (accept(Error::RelayConsentRequired), Some(RELAY_ONLY)),
         (accept(t(RelayOnly)), Some(RELAY_ONLY)),
         (finish(t(RelayOnly)), Some(RELAY_ONLY)),
         (accept(t(Unreachable)), Some(UNREACHABLE)),
@@ -7254,6 +7253,120 @@ fn join_needs_a_code() {
     assert_eq!(stage(&rig.guard(d)), Some(JoinStage::Edit { error: None }));
     rig.guard(d).set_join_code(secret("P2PASS1:X"));
     assert!(rig.guard(d).join_vm().expect("the sheet").can_join);
+}
+
+const RELAY_CONSENT: &str = "Only a relayed path to the other Mac is available. Continue through a relay? The data stays end-to-end encrypted; the relay sees the IP addresses and the time. This also turns on relayed sync for this vault on this Mac.";
+const RELAY_LINE: &str = "This join goes through a relay (end-to-end encrypted). Allow also turns on relayed sync for this vault on this Mac.";
+
+/// The sheet of device `d` after `accept` found only a relayed path (no join request was sent).
+fn consent_stage(rig: &TestRig, d: usize, code: &str) -> u64 {
+    let mut c = rig.guard(d);
+    c.open_join();
+    c.set_join_code(secret(code));
+    let serial = {
+        let sheet = c.ui.join.as_mut().expect("the sheet");
+        sheet.stage = JoinStage::Connecting;
+        sheet.serial
+    };
+    assert_eq!(
+        c.apply_join(serial, JoinEnd::Accept(Error::RelayConsentRequired)),
+        []
+    );
+    serial
+}
+
+/// A relayed-only path leads to the consent view, not to an error; the code stays.
+#[test]
+fn join_on_relay_only_path_asks_consent_and_keeps_the_code() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    consent_stage(&rig, d, "P2PASS1:X");
+    let c = rig.guard(d);
+    assert_eq!(stage(&c), Some(JoinStage::RelayConsent));
+    assert_eq!(
+        c.ui.join.as_ref().map(|s| s.code.as_str()),
+        Some("P2PASS1:X")
+    );
+    let vm = c.join_vm().expect("the sheet");
+    assert!(vm.relay_consent && !vm.error && !vm.busy && !vm.can_join);
+    assert_eq!(vm.status, RELAY_CONSENT);
+}
+
+/// Continue joins through `accept_relayed`: the other Mac asks, and the vault gets "Allow relayed
+/// sync" on this Mac.
+#[test]
+fn continue_relayed_uses_accept_relayed_and_waits_with_the_code() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let b = rig.add_unlocked("Mac B");
+    let code = ready_invite(&rig, a, work);
+    consent_stage(&rig, b, &code);
+    AppController::continue_relayed(rig.ctl(b), &rig.handle());
+    assert_eq!(stage(&rig.guard(b)), Some(JoinStage::Connecting));
+    let sas = waiting_code(&rig, b);
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    let confirm = rig.guard(a).join_confirm_vm().expect("the join request");
+    assert_eq!(confirm.code, sas.to_string());
+    allow(&rig, a, confirm.request);
+    rig.settle_on(
+        b,
+        |c| stage(c) == Some(JoinStage::Joined("Work".into())),
+        WAIT,
+    );
+    let vaults = rig.core(b).vault().list().expect("the vaults");
+    assert!(
+        vaults.iter().any(|v| v.id == work && v.allow_relay),
+        "relayed sync is on for the joined vault"
+    );
+}
+
+/// Cancel on the consent view goes back to the field with the code; no join ran.
+#[test]
+fn cancel_relay_returns_to_the_field_with_the_code() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    consent_stage(&rig, d, "P2PASS1:X");
+    rig.guard(d).cancel_relay();
+    let c = rig.guard(d);
+    assert_eq!(stage(&c), Some(JoinStage::Edit { error: None }));
+    assert_eq!(
+        c.ui.join.as_ref().map(|s| s.code.as_str()),
+        Some("P2PASS1:X")
+    );
+    let vm = c.join_vm().expect("the sheet");
+    assert!(!vm.relay_consent && vm.can_join);
+}
+
+/// A lock closes the sheet in the consent view, as in every other stage.
+#[test]
+fn a_lock_during_relay_consent_closes_the_sheet() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    rig.guard(d).ui.page = Page::Main;
+    consent_stage(&rig, d, "P2PASS1:X");
+    rig.guard(d).lock();
+    assert!(rig.guard(d).ui.join.is_none());
+}
+
+/// The relay line shows in the confirm dialog only for a relayed join.
+#[test]
+fn join_confirm_vm_has_the_relay_line_only_when_relayed() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    for relayed in [false, true] {
+        let followups = rig.guard(d).handle_event(CoreEvent::JoinConfirm {
+            request: JoinRequestId(9),
+            device_name: "Mac B".into(),
+            vault_name: "Work".into(),
+            sas: Sas(123_456),
+            relayed,
+        });
+        drop(followups);
+        let vm = rig.guard(d).join_confirm_vm().expect("the dialog");
+        assert_eq!(vm.relay_line, if relayed { RELAY_LINE } else { "" });
+        assert_eq!(vm.label.ends_with(RELAY_LINE), relayed);
+        rig.guard(d).ui.modals.clear();
+    }
 }
 
 /// R89: Cancel while the join waits aborts it: the sheet closes with no text, and the inviter's

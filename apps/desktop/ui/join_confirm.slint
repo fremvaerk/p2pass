@@ -30,6 +30,8 @@ export global JoinConfirmState {
     // R98: Allow is enabled (500 ms after the request showed). While it is not, a 100 ms timer
     // asks for the dialog again (`refresh`).
     in property <bool> allow-ready;
+    // A join through a relay: the line under the question; else empty.
+    in property <string> relay-line;
 
     in property <bool> notice-open;
     in property <string> notice-device;
@@ -197,6 +199,16 @@ export component JoinConfirmDialog inherits Sheet {
 
     Text {
         text: "— does the joining device show the same code? Allow?";
+        color: Theme.secondary;
+        font-size: TypeScale.caption;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        line-height-factor: TypeScale.paragraph;
+        accessible-role: none;
+    }
+
+    if JoinConfirmState.relay-line != "": Text {
+        text: JoinConfirmState.relay-line;
         color: Theme.secondary;
         font-size: TypeScale.caption;
         horizontal-alignment: center;

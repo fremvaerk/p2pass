@@ -101,7 +101,12 @@ pub struct JoinConfirmVm {
     pub label: String,
     /// R98: Allow is enabled (`Timing::allow_delay` has passed since the request showed).
     pub allow_ready: bool,
+    /// The join goes through a relay: `RELAY_LINE`; else empty.
+    pub relay_line: String,
 }
+
+/// The line of a relayed join in the join-confirm dialog (design §4.8 step 3).
+const RELAY_LINE: &str = "This join goes through a relay (end-to-end encrypted). Allow also turns on relayed sync for this vault on this Mac.";
 
 /// R95: one "may not have received the key" message (`CoreEvent::JoinAdmittedNoAck`). The names
 /// come from core: the device's from that device (untrusted).
@@ -425,6 +430,7 @@ impl<T: Transport> AppController<T> {
             device_name,
             vault_name,
             sas,
+            relayed,
             ..
         }) = self.ui.modals.front()
         else {
@@ -435,7 +441,15 @@ impl<T: Transport> AppController<T> {
             device: device_name.clone(),
             vault: vault_name.clone(),
             code: sas.to_string(),
-            label: confirm_label(device_name, vault_name, *sas),
+            label: {
+                let label = confirm_label(device_name, vault_name, *sas);
+                if *relayed {
+                    format!("{label} {RELAY_LINE}")
+                } else {
+                    label
+                }
+            },
+            relay_line: if *relayed { RELAY_LINE } else { "" }.to_owned(),
             allow_ready: self.front_request.is_some_and(|(r, since)| {
                 r == *request && Instant::now() >= since + self.timing.allow_delay
             }),

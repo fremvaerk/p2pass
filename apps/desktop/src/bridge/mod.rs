@@ -333,6 +333,14 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
         let link = link.clone();
         move |text| link.call(|ctl, rt| AppController::join_with_code(ctl, rt, secret(&text)))
     });
+    join.on_continue_relayed({
+        let link = link.clone();
+        move || link.call(AppController::continue_relayed)
+    });
+    join.on_cancel_relay({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).cancel_relay())
+    });
     join.on_cancel({
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).cancel_join())
@@ -1174,6 +1182,7 @@ pub fn render_join(app: &AppWindow, vm: Option<&JoinVm>) {
     state.set_can_join(vm.is_some_and(|v| v.can_join));
     state.set_done(vm.is_some_and(|v| v.done));
     state.set_joined(vm.map_or("", |v| v.joined.as_str()).into());
+    state.set_relay_consent(vm.is_some_and(|v| v.relay_consent));
     let scanning = vm.is_some_and(|v| v.scanning);
     state.set_scanning(scanning);
     state.set_scan_text(vm.map_or("", |v| v.scan_text.as_str()).into());
@@ -1219,6 +1228,7 @@ pub fn render_join_confirm(
     state.set_code(confirm.map_or("", |c| c.code.as_str()).into());
     state.set_label(confirm.map_or("", |c| c.label.as_str()).into());
     state.set_allow_ready(confirm.is_some_and(|c| c.allow_ready));
+    state.set_relay_line(confirm.map_or("", |c| c.relay_line.as_str()).into());
     state.set_notice_open(notice.is_some());
     state.set_notice_device(notice.map_or("", |n| n.device.as_str()).into());
     state.set_notice_vault(notice.map_or("", |n| n.vault.as_str()).into());

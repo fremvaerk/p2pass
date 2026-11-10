@@ -376,6 +376,14 @@ fn main() {
         bridge::render_folder_picker(app, &personal_folders(), 1);
         bridge::render_join_confirm(app, Some(&join_confirm_vm()), None);
     });
+    snapshot("join-relay-consent", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_join(app, Some(&join_relay_consent_vm()));
+    });
+    snapshot("join-confirm-relayed", |app| {
+        show_main(app, &with_detail(4, login_detail()));
+        bridge::render_join_confirm(app, Some(&join_confirm_relayed_vm()), None);
+    });
     snapshot("join-waiting", |app| {
         show_main(app, &two_vaults_vm());
         bridge::render_join(app, Some(&join_waiting_vm()));
@@ -5658,6 +5666,36 @@ fn join_confirm_vm() -> JoinConfirmVm {
         code: "123 456".into(),
         label: JOIN_TEXT.into(),
         allow_ready: true,
+        relay_line: String::new(),
+    }
+}
+
+fn join_relay_consent_vm() -> JoinVm {
+    JoinVm {
+        status: "Only a relayed path to the other Mac is available. Continue through a relay? \
+                 The data stays end-to-end encrypted; the relay sees the IP addresses and the \
+                 time. This also turns on relayed sync for this vault on this Mac."
+            .into(),
+        relay_consent: true,
+        ..join_waiting_vm_base()
+    }
+}
+
+fn join_confirm_relayed_vm() -> JoinConfirmVm {
+    JoinConfirmVm {
+        relay_line: "This join goes through a relay (end-to-end encrypted). Allow also turns on \
+                     relayed sync for this vault on this Mac."
+            .into(),
+        ..join_confirm_vm()
+    }
+}
+
+fn join_waiting_vm_base() -> JoinVm {
+    JoinVm {
+        busy: false,
+        code_line: String::new(),
+        status: String::new(),
+        ..join_waiting_vm()
     }
 }
 
@@ -5670,6 +5708,7 @@ fn join_waiting_vm() -> JoinVm {
         can_join: false,
         done: false,
         joined: String::new(),
+        relay_consent: false,
         scanning: false,
         scan_text: String::new(),
         filled: 0,
@@ -5886,6 +5925,7 @@ fn join_field_refuses_copy() -> Result<String, String> {
             can_join: true,
             done: false,
             joined: String::new(),
+            relay_consent: false,
             scanning: false,
             scan_text: String::new(),
             filled: 0,
@@ -5936,6 +5976,7 @@ fn joined_name_elides() -> Result<String, String> {
             can_join: false,
             done: true,
             joined: name.clone(),
+            relay_consent: false,
             scanning: false,
             scan_text: String::new(),
             filled: 0,
@@ -6293,6 +6334,7 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
                 can_join: true,
                 done: false,
                 joined: String::new(),
+                relay_consent: false,
                 scanning: false,
                 scan_text: String::new(),
                 filled: 0,
@@ -6433,6 +6475,7 @@ fn join_scan_vm(scanning: bool, scan_text: &str) -> JoinVm {
         can_join: false,
         done: false,
         joined: String::new(),
+        relay_consent: false,
         scanning,
         scan_text: scan_text.into(),
         filled: 0,
