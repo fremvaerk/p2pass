@@ -1,6 +1,6 @@
 # p2pass headless backup node — design
 
-Date: 2026-11-10 · Status: draft for the user's review (revised after a Claude builder check, two
+Date: 2026-11-10 · Status: approved by the user on 2026-11-10 (revised after a Claude builder check, two
 Codex reviews, and the user's relay and control-socket decisions) · Phase slot: 1.5 (after phase 1, before phase 2; the user agreed on 2026-11-10 that
 it comes before the browser extension).
 
