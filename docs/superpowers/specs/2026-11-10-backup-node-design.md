@@ -1,7 +1,7 @@
 # p2pass headless backup node — design
 
-Date: 2026-11-10 · Status: draft for the user's review (revised after a Claude builder check and a
-Codex review) · Phase slot: 1.5 (after phase 1, before phase 2; the user agreed on 2026-11-10 that
+Date: 2026-11-10 · Status: draft for the user's review (revised after a Claude builder check, a
+Codex review and the user's relay decisions) · Phase slot: 1.5 (after phase 1, before phase 2; the user agreed on 2026-11-10 that
 it comes before the browser extension).
 
 This document says what to build and why. The implementation plan comes after the user approves
@@ -30,9 +30,9 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 - G2. It runs as a systemd service and syncs the encrypted records while it is locked (ADR 0009).
   The master password is not in memory while the service runs.
 - G3. It joins a vault from an invite code that the desktop shows (paste, no camera), with the SAS
-  check of §6.
+  check of §6, over a direct path or, with consent, over a relay (§4.8).
 - G4. It creates an invite for a new device (the restore), with the SAS check of §6, and stays
-  until the new device has the records.
+  until the new device has the records. The restore works over a relay too (§4.8).
 - G5. The user can see how current the backup is: for each vault, the sync state now, and for
   each other member device the time of the last completed sync session with it. A monitor can
   alert on a stopped service, a paused sync, a fork, or no sync for too long.
@@ -64,9 +64,11 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 - A2. The master password or an invite code on the command line, in an environment variable, in a
   file, on stdout, in the journal or in shell history.
 - A3. A core dump or a log line that holds a secret.
-- A4. A weaker security model for the existing devices. The desktop app and the wire protocol do
-  not change. A small read-only core API for the node is allowed (§4.4).
-- A5. A relay in the normal case. The relay policy stays as in ADR 0002 (§4.6).
+- A4. A weaker security model for the existing devices. The wire protocol does not change. The
+  desktop app changes only in the two join dialogs of §4.8. A small read-only core API for the
+  node is allowed (§4.4).
+- A5. A relay without the user's consent. Sync uses a relay only where "Allow relayed sync" is
+  on (ADR 0002); a join uses a relay only after a consent prompt on both sides (§4.8).
 - A6. A backup that looks current but is not: a stopped service, a paused sync, a fork or an old
   last sync must make `status` fail (G5).
 
@@ -88,14 +90,17 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
   (`crates/core/src/vault.rs:315-317`); a locked `run` cannot reuse that part unchanged.
 - The desktop invite sheet shows the invite code as selectable text with a Copy button
   (`apps/desktop/ui/invite.slint`), and the join sheet accepts a pasted code
-  (`apps/desktop/ui/join.slint`). The desktop app needs no change.
+  (`apps/desktop/ui/join.slint`). The desktop needs no change for a direct join; the relayed join
+  of §4.8 changes its join sheet and its confirm dialog.
 - The master password is per device: local key = Argon2id(master password, per-device salt)
   (§4.1). Both sides of a join must be unlocked: the inviter seals the vault key, and the joiner
   wraps the received vault key with its local key (§6).
-- **Every join needs a direct path.** The joiner always connects with `PathPolicy::DirectOnly`
-  (`crates/core/src/join.rs:443`); without a direct path the connect fails with `RelayOnly`
-  (`crates/core/src/transport.rs:76-78`). The "Allow relayed sync" toggle has no effect on joins;
-  it applies only to sync.
+- **Today every join needs a direct path.** The joiner always connects with
+  `PathPolicy::DirectOnly` (`crates/core/src/join.rs:443`; the module doc at `join.rs:32-33`: "a
+  vault that is not on this device yet has the default policy"); without a direct path the
+  connect fails with `RelayOnly` (`crates/core/src/transport.rs:76-78`). The inviter refuses a
+  relayed join stream unless its vault's toggle is on (`join.rs:272`), but the joiner never opens
+  one. The user decided on 2026-11-10 that joins must also work over a relay (§4.8).
 - Vault names are in the `VaultMeta` record, which is encrypted with the vault key. A locked
   process knows vault ids, members and peers, not names (§4.5).
 - Sync signals in core today:
@@ -200,8 +205,8 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 | Command | Unlocks? | Network lock? | What it does |
 |---|---|---|---|
 | `init [--name NAME]` | sets the password | no | Creates the device identity and the master password (asked twice, on the TTY). `NAME` is the device name that other devices show; default: `p2pass backup (<hostname>)`. Refuses if `DIR` already has a device. |
-| `join` | yes | yes | Asks for the invite code on the TTY with echo off (not as an argument), then the master password. Prints the 6-digit code and tells the user to compare it with the desktop's confirm dialog. On success prints the vault id, waits for the first completed sync (bounded), locks and exits. |
-| `invite [VAULT_ID]` | yes | yes | Asks for the master password. Without `VAULT_ID` it lists the vaults with their names (now readable) and asks which one. Shows the invite code and the expiry. When a device asks to join, shows its device name and the 6-digit code and asks `Allow? [y/N]`. After the admit it **stays and syncs** until a session with the new device has completed (bounded, default 10 minutes, a flag changes it), then locks and exits. |
+| `join` | yes | yes | Asks for the invite code on the TTY with echo off (not as an argument), then the master password. If only a relayed path exists, asks the relay consent of §4.8 (`y/N`). Prints the 6-digit code and tells the user to compare it with the desktop's confirm dialog. On success prints the vault id, turns on "Allow relayed sync" for the vault (§4.6), waits for the first completed sync (bounded), locks and exits. |
+| `invite [VAULT_ID]` | yes | yes | Asks for the master password. Without `VAULT_ID` it lists the vaults with their names (now readable) and asks which one. Shows the invite code and the expiry. When a device asks to join, shows its device name, the 6-digit code and, for a relayed join, the relay line of §4.8, and asks `Allow? [y/N]`. After the admit it **stays and syncs** until a session with the new device has completed (bounded, default 10 minutes, a flag changes it), then locks and exits. |
 | `run` | no | yes | The service: starts the node locked and syncs until SIGTERM. Logs state changes to stderr (journald), never a secret. Writes the status file (below). |
 | `status [--max-age HOURS]` | no | no | Prints the device id and name, and for each vault: vault id, member count, record count, the sync state now, and for each other member device its name or id and the time of the last completed session. Exit code below. |
 | `allow-relay VAULT_ID on\|off` | no | no | The per-vault "Allow relayed sync" toggle for sync (§4.6). Takes effect at the next start of `run` (as in the dev tool). |
@@ -263,9 +268,10 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 4. Repeat steps 2–3 for each vault. The wrapper starts the service again after each one.
 5. Check that the new Mac shows the entries.
 
-**The new Mac needs a direct path to the node** (§3): the same LAN (mDNS), or an internet path
-where hole punching works. A join never goes through a relay, whatever the toggle says. The manual
-says: do the restore on the node's LAN. **Open for the user (Q2)** below.
+The new Mac can be anywhere. With a direct path (the same LAN, or an internet path where hole
+punching works) the join and the sync are direct. With only a relayed path, the new Mac asks the
+relay consent of §4.8 at step 3; the node's confirm prompt shows the relay line; after the join
+both sides have "Allow relayed sync" on for that vault, so the records arrive through the relay.
 
 The user documentation must state two facts:
 
@@ -276,15 +282,58 @@ The user documentation must state two facts:
 
 ### 4.6 Network and relay policy (sync only)
 
-- Defaults (designer's call, the same as the desktop): n0's public relays on for discovery and
-  hole punching, pkarr on, mDNS on, "Allow relayed sync" **off** for each vault. Application data
-  goes through a relay only if the toggle is on (ADR 0002).
-- Consequence: if the laptop and the node have only a relayed path (for example the laptop on a
-  network with a symmetric NAT), sync pauses and the backup becomes stale. G5 makes this visible
-  (`Paused`, and `status` exits `1`). Relayed sync needs the toggle on both devices: on the desktop
-  in the vault's settings and on the node with `allow-relay` (a side with the toggle off answers a
-  relayed `Hello` with no vaults, SQ39).
-- **Open for the user (Q1)** below.
+- Defaults: n0's public relays on for discovery and hole punching, pkarr on, mDNS on (the same as
+  the desktop). **"Allow relayed sync" is on for every vault that the node joins** (the user's
+  decision on 2026-11-10, Q1: relays must be usable). `join` sets it when it installs the vault;
+  `allow-relay VAULT_ID off` turns it off. A direct path is still used when one exists; iroh moves
+  a relayed connection to a direct path when hole punching succeeds.
+- Relayed sync needs the toggle on both devices (a side with the toggle off answers a relayed
+  `Hello` with no vaults, SQ39). The desktop's default stays off; the user turns it on in the
+  desktop vault settings, or the relayed join of §4.8 turns it on.
+- If the toggle is off on the desktop and only a relayed path exists, sync pauses and the backup
+  becomes stale. G5 makes this visible (`Paused`, and `status` exits `1`).
+
+### 4.8 Joins over a relay (core and desktop change)
+
+The user decided on 2026-11-10 (Q2) that a join must work over a relay too, for the restore and
+for the node's own joins. The design:
+
+1. **Joiner, direct first.** The joiner connects with `DirectOnly` as today. If that fails with
+   `RelayOnly`, the join API returns that error to the UI, and the UI asks the relay consent.
+2. **Joiner consent.** The text: "Only a relayed path to *inviter device* is available. Continue
+   through a relay? The data stays end-to-end encrypted; the relay sees the IP addresses and the
+   time. This also turns on relayed sync for this vault on this device." The desktop shows it as
+   a dialog on the join sheet; the node asks `y/N` on the TTY. On yes, the joiner connects again
+   with `PathPolicy::AllowRelay` and the same invite code. The builder must check that the failed
+   `DirectOnly` attempt did not claim or burn the invite on the inviter (it sends no
+   `JoinRequest`, so the claim of §6 step 3 has not happened).
+3. **Inviter consent.** The inviter accepts a relayed join stream whatever its vault toggle says
+   (this replaces the check at `join.rs:272`), and marks the confirm request as relayed
+   (`CoreEvent::JoinConfirm` gets a `relayed: bool`, or an equivalent). The confirm dialog adds
+   the line "This join goes through a relay (end-to-end encrypted). Allow also turns on relayed
+   sync for this vault on this device." The user's Allow is the inviter's consent. A relayed
+   request that the user does not allow is declined as today (burn, `JoinRejected`).
+4. **Toggles after a relayed join.** On a relayed join, both sides turn on "Allow relayed sync"
+   for that vault: the joiner in the same transaction as `install_vault`, the inviter in the
+   admit transaction. Designer's call: without it the join succeeds but the first sync pauses,
+   which looks like a failed restore. The toggle stays per vault, as today; the user can turn it
+   off afterwards.
+5. **The SAS stays sound.** iroh's relayed connection is the same end-to-end QUIC/TLS session
+   between the two endpoint keys; the relay forwards encrypted packets. The SAS uses that
+   session's exported keying material, so a relay that tries to sit in the middle produces a
+   different code on the two screens (§6). The cost is metadata only (IP addresses, time, sizes).
+6. **What does not change:** the wire messages of the join, the invite format and the QR code,
+   the 10-minute single-use invite, the 2-minute confirm timeout, and the direct-only default for
+   sync on the desktop.
+
+Desktop changes: the join sheet's relay consent dialog (with its controller state and snapshot
+tests), the relay line in the confirm dialog, and the handling of the new `relayed` field. The
+same core change serves the node's `join` and `invite`.
+
+Spec and ADR changes: ADR 0002 gets an amendment ("a join may use a relay after consent on both
+sides; a relayed join turns on relayed sync for that vault on both sides"); spec §2.1/§2.2 (the
+privacy promise and "no relays"), §3.1 (the path policy of a join) and §6 (join steps 1 and 3)
+follow it.
 
 ### 4.7 A copied node image
 
@@ -300,7 +349,13 @@ is lost, run `init` on a new data directory and join again from the desktop.
   allowlist, the refusal of `biometric-local-key`, the round-trip); prompts refuse a non-TTY;
   argument parsing; the `status` exit rule (each failure case).
 - **Core**: tests for `sync_health()` (time set on a completed session, live session flag, fork
-  flag), with the in-memory transport.
+  flag), with the in-memory transport. Tests for the relayed join (§4.8) with the in-memory
+  transport's relayed paths: a `DirectOnly` attempt on a relay-only path returns `RelayOnly` and
+  leaves the invite usable; the `AllowRelay` retry joins; the confirm request is marked relayed;
+  both sides have the toggle on after the join; a declined relayed request burns the invite; a
+  direct join still leaves the toggles as they were.
+- **Desktop**: controller tests and snapshot cases for the relay consent dialog and the confirm
+  dialog's relay line; `scripts/check.sh` passes.
 - **Integration (automated, localhost, on the Mac in `scripts/check.sh` or a documented feature
   run)**: real processes, as `crates/net-iroh/tests/two_process.rs` does, through the test
   feature of §4.1. Device A (the dev tool) creates a vault and saves entries;
@@ -325,8 +380,14 @@ is lost, run `init` on a new data directory and join again from the desktop.
     dumpable during `invite`.
   - H8 interrupted maintenance: Ctrl-C during `p2pass-headless-admin invite`; the service runs
     again afterwards.
+  - H9 relayed join and restore: block UDP on the Debian host (the temporary nft table of the 1C
+    checks L3/L5, which leaves only the relay over TCP), so the Mac and the node have only a
+    relayed path on one LAN. The node joins from the desktop through the relay (consent on both
+    sides, the relay line in the desktop's confirm dialog); an edit on the Mac reaches the node;
+    then H5 again through the relay. Remove the nft table at the end. A second network is not
+    necessary for this check.
 
-Phase 1.5 is done when the automated tests are green, `scripts/check.sh` passes, and H1–H8 pass.
+Phase 1.5 is done when the automated tests are green, `scripts/check.sh` passes, and H1–H9 pass.
 
 ## 6. Documentation changes (the plan must include them)
 
@@ -337,19 +398,20 @@ Phase 1.5 is done when the automated tests are green, `scripts/check.sh` passes,
   `read`.
 - ADR 0019: a note that an always-on node is now the recommended backup; encrypted export is
   still later.
-- Spec: §4.1 and §4.5 (the key file exception), §5 or §8 (the `sync_health()` query), §10 (the
+- ADR 0002: the relayed-join amendment of §4.8.
+- Spec: §2.1/§2.2, §3.1 and §6 (the relayed join, §4.8), §4.1 and §4.5 (the key file
+  exception), §5 or §8 (the `sync_health()` query), §10 (the
   "standalone (headless) CLI" line now points to the node; `read` on the node, the TPM key store,
   the control socket, `--require DEVICE` and a macOS build stay "later"), §13 (a new row "1.5 —
   headless backup node" with the "done when" of §5).
 - ADR index (`docs/adr/README.md`).
 
-## 7. Open questions for the user
+## 7. Decisions of the user (2026-11-10)
 
-- Q1. The relay default for the node's vaults (§4.6): keep "Allow relayed sync" off, as on the
-  desktop, or turn it on for every vault that the node joins. It affects sync only, not joins.
-- Q2. The restore needs a direct path (§4.5). Accept this (do the restore on the node's LAN), or
-  make joins work over a relay. The second needs a change to the join code in core, which the
-  desktop also uses, and a new design for the relay consent of a join.
+- Q1. Relayed sync: "we should be able to use relays in both cases" → the node turns on "Allow
+  relayed sync" for every vault it joins (§4.6).
+- Q2. Relayed join: the same answer → joins work over a relay after consent on both sides, with a
+  core and a small desktop change (§4.8). The user approved this picture in chat ("go on").
 
 ## 8. Left to the builder
 
@@ -372,4 +434,8 @@ prompts.
 8. `invite` stays after the admit until the new device has synced (default bound 10 minutes).
 9. A read-only core query `sync_health()` instead of a new `CoreEvent` (no desktop change).
 10. A 60-second heartbeat in `status.json`, and the `status` exit rule of §4.4 (24 h default).
-11. The relay defaults of §4.6 (until the user answers Q1).
+11. A relayed join turns on "Allow relayed sync" for that vault on both sides (§4.8 step 4),
+    and both consent texts say so.
+12. The inviter's consent for a relayed join is the Allow in the confirm dialog; the vault
+    toggle no longer gates a join (§4.8 step 3).
+13. H9 forces a relay-only path with the nft UDP block on one LAN, instead of a second network.
