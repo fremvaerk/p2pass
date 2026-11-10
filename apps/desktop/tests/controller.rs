@@ -370,6 +370,7 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
         device_name: "Mac B".into(),
         vault_name: "Work".into(),
         sas: Sas(123_456),
+        relayed: false,
         invite: None,
     });
     c.ui.modals.push_back(Modal::Confirm {
@@ -475,6 +476,7 @@ fn assert_entry_state_cleared_but_requests(c: &Ctl) {
             device_name: "Mac B".into(),
             vault_name: "Work".into(),
             sas: Sas(123_456),
+            relayed: false,
             invite: None,
         }],
         "only the join request stays"
@@ -946,6 +948,7 @@ fn handle_event_rules() {
         device_name: format!("Mac {n}"),
         vault_name: "Work".into(),
         sas: Sas(111_222),
+        relayed: false,
     };
     // R91: each new request asks for attention.
     assert_eq!(c.handle_event(join(1)), [Followup::Attention]);
@@ -7169,6 +7172,7 @@ fn join_outcome_table() {
         ),
         (accept(Error::JoinRejected), Some(REJECTED)),
         (finish(Error::JoinRejected), Some(REJECTED)),
+        (accept(Error::RelayConsentRequired), Some(RELAY_ONLY)),
         (accept(t(RelayOnly)), Some(RELAY_ONLY)),
         (finish(t(RelayOnly)), Some(RELAY_ONLY)),
         (accept(t(Unreachable)), Some(UNREACHABLE)),
@@ -7413,6 +7417,7 @@ fn quit_drops_join_requests() {
         device_name: format!("Mac {n}"),
         vault_name: "Work".into(),
         sas: Sas(111_222),
+        relayed: false,
     };
     let vault = VaultId::random();
     c.ui.modals.push_back(Modal::Confirm {
@@ -7444,6 +7449,7 @@ fn attention_once_per_new_request() {
             device_name: "Mac B".into(),
             vault_name: "Work".into(),
             sas: Sas(1),
+            relayed: false,
         },
         CoreEvent::JoinConfirmClosed {
             request: JoinRequestId(1),
@@ -7453,6 +7459,7 @@ fn attention_once_per_new_request() {
             device_name: "Mac C".into(),
             vault_name: "Work".into(),
             sas: Sas(2),
+            relayed: false,
         },
         CoreEvent::VaultsChanged,
     ]
@@ -7482,6 +7489,7 @@ fn allow_waits_after_a_new_front_request() {
         device_name: format!("Mac {n}"),
         vault_name: "Work".into(),
         sas: Sas(111_222),
+        relayed: false,
     };
     let ms = Duration::from_millis;
     for n in 1..=3 {
@@ -7551,6 +7559,7 @@ fn a_request_closes_only_its_own_invite_sheet() {
         device_name: "Mac B".into(),
         vault_name: vault.into(),
         sas: Sas(111_222),
+        relayed: false,
     };
     let closed = |n: u64| CoreEvent::JoinConfirmClosed {
         request: JoinRequestId(n),
@@ -7618,6 +7627,7 @@ fn prompts_go_behind_join_requests() {
         device_name: "Mac B".into(),
         vault_name: "Work".into(),
         sas: Sas(111_222),
+        relayed: false,
     });
     drop(followups);
     c.leave_vault_prompt(work);
@@ -9421,6 +9431,7 @@ fn settings_open_on_general_only_when_nothing_covers_the_window() {
         device_name: "Mac B".into(),
         vault_name: "Work".into(),
         sas: Sas(123_456),
+        relayed: false,
         invite: None,
     });
     refused(&rig, "under a join request");

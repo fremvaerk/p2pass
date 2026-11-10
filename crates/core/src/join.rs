@@ -11,29 +11,41 @@
 //! 1. Claim (`Invites::claim`): the invite of the vault leaves the table, so it is single use;
 //!    it is dropped (burned, its secret zeroized) as soon as the code is derived. No invite, a
 //!    passed deadline, a locked core (the table alone is not trusted: its lock burn runs in a
-//!    task), a relayed stream to a direct-only vault (§3.1, as for `Hello`) or a wrong proof
-//!    (`crypto::verify_hmac256`, constant time) → reject.
-//! 2. `CoreEvent::JoinConfirm` with the code; wait at most 2 minutes for
-//!    `InviteApi::confirm`, racing the lock watch and the end of the stream. "No", the timeout,
-//!    a lock or the end → `CoreEvent::JoinConfirmClosed` and reject.
+//!    task) or a wrong proof (`crypto::verify_hmac256`, constant time) → reject. A relayed
+//!    stream is not refused here, whatever the vault's relay toggle says (§4.8 step 3).
+//! 2. `CoreEvent::JoinConfirm` with the code and `relayed` (the path of the stream now); wait
+//!    at most 2 minutes for `InviteApi::confirm`, racing the lock watch and the end of the
+//!    stream. "No", the timeout, a lock or the end → `CoreEvent::JoinConfirmClosed` and reject.
+//!    A dialog that opened direct (`relayed == false`) consents to a direct join only: the
+//!    handler reads the path every `PATH_POLL` during the dialog and once more after the
+//!    answer, and a relayed path ends the join as a "no" does. A dialog that opened relayed
+//!    stays relayed.
 //! 3. "Allow" → inside `with_unlocked`: seal `vault_key || topic_key` to the joiner's `enc_key`
 //!    first (`crypto::seal_to` refuses a small-order or all-zero key → reject, nothing
 //!    stored), then one transaction: the member record of the joiner and its device name
-//!    (`peers.name`). Admitted: the membership stands from the commit on (§6 step 6), and
-//!    `Core::members_changed` announces it: the open sync sessions of the vault send `Members`
-//!    to the other members, and the scheduler dials the joiner.
+//!    (`peers.name`), and for a relayed dialog "Allow relayed sync" of the vault (the allow is
+//!    the relay consent of this side, §4.8 step 4). Admitted: the membership stands from the
+//!    commit on (§6 step 6), and `Core::members_changed` announces it: the open sync sessions
+//!    of the vault send `Members` to the other members, and the scheduler dials the joiner.
 //! 4. `JoinAccepted` (at most 30 s), then at most 30 s for `JoinAck` → completed. Else
 //!    `CoreEvent::JoinAdmittedNoAck`. A lock no longer stops the join here: the key is sealed
-//!    and the record committed, and sending them is what the membership needs.
+//!    and the record committed, and sending them is what the membership needs. (Accepted
+//!    residual, §4.8 step 3: a direct dialog's path can change to a relay while these are
+//!    written; the bytes are end-to-end encrypted, and the user allowed the join.)
 //!
 //! No oracle: every reject is the same frame (`JoinRejected`) and then the end of the stream,
 //! and the joiner reports each one as `Error::JoinRejected`.
 //!
-//! The joiner: `accept` connects direct only (a vault that is not on this device yet has the
-//! default policy, §3.1), sends the request and derives the code. `JoinSession::finish` waits at
-//! most 2 minutes 30 seconds for the answer, checks all of it (`check_offer`; `install_vault`
-//! stores member records as given), commits through `Core::install_vault`, sends `JoinAck`, and
-//! sends `VaultsChanged`, on which the scheduler joins the topic and dials the members.
+//! The joiner: `accept` connects under a path policy, sends the request and derives the code.
+//! `InviteApi::accept` connects direct only (a vault that is not on this device yet has the
+//! default policy, §3.1); if only a relayed path exists, the connect fails before any request
+//! went out, and that one failure is `Error::RelayConsentRequired` (§4.8 step 1). After the
+//! user's consent, `InviteApi::accept_relayed` connects with `AllowRelay` (step 2).
+//! `JoinSession::finish` waits at most 2 minutes 30 seconds for the answer, checks all of it
+//! (`check_offer`; `install_vault` stores member records as given), commits through
+//! `Core::install_vault` (with "Allow relayed sync" on after `accept_relayed`), sends
+//! `JoinAck`, and sends `VaultsChanged`, on which the scheduler joins the topic and dials the
+//! members.
 //!
 //! No join message is logged or formatted: a `JoinRequest` holds the proof and a key. No error
 //! names what a peer sent.
@@ -73,6 +85,9 @@ const SAS_LABEL: &str = "p2pass/sas/v1";
 const CONFIRM_WAIT: Duration = Duration::from_secs(120);
 /// How long the joiner waits for the answer: the dialog, then one network wait.
 const ANSWER_WAIT: Duration = Duration::from_secs(150);
+/// How often the inviter reads the path of the stream while a dialog without the relay line
+/// is open (§4.8 step 3).
+const PATH_POLL: Duration = Duration::from_millis(250);
 
 /// `inviter_id || joiner_id`: the message of the proof and the salt of the code.
 fn ids(inviter: PeerId, joiner: PeerId) -> [u8; 64] {
@@ -214,26 +229,46 @@ pub(crate) async fn handle_join_request(
     };
     let (dialog, answer) = confirms.begin(req.vault);
     let request = dialog.request;
+    // §4.8 step 3: the path when the dialog opens decides what "allow" consents to. A relayed
+    // dialog stays relayed (a later direct path changes nothing).
+    let relayed = stream.path() == PathKind::Relayed;
     core.broadcast(CoreEvent::JoinConfirm {
         request,
         device_name: req.device_name.clone(),
         vault_name: claim.vault_name.clone(),
         sas: claim.sas,
+        relayed,
     });
+    let answer = tokio::time::timeout(CONFIRM_WAIT, answer);
+    tokio::pin!(answer);
     let mut probe = [0u8; 1];
-    let allowed = tokio::select! {
-        answer = tokio::time::timeout(CONFIRM_WAIT, answer) => matches!(answer, Ok(Ok(true))),
-        _ = lock_rx.changed() => false,
-        // The joiner sends nothing before the answer: a byte, the end of the stream or an
-        // error ends the join. (`read` is cancel safe: no byte is lost when another arm wins.)
-        _ = stream.read(&mut probe) => false,
+    let allowed = loop {
+        tokio::select! {
+            answer = &mut answer => break matches!(answer, Ok(Ok(true))),
+            _ = lock_rx.changed() => break false,
+            // The joiner sends nothing before the answer: a byte, the end of the stream or an
+            // error ends the join. (`read` is cancel safe: no byte is lost when another arm
+            // wins.)
+            _ = stream.read(&mut probe) => break false,
+            // A dialog without the relay line consents to a direct join only: a relayed path
+            // ends it like a "no".
+            () = tokio::time::sleep(PATH_POLL), if !relayed => {
+                if stream.path() == PathKind::Relayed {
+                    break false;
+                }
+            }
+        }
     };
     drop(dialog);
+    core.test_hook("join_before_admit");
+    // Once more after the answer, right before the admit (no `.await` between this check and
+    // the commit).
+    let allowed = allowed && (relayed || stream.path() != PathKind::Relayed);
     if !allowed {
         core.broadcast(CoreEvent::JoinConfirmClosed { request });
         return reject(&mut stream).await;
     }
-    let Some(offer) = admit(core, peer, &req) else {
+    let Some(offer) = admit(core, peer, &req, relayed) else {
         return reject(&mut stream).await;
     };
     // Admitted.
@@ -252,9 +287,10 @@ async fn reject(stream: &mut Box<dyn Stream>) {
     answer_and_close(stream, &Msg::JoinRejected).await;
 }
 
-/// §6 step 3 up to the dialog: claims the invite of the vault, checks the lock state, the relay
-/// policy of the vault and the proof, derives the code and reads the vault name. The claimed invite is burned here in every
-/// case (it left the table, and it drops); `None` → reject.
+/// §6 step 3 up to the dialog: claims the invite of the vault, checks the lock state and the
+/// proof, derives the code and reads the vault name. The claimed invite is burned here in every
+/// case (it left the table, and it drops); `None` → reject. The vault's relay toggle does not
+/// gate a join stream: a relayed join needs the dialog with the relay line (§4.8 step 3).
 fn claim(
     core: &Core,
     invites: &Invites,
@@ -265,11 +301,6 @@ fn claim(
     let invite = invites.claim(req.vault, Instant::now())?;
     let me = core.peer_id();
     if core.lock_state() != LockState::Unlocked || peer == me {
-        return None;
-    }
-    // §3.1: the join runs under the vault's relay policy, as `Hello` does (SQ39). A store
-    // error counts as "direct only".
-    if stream.path() == PathKind::Relayed && !core.store().allow_relay(req.vault).unwrap_or(false) {
         return None;
     }
     if !crypto::verify_hmac256(invite.secret(), &ids(me, peer), &req.proof) {
@@ -292,10 +323,13 @@ fn claim(
 /// one transaction, and announces the commit (`Core::members_changed`). `None` if nothing was
 /// committed (locked, a weak `enc_key`, a leave deleted the vault, a store error).
 ///
+/// `relay_consented`: the user allowed a dialog with the relay line (§4.8 step 4); the same
+/// transaction turns on "Allow relayed sync" for the vault.
+///
 /// `with_unlocked` returns `Locked` also for a lock that comes after the commit. The member
 /// record is stored then and the membership stands, so the offer that the closure left is
 /// sent all the same.
-fn admit(core: &Core, peer: PeerId, req: &Request) -> Option<Offer> {
+fn admit(core: &Core, peer: PeerId, req: &Request, relay_consented: bool) -> Option<Offer> {
     let vault = req.vault;
     let mut offer = None;
     let _ = core.with_unlocked(|u| {
@@ -333,6 +367,9 @@ fn admit(core: &Core, peer: PeerId, req: &Request) -> Option<Offer> {
             let inserted = Store::insert_member(tx, &record)?;
             let now = core.now_ms();
             Store::upsert_peer_seen(tx, vault, peer, Some(&req.device_name), None, now)?;
+            if relay_consented {
+                Store::set_allow_relay(tx, vault, true)?;
+            }
             Ok(((record, inserted), Vec::new()))
         })?;
         // Committed: the open sync sessions of the vault send `Members` (so the other members
@@ -393,6 +430,9 @@ pub struct JoinSession {
     /// The address hint the stream was opened with.
     hint: Option<AddrHint>,
     sas: Sas,
+    /// The user consented to a relay (`accept_relayed`): the install turns on "Allow relayed
+    /// sync" for the vault (§4.8 step 4).
+    relay_consented: bool,
 }
 
 impl fmt::Debug for JoinSession {
@@ -416,21 +456,25 @@ impl JoinSession {
     }
 
     /// Waits at most 2 minutes 30 seconds for the answer of the inviter, checks it, commits the
-    /// vault (`Core::install_vault`), sends `JoinAck` and lets the node sync the vault.
+    /// vault (`Core::install_vault`; after `accept_relayed` with "Allow relayed sync" on), sends
+    /// `JoinAck` and lets the node sync the vault.
     ///
     /// Errors: `JoinRejected` for a refusal, a timeout, an answer that does not check, or a
     /// failed commit (one error for every cause); `Transport(..)` when the stream fails
-    /// (`RelayOnly`: the path changed to a relay).
+    /// (`RelayOnly`: the path of a direct-only join changed to a relay; the inviter may have
+    /// burned the invite, so a new invite is needed).
     pub fn finish(self) -> impl Future<Output = Result<VaultId>> + Send {
         finish_join(self)
     }
 }
 
-/// `InviteApi::accept` after the code is decoded (§6 steps 1–2).
+/// `InviteApi::accept` (`DirectOnly`) and `InviteApi::accept_relayed` (`AllowRelay`) after the
+/// code is decoded (§6 steps 1–2, §4.8 steps 1–2).
 pub(crate) async fn accept<T: Transport>(
     core: &Core,
     transport: &T,
     invite: Invite,
+    policy: PathPolicy,
 ) -> Result<JoinSession> {
     core.with_unlocked(|_| Ok(()))?;
     let me = core.peer_id();
@@ -440,11 +484,16 @@ pub(crate) async fn accept<T: Transport>(
     let hint = invite.addr_hints.first().cloned();
     let connected = tokio::time::timeout(
         NETWORK_WAIT,
-        transport.connect(invite.inviter, hint.clone(), PathPolicy::DirectOnly),
+        transport.connect(invite.inviter, hint.clone(), policy),
     )
     .await;
     let mut stream = match connected {
         Ok(Ok(stream)) => stream,
+        // Only here: no request went out, so the invite is still pending and the same code
+        // works through a relay after the user's consent. A `RelayOnly` later is a failure.
+        Ok(Err(TransportError::RelayOnly)) if policy == PathPolicy::DirectOnly => {
+            return Err(Error::RelayConsentRequired);
+        }
         Ok(Err(e)) => return Err(Error::Transport(e)),
         Err(_) => return Err(Error::Transport(TransportError::Timeout)),
     };
@@ -469,6 +518,7 @@ pub(crate) async fn accept<T: Transport>(
         inviter: invite.inviter,
         hint,
         sas,
+        relay_consented: policy == PathPolicy::AllowRelay,
     })
 }
 
@@ -479,6 +529,7 @@ async fn finish_join(session: JoinSession) -> Result<VaultId> {
         vault,
         inviter,
         hint,
+        relay_consented,
         ..
     } = session;
     // Not cancel-safe: after a timeout the stream is dropped.
@@ -505,6 +556,7 @@ async fn finish_join(session: JoinSession) -> Result<VaultId> {
         &checked.topic_key,
         checked.chain,
         checked.meta,
+        relay_consented,
     )
     .map_err(|_| Error::JoinRejected)?;
     // Best effort: where the inviter answered, for the first dial (`peers.addr_hint`).
@@ -844,6 +896,7 @@ mod tests {
         device_name: String,
         vault_name: String,
         sas: Sas,
+        relayed: bool,
     }
 
     async fn next_join_confirm(events: &mut broadcast::Receiver<CoreEvent>) -> Confirm {
@@ -853,11 +906,13 @@ mod tests {
                 device_name,
                 vault_name,
                 sas,
+                relayed,
             } => Confirm {
                 request,
                 device_name,
                 vault_name,
                 sas,
+                relayed,
             },
             _ => unreachable!("picked by is_confirm"),
         }
@@ -1287,11 +1342,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relayed_join_to_a_direct_only_vault_is_rejected_and_burned() {
-        // §3.1: the join runs under the vault's relay policy, as `Hello` does (SQ39).
+    async fn inviter_without_relay_toggle_accepts_a_relayed_join_after_allow() {
+        // §4.8 step 3: the dialog with the relay line is the inviter's relay consent, whatever
+        // the vault's toggle says (the toggle no longer gates a join stream).
         let p = Pair::new();
         let stranger = PeerId([0x55; 32]);
-        let key = fresh_enc_key();
+        assert!(!p.a.core().vault().allow_relay(p.vault).unwrap(), "off");
         p.net.set_path(stranger, p.a_id(), PathKind::Relayed);
         let mut events = p.a.core().events();
         let (_, invite) = p.invite();
@@ -1300,26 +1356,22 @@ mod tests {
             stranger,
             p.a_id(),
             PathPolicy::AllowRelay,
-            &request(&invite, stranger, key),
-        )
-        .await;
-        assert_eq!(read_to_end(&mut stream).await, rejected_frame());
-        assert!(!p.a.has_pending_invite(p.vault), "burned");
-        assert!(!seen(&mut events, is_confirm), "no dialog");
-        // With relays allowed for the vault, the same relayed join reaches the dialog.
-        p.a.core().vault().set_allow_relay(p.vault, true).unwrap();
-        let (_, invite) = p.invite();
-        let mut stream = send_raw_via(
-            &p.net,
-            stranger,
-            p.a_id(),
-            PathPolicy::AllowRelay,
-            &request(&invite, stranger, key),
+            &request(&invite, stranger, fresh_enc_key()),
         )
         .await;
         let c = next_join_confirm(&mut events).await;
-        p.a.invite().confirm(c.request, false);
-        assert_eq!(read_to_end(&mut stream).await, rejected_frame());
+        assert!(c.relayed, "the dialog shows the relay line");
+        p.a.invite().confirm(c.request, true);
+        let accepted = bounded("JoinAccepted", wire::read_msg(&mut stream))
+            .await
+            .unwrap();
+        assert!(matches!(accepted, Msg::JoinAccepted { .. }));
+        assert!(members(p.a.core(), p.vault).contains(&stranger));
+        assert!(
+            p.a.core().vault().allow_relay(p.vault).unwrap(),
+            "the allow turned on relayed sync"
+        );
+        drop(stream);
         p.shutdown().await;
     }
 
@@ -1648,25 +1700,211 @@ mod tests {
             device_name: "raw joiner".into(),
         };
         // Without a leave, `admit` admits.
-        assert!(admit(&a, joiner, &request(control)).is_some());
+        assert!(admit(&a, joiner, &request(control), false).is_some());
         // The leave runs after `admit` read the vault and the key, and before its commit.
         a.set_test_hook("write_before_store", move |core| {
             core.leave_vault(vault).unwrap();
         });
-        assert!(admit(&a, joiner, &request(vault)).is_none(), "no offer");
+        assert!(
+            admit(&a, joiner, &request(vault), false).is_none(),
+            "no offer"
+        );
         assert!(!knows(&a, vault), "the hook ran");
         let rows = a.store().vault_row_counts(vault).unwrap();
         assert!(rows.values().all(|n| *n == 0), "nothing stored: {rows:?}");
     }
 
+    // --- joins over a relay (§4.8) ---
+
+    /// "Allow relayed sync" of the vault on A and on B.
+    fn toggles(p: &Pair) -> (bool, bool) {
+        let on = |n: &Node<MemTransport>| n.core().vault().allow_relay(p.vault).unwrap();
+        (on(&p.a), on(&p.b))
+    }
+
+    fn is_closed(e: &CoreEvent) -> bool {
+        matches!(e, CoreEvent::JoinConfirmClosed { .. })
+    }
+
     #[tokio::test]
-    async fn joiner_on_relay_only_path_gets_relay_only() {
+    async fn accept_on_a_relay_only_path_needs_consent_and_keeps_the_invite() {
         let p = Pair::new();
         p.net.set_path(p.a_id(), p.b_id(), PathKind::Relayed);
+        let mut events = p.a.core().events();
         let (code, _) = p.invite();
         let err = p.b.invite().accept(&code).await.unwrap_err();
-        assert!(matches!(err, Error::Transport(TransportError::RelayOnly)));
+        assert!(matches!(err, Error::RelayConsentRequired), "{err:?}");
         assert!(p.a.has_pending_invite(p.vault), "the inviter never saw it");
+        assert!(!seen(&mut events, is_confirm));
+        // The user consents: the same code, through the relay.
+        let js = p.b.invite().accept_relayed(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert_eq!(c.sas, js.sas(), "both screens show one code");
+        p.a.invite().confirm(c.request, true);
+        assert_eq!(bounded("finish", js.finish()).await.unwrap(), p.vault);
+        assert_eq!(vault_names(p.b.core()), ["Shared"]);
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relayed_join_shows_the_relay_flag_and_sets_both_toggles() {
+        let p = Pair::new();
+        p.net.set_path(p.a_id(), p.b_id(), PathKind::Relayed);
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept_relayed(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert!(c.relayed, "the dialog shows the relay line");
+        p.a.invite().confirm(c.request, true);
+        assert_eq!(bounded("finish", js.finish()).await.unwrap(), p.vault);
+        assert_eq!(toggles(&p), (true, true));
+        // So the first sync runs through the relay: the entry of A reaches B.
+        wait_for_entry(p.b.core(), p.vault, p.entry).await;
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_join_leaves_both_toggles_off() {
+        let p = Pair::new();
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert!(!c.relayed, "no relay line");
+        p.a.invite().confirm(c.request, true);
+        assert_eq!(bounded("finish", js.finish()).await.unwrap(), p.vault);
+        assert_eq!(toggles(&p), (false, false));
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relay_only_after_the_request_is_a_transport_error_not_consent() {
+        // A `DirectOnly` joiner whose request went out: the inviter claimed (burned) the
+        // invite, so a retry with the same code cannot work. Not the consent outcome.
+        let p = Pair::new();
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        p.net.set_path(p.a_id(), p.b_id(), PathKind::Relayed);
+        let err = bounded("finish", js.finish()).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Transport(TransportError::RelayOnly)),
+            "{err:?}"
+        );
+        confirm_closed(&mut events, c.request).await;
+        assert!(!p.a.has_pending_invite(p.vault), "burned");
+        assert_eq!(member_rows(p.a.core(), p.vault, p.b_id()), 0);
+        assert!(!knows(p.b.core(), p.vault));
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn path_moves_to_relay_during_a_direct_dialog_declines_and_burns() {
+        // The joiner consented to a relay, but the inviter's dialog opened on a direct path,
+        // without the relay line: its "allow" would be for a direct join only.
+        let p = Pair::new();
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept_relayed(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert!(!c.relayed, "direct when the dialog opens");
+        p.net.set_path(p.a_id(), p.b_id(), PathKind::Relayed);
+        within(
+            Duration::from_secs(1),
+            "the dialog closes",
+            confirm_closed(&mut events, c.request),
+        )
+        .await;
+        assert!(matches!(
+            bounded("finish", js.finish()).await,
+            Err(Error::JoinRejected)
+        ));
+        assert!(!p.a.has_pending_invite(p.vault), "burned");
+        // A late "allow" finds no dialog.
+        p.a.invite().confirm(c.request, true);
+        tokio::task::yield_now().await;
+        assert_eq!(member_rows(p.a.core(), p.vault, p.b_id()), 0);
+        assert!(!knows(p.b.core(), p.vault));
+        assert!(!p.a.core().vault().allow_relay(p.vault).unwrap());
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn path_moves_to_relay_just_before_admit_declines() {
+        // As above, but the path changes after the "allow" and before the admit commit.
+        let p = Pair::new();
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept_relayed(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert!(!c.relayed, "direct when the dialog opens");
+        let (net, a, b) = (p.net.clone(), p.a_id(), p.b_id());
+        p.a.core().set_test_hook("join_before_admit", move |_| {
+            net.set_path(a, b, PathKind::Relayed);
+        });
+        p.a.invite().confirm(c.request, true);
+        confirm_closed(&mut events, c.request).await;
+        assert!(matches!(
+            bounded("finish", js.finish()).await,
+            Err(Error::JoinRejected)
+        ));
+        assert!(
+            !p.a.core()
+                .store()
+                .peer_names(p.vault)
+                .unwrap()
+                .contains_key(&p.b_id())
+        );
+        assert!(!p.a.has_pending_invite(p.vault), "burned");
+        assert_eq!(member_rows(p.a.core(), p.vault, p.b_id()), 0);
+        assert!(!knows(p.b.core(), p.vault));
+        assert!(!p.a.core().vault().allow_relay(p.vault).unwrap());
+        assert!(!seen(&mut events, is_no_ack), "nothing was admitted");
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn relayed_dialog_stays_valid_when_the_path_becomes_direct() {
+        let p = Pair::new();
+        p.net.set_path(p.a_id(), p.b_id(), PathKind::Relayed);
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept_relayed(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert!(c.relayed, "the dialog shows the relay line");
+        p.net.set_path(p.a_id(), p.b_id(), PathKind::Direct);
+        // Longer than a poll: a direct path does not close the dialog.
+        tokio::time::sleep(PATH_POLL * 3).await;
+        assert!(!seen(&mut events, is_closed));
+        p.a.invite().confirm(c.request, true);
+        assert_eq!(bounded("finish", js.finish()).await.unwrap(), p.vault);
+        assert_eq!(toggles(&p), (true, true));
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn declined_relayed_request_burns_the_invite() {
+        let p = Pair::new();
+        p.net.set_path(p.a_id(), p.b_id(), PathKind::Relayed);
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept_relayed(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert!(c.relayed, "the dialog shows the relay line");
+        p.a.invite().confirm(c.request, false);
+        assert!(matches!(
+            bounded("finish", js.finish()).await,
+            Err(Error::JoinRejected)
+        ));
+        confirm_closed(&mut events, c.request).await;
+        assert!(!p.a.has_pending_invite(p.vault), "burned");
+        assert_eq!(member_rows(p.a.core(), p.vault, p.b_id()), 0);
+        assert!(!knows(p.b.core(), p.vault));
+        assert!(
+            !p.a.core().vault().allow_relay(p.vault).unwrap(),
+            "no consent"
+        );
         p.shutdown().await;
     }
 

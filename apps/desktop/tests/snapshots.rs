@@ -5785,6 +5785,7 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         device_name: "Mac Xi".into(),
         vault_name: "Work".into(),
         sas: Sas(654_321),
+        relayed: false,
     });
     drop(followups);
     bridge::render(&app, &c);
@@ -5994,6 +5995,7 @@ fn join_requests_keep_the_keyboard() -> Result<String, String> {
             device_name: device.into(),
             vault_name: "Work".into(),
             sas: Sas(123_456),
+            relayed: false,
         });
         drop(followups);
     }
@@ -6086,6 +6088,7 @@ fn openers_yield_to_a_join_request() -> Result<String, String> {
             device_name: format!("Mac {n}"),
             vault_name: "Home".into(),
             sas: Sas(123_456),
+            relayed: false,
         });
         drop(followups);
         bridge::render(&app, &lock(&ctl));
@@ -6732,6 +6735,7 @@ fn scan_changes_keep_the_keyboard_with_a_join_request() -> Result<String, String
             device_name: "Mac B".into(),
             vault_name: "Work".into(),
             sas: Sas(123_456),
+            relayed: false,
         });
         drop(followups);
     };

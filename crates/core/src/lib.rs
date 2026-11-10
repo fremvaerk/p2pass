@@ -103,6 +103,11 @@ pub enum Error {
     /// One error for every join failure (§6, no oracle).
     #[error("join rejected")]
     JoinRejected,
+    /// `InviteApi::accept` found only a relayed path to the inviter, before any join request
+    /// went out (§4.8 step 1): the invite is still pending. Ask the user for the relay
+    /// consent, then call `InviteApi::accept_relayed` with the same code.
+    #[error("the inviter is reachable only through a relay; ask the user, then use accept_relayed")]
+    RelayConsentRequired,
     #[error("biometric unlock is unavailable")]
     BiometricUnavailable,
     #[error("biometric prompt was cancelled")]

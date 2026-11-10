@@ -590,6 +590,9 @@ pub enum Modal {
         device_name: String,
         vault_name: String,
         sas: Sas,
+        /// The join stream ran through a relay as the dialog opened (`CoreEvent::JoinConfirm`,
+        /// §4.8 step 3). Stored here; the dialog shows nothing of it yet.
+        relayed: bool,
         /// R99: the invite sheet (its serial) that was open for a vault of this name when the
         /// request came; only that sheet closes with the request.
         invite: Option<u64>,
@@ -811,11 +814,13 @@ impl<T: Transport> AppController<T> {
                 device_name,
                 vault_name,
                 sas,
+                relayed,
             } => self.on_join_confirm(Modal::JoinConfirm {
                 request,
                 device_name,
                 vault_name,
                 sas,
+                relayed,
                 invite: None,
             }),
             CoreEvent::JoinConfirmClosed { request } => self.on_join_confirm_closed(request),

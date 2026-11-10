@@ -211,8 +211,10 @@ impl Core {
     /// stored). In this order, which `process_entries` needs (it skips a vault without a key):
     ///
     /// 1. One transaction (`commit_writes`): the `vaults` row with `genesis` (an existing row
-    ///    is fine), the vault key wrapped under the local key (replacing an earlier value), and
-    ///    every record of `members`. No index rows.
+    ///    is fine), the vault key wrapped under the local key (replacing an earlier value),
+    ///    every record of `members`, and with `allow_relay` "Allow relayed sync" on (the
+    ///    joiner's relay consent, §4.8 step 4; `false` leaves the toggle as it is). No index
+    ///    rows.
     /// 2. The vault key joins the unlocked state.
     /// 3. The topic key goes to the key store.
     /// 4. `ingest_records` stores `vault_meta` and processes it, so the vault is listed with
@@ -224,6 +226,7 @@ impl Core {
     /// arguments. The caller checked `members` (the joiner checks the whole chain, `join`): they
     /// are stored as given. `vault_meta` must be the record of an author in `members`;
     /// `ingest_records` refuses it otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_vault(
         &self,
         vault: VaultId,
@@ -232,6 +235,7 @@ impl Core {
         topic_key: &TopicKey,
         members: Vec<MemberRecord>,
         vault_meta: Record,
+        allow_relay: bool,
     ) -> Result<()> {
         self.with_unlocked(|u| {
             self.commit_writes(u, |tx| {
@@ -240,6 +244,9 @@ impl Core {
                 Store::put_wrapped_key(tx, vault, u.generations().0, &wrapped)?;
                 for member in &members {
                     Store::insert_member(tx, member)?;
+                }
+                if allow_relay {
+                    Store::set_allow_relay(tx, vault, true)?;
                 }
                 Ok(((), Vec::new()))
             })?;
@@ -522,7 +529,9 @@ mod tests {
     use super::*;
     use crate::keystore::{KeyStore, MemoryKeyStore};
     use crate::model::{Folder, Login};
-    use crate::testutil::{add_peer_member, core_in, install_from, reopen, vault_key};
+    use crate::testutil::{
+        add_peer_member, core_in, install_from, install_from_with, reopen, vault_key,
+    };
 
     const PW: &str = "correct horse";
 
@@ -620,6 +629,32 @@ mod tests {
         b.unlock(PW).unwrap();
         assert_eq!(names(b.vault().list()), ["Shared"]);
         assert!(b.entry().get(v, id).is_ok());
+    }
+
+    #[test]
+    fn install_vault_turns_on_relayed_sync_only_when_asked() {
+        // §4.8 step 4: the joiner's relay consent turns the toggle on, in the install.
+        let (_da, a, _) = setup();
+        let v = a.vault().create("Shared").unwrap();
+        let (_db, b, _) = joiner(&a, v);
+        install_from(&a, &b, v).unwrap();
+        assert!(
+            !b.vault().allow_relay(v).unwrap(),
+            "off without the consent"
+        );
+        install_from_with(&a, &b, v, true).unwrap();
+        assert!(b.vault().allow_relay(v).unwrap());
+        // An install without the consent (a re-join) does not turn it off.
+        install_from(&a, &b, v).unwrap();
+        assert!(b.vault().allow_relay(v).unwrap());
+        // A locked install stores nothing, the toggle neither.
+        let (_dc, c, _) = joiner(&a, v);
+        c.lock();
+        assert!(matches!(
+            install_from_with(&a, &c, v, true),
+            Err(Error::Locked)
+        ));
+        assert!(!c.store().allow_relay(v).unwrap());
     }
 
     #[test]

@@ -105,14 +105,23 @@ pub enum CoreEvent {
     /// `InviteApi::confirm(request, allow)` within 2 minutes. `device_name` comes from the
     /// joining device, without control or bidi formatting characters and never empty (core
     /// cleans it on arrival), but its text is still the joiner's choice.
+    ///
+    /// `relayed`: the join stream runs through a relay as the dialog opens (§4.8 step 3). Show
+    /// the relay line then: "This join goes through a relay (end-to-end encrypted). Allow also
+    /// turns on relayed sync for this vault on this device." Allow turns the toggle on. A
+    /// dialog with `relayed == false` allows a direct join only: if the path moves to a relay,
+    /// core declines the join and sends `JoinConfirmClosed`.
     JoinConfirm {
         request: JoinRequestId,
         device_name: String,
         vault_name: String,
         sas: Sas,
+        relayed: bool,
     },
     /// The dialog of `request` is over without an answer that counts: the joining device went
-    /// away, the 2 minutes passed, the core locked, or the answer was "no". Close it.
+    /// away, the 2 minutes passed, the core locked, the answer was "no", or the path of a
+    /// dialog without the relay line moved to a relay (also after "allow", before the admit).
+    /// Close it.
     JoinConfirmClosed {
         request: JoinRequestId,
     },
@@ -1071,7 +1080,7 @@ impl Core {
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
     /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`,
     /// `search_before_mark_lost`, `session_settled`, `session_ingested`,
-    /// `diagnostics_after_ids`, `biometric_after_match`).
+    /// `diagnostics_after_ids`, `biometric_after_match`, `join_before_admit`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,

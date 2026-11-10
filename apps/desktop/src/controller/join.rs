@@ -300,7 +300,10 @@ pub fn join_text(end: &JoinEnd) -> Option<&'static str> {
         JoinEnd::Accept(Error::JoinRejected) | JoinEnd::Finish(Err(Error::JoinRejected)) => {
             REJECTED
         }
-        JoinEnd::Accept(Error::Transport(TransportError::RelayOnly))
+        // Until the relay consent dialog exists, the consent outcome shows the relay-only text.
+        JoinEnd::Accept(
+            Error::RelayConsentRequired | Error::Transport(TransportError::RelayOnly),
+        )
         | JoinEnd::Finish(Err(Error::Transport(TransportError::RelayOnly))) => RELAY_ONLY,
         JoinEnd::Accept(Error::Transport(_)) => UNREACHABLE,
         JoinEnd::Finish(Err(Error::Transport(_))) => LOST,

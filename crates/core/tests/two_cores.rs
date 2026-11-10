@@ -326,6 +326,7 @@ async fn two_cores_pair_and_converge() {
         device_name,
         vault_name,
         sas,
+        relayed,
     } = bounded("JoinConfirm on A", next_join_confirm(&mut a_events)).await
     else {
         unreachable!("next_join_confirm returns a JoinConfirm");
@@ -333,6 +334,7 @@ async fn two_cores_pair_and_converge() {
     assert_eq!(sas, join.sas(), "both screens show one code");
     assert_eq!(device_name, "B device");
     assert_eq!(vault_name, "Shared");
+    assert!(!relayed, "a direct join");
     na.invite().confirm(request, true);
     assert_eq!(
         bounded("finish", join.finish()).await.expect("finish"),

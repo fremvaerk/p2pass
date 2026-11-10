@@ -691,7 +691,7 @@ async fn run_node(
             line = next_stdin(&mut confirm) => answer_from_stdin(node, &mut confirm, line),
             event = events.recv() => match event {
                 Ok(CoreEvent::SyncStatus { vault, status }) => shown.show(vault, &status),
-                Ok(CoreEvent::JoinConfirm { request, device_name, vault_name, sas }) => {
+                Ok(CoreEvent::JoinConfirm { request, device_name, vault_name, sas, .. }) => {
                     println!("SAS {sas}");
                     eprintln!(
                         "p2pass-node: {:?} asks to join {:?}",

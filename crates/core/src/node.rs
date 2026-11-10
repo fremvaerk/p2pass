@@ -21,7 +21,7 @@ use crate::join::{self, JoinSession};
 use crate::sync::health::VaultHealth;
 use crate::sync::manager::{Manager, NETWORK_WAIT};
 use crate::sync::session::{RECHECK_AFTER, SessionOpts, capped_vector};
-use crate::transport::Transport;
+use crate::transport::{PathPolicy, Transport};
 use crate::{Error, PeerId, Result, VaultId};
 
 /// A core with its sync manager. Clones share one manager.
@@ -217,7 +217,7 @@ impl<T: Transport> Node<T> {
 }
 
 /// Pairing of a [`Node`] (§6): the inviter calls `create`, `cancel` and `confirm`, the joiner
-/// `accept`.
+/// `accept` (and `accept_relayed` after the relay consent, §4.8).
 pub struct InviteApi<'a, T: Transport> {
     node: &'a Node<T>,
 }
@@ -286,14 +286,37 @@ impl<T: Transport> InviteApi<'_, T> {
     /// (`JoinSession::sas`). Show the code, then await `JoinSession::finish`.
     ///
     /// Errors: `Locked`, `Schema` for a `code` that is no invite, `JoinRejected` for an invite
-    /// of this device, `Transport(..)` when the inviter is not reachable (`RelayOnly`: only
-    /// through a relay, which a join never uses).
+    /// of this device, `RelayConsentRequired` when the inviter is reachable only through a
+    /// relay (no request went out, the invite is still pending: ask the user, then call
+    /// `accept_relayed` with the same code, §4.8), `Transport(..)` when the inviter is not
+    /// reachable.
     pub fn accept(&self, code: &str) -> impl Future<Output = Result<JoinSession>> + Send + use<T> {
+        self.join(code, PathPolicy::DirectOnly)
+    }
+
+    /// `accept` after the user's relay consent (§4.8 step 2): connects with
+    /// `PathPolicy::AllowRelay`, so the join may go through a relay, and `JoinSession::finish`
+    /// installs the vault with "Allow relayed sync" on, also when the path was direct. The
+    /// inviter's dialog shows the relay line when the path is relayed as it opens.
+    ///
+    /// Errors: as `accept`, without `RelayConsentRequired`.
+    pub fn accept_relayed(
+        &self,
+        code: &str,
+    ) -> impl Future<Output = Result<JoinSession>> + Send + use<T> {
+        self.join(code, PathPolicy::AllowRelay)
+    }
+
+    fn join(
+        &self,
+        code: &str,
+        policy: PathPolicy,
+    ) -> impl Future<Output = Result<JoinSession>> + Send + use<T> {
         let manager = Arc::clone(&self.node.handle.manager);
         let invite = Invite::decode(code);
         async move {
             let invite = invite?;
-            join::accept(manager.core(), manager.transport().as_ref(), invite).await
+            join::accept(manager.core(), manager.transport().as_ref(), invite, policy).await
         }
     }
 }

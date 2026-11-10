@@ -268,6 +268,16 @@ pub(crate) fn add_peer_member(host: &Core, joiner: &Core, vault: VaultId) {
 /// What a join hands over: installs `vault` of `host` on `joiner` with the vault key, the
 /// topic key, every member record of `host` and the current `VaultMeta` record (`install_vault`).
 pub(crate) fn install_from(host: &Core, joiner: &Core, vault: VaultId) -> crate::Result<()> {
+    install_from_with(host, joiner, vault, false)
+}
+
+/// `install_from`; `allow_relay` as after a join with the joiner's relay consent (§4.8).
+pub(crate) fn install_from_with(
+    host: &Core,
+    joiner: &Core,
+    vault: VaultId,
+    allow_relay: bool,
+) -> crate::Result<()> {
     let key = vault_key(host, vault);
     let topic_key = crate::crypto::topic_key(&key);
     let genesis = host
@@ -284,7 +294,15 @@ pub(crate) fn install_from(host: &Core, joiner: &Core, vault: VaultId) -> crate:
         .into_iter()
         .next()
         .expect("the vault has a VaultMeta record");
-    joiner.install_vault(vault, genesis, Box::new(key), &topic_key, members, meta)
+    joiner.install_vault(
+        vault,
+        genesis,
+        Box::new(key),
+        &topic_key,
+        members,
+        meta,
+        allow_relay,
+    )
 }
 
 /// Two set-up, unlocked cores in `dir_a` and `dir_b` (each with `core_in`, password
