@@ -4,7 +4,7 @@
 //! The `"biometric-local-key"` account (the Touch ID cache of the local key, §4.1, plan 1D Task
 //! 12) is special only in `KeyStore::Keychain`: there it is the biometry-bound item of the
 //! data-protection keychain (`biometric::macos`), which only the Touch ID prompt reads. The other
-//! stores keep it as a plain item, as in 1A.
+//! stores keep it as a plain item, as in 1A, except `KeyStore::File`, which refuses it.
 
 use std::collections::HashMap;
 #[cfg(any(test, feature = "testutil"))]
@@ -321,7 +321,8 @@ impl KeyStore {
         }
     }
 
-    /// Stores `secret` for `account`, replacing any earlier value.
+    /// Stores `secret` for `account`, replacing any earlier value. `KeyStore::File` may return an
+    /// `Err` after the new value is already in place (the directory `fsync` failed).
     pub fn put(&self, account: &str, secret: &[u8]) -> Result<()> {
         match self {
             KeyStore::Memory(m) => {
