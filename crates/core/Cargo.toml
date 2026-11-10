@@ -41,6 +41,10 @@ serde_json = "1.0.154"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util", "macros", "rt"] }
 
+[target.'cfg(unix)'.dependencies]
+# The hardened key file (`keystore/file.rs`): openat/fstat/renameat relative to a key-dir fd, `geteuid`.
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
 # Touch ID (plan 1D Task 12, ADR 0010, SQ8; `biometric.rs`): one `LAContext` per prompt (its reply

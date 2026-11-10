@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 #[cfg(any(test, feature = "testutil"))]
 use std::collections::VecDeque;
-#[cfg(feature = "test-keystore")]
+#[cfg(any(unix, feature = "test-keystore"))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -23,6 +23,9 @@ use crate::biometric::{BiometricStatus, LockoutReport, Prompt, StatusRead};
 #[cfg(any(test, feature = "testutil", target_os = "macos"))]
 use crate::core::BIOMETRIC_LOCAL_KEY;
 use crate::{Error, Result};
+
+#[cfg(unix)]
+mod file;
 
 /// An in-process store for tests. Clones share state, so a test can reopen a core with the
 /// same secrets.
@@ -257,6 +260,11 @@ pub enum KeyStore {
     /// not encrypted. `p2pass-desktop` must never enable `test-keystore`.
     #[cfg(feature = "test-keystore")]
     InsecureFile(PathBuf),
+    /// The hardened key file of the headless node (`KeyStore::file`): the key directory, whose
+    /// parent is the data directory. Only `device-identity` and `topic-key/<64 hex>`; the
+    /// Touch ID item is refused.
+    #[cfg(unix)]
+    File(PathBuf),
 }
 
 /// `errSecItemNotFound`.
@@ -302,6 +310,8 @@ impl KeyStore {
                     Err(e) => Err(keychain_err(e)),
                 }
             }
+            #[cfg(unix)]
+            KeyStore::File(dir) => file::get(dir, account),
             #[cfg(feature = "test-keystore")]
             KeyStore::InsecureFile(dir) => match std::fs::read(file_path(dir, account)?) {
                 Ok(v) => Ok(Some(Zeroizing::new(v))),
@@ -330,6 +340,8 @@ impl KeyStore {
                 security_framework::passwords::set_generic_password(service, account, secret)
                     .map_err(keychain_err)
             }
+            #[cfg(unix)]
+            KeyStore::File(dir) => file::put(dir, account, secret),
             #[cfg(feature = "test-keystore")]
             KeyStore::InsecureFile(dir) => write_private(dir, &file_path(dir, account)?, secret),
         }
@@ -361,6 +373,8 @@ impl KeyStore {
                     Err(e) => Err(keychain_err(e)),
                 }
             }
+            #[cfg(unix)]
+            KeyStore::File(dir) => file::delete(dir, account),
             #[cfg(feature = "test-keystore")]
             KeyStore::InsecureFile(dir) => match std::fs::remove_file(file_path(dir, account)?) {
                 Ok(()) => Ok(()),
@@ -381,6 +395,8 @@ impl KeyStore {
             KeyStore::Memory(m) => m.biometric_status(),
             #[cfg(target_os = "macos")]
             KeyStore::Keychain { service } => crate::biometric::macos::status(service),
+            #[cfg(unix)]
+            KeyStore::File(_) => StatusRead::Status(BiometricStatus::Unavailable),
             #[cfg(feature = "test-keystore")]
             KeyStore::InsecureFile(_) => StatusRead::Status(BiometricStatus::Unavailable),
         }
@@ -402,6 +418,8 @@ impl KeyStore {
                 crate::biometric::macos::open_prompt(service, reason, report)
                     .map(Prompt::LocalAuthentication)
             }
+            #[cfg(unix)]
+            KeyStore::File(_) => Err(Error::BiometricUnavailable),
             #[cfg(feature = "test-keystore")]
             KeyStore::InsecureFile(_) => Err(Error::BiometricUnavailable),
         }
