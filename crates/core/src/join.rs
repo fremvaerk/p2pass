@@ -17,21 +17,24 @@
 //!    at most 2 minutes for `InviteApi::confirm`, racing the lock watch and the end of the
 //!    stream. "No", the timeout, a lock or the end → `CoreEvent::JoinConfirmClosed` and reject.
 //!    A dialog that opened direct (`relayed == false`) consents to a direct join only: the
-//!    handler reads the path every `PATH_POLL` during the dialog and once more after the
-//!    answer, and a relayed path ends the join as a "no" does. A dialog that opened relayed
-//!    stays relayed.
+//!    handler reads the path every `PATH_POLL` during the dialog, and a relayed path ends the
+//!    join as a "no" does. A dialog that opened relayed stays relayed.
 //! 3. "Allow" → inside `with_unlocked`: seal `vault_key || topic_key` to the joiner's `enc_key`
 //!    first (`crypto::seal_to` refuses a small-order or all-zero key → reject, nothing
 //!    stored), then one transaction: the member record of the joiner and its device name
 //!    (`peers.name`), and for a relayed dialog "Allow relayed sync" of the vault (the allow is
-//!    the relay consent of this side, §4.8 step 4). Admitted: the membership stands from the
-//!    commit on (§6 step 6), and `Core::members_changed` announces it: the open sync sessions
-//!    of the vault send `Members` to the other members, and the scheduler dials the joiner.
+//!    the relay consent of this side, §4.8 step 4). For a direct dialog the transaction reads
+//!    the path once more, right before the member record, and on a relayed path stores
+//!    nothing. An "allow" that stores nothing (for any cause) → `CoreEvent::JoinConfirmClosed`
+//!    and reject. Admitted: the membership stands from the commit on (§6 step 6), and
+//!    `Core::members_changed` announces it: the open sync sessions of the vault send `Members`
+//!    to the other members, and the scheduler dials the joiner.
 //! 4. `JoinAccepted` (at most 30 s), then at most 30 s for `JoinAck` → completed. Else
 //!    `CoreEvent::JoinAdmittedNoAck`. A lock no longer stops the join here: the key is sealed
 //!    and the record committed, and sending them is what the membership needs. (Accepted
-//!    residual, §4.8 step 3: a direct dialog's path can change to a relay while these are
-//!    written; the bytes are end-to-end encrypted, and the user allowed the join.)
+//!    residual, §4.8 step 3: a direct dialog's path can change to a relay after the commit,
+//!    while these are written; the bytes are end-to-end encrypted, and the user allowed the
+//!    join.)
 //!
 //! No oracle: every reject is the same frame (`JoinRejected`) and then the end of the stream,
 //! and the joiner reports each one as `Error::JoinRejected`.
@@ -230,7 +233,9 @@ pub(crate) async fn handle_join_request(
     let (dialog, answer) = confirms.begin(req.vault);
     let request = dialog.request;
     // §4.8 step 3: the path when the dialog opens decides what "allow" consents to. A relayed
-    // dialog stays relayed (a later direct path changes nothing).
+    // dialog stays relayed (a later direct path changes nothing). iroh reports `Relayed` also
+    // while no path is selected and while the peer has a relayed connection, so the snapshot
+    // errs to "relayed": it asks for more consent, never less.
     let relayed = stream.path() == PathKind::Relayed;
     core.broadcast(CoreEvent::JoinConfirm {
         request,
@@ -260,15 +265,15 @@ pub(crate) async fn handle_join_request(
         }
     };
     drop(dialog);
-    core.test_hook("join_before_admit");
-    // Once more after the answer, right before the admit (no `.await` between this check and
-    // the commit).
-    let allowed = allowed && (relayed || stream.path() != PathKind::Relayed);
-    if !allowed {
+    // After "allow", `admit` reads the path once more, inside its commit. An "allow" that
+    // commits nothing closes the dialog as a "no" does.
+    let offer = if allowed {
+        admit(core, peer, &req, stream.as_ref(), relayed)
+    } else {
+        None
+    };
+    let Some(offer) = offer else {
         core.broadcast(CoreEvent::JoinConfirmClosed { request });
-        return reject(&mut stream).await;
-    }
-    let Some(offer) = admit(core, peer, &req, relayed) else {
         return reject(&mut stream).await;
     };
     // Admitted.
@@ -321,15 +326,24 @@ fn claim(
 
 /// §6 step 4: seals the keys to the joiner, then commits its member record and device name in
 /// one transaction, and announces the commit (`Core::members_changed`). `None` if nothing was
-/// committed (locked, a weak `enc_key`, a leave deleted the vault, a store error).
+/// committed (locked, a weak `enc_key`, a leave deleted the vault, the path of a direct dialog
+/// moved to a relay, a store error).
 ///
-/// `relay_consented`: the user allowed a dialog with the relay line (§4.8 step 4); the same
-/// transaction turns on "Allow relayed sync" for the vault.
+/// `relayed`: the dialog that the user allowed had the relay line (§4.8 steps 3–4). Then the
+/// same transaction turns on "Allow relayed sync" for the vault. Else the allow was for a
+/// direct join only, and the transaction reads `stream`'s path right before the member record:
+/// on a relayed path it stores nothing.
 ///
 /// `with_unlocked` returns `Locked` also for a lock that comes after the commit. The member
 /// record is stored then and the membership stands, so the offer that the closure left is
 /// sent all the same.
-fn admit(core: &Core, peer: PeerId, req: &Request, relay_consented: bool) -> Option<Offer> {
+fn admit(
+    core: &Core,
+    peer: PeerId,
+    req: &Request,
+    stream: &dyn Stream,
+    relayed: bool,
+) -> Option<Offer> {
     let vault = req.vault;
     let mut offer = None;
     let _ = core.with_unlocked(|u| {
@@ -364,10 +378,16 @@ fn admit(core: &Core, peer: PeerId, req: &Request, relay_consented: bool) -> Opt
             let hlc = core.stamp(tx)?;
             let record =
                 MemberRecord::sign(vault, peer, req.enc_key, Role::Full, hlc, core.identity());
+            // The last read of the path of a direct dialog, under the store mutex and before
+            // the first write (the transport never takes the store mutex). The residual: a
+            // change during the write of `JoinAccepted` after the commit.
+            if !relayed && stream.path() == PathKind::Relayed {
+                return Err(Error::JoinRejected);
+            }
             let inserted = Store::insert_member(tx, &record)?;
             let now = core.now_ms();
             Store::upsert_peer_seen(tx, vault, peer, Some(&req.device_name), None, now)?;
-            if relay_consented {
+            if relayed {
                 Store::set_allow_relay(tx, vault, true)?;
             }
             Ok(((record, inserted), Vec::new()))
@@ -1405,6 +1425,8 @@ mod tests {
                     .unwrap()
                     .contains_key(&stranger)
             );
+            // An "allow" that admits nothing closes the dialog.
+            confirm_closed(&mut events, c.request).await;
             assert!(!seen(&mut events, is_no_ack));
         }
         p.shutdown().await;
@@ -1699,14 +1721,23 @@ mod tests {
             enc_key: fresh_enc_key(),
             device_name: "raw joiner".into(),
         };
+        // A direct join stream (`admit` reads its path).
+        let net = MemNetwork::new();
+        let inviter = net.transport(a.peer_id());
+        let _dial = net
+            .transport(joiner)
+            .connect(a.peer_id(), None, PathPolicy::DirectOnly)
+            .await
+            .unwrap();
+        let (_, stream) = inviter.accept().await.unwrap();
         // Without a leave, `admit` admits.
-        assert!(admit(&a, joiner, &request(control), false).is_some());
+        assert!(admit(&a, joiner, &request(control), stream.as_ref(), false).is_some());
         // The leave runs after `admit` read the vault and the key, and before its commit.
         a.set_test_hook("write_before_store", move |core| {
             core.leave_vault(vault).unwrap();
         });
         assert!(
-            admit(&a, joiner, &request(vault), false).is_none(),
+            admit(&a, joiner, &request(vault), stream.as_ref(), false).is_none(),
             "no offer"
         );
         assert!(!knows(&a, vault), "the hook ran");
@@ -1760,6 +1791,22 @@ mod tests {
         assert_eq!(toggles(&p), (true, true));
         // So the first sync runs through the relay: the entry of A reaches B.
         wait_for_entry(p.b.core(), p.vault, p.entry).await;
+        p.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn accept_relayed_on_a_direct_path_turns_on_only_the_joiner_toggle() {
+        // §4.8 step 4: each side follows its own consent. The joiner consented to a relay; the
+        // inviter's dialog had no relay line, so its allow was for a direct join.
+        let p = Pair::new();
+        let mut events = p.a.core().events();
+        let (code, _) = p.invite();
+        let js = p.b.invite().accept_relayed(&code).await.unwrap();
+        let c = next_join_confirm(&mut events).await;
+        assert!(!c.relayed, "the path stays direct");
+        p.a.invite().confirm(c.request, true);
+        assert_eq!(bounded("finish", js.finish()).await.unwrap(), p.vault);
+        assert_eq!(toggles(&p), (false, true));
         p.shutdown().await;
     }
 
@@ -1832,7 +1879,9 @@ mod tests {
 
     #[tokio::test]
     async fn path_moves_to_relay_just_before_admit_declines() {
-        // As above, but the path changes after the "allow" and before the admit commit.
+        // As above, but the path changes after the "allow", inside the admit: after its reads
+        // and the seal, at the start of its commit (`write_before_store`). The check of the
+        // path is in the commit itself.
         let p = Pair::new();
         let mut events = p.a.core().events();
         let (code, _) = p.invite();
@@ -1840,7 +1889,8 @@ mod tests {
         let c = next_join_confirm(&mut events).await;
         assert!(!c.relayed, "direct when the dialog opens");
         let (net, a, b) = (p.net.clone(), p.a_id(), p.b_id());
-        p.a.core().set_test_hook("join_before_admit", move |_| {
+        // Armed right before the answer: the admit is the next write of A.
+        p.a.core().set_test_hook("write_before_store", move |_| {
             net.set_path(a, b, PathKind::Relayed);
         });
         p.a.invite().confirm(c.request, true);

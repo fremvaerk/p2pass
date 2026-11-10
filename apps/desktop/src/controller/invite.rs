@@ -473,8 +473,9 @@ impl<T: Transport> AppController<T> {
     /// The answer to `request` (`invite().confirm` on the blocking pool): an Allow at `Some(now)`,
     /// a Decline at `None`. R98: only for the request that shows (the front one; a queued id
     /// changes nothing), and an Allow only once `Timing::allow_delay` has passed since it showed.
-    /// The dialog leaves at once (core sends no `JoinConfirmClosed` after an Allow), and so does
-    /// the invite sheet (R88: the invite was claimed, it is single use).
+    /// The dialog leaves at once (a `JoinConfirmClosed` that core sends after an Allow that
+    /// admitted nothing finds no dialog), and so does the invite sheet (R88: the invite was
+    /// claimed, it is single use).
     fn answer_join(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,

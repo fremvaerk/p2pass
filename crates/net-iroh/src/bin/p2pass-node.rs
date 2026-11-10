@@ -73,8 +73,9 @@ commands:
   create-vault NAME             prints the vault id
   invite VAULT_ID [--yes] [--seconds N]
                                 prints the invite code, then \"SAS 123 456\" when a device asks
-                                to join; --yes allows the first request, else answer y or n on
-                                stdin; then keeps running as `serve` does
+                                to join; --yes allows the first direct request (never a
+                                relayed one), else answer y or n on stdin; then keeps running
+                                as `serve` does
   join CODE                     prints \"SAS 123 456\", then \"joined <vault id>\", waits at most
                                 10 s for the first sync, then exits
   put-login VAULT_ID TITLE USERNAME PW
@@ -116,6 +117,9 @@ const ONLINE_WAIT: Duration = Duration::from_secs(10);
 const FIRST_SYNC: Duration = Duration::from_secs(10);
 /// The bound on the node's shutdown and the endpoint's close.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// The relay line of a join request whose stream runs through a relay (design §4.8 step 3).
+const RELAY_LINE: &str = "This join goes through a relay (end-to-end encrypted). Allow also \
+                          turns on relayed sync for this vault on this device.";
 
 struct Global {
     dir: PathBuf,
@@ -626,7 +630,8 @@ async fn join(g: &Global, core: Core, code: &str) -> anyhow::Result<()> {
 enum Confirm {
     /// `serve`: it has no invite, so a request cannot come; one would be refused.
     Deny,
-    /// `invite --yes`: allow the first request, refuse later ones.
+    /// `invite --yes`: allow the first direct request, refuse later ones and every relayed one
+    /// (`decide`).
     Yes { used: bool },
     /// `invite`: ask on stdin. `stdin` is None after the end of stdin.
     Ask {
@@ -691,14 +696,14 @@ async fn run_node(
             line = next_stdin(&mut confirm) => answer_from_stdin(node, &mut confirm, line),
             event = events.recv() => match event {
                 Ok(CoreEvent::SyncStatus { vault, status }) => shown.show(vault, &status),
-                Ok(CoreEvent::JoinConfirm { request, device_name, vault_name, sas, .. }) => {
+                Ok(CoreEvent::JoinConfirm { request, device_name, vault_name, sas, relayed }) => {
                     println!("SAS {sas}");
                     eprintln!(
                         "p2pass-node: {:?} asks to join {:?}",
                         one_line(&device_name),
                         one_line(&vault_name)
                     );
-                    on_request(node, &mut confirm, request, &sas.to_string());
+                    on_request(node, &mut confirm, request, &sas.to_string(), relayed);
                 }
                 Ok(CoreEvent::JoinConfirmClosed { request }) => {
                     if let Confirm::Ask { pending, .. } = &mut confirm
@@ -743,33 +748,68 @@ fn on_request(
     confirm: &mut Confirm,
     request: JoinRequestId,
     sas: &str,
+    relayed: bool,
 ) {
-    match confirm {
+    let (answer, lines) = decide(confirm, request, sas, relayed);
+    for line in lines {
+        eprintln!("p2pass-node: {line}");
+    }
+    if let Some(allow) = answer {
+        node.invite().confirm(request, allow);
+    }
+}
+
+/// What `on_request` does with a join request: the answer now (`Some(allow)`) or a question on
+/// stdin (`None`; `pending` is set), and the lines for stderr. A relayed request (`relayed`)
+/// shows the relay line first, and `--yes` refuses it without being used up: its allow would
+/// turn on relayed sync for the vault (core does that for a relayed dialog), and only a person
+/// who read the line may give that consent.
+fn decide(
+    confirm: &mut Confirm,
+    request: JoinRequestId,
+    sas: &str,
+    relayed: bool,
+) -> (Option<bool>, Vec<String>) {
+    let mut lines = Vec::new();
+    if relayed {
+        lines.push(RELAY_LINE.to_string());
+    }
+    let answer = match confirm {
         Confirm::Deny => {
-            node.invite().confirm(request, false);
-            eprintln!("p2pass-node: refused (serve answers no join request)");
+            lines.push("refused (serve answers no join request)".into());
+            Some(false)
+        }
+        Confirm::Yes { used: false } if relayed => {
+            lines.push("refused a relayed join (--yes does not allow one; answer by hand)".into());
+            Some(false)
         }
         Confirm::Yes { used: false } => {
-            node.invite().confirm(request, true);
             *confirm = Confirm::Yes { used: true };
-            eprintln!("p2pass-node: allowed (--yes)");
+            lines.push("allowed (--yes)".into());
+            Some(true)
         }
         Confirm::Yes { used: true } => {
-            node.invite().confirm(request, false);
-            eprintln!("p2pass-node: refused (--yes allows the first request only)");
+            lines.push("refused (--yes allows the first request only)".into());
+            Some(false)
         }
         Confirm::Ask { stdin: None, .. } => {
-            node.invite().confirm(request, false);
-            eprintln!("p2pass-node: refused (stdin is closed: use --yes)");
+            lines.push(if relayed {
+                "refused (stdin is closed; a relayed join needs an answer by hand)".into()
+            } else {
+                "refused (stdin is closed: use --yes)".into()
+            });
+            Some(false)
         }
         Confirm::Ask { pending, .. } => {
             *pending = Some(request);
-            eprintln!(
-                "p2pass-node: allow? Type y and Enter only if the joining device shows SAS {sas}; \
+            lines.push(format!(
+                "allow? Type y and Enter only if the joining device shows SAS {sas}; \
                  anything else refuses (2 minutes)"
-            );
+            ));
+            None
         }
-    }
+    };
+    (answer, lines)
 }
 
 fn answer_from_stdin(node: &Node<IrohTransport>, confirm: &mut Confirm, line: Option<String>) {
@@ -880,6 +920,69 @@ mod tests {
             parse(args("--dir d serve --help")),
             Ok(Parsed::Help)
         ));
+    }
+
+    fn ask() -> Confirm {
+        Confirm::Ask {
+            stdin: Some(mpsc::unbounded_channel().1),
+            pending: None,
+        }
+    }
+
+    #[test]
+    fn yes_refuses_a_relayed_request_and_stays_unused() {
+        let mut c = Confirm::Yes { used: false };
+        let (answer, lines) = decide(&mut c, JoinRequestId(1), "123 456", true);
+        assert_eq!(answer, Some(false));
+        assert_eq!(
+            lines,
+            [
+                RELAY_LINE,
+                "refused a relayed join (--yes does not allow one; answer by hand)"
+            ]
+        );
+        assert!(matches!(c, Confirm::Yes { used: false }), "not used up");
+        // A later direct request is still allowed, once.
+        let (answer, lines) = decide(&mut c, JoinRequestId(2), "123 456", false);
+        assert_eq!(answer, Some(true));
+        assert_eq!(lines, ["allowed (--yes)"]);
+        assert!(matches!(c, Confirm::Yes { used: true }));
+        let (answer, _) = decide(&mut c, JoinRequestId(3), "123 456", false);
+        assert_eq!(answer, Some(false), "the first request only");
+    }
+
+    #[test]
+    fn the_question_shows_the_relay_line_only_for_a_relayed_request() {
+        let mut c = ask();
+        let (answer, lines) = decide(&mut c, JoinRequestId(4), "123 456", true);
+        assert_eq!(answer, None, "asked on stdin");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], RELAY_LINE);
+        assert!(lines[1].starts_with("allow? ") && lines[1].contains("SAS 123 456"));
+        assert!(matches!(
+            c,
+            Confirm::Ask {
+                pending: Some(JoinRequestId(4)),
+                ..
+            }
+        ));
+        let mut c = ask();
+        let (answer, lines) = decide(&mut c, JoinRequestId(5), "123 456", false);
+        assert_eq!(answer, None);
+        assert_eq!(lines.len(), 1, "no relay line: {lines:?}");
+        assert!(lines[0].starts_with("allow? "));
+        // `serve` and a closed stdin refuse; a relayed request shows the line first.
+        for mut c in [
+            Confirm::Deny,
+            Confirm::Ask {
+                stdin: None,
+                pending: None,
+            },
+        ] {
+            let (answer, lines) = decide(&mut c, JoinRequestId(6), "123 456", true);
+            assert_eq!(answer, Some(false));
+            assert_eq!(lines[0], RELAY_LINE);
+        }
     }
 
     #[test]

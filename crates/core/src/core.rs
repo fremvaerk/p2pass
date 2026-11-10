@@ -119,9 +119,10 @@ pub enum CoreEvent {
         relayed: bool,
     },
     /// The dialog of `request` is over without an answer that counts: the joining device went
-    /// away, the 2 minutes passed, the core locked, the answer was "no", or the path of a
-    /// dialog without the relay line moved to a relay (also after "allow", before the admit).
-    /// Close it.
+    /// away, the 2 minutes passed, the core locked, the answer was "no", the path of a dialog
+    /// without the relay line moved to a relay, or an "allow" admitted nothing (that path change
+    /// at the admit commit, a lock, a refused key, a leave of the vault, a store error). Close
+    /// it if it still shows. No device was added.
     JoinConfirmClosed {
         request: JoinRequestId,
     },
@@ -1080,7 +1081,7 @@ impl Core {
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
     /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`,
     /// `search_before_mark_lost`, `session_settled`, `session_ingested`,
-    /// `diagnostics_after_ids`, `biometric_after_match`, `join_before_admit`).
+    /// `diagnostics_after_ids`, `biometric_after_match`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,
