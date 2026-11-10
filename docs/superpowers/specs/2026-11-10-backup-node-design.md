@@ -1,7 +1,7 @@
 # p2pass headless backup node — design
 
-Date: 2026-11-10 · Status: draft for the user's review (revised after a Claude builder check, a
-Codex review and the user's relay decisions) · Phase slot: 1.5 (after phase 1, before phase 2; the user agreed on 2026-11-10 that
+Date: 2026-11-10 · Status: draft for the user's review (revised after a Claude builder check, two
+Codex reviews, and the user's relay and control-socket decisions) · Phase slot: 1.5 (after phase 1, before phase 2; the user agreed on 2026-11-10 that
 it comes before the browser extension).
 
 This document says what to build and why. The implementation plan comes after the user approves
@@ -34,8 +34,8 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 - G4. It creates an invite for a new device (the restore), with the SAS check of §6, and stays
   until the new device has the records. The restore works over a relay too (§4.8).
 - G5. The user can see how current the backup is: for each vault, the sync state now, and for
-  each other member device the time of the last completed sync session with it. A monitor can
-  alert on a stopped service, a paused sync, a fork, or no sync for too long.
+  each other member device the last time the node knew that it held every record that device
+  had. A monitor can alert on a stopped service, a paused sync, a fork, or no sync for too long.
 - G6. A restore drill is part of the acceptance: a new desktop device joins from the node while
   the original laptop is off, and shows every entry.
 
@@ -109,8 +109,17 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
     completed a session".
   - A completed session sets a flag and sends no event (`Manager::completed`,
     `crates/core/src/sync/manager.rs:1591-1600`). After its first completion a session stays open
-    in its live phase, with a re-check every 5 minutes (`crates/core/src/sync/session.rs:11-21`).
-    A vault can thus stay `InSync` for days with no event.
+    in its live phase; after `recheck_after` (5 minutes) with no frame, each side sends its
+    `VersionVector` again, and the peer answers with backfill or its own vector
+    (`crates/core/src/sync/session.rs:1-24`). A vault can thus stay `InSync` for days with no
+    event.
+  - Completion is **local**: it means that this side received what the peer offered. It does not
+    mean that the peer received this side's records; a test shows a sender that completes while
+    the receiver does not (`crates/core/src/sync/session.rs:1655-1670`). A session is in
+    `Phase::Open` before its first completion (`crates/core/src/sync/manager.rs:1480`), so "a
+    session is open" proves nothing.
+  - `Node` owns the sync manager and has `sync_status()` (`crates/core/src/node.rs:69`); `Core`
+    has no reference to the manager.
   - `peers.last_seen` is the time of the last `Hello`, not of a completed sync
     (`crates/core/src/sync/manager.rs:1623-1630`).
   - Records that arrive while the core is locked send no event (`crates/core/src/ingest.rs:4-7`).
@@ -202,8 +211,8 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 | `init [--name NAME]` | own process, takes the network lock (the service must not run yet) | Creates the device identity and the master password (asked twice, on the TTY). `NAME` is the device name that other devices show; default: `p2pass backup (<hostname>)`. Refuses if `DIR` already has a device. |
 | `run` | the service, holds the network lock and the control socket | Starts the node locked and syncs until SIGTERM. Serves the control socket. Logs state changes to stderr (journald), never a secret. |
 | `join` | client of the control socket | Asks for the invite code on the TTY with echo off (not as an argument), then the master password. If only a relayed path exists, asks the relay consent of §4.8 (`y/N`). Shows the 6-digit code and tells the user to compare it with the desktop's confirm dialog. On success shows the vault id; the service turns on "Allow relayed sync" for the vault (§4.6), waits for the first completed sync (bounded) and locks. |
-| `invite [VAULT_ID]` | client of the control socket | Asks for the master password. Without `VAULT_ID` it lists the vaults with their names (readable after the unlock) and asks which one. Shows the invite code and the expiry. When a device asks to join, shows its device name, the 6-digit code and, for a relayed join, the relay line of §4.8, and asks `Allow? [y/N]`. After the admit it **stays** until the service reports a completed session with the new device (bounded, default 10 minutes, a flag changes it); then the service locks. |
-| `status [--max-age HOURS]` | client of the control socket | Prints the device id and name, and for each vault: vault id, member count, record count, the sync state now, and for each other member device its name or id and the time of the last completed session. Exit code below. |
+| `invite [VAULT_ID]` | client of the control socket | Asks for the master password. Without `VAULT_ID` it lists the vaults with their names (readable after the unlock) and asks which one. Shows the invite code and the expiry. When a device asks to join, shows its device name, the 6-digit code and, for a relayed join, the relay line of §4.8, and asks `Allow? [y/N]`. After the admit it **stays** until a vector from the new device covers the restore target (bounded, default 10 minutes, a flag changes it); then the service locks. |
+| `status [--max-age HOURS]` | client of the control socket | Prints the device id and name, and for each vault: vault id, member count, record count, the sync state now, and for each other member device its name or id, `received_all_at` and `peer_has_all_at`. Exit code below. |
 | `allow-relay VAULT_ID on\|off` | client of the control socket | The per-vault "Allow relayed sync" toggle for sync (§4.6). The service applies it at once. |
 
 ### 4.4a Control socket (the user's decision on 2026-11-10)
@@ -229,6 +238,22 @@ key, one endpoint). Every command except `init` and `run` is a client of the ser
   confirm, and locks the core. A session also ends after at most 15 minutes. The service is then
   locked again with no human step, so a broken session cannot leave the vault unlocked or the
   sync stopped.
+- **Session ownership contract** (the core's unlock is global, so the service must own the
+  session state; `Core::unlock` on an unlocked core only checks the password,
+  `crates/core/src/core.rs:573`):
+  1. The service reserves the one session slot for a connection **before** it schedules the
+     unlock. A connection without the slot (a second client, a `status` client) can never unlock,
+     run a privileged message, or run the cleanup.
+  2. `ListVaults`, `CreateInvite`, `Join`, `Confirm` and `RelayConsent` are allowed only on the
+     connection that holds the slot, after its unlock succeeded. The core's lock state alone is
+     never the authorization.
+  3. A `Confirm` names the request it answers; an answer to an old or unknown request is ignored.
+  4. The service watches the connection's end of stream and the 15-minute deadline at all times,
+     also while it waits for a prompt answer, an Argon2 unlock, or the network.
+  5. Cleanup order: cancel the operation, wait for its worker (and for an unlock still in
+     progress) to finish, lock the core, then release the slot. A new session cannot start
+     before the release, so an old cleanup can never lock a newer session, and an unlock that
+     finishes after the cleanup started is locked by it.
 - **Messages** (the names are the builder's call): `Unlock`, `ListVaults` (names, after unlock),
   `CreateInvite{vault}` → the code and expiry, then the events `JoinRequested{device_name, sas,
   relayed}` → the client's `Confirm{allow}` → `Admitted`, `Synced` or `NotSyncedYet`; `Join{code}`
@@ -255,28 +280,38 @@ Thus no command needs the service stopped (an earlier draft had a stop/start wra
   the socket, every command (`run` included) sets `RLIMIT_CORE` to 0 and (on Linux)
   `PR_SET_DUMPABLE` to 0, and checks the result. The service locks the core at the end of each
   unlocked session (§4.4a), also on an error.
-- **Restore completion** (G4): `invite` reports one of three outcomes and never reports success
-  on a timeout:
-  - "admitted, synced": the new device completed a sync session with the node;
+- **Restore completion** (G4): at the admit, the service takes the node's version vector for
+  the vault as the **restore target**. Success needs proof from the new device: a
+  `VersionVector` from it (the first vector of a later session, or a re-check answer) that covers
+  the target. The node's own local completion is not proof (§3). The builder may let the node
+  send a re-check after its outbound queue is empty, so that the new device answers sooner.
+  `invite` reports one of three outcomes and never reports success on a timeout:
+  - "admitted, synced": a vector from the new device covered the restore target;
   - "admitted, not synced yet": the bound passed after the admit; the message says that the
     records reach the new device when the service runs again and that the new Mac must show its
     entries before the user trusts the restore;
   - "not admitted": declined, timed out before the admit, or failed.
-- **Sync health API** (designer's call; it answers G5 without a desktop change): a read-only core
-  query, for example `Core::sync_health() -> Vec<VaultHealth>`, that gives for each vault the
-  current `SyncStatus`, whether a fork was detected, and for each other member the time of the
-  last completed session and whether a live session is open now. The time comes from the place
-  that sets the completed flag today (`Manager::completed`). It is a method, not a new
-  `CoreEvent` variant, so the desktop's exhaustive `match` does not change. It keeps no new data
-  on disk unless the builder needs the times across a restart (then plaintext ids and times in
-  the store, as `peers` already has).
+  If a fork or damaged records make a full copy impossible, `invite` says so and does not report
+  "synced".
+- **Sync health API** (designer's call; it answers G5 without a desktop change): a read-only
+  query on `Node`, beside `sync_status()` (for example `Node::sync_health() -> Vec<VaultHealth>`).
+  For each vault: the current `SyncStatus` and whether a fork was detected. For each other
+  member, two times:
+  - `received_all_at`: the last time the node held every record that the member had offered:
+    the node's local completion of a session with it, or a later re-check vector from it that the
+    node's store already covers. This is the backup freshness.
+  - `peer_has_all_at`: the last time a vector from the member covered the node's own vector.
+    The restore completion uses the same comparison against the restore target.
+  It is a method, not a new `CoreEvent` variant, so the desktop's exhaustive `match` does not
+  change. It keeps no new data on disk unless the builder needs the times across a restart (then
+  plaintext ids and times in the store, as `peers` already has).
 - **Status**: `status` sends `Status` on the control socket and the service answers from
   `sync_health()` and the store. No status file.
 - **`status` exit code**: `0` only if all of these are true, else `1`:
   - the service answers on the socket within 10 seconds (it runs and is not stuck);
   - no vault is `Paused` and no vault has a detected fork;
-  - every vault has a completed session with at least one other member, or a live session open
-    now, within `--max-age` (default 24 hours).
+  - every vault has a `received_all_at` for at least one other member within `--max-age`
+    (default 24 hours). An open session alone never counts.
   The output says "last synced with device X at T", not "the backup is current": the node cannot
   know about writes on a device that it has not reached. With one laptop and the node this rule means "the laptop synced in the last 24
   hours"; with more devices later, `--require DEVICE` is a possible addition (not in v1).
@@ -323,26 +358,46 @@ The user documentation must state two facts:
 The user decided on 2026-11-10 (Q2) that a join must work over a relay too, for the restore and
 for the node's own joins. The design:
 
-1. **Joiner, direct first.** The joiner connects with `DirectOnly` as today. If that fails with
-   `RelayOnly`, the join API returns that error to the UI, and the UI asks the relay consent.
+1. **Joiner, direct first.** The joiner connects with `DirectOnly` as today. The join API gets a
+   new, distinct outcome `RelayConsentRequired`: the `DirectOnly` connect failed with `RelayOnly`
+   **before any `JoinRequest` was sent** (iroh returns `RelayOnly` before it opens a stream on a
+   relay-only path, `crates/net-iroh/src/conn.rs:477`). Only this outcome lets the UI ask the
+   relay consent and retry with the same code. A `RelayOnly` after the request may have left
+   (while the request is written or while the join finishes, `crates/core/src/join.rs:460`,
+   `:485`) is a normal join failure: the inviter may already have claimed and burned the invite
+   (`join.rs:265`), so the UI says "create a new invite".
 2. **Joiner consent.** The text: "Only a relayed path to *inviter device* is available. Continue
    through a relay? The data stays end-to-end encrypted; the relay sees the IP addresses and the
    time. This also turns on relayed sync for this vault on this device." The desktop shows it as
    a dialog on the join sheet; the node asks `y/N` on the TTY. On yes, the joiner connects again
-   with `PathPolicy::AllowRelay` and the same invite code. The builder must check that the failed
-   `DirectOnly` attempt did not claim or burn the invite on the inviter (it sends no
-   `JoinRequest`, so the claim of §6 step 3 has not happened).
-3. **Inviter consent.** The inviter accepts a relayed join stream whatever its vault toggle says
-   (this replaces the check at `join.rs:272`), and marks the confirm request as relayed
-   (`CoreEvent::JoinConfirm` gets a `relayed: bool`, or an equivalent). The confirm dialog adds
-   the line "This join goes through a relay (end-to-end encrypted). Allow also turns on relayed
-   sync for this vault on this device." The user's Allow is the inviter's consent. A relayed
-   request that the user does not allow is declined as today (burn, `JoinRejected`).
-4. **Toggles after a relayed join.** On a relayed join, both sides turn on "Allow relayed sync"
-   for that vault: the joiner in the same transaction as `install_vault`, the inviter in the
-   admit transaction. Designer's call: without it the join succeeds but the first sync pauses,
-   which looks like a failed restore. The toggle stays per vault, as today; the user can turn it
-   off afterwards.
+   with `PathPolicy::AllowRelay` and the same invite code.
+3. **Inviter consent is for a policy, not for a path snapshot.** The joiner's `AllowRelay` retry
+   can start on a direct path and move to a relay while the inviter's dialog is open, and iroh
+   does not close an incoming connection for its path (`crates/net-iroh/src/path.rs:17`). Rules:
+   - The inviter accepts a relayed join stream whatever its vault toggle says (this replaces the
+     check at `join.rs:272`).
+   - The confirm request says whether the path is relayed when the dialog opens
+     (`CoreEvent::JoinConfirm` gets a field for it). If yes, the dialog shows the relay line:
+     "This join goes through a relay (end-to-end encrypted). Allow also turns on relayed sync for
+     this vault on this device." Allow on that dialog is the inviter's relay consent.
+   - If the dialog opened **without** the relay line, the join stays direct-only on the inviter
+     side: the inviter watches the stream's path during the dialog and checks it again just
+     before the admit commit; a change to relayed declines the join (burn, `JoinRejected`) and
+     the dialog says "the connection moved to a relay; create a new invite". A change from relayed
+     to direct needs nothing.
+   - Residual (accepted): a change to relayed during the write of the sealed `JoinAccepted`
+     after the commit. The bytes are end-to-end encrypted; the consent to the join itself was
+     given.
+   - A relayed request that the user does not allow is declined as today (burn, `JoinRejected`).
+4. **Toggles after a relayed join: each side follows its own consent** (designer's call). The
+   joiner turns on "Allow relayed sync" for the vault if it gave the relay consent of step 2 (in
+   the same transaction as `install_vault`). The inviter turns it on if its user allowed a dialog
+   with the relay line (in the admit transaction). The two sides can thus differ (for example the
+   joiner consented, but the path was direct); a later relay-only sync then pauses and `status`
+   or the desktop shows it. Without these toggles a relayed join would succeed but the first sync
+   would pause, which looks like a failed restore. The toggle stays per vault, as today; the user
+   can turn it off afterwards. On the node, the toggle is on for every joined vault anyway
+   (§4.6).
 5. **The SAS stays sound.** iroh's relayed connection is the same end-to-end QUIC/TLS session
    between the two endpoint keys; the relay forwards encrypted packets. The SAS uses that
    session's exported keying material, so a relay that tries to sit in the middle produces a
@@ -376,13 +431,24 @@ is lost, run `init` on a new data directory and join again from the desktop.
 - **Control socket**: a wrong peer uid is refused; a malformed or oversize frame closes the
   connection; a second unlocked session gets `Busy`; a closed connection during `invite` and
   during `join` cancels the operation and locks the core; the 15-minute session limit locks the
-  core; a wrong password gives `WrongPassword` and stays locked; `status` works during a session.
-- **Core**: tests for `sync_health()` (time set on a completed session, live session flag, fork
-  flag), with the in-memory transport. Tests for the relayed join (§4.8) with the in-memory
-  transport's relayed paths: a `DirectOnly` attempt on a relay-only path returns `RelayOnly` and
-  leaves the invite usable; the `AllowRelay` retry joins; the confirm request is marked relayed;
-  both sides have the toggle on after the join; a declined relayed request burns the invite; a
-  direct join still leaves the toggles as they were.
+  core; a wrong password gives `WrongPassword` and stays locked; `status` works during a session;
+  a disconnect while the unlock is queued or running leaves the core locked; the cleanup of an
+  old session never locks a newer one; a rejected second client and a `status` client never run
+  the cleanup; a `Confirm` for an old request is ignored.
+- **Core, sync health** (in-memory transport): `received_all_at` is set on a local completion and
+  refreshed by a covered re-check vector; a newly opened session that has not completed does not
+  set it; a stalled session does not refresh it; the fork flag.
+- **Core, restore target**: a cut during the node's outbound checkpoint (as the test at
+  `session.rs:1655`) never gives "admitted, synced"; a later vector from the new device that
+  covers the target does.
+- **Core, relayed join** (in-memory transport's relayed paths, and the real transport where the
+  stage needs it): a `DirectOnly` attempt on a relay-only path gives `RelayConsentRequired` and
+  leaves the invite usable; the `AllowRelay` retry joins; a `RelayOnly` after the request gives a
+  normal failure, not `RelayConsentRequired`; a dialog opened on a relayed path shows the relay
+  flag; a change direct → relayed during a dialog without the flag, and just before the commit,
+  declines and burns; a change relayed → direct joins; each side's toggle follows its own
+  consent; a declined relayed request burns the invite; a direct join leaves the toggles as they
+  were.
 - **Desktop**: controller tests and snapshot cases for the relay consent dialog and the confirm
   dialog's relay line; `scripts/check.sh` passes.
 - **Integration (automated, localhost, on the Mac in `scripts/check.sh` or a documented feature
@@ -463,11 +529,15 @@ Linux target, and how the integration test drives the prompts.
 7. The control socket (the user's decision) with: no token, a peer-uid check (own uid and
    root), the §9.1 framing, one unlocked session at a time, lock at session end, and a
    15-minute session limit (§4.4a).
-8. `invite` stays after the admit until the new device has synced (default bound 10 minutes).
-9. A read-only core query `sync_health()` instead of a new `CoreEvent` (no desktop change).
-10. `status` asks the service live (no status file); the exit rule of §4.4 (24 h default).
-11. A relayed join turns on "Allow relayed sync" for that vault on both sides (§4.8 step 4),
-    and both consent texts say so.
-12. The inviter's consent for a relayed join is the Allow in the confirm dialog; the vault
-    toggle no longer gates a join (§4.8 step 3).
+8. `invite` stays after the admit until a vector from the new device covers the restore target
+   (default bound 10 minutes).
+9. A read-only query `Node::sync_health()` instead of a new `CoreEvent` (no desktop change),
+   with `received_all_at` as the backup freshness.
+10. `status` asks the service live (no status file); the exit rule of §4.4 (24 h default); an
+    open session alone never counts.
+11. After a relayed join, each side turns on "Allow relayed sync" for that vault if it gave the
+    relay consent (§4.8 step 4); the consent texts say so.
+12. The inviter's consent for a relayed join is the Allow in a confirm dialog with the relay
+    line; a dialog without it keeps the join direct-only and declines on a change to relayed;
+    the vault toggle no longer gates a join (§4.8 step 3).
 13. H9 forces a relay-only path with the nft UDP block on one LAN, instead of a second network.
