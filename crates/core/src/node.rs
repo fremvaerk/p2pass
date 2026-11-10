@@ -44,7 +44,7 @@ pub struct NodeOptions {
     /// frame in or out resets the timer, and the other side answers that vector with its own
     /// only when it lacks records. So a device that needs the vectors of its peers (the
     /// headless node: `received_all_at` and the restore proof of `sync_health`) uses a longer
-    /// interval than its peers; the headless node uses 6 minutes.
+    /// interval than its peers.
     pub recheck_after: Duration,
 }
 
@@ -342,7 +342,7 @@ mod tests {
     };
     use crate::testutil::{
         PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record,
-        insert_foreign_record, install_from, paired_cores, vault_key,
+        insert_foreign_record, install_from, padded_entry, paired_cores, vault_key,
     };
     use crate::transport::mem::{MemNetwork, MemTransport};
     use crate::transport::{AddrHint, PathKind, PathPolicy, Stream, TResult, TransportEvent};
@@ -1114,6 +1114,67 @@ mod tests {
             }]
         );
         drop(s);
+        na.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sync_health_reports_recheck_vectors_at_receipt_while_the_queue_is_full() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        // About 80 KiB of records: the checkpoint for B fills the 64 KiB stream buffer, and A's
+        // queue stays full while B reads nothing.
+        for _ in 0..20 {
+            a.entry()
+                .save(vault, &padded_entry(EntryId::random(), 4_000))
+                .unwrap();
+        }
+        let topic = topic_of(&a, vault);
+        no_dial(&a, vault, pb);
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        settle_until("A read its vaults", || na.manager().scans() >= 1).await;
+        // B, driven by hand: `Hello`, then `Members`, its first vector and two re-check vectors
+        // that A covers. It never sends `Done` and reads nothing after A's `Hello`.
+        let mut s = net
+            .transport(pb)
+            .connect(pa, None, PathPolicy::AllowRelay)
+            .await
+            .expect("B dials A");
+        wire::write_msg(&mut s, &hello(topic, "b")).await.unwrap();
+        let answer = bounded("A answers", wire::read_msg(&mut s)).await.unwrap();
+        assert!(matches!(answer, Msg::Hello { .. }));
+        let (members, _) = b.store().members(vault).unwrap();
+        let records = members.iter().map(|m| ByteBuf::from(m.to_wire())).collect();
+        wire::write_msg(&mut s, &Msg::Members { records })
+            .await
+            .unwrap();
+        for mark in [1, 5, 21] {
+            let vector = vec![(pa, mark)];
+            wire::write_msg(&mut s, &Msg::VersionVector { vector })
+                .await
+                .unwrap();
+        }
+        let marks = |m: u64| BTreeMap::from([(pa, m)]);
+        let member = || na.sync_health().unwrap()[0].members[0].clone();
+        let want = MemberHealth {
+            peer: pb,
+            name: Some("b".into()),
+            received_all_at: Some(TEST_NOW_MS),
+            last_vector: Some(PeerVector {
+                at: TEST_NOW_MS,
+                marks: marks(21),
+            }),
+        };
+        wait_until("A has B's last re-check vector", || member() == want).await;
+        assert_eq!(na.manager().open_sessions(), [(vault, pb, false)]);
+        // A disconnect before the queue drains keeps them.
+        drop(s);
+        wait_until("the session ends", || {
+            na.manager().open_sessions().is_empty()
+        })
+        .await;
+        assert_eq!(member(), want);
         na.shutdown().await;
     }
 

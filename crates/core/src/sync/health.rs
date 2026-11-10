@@ -4,10 +4,10 @@
 //! - `received_all_at`: the last time this device held every record the member had offered. A
 //!   session reports it (`Observation::ReceivedAll`) when its `Done` exchange completes, and on
 //!   a re-check vector of the member that names no record this device lacks.
-//! - `last_vector`: the last `VersionVector` of the member and when it came: its first vector
-//!   of a session, or a re-check vector (`Observation::PeerVector`). Never a `Done` vector: a
-//!   `Done` names what the sender expects to hold once the exchange is complete, not what it
-//!   holds. The member holds every record of this device when
+//! - `last_vector`: the last `VersionVector` of the member and when this device received it:
+//!   its first vector of a session, or a re-check vector (`Observation::PeerVector`). Never a
+//!   `Done` vector: a `Done` names what the sender expects to hold once the exchange is
+//!   complete, not what it holds. The member holds every record of this device when
 //!   `covers(&last_vector.marks, &own_vector)`.
 //!
 //! The manager keeps the times in memory only (`HealthMap`); a restart starts with none.
@@ -43,9 +43,11 @@ pub struct MemberHealth {
     pub last_vector: Option<PeerVector>,
 }
 
-/// A vector of a member and when it came.
+/// A `VersionVector` of a member and when this device received it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PeerVector {
+    /// When this device received the vector (wall ms of the core clock), also when the session
+    /// answers it later (a re-check vector waits for an empty outbound queue).
     pub at: u64,
     /// The highest contiguous `seq` per author, forked authors capped as the session caps
     /// them (`Node::own_vector`).

@@ -42,9 +42,9 @@
 //! `1..=i64::MAX` (SQ41); any other is a protocol error.
 //!
 //! Sync health. The session reports to `observe` (`Observation`): the peer's first vector and
-//! each re-check vector it answers, forked authors capped, as `PeerVector` (never a `Done`
-//! vector); `ReceivedAll` when the `Done` exchange completes and when a re-check vector names
-//! no record this side lacks.
+//! each re-check vector when it comes (not when it is answered), forked authors capped, as
+//! `PeerVector` (never a `Done` vector); `ReceivedAll` when the `Done` exchange completes and
+//! when a re-check vector names no record this side lacks.
 //!
 //! Structure. `tokio::io::split` gives a read half and a write half. The read half is in a
 //! `futures::stream::unfold` that keeps the frame being read in its own state, so dropping
@@ -73,6 +73,7 @@ use crate::core::{Core, CoreEvent, LocalWrite, WriteBlock};
 use crate::members::{MemberRecord, valid_peers};
 use crate::record::Record;
 use crate::store::Store;
+use crate::sync::health::covers;
 use crate::transport::{PathKind, PathPolicy, Stream, TransportError};
 use crate::wire::{self, Msg};
 use crate::{Error, PeerId, Result, VaultId};
@@ -108,10 +109,10 @@ pub(crate) struct SessionOutcome {
 /// (`sync::health`). The session reports it through the `observe` callback of `run_session`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Observation {
-    /// A `VersionVector` of the peer, forked authors capped: its first vector (step 3) or a
-    /// re-check vector that passed the claim check (step 8). Never the vector of a `Done`: a
-    /// `Done` names what the peer expects to hold once the exchange is complete, not what it
-    /// holds.
+    /// A `VersionVector` of the peer, forked authors capped: its first vector (step 3), or a
+    /// re-check vector when it comes and passes the claim check (step 8). Never the vector of
+    /// a `Done`: a `Done` names what the peer expects to hold once the exchange is complete,
+    /// not what it holds.
     PeerVector(Vector),
     /// This device holds every record the peer offered: the `Done` exchange completed (step 6,
     /// reported before `on_complete` runs), or a re-check vector of the peer names no record
@@ -558,12 +559,15 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
                 let peer = parse_vector(vector)?;
                 if !self.got_vector {
                     self.on_first_vector(peer)?;
-                } else if self.queued.load(Ordering::SeqCst) > 0 {
-                    // Answered when the queue is empty (`answer_pending_recheck`).
-                    self.pending_recheck = Some(peer);
                 } else {
-                    self.pending_recheck = None;
-                    self.on_recheck(peer)?;
+                    let peer = self.receive_recheck(peer)?;
+                    if self.queued.load(Ordering::SeqCst) > 0 {
+                        // Answered when the queue is empty (`answer_pending_recheck`).
+                        self.pending_recheck = Some(peer);
+                    } else {
+                        self.pending_recheck = None;
+                        self.on_recheck(peer)?;
+                    }
                 }
             }
             _ if !self.got_vector => {
@@ -689,22 +693,16 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
         Ok(batches)
     }
 
-    /// Step 8 on receipt: backfill what the peer lacks, and send the own vector when the
-    /// peer holds what this side lacks, so the peer backfills it. The backfill goes first, so
-    /// the peer has it when it reads the vector and does not answer again. An answer that
-    /// sends anything starts with `Members`: the backfill may hold records of an author the
-    /// peer does not know as a member yet. A vector that claims more of this device's records
-    /// than it holds is a protocol error here: the write block belongs to the first exchange,
-    /// and the next session applies the own-author rule.
+    /// Step 8 on receipt of a re-check vector, before its answer (`on_recheck`) is scheduled.
+    /// Forked authors are capped in the peer's vector as in `on_first_vector` (SQ40). A vector
+    /// that claims more of this device's records than it holds is a protocol error here: the
+    /// write block belongs to the first exchange, and the next session applies the own-author
+    /// rule. A forked own author skips the claim check.
     ///
-    /// Forked authors are capped in the peer's vector as in `on_first_vector`, so `ask`
-    /// compares capped marks: a peer that holds more of a forked author than the prefix does
-    /// not make this side ask on every re-check (SQ40). A forked own author skips the claim
-    /// check.
-    ///
-    /// A vector that passes the claim check is observed (`PeerVector`); when it names no
-    /// record this side lacks (no `ask`), `ReceivedAll` too.
-    fn on_recheck(&mut self, mut peer: Vector) -> Result<()> {
+    /// Then the vector is observed (`PeerVector`), and `ReceivedAll` too when it names no
+    /// record this side lacks. So every re-check vector is observed when it comes, also one
+    /// that waits for an empty queue and one that a later vector replaces before that.
+    fn receive_recheck(&mut self, mut peer: Vector) -> Result<Vector> {
         let forked = self.forked()?;
         cap_forked(&mut peer, &forked);
         if !forked.contains_key(&self.me)
@@ -715,14 +713,26 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
             ));
         }
         (self.observe)(Observation::PeerVector(peer.clone()));
-        let batches = self.backfill(&peer, &HashSet::new())?;
-        let own = self.vector()?;
-        let ask = peer
-            .iter()
-            .any(|(a, m)| *m > own.get(a).copied().unwrap_or(0));
-        if !ask {
+        if covers(&self.vector()?, &peer) {
             (self.observe)(Observation::ReceivedAll);
         }
+        Ok(peer)
+    }
+
+    /// Step 8, the answer to a re-check vector that `receive_recheck` took: backfill what the
+    /// peer lacks, and send the own vector when the peer holds what this side lacks (`ask`),
+    /// so the peer backfills it. The backfill goes first, so the peer has it when it reads the
+    /// vector and does not answer again. An answer that sends anything starts with `Members`:
+    /// the backfill may hold records of an author the peer does not know as a member yet.
+    ///
+    /// Forked authors are capped again (a fork may be found while the vector waits for an
+    /// empty queue), so `ask` compares capped marks: a peer that holds more of a forked author
+    /// than the prefix does not make this side ask on every re-check (SQ40).
+    fn on_recheck(&mut self, mut peer: Vector) -> Result<()> {
+        cap_forked(&mut peer, &self.forked()?);
+        let batches = self.backfill(&peer, &HashSet::new())?;
+        let own = self.vector()?;
+        let ask = !covers(&own, &peer);
         if batches.is_empty() && !ask {
             return Ok(());
         }
@@ -988,7 +998,6 @@ mod tests {
     use crate::members::{MemberRecord, Role};
     use crate::model::{Entry, EntryBody, Login};
     use crate::record::Record;
-    use crate::sync::health::covers;
     use crate::testutil::{
         PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, identity_n,
         insert_foreign_record, install_from, open_in, padded_entry, paired_cores, reopen,
@@ -1639,6 +1648,7 @@ mod tests {
         raw: Raw,
         task: JoinHandle<Result<SessionOutcome>>,
         complete: Arc<Notify>,
+        observed: Observed,
     }
 
     /// A session of `core` on one end of a new stream, a `Raw` peer with id `raw_id` on the
@@ -1667,6 +1677,7 @@ mod tests {
             raw: Raw(raw),
             task: side.task,
             complete: side.complete,
+            observed: side.observed,
         }
     }
 
@@ -2100,6 +2111,65 @@ mod tests {
         );
         let [oa, ob] = pair.close().await;
         assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recheck_vectors_are_observed_at_receipt_while_the_queue_is_full() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let me = a.peer_id();
+        // About 80 KiB of records: a backfill of all of them fills the 64 KiB stream buffer,
+        // and A's queue stays full while the peer reads nothing.
+        for _ in 0..20 {
+            a.entry()
+                .save(vault, &padded_entry(EntryId::random(), 4_000))
+                .unwrap();
+        }
+        let mut s = start_raw(&net, b.peer_id(), &a, vault).await;
+        let vector = s.raw.opening().await;
+        assert_eq!(vector, [(me, 21)]);
+        s.raw.send(members_of(&b, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vector.clone(),
+            })
+            .await;
+        s.raw.send(Msg::Done { vector }).await;
+        bounded("A completes", s.complete.notified()).await;
+        // The peer asks for everything: A answers at once with the backfill, which fills the
+        // stream. Paused time advances only when every task waits: A has read the frame.
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vec![(me, 0)],
+            })
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let seen = s.observed.all().len();
+        // Two re-check vectors that A covers, while its queue is full: each is observed when it
+        // comes, not when the queue drains.
+        for mark in [5, 21] {
+            s.raw
+                .send(Msg::VersionVector {
+                    vector: vec![(me, mark)],
+                })
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let want: Vec<Observation> = [5, 21]
+            .into_iter()
+            .flat_map(|m| {
+                [
+                    Observation::PeerVector(Vector::from([(me, m)])),
+                    Observation::ReceivedAll,
+                ]
+            })
+            .collect();
+        assert_eq!(s.observed.all()[seen..], want[..]);
+        // A disconnect before the queue drains keeps them.
+        drop(s.raw);
+        bounded("A ends", s.task).await.unwrap().unwrap();
+        assert_eq!(s.observed.all()[seen..], want[..]);
     }
 
     #[tokio::test]
