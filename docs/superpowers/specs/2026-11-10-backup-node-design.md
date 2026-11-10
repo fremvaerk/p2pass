@@ -51,7 +51,6 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 - The TPM / `systemd-creds` key store (the user chose the plain 0600 file for now).
 - A macOS product build of the node (the crate compiles on macOS for tests only, §4.1), Windows,
   packages (`.deb`), auto-update.
-- A control socket into the running service (§4.4).
 - Device removal or key rotation (ADR 0008 is still deferred).
 - A restore of the Mac from Time Machine or with Migration Assistant. Spec §4.1 calls that path
   "intent, not yet verified". The manual says only that it is not verified and that the fresh
@@ -180,7 +179,7 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 ### 4.3 Data directory and service
 
 - One data directory is one device: `DIR/p2pass.db`, `DIR/keys/`, `DIR/node.lock`,
-  `DIR/status.json`. Default `DIR`: `/var/lib/p2pass`; `--dir` overrides it.
+  `DIR/control.sock`. Default `DIR`: `/var/lib/p2pass`; `--dir` overrides it.
 - A system service with a dedicated user `p2pass` (designer's call). The install step (a script
   or the manual's commands) creates the user and `/var/lib/p2pass` with owner `p2pass` and mode
   0700 **before** `init`; the unit file sets `StateDirectory=p2pass` and `StateDirectoryMode=0700`
@@ -190,31 +189,58 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
   (`NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `LimitCORE=0`, and
   `RestrictAddressFamilies` that still allows what iroh needs, AF_NETLINK included). The exact
   list is the builder's call; it must not break mDNS or the iroh path detection.
-- **Maintenance wrapper** (designer's call): `join` and `invite` need the service stopped (§4.4).
-  A small shell script `p2pass-headless-admin join|invite [ARGS]`, run with sudo, stops the
-  service, runs the command as the user `p2pass` on the TTY, and starts the service again on any
-  exit (a `trap`), also on Ctrl-C or an error. A lost SSH session can still leave the service
-  stopped; `status` then fails on the stale heartbeat (§4.4), so a monitor sees it.
-- Swap: the running service holds only the device keys and topic keys, which are on disk anyway.
-  `join` and `invite` hold the master password, the local key and vault keys for a short time.
-  The manual says: use a host with no swap or with encrypted swap, and no hibernation. Locking
-  memory (`mlockall`) in the interactive commands is the builder's call.
+- Swap: while no control session is unlocked (§4.4), the service holds only the device keys and
+  topic keys, which are on disk anyway. During a `join` or `invite` session the service and the
+  command hold the master password, the local key and vault keys for a short time. The manual
+  says: use a host with no swap or with encrypted swap, and no hibernation. Locking memory
+  (`mlockall`) is the builder's call.
 
 ### 4.4 Commands
 
-| Command | Unlocks? | Network lock? | What it does |
-|---|---|---|---|
-| `init [--name NAME]` | sets the password | no | Creates the device identity and the master password (asked twice, on the TTY). `NAME` is the device name that other devices show; default: `p2pass backup (<hostname>)`. Refuses if `DIR` already has a device. |
-| `join` | yes | yes | Asks for the invite code on the TTY with echo off (not as an argument), then the master password. If only a relayed path exists, asks the relay consent of §4.8 (`y/N`). Prints the 6-digit code and tells the user to compare it with the desktop's confirm dialog. On success prints the vault id, turns on "Allow relayed sync" for the vault (§4.6), waits for the first completed sync (bounded), locks and exits. |
-| `invite [VAULT_ID]` | yes | yes | Asks for the master password. Without `VAULT_ID` it lists the vaults with their names (now readable) and asks which one. Shows the invite code and the expiry. When a device asks to join, shows its device name, the 6-digit code and, for a relayed join, the relay line of §4.8, and asks `Allow? [y/N]`. After the admit it **stays and syncs** until a session with the new device has completed (bounded, default 10 minutes, a flag changes it), then locks and exits. |
-| `run` | no | yes | The service: starts the node locked and syncs until SIGTERM. Logs state changes to stderr (journald), never a secret. Writes the status file (below). |
-| `status [--max-age HOURS]` | no | no | Prints the device id and name, and for each vault: vault id, member count, record count, the sync state now, and for each other member device its name or id and the time of the last completed session. Exit code below. |
-| `allow-relay VAULT_ID on\|off` | no | no | The per-vault "Allow relayed sync" toggle for sync (§4.6). Takes effect at the next start of `run` (as in the dev tool). |
+| Command | How it runs | What it does |
+|---|---|---|
+| `init [--name NAME]` | own process, takes the network lock (the service must not run yet) | Creates the device identity and the master password (asked twice, on the TTY). `NAME` is the device name that other devices show; default: `p2pass backup (<hostname>)`. Refuses if `DIR` already has a device. |
+| `run` | the service, holds the network lock and the control socket | Starts the node locked and syncs until SIGTERM. Serves the control socket. Logs state changes to stderr (journald), never a secret. |
+| `join` | client of the control socket | Asks for the invite code on the TTY with echo off (not as an argument), then the master password. If only a relayed path exists, asks the relay consent of §4.8 (`y/N`). Shows the 6-digit code and tells the user to compare it with the desktop's confirm dialog. On success shows the vault id; the service turns on "Allow relayed sync" for the vault (§4.6), waits for the first completed sync (bounded) and locks. |
+| `invite [VAULT_ID]` | client of the control socket | Asks for the master password. Without `VAULT_ID` it lists the vaults with their names (readable after the unlock) and asks which one. Shows the invite code and the expiry. When a device asks to join, shows its device name, the 6-digit code and, for a relayed join, the relay line of §4.8, and asks `Allow? [y/N]`. After the admit it **stays** until the service reports a completed session with the new device (bounded, default 10 minutes, a flag changes it); then the service locks. |
+| `status [--max-age HOURS]` | client of the control socket | Prints the device id and name, and for each vault: vault id, member count, record count, the sync state now, and for each other member device its name or id and the time of the last completed session. Exit code below. |
+| `allow-relay VAULT_ID on\|off` | client of the control socket | The per-vault "Allow relayed sync" toggle for sync (§4.6). The service applies it at once. |
 
-- **Interactive commands need the service stopped** (designer's call). `join` and `invite` take
-  the network lock, so they fail while `run` holds it; the error says to use
-  `p2pass-headless-admin` or to stop the service first. Joins and restores are rare; a control
-  socket into the service is a later item.
+### 4.4a Control socket (the user's decision on 2026-11-10)
+
+The running service is the only process that opens the core and the iroh endpoint (one device
+key, one endpoint). Every command except `init` and `run` is a client of the service:
+
+- **Socket**: `DIR/control.sock`, a unix stream socket, mode 0600, in the 0700 data directory
+  owned by `p2pass`. The service removes a stale socket file after it has the network lock, then
+  binds. The service checks the peer's uid on each connection (`SO_PEERCRED` on Linux,
+  `getpeereid` on macOS for tests) and accepts only its own uid and root. No token: the directory
+  mode already limits access to the same boundary as the key file.
+- **Framing** (designer's call): the framing of spec §9.1 (u32 length prefix + UTF-8 JSON,
+  ≤ 1 MiB), so that phase 2's `ext.sock` can share the reader and the writer. A malformed or
+  oversize frame closes the connection. Where the framing code lives is the builder's call; no
+  new shared crate only for it.
+- **Sessions**: one connection is one session. At most one unlocked session at a time; a second
+  `join` or `invite` gets `Busy`. `status` and `allow-relay` never unlock and can run next to a
+  session.
+- **Unlock scope**: `join` and `invite` start with `Unlock{password}`. The service unlocks the core
+  for that session only. When the session ends for any reason (done, error, Ctrl-C, a lost SSH
+  connection, a closed socket), the service cancels the open invite or join, declines an open
+  confirm, and locks the core. A session also ends after at most 15 minutes. The service is then
+  locked again with no human step, so a broken session cannot leave the vault unlocked or the
+  sync stopped.
+- **Messages** (the names are the builder's call): `Unlock`, `ListVaults` (names, after unlock),
+  `CreateInvite{vault}` → the code and expiry, then the events `JoinRequested{device_name, sas,
+  relayed}` → the client's `Confirm{allow}` → `Admitted`, `Synced` or `NotSyncedYet`; `Join{code}`
+  → `RelayConsentNeeded{inviter}` → `RelayConsent{yes}` → `Sas{code}` → `Joined{vault}` →
+  `Synced` or `NotSyncedYet`; `Status` → the `sync_health()` data; `AllowRelay{vault, on}`; errors
+  (`WrongPassword`, `Busy`, `NotFound`, `Denied`, `Failed{reason}`).
+- **Secrets on the socket**: the password and the invite code cross the socket. Both ends keep
+  them in zeroizing buffers and zeroize the frame buffers that held them. The service never logs
+  a frame.
+
+Thus no command needs the service stopped (an earlier draft had a stop/start wrapper), and
+`status` reads live data from the service instead of a status file.
 - **Secret input and output**:
   - The master password and the invite code are read from the controlling TTY (`/dev/tty`) with
     echo off. If there is no TTY, the command refuses (A2).
@@ -225,9 +251,10 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
     invite string are zeroized after use. Today `InviteTicket.code` is a plain `String`
     (`crates/core/src/node.rs:245`); the plan makes it a zeroizing type or zeroizes it in the
     node.
-- **Process protection**: at process start, before it reads input or opens the key store, every
-  command sets `RLIMIT_CORE` to 0 and (on Linux) `PR_SET_DUMPABLE` to 0, and checks the result.
-  `join` and `invite` call `Core::lock` before they exit, also on an error.
+- **Process protection**: at process start, before it reads input, opens the key store or binds
+  the socket, every command (`run` included) sets `RLIMIT_CORE` to 0 and (on Linux)
+  `PR_SET_DUMPABLE` to 0, and checks the result. The service locks the core at the end of each
+  unlocked session (§4.4a), also on an error.
 - **Restore completion** (G4): `invite` reports one of three outcomes and never reports success
   on a timeout:
   - "admitted, synced": the new device completed a sync session with the node;
@@ -243,17 +270,15 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
   `CoreEvent` variant, so the desktop's exhaustive `match` does not change. It keeps no new data
   on disk unless the builder needs the times across a restart (then plaintext ids and times in
   the store, as `peers` already has).
-- **Status file**: `run` writes `DIR/status.json` (0600, atomic rename) from `sync_health()`
-  every 60 seconds (the heartbeat) and on each status change. It holds only ids, states and
-  times. `status` reads it and the store.
+- **Status**: `status` sends `Status` on the control socket and the service answers from
+  `sync_health()` and the store. No status file.
 - **`status` exit code**: `0` only if all of these are true, else `1`:
-  - the heartbeat is younger than 5 minutes (the service runs);
+  - the service answers on the socket within 10 seconds (it runs and is not stuck);
   - no vault is `Paused` and no vault has a detected fork;
   - every vault has a completed session with at least one other member, or a live session open
     now, within `--max-age` (default 24 hours).
-  A missing or unreadable status file is a failure. The output says "last synced with device X
-  at T", not "the backup is current": the node cannot know about writes on a device that it has
-  not reached. With one laptop and the node this rule means "the laptop synced in the last 24
+  The output says "last synced with device X at T", not "the backup is current": the node cannot
+  know about writes on a device that it has not reached. With one laptop and the node this rule means "the laptop synced in the last 24
   hours"; with more devices later, `--require DEVICE` is a possible addition (not in v1).
 - The builder may add `--relay`, `--mdns` and `--pkarr` flags as in the dev tool; the defaults
   are in §4.6.
@@ -261,11 +286,11 @@ option 2), but without the `read` command (the user, 2026-11-10: "let's skip rea
 ### 4.5 Restore flow (what the user does after a lost laptop)
 
 1. Install p2pass on the new Mac and create its master password (onboarding).
-2. On the node: `sudo p2pass-headless-admin invite`, pick the vault, type the node's master
-   password.
+2. On the node: `sudo -u p2pass p2pass-headless invite`, pick the vault, type the node's master
+   password. The service keeps running.
 3. On the new Mac: **Join**, paste the code. Compare the 6-digit code with the node's terminal,
    type `y` on the node. Wait for "admitted, synced".
-4. Repeat steps 2–3 for each vault. The wrapper starts the service again after each one.
+4. Repeat steps 2–3 for each vault.
 5. Check that the new Mac shows the entries.
 
 The new Mac can be anywhere. With a direct path (the same LAN, or an internet path where hole
@@ -348,6 +373,10 @@ is lost, run `init` on a new data directory and join again from the desktop.
 - **Unit**: `KeyStore::File` (modes, owner, symlink and non-regular refusal, the account
   allowlist, the refusal of `biometric-local-key`, the round-trip); prompts refuse a non-TTY;
   argument parsing; the `status` exit rule (each failure case).
+- **Control socket**: a wrong peer uid is refused; a malformed or oversize frame closes the
+  connection; a second unlocked session gets `Busy`; a closed connection during `invite` and
+  during `join` cancels the operation and locks the core; the 15-minute session limit locks the
+  core; a wrong password gives `WrongPassword` and stays locked; `status` works during a session.
 - **Core**: tests for `sync_health()` (time set on a completed session, live session flag, fork
   flag), with the in-memory transport. Tests for the relayed join (§4.8) with the in-memory
   transport's relayed paths: a `DirectOnly` attempt on a relay-only path returns `RelayOnly` and
@@ -364,13 +393,13 @@ is lost, run `init` on a new data directory and join again from the desktop.
   synced"; C lists the same entries as A. This is the restore drill without A.
 - **Manual (Debian test host + Mac)**, in a new `docs/testing/headless-manual.md`:
   - H1 install: the static binary, the user `p2pass`, `/var/lib/p2pass` with mode 0700, the unit
-    file and the wrapper, then `init`, then `systemctl start`.
+    file, then `init`, then `systemctl start`; `control.sock` has mode 0600.
   - H2 join: the desktop invites, the node joins by paste, the 6-digit codes match.
   - H3 sync: an edit on the Mac reaches the node; `status` shows the Mac with a fresh time and
     exits `0`.
   - H4 stale backup: quit the Mac app; with `--max-age` set low, `status` exits `1`. Stop the
-    service; `status` exits `1` on the stale heartbeat. Block UDP on one side; `status` shows
-    `Paused` and exits `1`.
+    service; `status` exits `1` because the service does not answer. Turn off "Allow relayed
+    sync" on the Mac and block UDP on the host; `status` shows `Paused` and exits `1`.
   - H5 restore drill: with the original laptop off, a fresh desktop device joins from the node's
     invite, `invite` reports "admitted, synced", and the device shows every entry. The fresh
     device is a second macOS user account or Mac B.
@@ -378,8 +407,10 @@ is lost, run `init` on a new data directory and join again from the desktop.
   - H7 secrets: no password or invite code in `journalctl`, the shell history, `ps` output or a
     redirected stdout; key file modes 0700/0600; `cat /proc/<pid>/status` shows the process is not
     dumpable during `invite`.
-  - H8 interrupted maintenance: Ctrl-C during `p2pass-headless-admin invite`; the service runs
-    again afterwards.
+  - H8 interrupted session: Ctrl-C during `invite` after the unlock, and a killed SSH session
+    during `join`; each time the service logs the end of the session, is locked again
+    (`status` works, a new `invite` asks for the password), and keeps syncing. Another local user
+    cannot connect to `control.sock`.
   - H9 relayed join and restore: block UDP on the Debian host (the temporary nft table of the 1C
     checks L3/L5, which leaves only the relay over TCP), so the Mac and the node have only a
     relayed path on one LAN. The node joins from the desktop through the relay (consent on both
@@ -402,7 +433,7 @@ Phase 1.5 is done when the automated tests are green, `scripts/check.sh` passes,
 - Spec: §2.1/§2.2, §3.1 and §6 (the relayed join, §4.8), §4.1 and §4.5 (the key file
   exception), §5 or §8 (the `sync_health()` query), §10 (the
   "standalone (headless) CLI" line now points to the node; `read` on the node, the TPM key store,
-  the control socket, `--require DEVICE` and a macOS build stay "later"), §13 (a new row "1.5 —
+  `--require DEVICE` and a macOS build stay "later"), §13 (a new row "1.5 —
   headless backup node" with the "done when" of §5).
 - ADR index (`docs/adr/README.md`).
 
@@ -416,9 +447,9 @@ Phase 1.5 is done when the automated tests are green, `scripts/check.sh` passes,
 ## 8. Left to the builder
 
 The module layout, sharing code with the dev tool, the argument parser, the exact systemd
-hardening list, the field names of `status.json` and of `sync_health()`, the bounded waits in
-`join` and `invite`, `mlockall`, CI for the Linux target, and how the integration test drives the
-prompts.
+hardening list, the control-socket message names and fields, the place of the framing code, the
+field names of `sync_health()`, the bounded waits in `join` and `invite`, `mlockall`, CI for the
+Linux target, and how the integration test drives the prompts.
 
 ## 9. Designer's calls (for the user to check)
 
@@ -429,11 +460,12 @@ prompts.
 4. The crate compiles on macOS for tests; a test-only feature gives the loopback bind.
 5. A new hardened `KeyStore::File`, not a reuse of `InsecureFile`'s writer.
 6. A system service with the user `p2pass` and `/var/lib/p2pass` (0700).
-7. `join` and `invite` need the service stopped; the `p2pass-headless-admin` wrapper stops and
-   starts it.
+7. The control socket (the user's decision) with: no token, a peer-uid check (own uid and
+   root), the §9.1 framing, one unlocked session at a time, lock at session end, and a
+   15-minute session limit (§4.4a).
 8. `invite` stays after the admit until the new device has synced (default bound 10 minutes).
 9. A read-only core query `sync_health()` instead of a new `CoreEvent` (no desktop change).
-10. A 60-second heartbeat in `status.json`, and the `status` exit rule of §4.4 (24 h default).
+10. `status` asks the service live (no status file); the exit rule of §4.4 (24 h default).
 11. A relayed join turns on "Allow relayed sync" for that vault on both sides (§4.8 step 4),
     and both consent texts say so.
 12. The inviter's consent for a relayed join is the Allow in the confirm dialog; the vault
