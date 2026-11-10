@@ -536,6 +536,16 @@ impl Store {
         records_for_entry(tx, vault, entry)
     }
 
+    /// How many records of `vault` are in `records` (quarantine not counted).
+    pub fn record_count(&self, vault: VaultId) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM records WHERE vault_id = ?1",
+            [vault.0],
+            |r| r.get(0),
+        )?;
+        u64::try_from(n).map_err(|_| corrupt())
+    }
+
     /// How many records of `vault` are in quarantine.
     pub fn quarantine_count(&self, vault: VaultId) -> Result<usize> {
         let n: i64 = self.conn.query_row(

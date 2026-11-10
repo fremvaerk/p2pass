@@ -65,6 +65,10 @@
 //! mark again, so a (vault, peer) gets at most one dial per 5 minutes without a trigger. The
 //! mark lives in memory only.
 //!
+//! Health (`Manager::health`, `Node::sync_health`): each session reports what it proves of its
+//! peer (`session::Observation`), and the manager keeps the last time of each per (vault, peer)
+//! in memory (`HealthMap`). A leave drops them (`forget`).
+//!
 //! Backoff, per (vault, peer), decided by `verdict`: a failure is a connect error other than
 //! `RelayOnly`, a failed handshake, or a session that ends incomplete, degraded or with an
 //! error other than `RelayOnly`; a success is a session that ends complete and not degraded,
@@ -95,7 +99,8 @@ use crate::invite::Invites;
 use crate::join::{self, Confirms};
 use crate::members::valid_peers;
 use crate::store::Store;
-use crate::sync::session::{SessionOpts, SessionOutcome, run_session};
+use crate::sync::health::{HealthMap, MemberHealth, VaultHealth};
+use crate::sync::session::{Observation, SessionOpts, SessionOutcome, run_session};
 use crate::transport::{
     AddrHint, PathKind, PathPolicy, Stream, Transport, TransportError, TransportEvent,
 };
@@ -560,6 +565,8 @@ struct State {
     slots: HashMap<(VaultId, PeerId), Slot>,
     /// The last status of each vault in `views`.
     statuses: BTreeMap<VaultId, SyncStatus>,
+    /// What the sessions observed of each (vault, peer), for `health` (memory only).
+    health: HealthMap,
     lan_blocked: bool,
     #[cfg(test)]
     log: TestLog,
@@ -1575,6 +1582,7 @@ impl<T: Transport> Manager<T> {
         path: watch::Receiver<PathKind>,
     ) {
         let manager = Arc::clone(self);
+        let observer = Arc::clone(self);
         let ended = run_session(
             &self.core,
             stream,
@@ -1583,6 +1591,7 @@ impl<T: Transport> Manager<T> {
             path,
             SessionOpts::default(),
             move || manager.completed(key, id),
+            move |o| observer.observed(key, o),
         )
         .await;
         self.finish(key, id, Outcome::Session(ended));
@@ -1597,6 +1606,61 @@ impl<T: Transport> Manager<T> {
                 st.peer(key).synced = true;
             }
         });
+    }
+
+    /// `observe` of a session with `key.1` in `key.0`: kept in the health map with the time of
+    /// the core clock. Also from a session whose slot was replaced: what it saw stays true.
+    fn observed(&self, key: (VaultId, PeerId), observation: Observation) {
+        let now = self.core.now_ms();
+        self.state().health.record(key, observation, now);
+    }
+
+    /// The sync health of every vault in the store (`Node::sync_health`); works while locked.
+    /// The store facts are read first, then the status and the times under one state lock (the
+    /// state lock is never held while the store is used). A vault that a leave deletes during
+    /// the read is left out.
+    pub(crate) fn health(&self) -> Result<Vec<VaultHealth>> {
+        let mut facts = Vec::new();
+        for vault in self.core.vault().ids()? {
+            let members = match self.core.vault().members(vault) {
+                Ok(members) => members,
+                Err(Error::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            let forked: Vec<PeerId> = self
+                .core
+                .store()
+                .forked_authors(vault)?
+                .into_keys()
+                .collect();
+            facts.push((vault, forked, members));
+        }
+        let st = self.state();
+        Ok(facts
+            .into_iter()
+            .map(|(vault, forked, members)| VaultHealth {
+                vault,
+                status: st
+                    .statuses
+                    .get(&vault)
+                    .cloned()
+                    .unwrap_or(SyncStatus::NoPeers),
+                forked,
+                members: members
+                    .into_iter()
+                    .filter(|m| !m.is_self)
+                    .map(|m| {
+                        let (received_all_at, last_vector) = st.health.times(vault, m.peer);
+                        MemberHealth {
+                            peer: m.peer,
+                            name: m.name,
+                            received_all_at,
+                            last_vector,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect())
     }
 
     /// Records the outcome of slot `id`, persists the retry state, and wakes the scheduler.
@@ -1663,7 +1727,7 @@ impl<T: Transport> Manager<T> {
     }
 
     /// Leave (d), after the vault is deleted: drops what the manager keeps of it (view, retry
-    /// state, topic and its pending invite), so no `SyncStatus` is sent for it and
+    /// state, health times, topic and its pending invite), so no `SyncStatus` is sent for it and
     /// `sync_status(vault)` is `NoPeers`. `topic` is the topic of the vault, if it had one.
     pub(crate) fn forget(&self, vault: VaultId, topic: Option<Topic>) {
         self.update(|st| {
@@ -1671,6 +1735,7 @@ impl<T: Transport> Manager<T> {
             st.forgets += 1;
             st.views.remove(&vault);
             st.peers.retain(|(v, _), _| *v != vault);
+            st.health.forget(vault);
             st.topics.retain(|(v, _)| *v != vault);
             if let Some(topic) = topic {
                 st.joined.remove(&topic);

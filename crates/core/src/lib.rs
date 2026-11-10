@@ -48,6 +48,7 @@ pub use invite::Invite;
 pub use join::JoinSession;
 pub use node::{InviteApi, InviteTicket, Node};
 pub use settings::SettingsApi;
+pub use sync::health::{MemberHealth, PeerVector, VaultHealth, covers};
 pub use transport::{
     AddrHint, PathKind, PathPolicy, Stream, TResult, Transport, TransportError, TransportEvent,
     classify, io_error,

@@ -471,6 +471,19 @@ impl VaultApi<'_> {
             .collect())
     }
 
+    /// Every vault on this device, in id order. Works while locked (`list` needs the vault
+    /// keys).
+    pub fn ids(&self) -> Result<Vec<VaultId>> {
+        self.core.store().vault_ids()
+    }
+
+    /// How many records of `vault` are in its log, quarantine not counted. Works while locked.
+    pub fn record_count(&self, vault: VaultId) -> Result<u64> {
+        let store = self.core.store();
+        known(&store, vault)?;
+        store.record_count(vault)
+    }
+
     /// How many records of `vault` are in quarantine. Works while locked.
     pub fn quarantine_count(&self, vault: VaultId) -> Result<usize> {
         let store = self.core.store();
@@ -945,6 +958,32 @@ mod tests {
         assert_eq!(forked.len(), 1);
         assert_eq!(forked[0].peer, other);
         assert!(!forked[0].is_self);
+    }
+
+    #[test]
+    fn ids_and_record_count_work_while_locked() {
+        let (_dir, c, _) = setup();
+        let v = c.vault().create("a").unwrap();
+        let w = c.vault().create("b").unwrap();
+        c.entry().save(v, &login("one")).unwrap();
+        c.entry().save(v, &login("two")).unwrap();
+        c.lock();
+        let mut want = vec![v, w];
+        want.sort();
+        assert_eq!(c.vault().ids().unwrap(), want);
+        // The VaultMeta record and the two entries; the VaultMeta record only.
+        assert_eq!(c.vault().record_count(v).unwrap(), 3);
+        assert_eq!(c.vault().record_count(w).unwrap(), 1);
+    }
+
+    #[test]
+    fn record_count_of_an_unknown_vault_is_not_found() {
+        let (_dir, c, _) = setup();
+        c.vault().create("a").unwrap();
+        assert!(matches!(
+            c.vault().record_count(VaultId([9; 32])),
+            Err(Error::NotFound)
+        ));
     }
 
     /// A lock and a new unlock between a write's state read and its store lock: the new

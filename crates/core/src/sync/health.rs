@@ -1,0 +1,138 @@
+//! Sync health (backup node design §4.4 "Sync health API"): for each vault the sync status and
+//! the forked authors, and for each other member two facts that a session proves:
+//!
+//! - `received_all_at`: the last time this device held every record the member had offered. A
+//!   session reports it (`Observation::ReceivedAll`) when its `Done` exchange completes, and on
+//!   a re-check vector of the member that names no record this device lacks.
+//! - `last_vector`: the last `VersionVector` of the member and when it came: its first vector
+//!   of a session, or a re-check vector (`Observation::PeerVector`). Never a `Done` vector: a
+//!   `Done` names what the sender expects to hold once the exchange is complete, not what it
+//!   holds. The member holds every record of this device when
+//!   `covers(&last_vector.marks, &own_vector)`.
+//!
+//! The manager keeps the times in memory only (`HealthMap`); a restart starts with none.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::core::SyncStatus;
+use crate::sync::session::Observation;
+use crate::{PeerId, VaultId};
+
+/// The sync health of one vault (`Node::sync_health`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct VaultHealth {
+    pub vault: VaultId,
+    /// As `Node::sync_status`.
+    pub status: SyncStatus,
+    /// The authors this device marked as forked in the vault, in peer id order.
+    pub forked: Vec<PeerId>,
+    /// Every valid member of the vault but this device.
+    pub members: Vec<MemberHealth>,
+}
+
+/// One other member of a vault. Times are wall ms of the core clock; `None` when no session
+/// since the node started reported it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MemberHealth {
+    pub peer: PeerId,
+    /// The device name this device knows for the member (`MemberInfo::name`).
+    pub name: Option<String>,
+    /// The last time this device held every record the member had offered.
+    pub received_all_at: Option<u64>,
+    /// The last `VersionVector` of the member (never a `Done` vector).
+    pub last_vector: Option<PeerVector>,
+}
+
+/// A vector of a member and when it came.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PeerVector {
+    pub at: u64,
+    /// The highest contiguous `seq` per author, forked authors capped as the session caps
+    /// them (`Node::own_vector`).
+    pub marks: BTreeMap<PeerId, u64>,
+}
+
+/// Whether `have` holds every record that `target` names: each author with a mark above 0 in
+/// `target` has at least that mark in `have`. A zero mark and no mark are the same.
+pub fn covers(have: &BTreeMap<PeerId, u64>, target: &BTreeMap<PeerId, u64>) -> bool {
+    target
+        .iter()
+        .all(|(author, mark)| *mark == 0 || have.get(author).is_some_and(|h| h >= mark))
+}
+
+/// What the sessions reported of one (vault, peer).
+#[derive(Default)]
+struct Seen {
+    received_all_at: Option<u64>,
+    last_vector: Option<PeerVector>,
+}
+
+/// The health times of every (vault, peer), in memory only (plan call P1). The manager holds it
+/// in its state.
+#[derive(Default)]
+pub(crate) struct HealthMap {
+    seen: HashMap<(VaultId, PeerId), Seen>,
+}
+
+impl HealthMap {
+    /// Records what a session with `key.1` in `key.0` reported at `now` (wall ms).
+    pub(crate) fn record(&mut self, key: (VaultId, PeerId), observation: Observation, now: u64) {
+        let seen = self.seen.entry(key).or_default();
+        match observation {
+            Observation::PeerVector(marks) => {
+                seen.last_vector = Some(PeerVector { at: now, marks });
+            }
+            Observation::ReceivedAll => seen.received_all_at = Some(now),
+        }
+    }
+
+    /// `received_all_at` and `last_vector` of `peer` in `vault`.
+    pub(crate) fn times(&self, vault: VaultId, peer: PeerId) -> (Option<u64>, Option<PeerVector>) {
+        self.seen
+            .get(&(vault, peer))
+            .map_or((None, None), |s| (s.received_all_at, s.last_vector.clone()))
+    }
+
+    /// Drops every time of `vault` (the vault was left).
+    pub(crate) fn forget(&mut self, vault: VaultId) {
+        self.seen.retain(|(v, _), _| *v != vault);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_needs_every_target_mark() {
+        let [a, b, c] = [1, 2, 3].map(|n| PeerId([n; 32]));
+        let have = BTreeMap::from([(a, 3), (b, 1)]);
+        assert!(covers(&have, &BTreeMap::from([(a, 3)])));
+        assert!(covers(&have, &BTreeMap::from([(a, 2), (b, 1)])));
+        assert!(!covers(&have, &BTreeMap::from([(a, 4)])));
+        assert!(!covers(&have, &BTreeMap::from([(c, 1)])));
+        // A zero mark and no mark are the same: anything covers them.
+        for have in [have, BTreeMap::new()] {
+            assert!(covers(&have, &BTreeMap::new()));
+            assert!(covers(&have, &BTreeMap::from([(a, 0)])));
+        }
+    }
+
+    #[test]
+    fn health_map_keeps_the_last_times_and_forgets_a_vault() {
+        let (v, w) = (VaultId([1; 32]), VaultId([2; 32]));
+        let peer = PeerId([3; 32]);
+        let marks = BTreeMap::from([(peer, 4)]);
+        let mut map = HealthMap::default();
+        assert_eq!(map.times(v, peer), (None, None));
+        map.record((v, peer), Observation::PeerVector(marks.clone()), 10);
+        map.record((v, peer), Observation::ReceivedAll, 20);
+        map.record((w, peer), Observation::ReceivedAll, 30);
+        map.record((v, peer), Observation::ReceivedAll, 40);
+        let vector = PeerVector { at: 10, marks };
+        assert_eq!(map.times(v, peer), (Some(40), Some(vector)));
+        map.forget(v);
+        assert_eq!(map.times(v, peer), (None, None));
+        assert_eq!(map.times(w, peer), (Some(30), None));
+    }
+}

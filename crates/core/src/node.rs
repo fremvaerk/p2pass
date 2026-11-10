@@ -3,6 +3,7 @@
 //! `invite()` gives pairing: the inviter side (`invite`, `join::handle_join_request`) and the
 //! joiner side (`join::JoinSession`). `leave()` removes a vault from this device.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -16,9 +17,11 @@ use crate::core::{Core, JoinRequestId, SyncStatus};
 use crate::crypto;
 use crate::invite::{INVITE_TTL, INVITE_TTL_MS, Invite};
 use crate::join::{self, JoinSession};
+use crate::sync::health::VaultHealth;
 use crate::sync::manager::{Manager, NETWORK_WAIT};
+use crate::sync::session::capped_vector;
 use crate::transport::Transport;
-use crate::{Error, Result, VaultId};
+use crate::{Error, PeerId, Result, VaultId};
 
 /// A core with its sync manager. Clones share one manager.
 ///
@@ -68,6 +71,28 @@ impl<T: Transport> Node<T> {
     /// `CoreEvent::SyncStatus` announces every change.
     pub fn sync_status(&self, vault: VaultId) -> SyncStatus {
         self.handle.manager.sync_status(vault)
+    }
+
+    /// The sync health of every vault on this device, in vault id order (`VaultHealth`): the
+    /// status as `sync_status`, the forked authors, and for every other valid member the last
+    /// time this device held every record the member offered (`received_all_at`) and the
+    /// member's last `VersionVector` (`last_vector`). The times live in memory: after a start
+    /// they are `None` until a session reports them. Works while the core is locked.
+    pub fn sync_health(&self) -> Result<Vec<VaultHealth>> {
+        self.handle.manager.health()
+    }
+
+    /// The version vector of `vault` that this device sends in a session: the highest
+    /// contiguous `seq` per author, each forked author capped below its fork seq (a fork at
+    /// `seq` 1 leaves the author out). A member holds every record of this device when its
+    /// `last_vector` covers this (`covers`). Works while the core is locked; `NotFound` for a
+    /// vault this device does not hold.
+    pub fn own_vector(&self, vault: VaultId) -> Result<BTreeMap<PeerId, u64>> {
+        let store = self.core().store();
+        if store.vault_genesis(vault)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        Ok(capped_vector(&store, vault)?.0)
     }
 
     /// A scheduler trigger (§5): dial every member that has no open session now, also one whose
@@ -264,6 +289,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use serde_bytes::ByteBuf;
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::broadcast::error::{RecvError, TryRecvError as EventTryRecvError};
@@ -276,13 +302,14 @@ mod tests {
     use crate::keystore::KeyStore;
     use crate::model::{Entry, EntryBody, Login};
     use crate::store::Store;
+    use crate::sync::health::{MemberHealth, PeerVector, VaultHealth, covers};
     use crate::sync::manager::{
         FIRST_FRAME_LIMIT, HANDSHAKE_LIMIT, PEER_HANDSHAKE_LIMIT, RELAY_ONLY_RETRY, Verdict,
         peer_handshake_limit,
     };
     use crate::testutil::{
-        PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record, install_from,
-        paired_cores, vault_key,
+        PAIRED_PASSWORD, TEST_NOW_MS, add_peer_member, core_in, foreign_record,
+        insert_foreign_record, install_from, paired_cores, vault_key,
     };
     use crate::transport::mem::{MemNetwork, MemTransport};
     use crate::transport::{AddrHint, PathKind, PathPolicy, Stream, TResult, TransportEvent};
@@ -945,6 +972,206 @@ mod tests {
         assert_eq!(b.lock_state(), crate::LockState::Locked);
         b.unlock(PAIRED_PASSWORD).unwrap();
         assert!(has(&b, vault, x) && has(&b, vault, y));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    // --- sync health ---
+
+    /// `core` does not dial `peer` in `vault` for 5 minutes: only the other side dials.
+    fn no_dial(core: &Core, vault: VaultId, peer: PeerId) {
+        core.store()
+            .tx(|tx| Store::set_peer_backoff(tx, vault, peer, 300_000, TEST_NOW_MS + 300_000))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_health_sets_received_all_after_a_completed_session() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        a.entry().save(vault, &login("from a")).unwrap();
+        let (first_a, first_b) = (
+            a.store().version_vector(vault).unwrap().0,
+            b.store().version_vector(vault).unwrap().0,
+        );
+        // One session: B dials.
+        no_dial(&a, vault, pb);
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        let seen_by = |peer: PeerId, first: &BTreeMap<PeerId, u64>| MemberHealth {
+            peer,
+            name: Some("test device".into()),
+            received_all_at: Some(TEST_NOW_MS),
+            last_vector: Some(PeerVector {
+                at: TEST_NOW_MS,
+                marks: first.clone(),
+            }),
+        };
+        assert_eq!(
+            na.sync_health().unwrap(),
+            [VaultHealth {
+                vault,
+                status: SyncStatus::InSync,
+                forked: vec![],
+                members: vec![seen_by(pb, &first_b)],
+            }]
+        );
+        assert_eq!(
+            nb.sync_health().unwrap()[0].members,
+            [seen_by(pa, &first_a)]
+        );
+        // B's first vector came before the session: it does not cover A's records.
+        let own = na.own_vector(vault).unwrap();
+        assert!(!covers(&first_b, &own));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_health_of_an_open_session_that_has_not_completed_has_no_received_all() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        let topic = topic_of(&a, vault);
+        no_dial(&a, vault, pb);
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        settle_until("A read its vaults", || na.manager().scans() >= 1).await;
+        // B, driven by hand: `Hello`, its `Members` and `VersionVector`, and never its `Done`.
+        let mut s = net
+            .transport(pb)
+            .connect(pa, None, PathPolicy::AllowRelay)
+            .await
+            .expect("B dials A");
+        wire::write_msg(&mut s, &hello(topic, "b")).await.unwrap();
+        let answer = bounded("A answers", wire::read_msg(&mut s)).await.unwrap();
+        assert!(matches!(answer, Msg::Hello { vaults, .. } if vaults == [topic]));
+        let (members, _) = b.store().members(vault).unwrap();
+        let records = members.iter().map(|m| ByteBuf::from(m.to_wire())).collect();
+        wire::write_msg(&mut s, &Msg::Members { records })
+            .await
+            .unwrap();
+        let marks = b.store().version_vector(vault).unwrap().0;
+        let vector = marks.iter().map(|(p, m)| (*p, *m)).collect();
+        wire::write_msg(&mut s, &Msg::VersionVector { vector })
+            .await
+            .unwrap();
+        wait_until("A has B's vector", || {
+            na.sync_health().unwrap()[0].members[0]
+                .last_vector
+                .is_some()
+        })
+        .await;
+        let health = na.sync_health().unwrap();
+        assert_eq!(na.manager().open_sessions(), [(vault, pb, false)]);
+        assert_eq!(health[0].status, SyncStatus::Syncing);
+        assert_eq!(
+            health[0].members,
+            [MemberHealth {
+                peer: pb,
+                name: Some("b".into()),
+                received_all_at: None,
+                last_vector: Some(PeerVector {
+                    at: TEST_NOW_MS,
+                    marks
+                }),
+            }]
+        );
+        drop(s);
+        na.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_health_lists_a_member_never_seen_with_no_times() {
+        let [da, db, dc] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (c, _, _) = core_in(dc.path());
+        c.setup(PAIRED_PASSWORD).unwrap();
+        add_peer_member(&a, &c, vault);
+        let (pa, pb, pc) = (a.peer_id(), b.peer_id(), c.peer_id());
+        // C never starts a node.
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        let health = na.sync_health().unwrap();
+        assert_eq!(health.len(), 1);
+        let members = &health[0].members;
+        let mut peers: Vec<PeerId> = members.iter().map(|m| m.peer).collect();
+        peers.sort();
+        let mut want = vec![pb, pc];
+        want.sort();
+        assert_eq!(peers, want, "every valid member but this device ({pa})");
+        let member = |p: PeerId| members.iter().find(|m| m.peer == p).unwrap().clone();
+        assert_eq!(
+            member(pc),
+            MemberHealth {
+                peer: pc,
+                name: None,
+                received_all_at: None,
+                last_vector: None,
+            }
+        );
+        assert_eq!(member(pb).received_all_at, Some(TEST_NOW_MS));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_health_reports_a_fork() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        // A holds B's seq 1..=3, then marks B forked at seq 2 (as ingest does on a collision;
+        // the setup of `list_reports_forked_authors`).
+        for i in 0..3 {
+            let id = b.entry().save(vault, &login(&format!("b{i}"))).unwrap();
+            let record = b.store().records_for_entry(vault, id).unwrap().remove(0);
+            insert_foreign_record(&a, vault, &record);
+        }
+        a.store()
+            .tx(|tx| Store::mark_forked(tx, vault, pb, 2))
+            .unwrap();
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        let health = na.sync_health().unwrap();
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].forked, [pb]);
+        // The own vector caps a forked author below its fork seq, as a session does.
+        assert_eq!(a.store().version_vector(vault).unwrap().0[&pb], 3);
+        assert_eq!(
+            na.own_vector(vault).unwrap(),
+            BTreeMap::from([(pa, 1), (pb, 1)])
+        );
+        na.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_health_and_own_vector_work_while_locked() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let pb = b.peer_id();
+        a.entry().save(vault, &login("one")).unwrap();
+        let want = a.store().version_vector(vault).unwrap().0;
+        a.lock();
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        assert_eq!(a.lock_state(), crate::LockState::Locked);
+        let health = na.sync_health().unwrap();
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].vault, vault);
+        assert_eq!(health[0].status, SyncStatus::InSync);
+        assert_eq!(health[0].members.len(), 1);
+        assert_eq!(health[0].members[0].peer, pb);
+        assert_eq!(health[0].members[0].received_all_at, Some(TEST_NOW_MS));
+        assert_eq!(na.own_vector(vault).unwrap(), want);
+        assert!(matches!(
+            na.own_vector(VaultId([9; 32])),
+            Err(Error::NotFound)
+        ));
         na.shutdown().await;
         nb.shutdown().await;
     }
