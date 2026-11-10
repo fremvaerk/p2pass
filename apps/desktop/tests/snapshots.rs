@@ -6235,6 +6235,8 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
     join.on_code_edited(log("edit"));
     join.on_join(log("join"));
     join.on_cancel(mark("cancel-join"));
+    join.on_continue_relayed(mark("continue-relayed"));
+    join.on_cancel_relay(mark("cancel-relay"));
     join.on_scan(mark("scan"));
     join.on_paste(mark("paste"));
     let confirm = app.global::<JoinConfirmState>();
@@ -6373,6 +6375,20 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         bridge::render_join(&app, None);
         settle();
 
+        // The relay consent view: Continue is the default button (Return, once, with no click
+        // before), the Cancel button goes back to the field, Escape closes the sheet. The sheet
+        // had the field, which had the keyboard; the consent view takes it.
+        bridge::render_join(&app, Some(&join_scan_vm(false, "")));
+        settle();
+        click(&app, &one_field(&app, "Invite code")?);
+        bridge::render_join(&app, Some(&join_relay_consent_vm()));
+        settle();
+        press(&app, Key::Return);
+        one_button(&app, "Cancel")?.invoke_accessible_default_action();
+        press(&app, Key::Escape);
+        bridge::render_join(&app, None);
+        settle();
+
         // The join request: its label, Allow, Decline, Escape; then the no-ack message.
         // R98: Allow refused while the request is new on screen.
         bridge::render_join_confirm(
@@ -6439,6 +6455,9 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         "scan".into(),
         "scan".into(),
         "paste".into(),
+        "cancel-join".into(),
+        "continue-relayed".into(),
+        "cancel-relay".into(),
         "cancel-join".into(),
         "allow 7".into(),
         "decline 7".into(),

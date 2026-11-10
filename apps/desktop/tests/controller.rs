@@ -7337,6 +7337,40 @@ fn cancel_relay_returns_to_the_field_with_the_code() {
     assert!(!vm.relay_consent && vm.can_join);
 }
 
+/// "Continue" and "Cancel" do nothing outside the consent view, and a consent result of an older
+/// join is dropped.
+#[test]
+fn relay_actions_outside_the_consent_stage_do_nothing() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac B");
+    rig.guard(d).open_join();
+    rig.guard(d).set_join_code(secret("P2PASS1:X"));
+    // The field's stage: Continue starts no join, Cancel changes nothing.
+    AppController::continue_relayed(rig.ctl(d), &rig.handle());
+    rig.guard(d).cancel_relay();
+    assert_eq!(stage(&rig.guard(d)), Some(JoinStage::Edit { error: None }));
+    // A join that runs: the same.
+    let serial = {
+        let mut c = rig.guard(d);
+        let sheet = c.ui.join.as_mut().expect("the sheet");
+        sheet.stage = JoinStage::Connecting;
+        sheet.serial
+    };
+    AppController::continue_relayed(rig.ctl(d), &rig.handle());
+    rig.guard(d).cancel_relay();
+    {
+        let c = rig.guard(d);
+        assert_eq!(stage(&c), Some(JoinStage::Connecting));
+        assert_eq!(c.ui.join.as_ref().map(|s| s.serial), Some(serial));
+    }
+    // A consent result of an older join changes nothing.
+    let followups = rig
+        .guard(d)
+        .apply_join(serial - 1, JoinEnd::Accept(Error::RelayConsentRequired));
+    assert_eq!(followups, []);
+    assert_eq!(stage(&rig.guard(d)), Some(JoinStage::Connecting));
+}
+
 /// A lock closes the sheet in the consent view, as in every other stage.
 #[test]
 fn a_lock_during_relay_consent_closes_the_sheet() {

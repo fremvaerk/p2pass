@@ -52,6 +52,10 @@ export component Sheet inherits Rectangle {
     in property <bool> cancel-enabled: true;
     in property <string> confirm-text;
     in property <bool> confirm-enabled: true;
+    // The confirm button is the default one: Return, while the sheet itself has the keyboard (no
+    // button or field has it), confirms (a button or a field that has the keyboard handles its
+    // own Return first).
+    in property <bool> default-confirm: false;
     callback dismissed();
     callback cancel();
     callback confirm();
@@ -96,6 +100,10 @@ export component Sheet inherits Rectangle {
         key-pressed(event) => {
             if event.text == Key.Escape {
                 root.dismissed();
+                return accept;
+            }
+            if root.default-confirm && root.confirm-enabled && event.text == "\n" {
+                root.confirm();
                 return accept;
             }
             // R131: the sheet itself has the keyboard: the chain starts at a wrap stop, never in

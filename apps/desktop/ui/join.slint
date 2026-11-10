@@ -116,6 +116,8 @@ export component JoinSheet inherits Sheet {
     cancel-text: JoinState.done ? "" : "Cancel";
     confirm-text: JoinState.done ? "Done" : (JoinState.relay-consent ? "Continue" : (JoinState.busy ? "Joining…" : "Join"));
     confirm-enabled: JoinState.done || JoinState.can-join || JoinState.relay-consent;
+    // The consent view: Continue is the default button (Return).
+    default-confirm: JoinState.relay-consent;
     dismissed => {
         JoinState.cancel();
     }
@@ -139,6 +141,15 @@ export component JoinSheet inherits Sheet {
 
     // R97: a scanned code goes into the field; the controller has it already. (A field built
     // after the fill takes it in its `init`.)
+    // The consent view hides the field, which may have had the keyboard: the sheet takes it, so
+    // that Return (Continue) and Escape reach the sheet.
+    property <bool> consent: JoinState.relay-consent;
+    changed consent => {
+        if self.consent {
+            root.focus();
+        }
+    }
+
     property <int> fill: JoinState.fill-serial;
     changed fill => {
         if self.fill != 0 {
@@ -188,7 +199,7 @@ export component JoinSheet inherits Sheet {
                     visible: !JoinState.done && !JoinState.scanning;
                     height: JoinState.done || JoinState.scanning ? 0px : 96px;
                     label: "Invite code";
-                    enabled: !JoinState.busy;
+                    enabled: !JoinState.busy && !JoinState.relay-consent;
                     // R97: the code is a secret; it leaves the field only by Join.
                     refuse-copy: true;
                     init => {
