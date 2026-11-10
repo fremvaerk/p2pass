@@ -2065,6 +2065,43 @@ mod tests {
         assert!(oa.unwrap().complete && ob.unwrap().complete);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn equal_recheck_intervals_give_no_vector_to_the_side_that_fires_first() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // Both sides re-check after 5 idle minutes (the default).
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        let [obs_a, obs_b] = pair.observed();
+        pair.completed().await;
+        // B's push one minute later is lost: B's timer counts from it, A's from the
+        // completion, so A's fires first (as on a network, where the side that sent the last
+        // frame fires first: the receiver saw that frame later).
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let [_, tap_b] = pair.taps();
+        tap_b.drop_next_frame();
+        let id = b.entry().save(vault, &login("on b")).unwrap();
+        wait_until("B pushed", || tap_b.dropped() == 1).await;
+        let held_a = marks(&a, vault);
+        let (seen_a, seen_b) = (obs_a.all().len(), obs_b.all().len());
+
+        // At 5 minutes A sends its vector. B lacks nothing of it: B backfills its push and
+        // sends no vector, and A's frames reset B's timer before it fires (at 6 minutes).
+        tokio::time::sleep(Duration::from_secs(5 * 60 + 30)).await;
+        assert!(a.entry().get(vault, id).is_ok(), "B backfilled its push");
+        assert_eq!(
+            obs_b.all()[seen_b..],
+            [Observation::PeerVector(held_a), Observation::ReceivedAll]
+        );
+        assert!(
+            obs_a.all()[seen_a..].is_empty(),
+            "A fired first and got no vector of B: {:?}",
+            obs_a.all()
+        );
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
     #[tokio::test]
     async fn observe_never_reports_a_done_vector() {
         let [da, db] = dirs();

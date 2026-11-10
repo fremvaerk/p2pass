@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -19,7 +20,7 @@ use crate::invite::{INVITE_TTL, INVITE_TTL_MS, Invite};
 use crate::join::{self, JoinSession};
 use crate::sync::health::VaultHealth;
 use crate::sync::manager::{Manager, NETWORK_WAIT};
-use crate::sync::session::capped_vector;
+use crate::sync::session::{RECHECK_AFTER, SessionOpts, capped_vector};
 use crate::transport::Transport;
 use crate::{Error, PeerId, Result, VaultId};
 
@@ -31,6 +32,28 @@ use crate::{Error, PeerId, Result, VaultId};
 /// `Node` clone (plan 1B Tasks 6–8): a clone inside a task would keep the node alive.
 pub struct Node<T: Transport> {
     handle: Arc<Handle<T>>,
+}
+
+/// How a [`Node`] runs its sessions (`Node::start_with`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NodeOptions {
+    /// Idle time (no frame in or out) before a session sends its version vector again (the
+    /// re-check; at least 1 s). Default 5 minutes, as on the desktop.
+    ///
+    /// An idle session sends a re-check vector only from the side whose timer fires first: a
+    /// frame in or out resets the timer, and the other side answers that vector with its own
+    /// only when it lacks records. So a device that needs the vectors of its peers (the
+    /// headless node: `received_all_at` and the restore proof of `sync_health`) uses a longer
+    /// interval than its peers; the headless node uses 6 minutes.
+    pub recheck_after: Duration,
+}
+
+impl Default for NodeOptions {
+    fn default() -> NodeOptions {
+        NodeOptions {
+            recheck_after: RECHECK_AFTER,
+        }
+    }
 }
 
 /// Stops the manager when the last `Node` clone drops.
@@ -55,10 +78,20 @@ impl<T: Transport> Clone for Node<T> {
 impl<T: Transport> Node<T> {
     /// Spawns the accept loop and the sync scheduler on the current tokio runtime (it panics
     /// outside one). Works while the core is locked: sessions exchange ciphertext only.
+    /// `start_with` with `NodeOptions::default()`.
     pub fn start(core: Core, transport: Arc<T>) -> Node<T> {
+        Node::start_with(core, transport, NodeOptions::default())
+    }
+
+    /// `start`, with the session options in `opts`.
+    pub fn start_with(core: Core, transport: Arc<T>, opts: NodeOptions) -> Node<T> {
+        let session = SessionOpts {
+            recheck_after: opts.recheck_after,
+            ..SessionOpts::default()
+        };
         Node {
             handle: Arc::new(Handle {
-                manager: Manager::start(core, transport),
+                manager: Manager::start(core, transport, session),
             }),
         }
     }
@@ -1172,6 +1205,69 @@ mod tests {
             na.own_vector(VaultId([9; 32])),
             Err(Error::NotFound)
         ));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn longer_recheck_side_receives_the_peers_vector_in_an_idle_session() {
+        let [da, db] = dirs();
+        // `paired_cores`, with the handles of both manual clocks.
+        let (a, _, clock_a) = core_in(da.path());
+        let (b, _, clock_b) = core_in(db.path());
+        for core in [&a, &b] {
+            core.setup(PAIRED_PASSWORD).unwrap();
+        }
+        let vault = a.vault().create("paired vault").unwrap();
+        add_peer_member(&a, &b, vault);
+        install_from(&a, &b, vault).unwrap();
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        let minutes = |m: u64| Duration::from_secs(60 * m);
+        let net = MemNetwork::new();
+        let opts = |m: u64| NodeOptions {
+            recheck_after: minutes(m),
+        };
+        let na = Node::start_with(a.clone(), net.transport(pa), opts(5));
+        let nb = Node::start_with(b.clone(), net.transport(pb), opts(6));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        // `received_all_at` and the time of `last_vector` of `peer` on `node`.
+        let times = |node: &Node<MemTransport>, peer: PeerId| {
+            let health = node.sync_health().unwrap();
+            let m = health[0].members.iter().find(|m| m.peer == peer).unwrap();
+            (m.received_all_at, m.last_vector.as_ref().map(|v| v.at))
+        };
+        let completion = (Some(TEST_NOW_MS), Some(TEST_NOW_MS));
+        assert_eq!(times(&nb, pa), completion);
+        assert_eq!(times(&na, pb), completion);
+        // Two idle cycles. A's timer (5 min) fires first: its re-check vector reaches B, which
+        // lacks nothing and answers nothing, and the frames reset B's timer (6 min) before it
+        // fires. So B gets A's vector on every cycle, and A gets none of B's.
+        for cycle in 1..=2u64 {
+            let now = TEST_NOW_MS + cycle * 300_000;
+            for clock in [&clock_a, &clock_b] {
+                clock.store(now, std::sync::atomic::Ordering::SeqCst);
+            }
+            let idle = if cycle == 1 {
+                minutes(5) + Duration::from_secs(30)
+            } else {
+                minutes(5)
+            };
+            tokio::time::sleep(idle).await;
+            assert_eq!(times(&nb, pa), (Some(now), Some(now)), "cycle {cycle}");
+            let health = nb.sync_health().unwrap();
+            let last = health[0].members[0].last_vector.clone().unwrap();
+            assert_eq!(last.marks, na.own_vector(vault).unwrap());
+            assert_eq!(times(&na, pb), completion, "cycle {cycle}: A fires first");
+        }
+        assert_eq!(
+            (
+                na.manager().sessions_started(),
+                nb.manager().sessions_started()
+            ),
+            (1, 1),
+            "one session all along"
+        );
         na.shutdown().await;
         nb.shutdown().await;
     }

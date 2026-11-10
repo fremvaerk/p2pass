@@ -819,6 +819,8 @@ pub(crate) struct Manager<T: Transport> {
     me: PeerId,
     /// The local device name for `Hello`, at most 512 bytes.
     hello_name: String,
+    /// The options of every session (`NodeOptions`).
+    session: SessionOpts,
     state: Mutex<State>,
     /// Taken before `state` by every change that can change a status, and held until the
     /// change is broadcast, so `SyncStatus` events go out in the order they were computed.
@@ -851,7 +853,7 @@ struct HelloGate {
 impl<T: Transport> Manager<T> {
     /// Subscribes to the core and transport events, loads the stored retry state and spawns the
     /// accept loop and the scheduler on the current runtime.
-    pub(crate) fn start(core: Core, transport: Arc<T>) -> Arc<Manager<T>> {
+    pub(crate) fn start(core: Core, transport: Arc<T>, session: SessionOpts) -> Arc<Manager<T>> {
         // Before anything runs: events are not replayed.
         let core_events = core.events();
         let local_writes = core.local_writes();
@@ -863,6 +865,7 @@ impl<T: Transport> Manager<T> {
             hello_name: hello_name(core.device_name()),
             core,
             transport,
+            session,
             state: Mutex::new(State {
                 peers,
                 ..State::default()
@@ -1589,7 +1592,7 @@ impl<T: Transport> Manager<T> {
             key.0,
             policy,
             path,
-            SessionOpts::default(),
+            self.session,
             move || manager.completed(key, id),
             move |o| observer.observed(key, o),
         )
