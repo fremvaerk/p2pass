@@ -2,7 +2,7 @@
 
 use std::fs::{File, TryLockError};
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use p2pass_core::keystore::KeyStore;
@@ -11,6 +11,7 @@ use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat};
 use rustix::process::geteuid;
 
 /// The data directory of the node (default `/var/lib/p2pass`).
+#[derive(Clone, Debug)]
 pub struct Paths {
     pub dir: PathBuf,
 }
@@ -31,6 +32,129 @@ impl Paths {
     pub fn health(&self) -> PathBuf {
         self.dir.join("health.json")
     }
+    /// The device name that `init` set (the core does not store it).
+    pub fn device_name(&self) -> PathBuf {
+        self.dir.join("device-name")
+    }
+
+    /// The error of every command but `init` before `init` ran (Review Focus 4).
+    pub fn no_device(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "no device in {}; run `p2pass-headless init` first",
+            self.dir.display()
+        )
+    }
+
+    /// [`Paths::no_device`] unless `DIR/p2pass.db` exists. A `DIR` that cannot be read is its own
+    /// error (for example a user other than the service user).
+    pub fn require_device(&self) -> anyhow::Result<()> {
+        match self.db().try_exists() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.no_device()),
+            Err(e) => Err(e).with_context(|| format!("read {}", self.dir.display())),
+        }
+    }
+}
+
+/// The longest device name file that is read (`hello_name` keeps 511 bytes of a name).
+const NAME_FILE_LIMIT: u64 = 4096;
+
+/// Keeps the device name of `init` for `run` (mode 0600).
+pub fn save_device_name(paths: &Paths, name: &str) -> anyhow::Result<()> {
+    write_private(&paths.device_name(), name.as_bytes())
+}
+
+/// The device name that `init` kept; `None` when there is no such file.
+pub fn load_device_name(paths: &Paths) -> anyhow::Result<Option<String>> {
+    let path = paths.device_name();
+    let Some(bytes) = read_private(&path, NAME_FILE_LIMIT)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("{} is not UTF-8", path.display()))
+}
+
+/// A temp file name that no earlier run left behind: `RandomState` keys are random per process
+/// and change on each call.
+fn temp_suffix() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(std::process::id())
+}
+
+/// Writes `bytes` to `path` with mode 0600: a new temp file in the same directory (created
+/// exclusively, so it never follows a symlink), `fsync`, a rename onto `path`, then an `fsync`
+/// of the directory. On an error the temp file is removed and `path` is unchanged.
+pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let temp = dir.join(format!(
+        ".{}.{:016x}.tmp",
+        name.to_string_lossy(),
+        temp_suffix()
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        // The umask may have masked the mode.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e).with_context(|| format!("write {}", path.display()));
+    }
+    // The rename is durable once the directory is synced; a failure here leaves a valid file.
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Reads `path` without following a symlink, at most `limit` bytes; `None` when it is missing.
+/// It must be a regular file of the running user.
+pub fn read_private(path: &Path, limit: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    let fd = match openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    let st = fstat(&fd).with_context(|| format!("stat {}", path.display()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        bail!("{} is not a regular file", path.display());
+    }
+    if st.st_uid != geteuid().as_raw() {
+        bail!("{} is not owned by the running user", path.display());
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        bail!("{} is larger than {limit} bytes", path.display());
+    }
+    Ok(Some(bytes))
 }
 
 /// The core configuration of the node: the hardened file key store, the desktop KDF cost.
@@ -162,5 +286,73 @@ mod tests {
         let err = lock_node(&paths).unwrap_err();
         assert!(err.to_string().contains("mode must be 0700"), "{err}");
         assert!(!paths.lock().exists());
+    }
+
+    #[test]
+    fn require_device_needs_the_database() {
+        let (tmp, paths) = dir_0700();
+        let err = paths.require_device().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "no device in {}; run `p2pass-headless init` first",
+                tmp.path().display()
+            )
+        );
+        // A missing DIR is no device too.
+        let missing = Paths {
+            dir: tmp.path().join("missing"),
+        };
+        assert!(
+            missing
+                .require_device()
+                .unwrap_err()
+                .to_string()
+                .starts_with("no device in ")
+        );
+        std::fs::write(paths.db(), b"").unwrap();
+        paths.require_device().unwrap();
+    }
+
+    #[test]
+    fn device_name_round_trips_with_mode_0600() {
+        let (_tmp, paths) = dir_0700();
+        assert_eq!(load_device_name(&paths).unwrap(), None);
+        save_device_name(&paths, "p2pass backup (box)").unwrap();
+        assert_eq!(
+            load_device_name(&paths).unwrap().as_deref(),
+            Some("p2pass backup (box)")
+        );
+        let mode = std::fs::metadata(paths.device_name())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn write_private_replaces_and_never_follows_a_symlink() {
+        let (tmp, _paths) = dir_0700();
+        let path = tmp.path().join("file");
+        write_private(&path, b"one").unwrap();
+        write_private(&path, b"two").unwrap();
+        assert_eq!(read_private(&path, 16).unwrap().unwrap(), b"two");
+        // A symlink at the path is replaced by the rename; its target stays as it was.
+        let target = tmp.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = tmp.path().join("link");
+        symlink(&target, &link).unwrap();
+        assert!(read_private(&link, 16).is_err());
+        write_private(&link, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert_eq!(read_private(&link, 16).unwrap().unwrap(), b"new");
+        // Over the limit is an error; no temp file is left behind.
+        assert!(read_private(&path, 2).is_err());
+        let mut names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["file", "link", "target"]);
     }
 }

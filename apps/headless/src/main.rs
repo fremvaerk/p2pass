@@ -1,21 +1,27 @@
 //! `p2pass-headless`: a backup node for p2pass on a Linux server (design 2026-11-10).
 
+mod client;
+mod frame;
+mod health_file;
 mod init;
-// socket() and health() are used by the commands of Tasks 6 to 9.
-#[allow(dead_code)]
 mod paths;
-// Trait methods and helpers are used by the commands of Tasks 6 to 9.
+// `line`, `yes_no`, `show_secret`, `say` and `is_yes` are for `join` and `invite` (Task 7).
 #[allow(dead_code)]
 mod prompt;
 mod protect;
+mod proto;
+mod service;
+mod status;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use p2pass_core::VaultId;
 
 use crate::paths::Paths;
 use crate::prompt::{Prompt, TtyPrompt};
+use crate::service::{NetOpts, ServiceOpts};
 
 const USAGE: &str = "\
 usage: p2pass-headless [--dir DIR] [--relay default|disabled] [--mdns on|off] [--pkarr on|off] <command>
@@ -196,23 +202,52 @@ fn open_prompt(_g: &Global) -> anyhow::Result<Box<dyn Prompt>> {
     Ok(Box::new(TtyPrompt::open()?))
 }
 
-fn run_command(g: Global, cmd: Cmd) -> anyhow::Result<()> {
+fn net_opts(g: &Global) -> NetOpts {
+    NetOpts {
+        relay: g.relay,
+        mdns: g.mdns,
+        pkarr: g.pkarr,
+        #[cfg(feature = "test-seams")]
+        loopback: g.loopback,
+    }
+}
+
+/// Runs `fut` on a new multi-thread runtime. The runtime then gets 1 s for its blocking tasks (a
+/// DNS lookup, for example), so the process never hangs on its way out.
+fn block_on<T>(fut: impl Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let out = runtime.block_on(fut);
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    out
+}
+
+/// `Ok(false)`: the command failed and printed why (exit 1 with no further line).
+fn run_command(g: Global, cmd: Cmd) -> anyhow::Result<bool> {
     let paths = Paths { dir: g.dir.clone() };
     match cmd {
         Cmd::Init { name } => {
             let mut prompt = open_prompt(&g)?;
             init::init(&paths, name, prompt.as_mut())?;
-            Ok(())
+            Ok(true)
         }
-        Cmd::Run => not_built("run"),
-        Cmd::Status { .. } => not_built("status"),
-        Cmd::AllowRelay { .. } => not_built("allow-relay"),
+        Cmd::Run => {
+            let opts = ServiceOpts { net: net_opts(&g) };
+            block_on(service::run(&paths, opts))?;
+            Ok(true)
+        }
+        Cmd::Status { max_age_hours } => block_on(status::status(&paths, max_age_hours)),
+        Cmd::AllowRelay { vault, on } => {
+            block_on(client::allow_relay(&paths, vault, on))?;
+            Ok(true)
+        }
         Cmd::Join => not_built("join"),
         Cmd::Invite { .. } => not_built("invite"),
     }
 }
 
-fn not_built(command: &str) -> anyhow::Result<()> {
+fn not_built(command: &str) -> anyhow::Result<bool> {
     anyhow::bail!("{command} is not built yet")
 }
 
@@ -239,12 +274,18 @@ fn main() -> ExitCode {
         eprintln!("p2pass-headless: this build has a core test feature on; refusing to start");
         return ExitCode::from(1);
     }
+    // Without RUST_LOG: the service's own state changes, and warnings of the crates below it.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,p2pass_headless=info"));
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        // No color codes in the journal.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
     match run_command(g, cmd) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
         Err(e) => {
             eprintln!("p2pass-headless: {e:#}");
             ExitCode::from(1)

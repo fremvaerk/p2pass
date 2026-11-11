@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use anyhow::{Context, bail};
 use p2pass_core::{Core, LockState, PeerId};
 
-use crate::paths::{Paths, core_config, lock_node};
+use crate::paths::{Paths, core_config, lock_node, save_device_name};
 use crate::prompt::Prompt;
 
 /// Creates `DIR` with mode 0700 when it is missing. The mode is set after the create, so the
@@ -23,7 +23,8 @@ fn ensure_dir(paths: &Paths) -> anyhow::Result<()> {
         .with_context(|| format!("set the mode of {}", paths.dir.display()))
 }
 
-fn default_name() -> String {
+/// `p2pass backup (<hostname>)`.
+pub fn default_name() -> String {
     let uname = rustix::system::uname();
     format!("p2pass backup ({})", uname.nodename().to_string_lossy())
 }
@@ -35,7 +36,8 @@ pub fn init(
 ) -> anyhow::Result<PeerId> {
     ensure_dir(paths)?;
     let _lock = lock_node(paths)?;
-    let core = Core::open(core_config(paths, name.unwrap_or_else(default_name))?)?;
+    let name = name.unwrap_or_else(default_name);
+    let core = Core::open(core_config(paths, name.clone())?)?;
     if core.lock_state() != LockState::NeedsSetup {
         bail!("{} already has a device", paths.dir.display());
     }
@@ -48,6 +50,8 @@ pub fn init(
         bail!("the master password is empty");
     }
     core.setup(&password)?;
+    // The core does not store its own name; `run` reads it from here.
+    save_device_name(paths, &name)?;
     let id = core.peer_id();
     println!("device {}", id.to_hex());
     Ok(id)
@@ -102,6 +106,22 @@ mod tests {
         let core = Core::open(core_config(&paths, "node".into()).unwrap()).unwrap();
         assert_eq!(core.lock_state(), LockState::Locked);
         assert_eq!(core.peer_id(), id);
+    }
+
+    #[test]
+    fn init_keeps_the_device_name_for_run() {
+        let (_tmp, paths) = temp_paths();
+        init(&paths, Some("node".into()), &mut scripted("pw-1", "pw-1")).unwrap();
+        assert_eq!(
+            crate::paths::load_device_name(&paths).unwrap().as_deref(),
+            Some("node")
+        );
+        let (_tmp, paths) = temp_paths();
+        init(&paths, None, &mut scripted("pw-1", "pw-1")).unwrap();
+        assert_eq!(
+            crate::paths::load_device_name(&paths).unwrap(),
+            Some(default_name())
+        );
     }
 
     #[test]

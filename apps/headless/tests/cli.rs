@@ -30,6 +30,34 @@ fn a_command_that_is_not_built_yet_exits_1() {
     assert_eq!(out.status.code(), Some(1));
 }
 
+// Review Focus 4, through `main`: one line on stderr, exit 1, nothing created.
+#[cfg(feature = "test-seams")]
+#[test]
+fn commands_before_init_exit_1_with_the_init_hint() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let id = "ab".repeat(32);
+    let want = format!(
+        "p2pass-headless: no device in {}; run `p2pass-headless init` first\n",
+        tmp.path().display()
+    );
+    for args in [vec!["run"], vec!["status"], vec!["allow-relay", &id, "on"]] {
+        let out = bin()
+            .arg("--dir")
+            .arg(tmp.path())
+            .args(["--loopback", "--relay", "disabled", "--mdns", "off"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), want, "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
 #[cfg(feature = "test-seams")]
 mod init_child {
     use std::io::Write;
