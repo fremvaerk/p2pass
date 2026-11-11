@@ -6551,8 +6551,9 @@ const NOT_SHAREABLE: &str = "This vault cannot be shared from this Mac.";
 const EXPIRED: &str = "This invite expired. Close this window and create a new invite.";
 const NOT_INVITE: &str = "This is not a p2pass invite code.";
 const REJECTED: &str = "Join was rejected";
-const RELAY_ONLY: &str =
-    "The other Mac is reachable only via relay — joining needs a direct connection";
+/// F5: a join whose path moved to a relay (design §4.8 step 1: the inviter may have burned the
+/// invite; a new invite can go through the relay with consent).
+const RELAY_MOVED: &str = "The connection moved to a relay. Create a new invite and try again.";
 const UNREACHABLE: &str = "Could not reach the other Mac. Keep its invite open and try again.";
 const LOST: &str = "The connection to the other Mac was lost. Create a new invite and try again.";
 const JOIN_FAILED: &str = "Join failed. Try again with a new invite.";
@@ -7174,8 +7175,8 @@ fn join_outcome_table() {
         ),
         (accept(Error::JoinRejected), Some(REJECTED)),
         (finish(Error::JoinRejected), Some(REJECTED)),
-        (accept(t(RelayOnly)), Some(RELAY_ONLY)),
-        (finish(t(RelayOnly)), Some(RELAY_ONLY)),
+        (accept(t(RelayOnly)), Some(RELAY_MOVED)),
+        (finish(t(RelayOnly)), Some(RELAY_MOVED)),
         (accept(t(Unreachable)), Some(UNREACHABLE)),
         (accept(t(Timeout)), Some(UNREACHABLE)),
         (accept(t(Closed)), Some(UNREACHABLE)),

@@ -38,8 +38,10 @@ use crate::runtime::RtHandle;
 
 const NOT_INVITE: &str = "This is not a p2pass invite code.";
 const REJECTED: &str = "Join was rejected";
-const RELAY_ONLY: &str =
-    "The other Mac is reachable only via relay — joining needs a direct connection";
+/// A `RelayOnly` join failure: the request went out on a direct path that then moved to a relay,
+/// or a direct-only join's path moved while it waited. Design §4.8 step 1: the inviter may have
+/// burned the invite, and a new invite can go through the relay with consent.
+const RELAY_MOVED: &str = "The connection moved to a relay. Create a new invite and try again.";
 const UNREACHABLE: &str = "Could not reach the other Mac. Keep its invite open and try again.";
 const LOST: &str = "The connection to the other Mac was lost. Create a new invite and try again.";
 const JOIN_FAILED: &str = "Join failed. Try again with a new invite.";
@@ -311,7 +313,7 @@ pub fn join_text(end: &JoinEnd) -> Option<&'static str> {
             REJECTED
         }
         JoinEnd::Accept(Error::Transport(TransportError::RelayOnly))
-        | JoinEnd::Finish(Err(Error::Transport(TransportError::RelayOnly))) => RELAY_ONLY,
+        | JoinEnd::Finish(Err(Error::Transport(TransportError::RelayOnly))) => RELAY_MOVED,
         JoinEnd::Accept(Error::Transport(_)) => UNREACHABLE,
         JoinEnd::Finish(Err(Error::Transport(_))) => LOST,
         JoinEnd::Accept(_) | JoinEnd::Finish(Err(_)) => JOIN_FAILED,

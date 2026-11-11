@@ -591,7 +591,7 @@ pub enum Modal {
         vault_name: String,
         sas: Sas,
         /// The join stream ran through a relay as the dialog opened (`CoreEvent::JoinConfirm`,
-        /// §4.8 step 3). Stored here; the dialog shows nothing of it yet.
+        /// §4.8 step 3). The dialog then shows the relay line (`join_confirm_vm`).
         relayed: bool,
         /// R99: the invite sheet (its serial) that was open for a vault of this name when the
         /// request came; only that sheet closes with the request.
