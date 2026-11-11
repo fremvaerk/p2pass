@@ -2,6 +2,7 @@
 //! core and the iroh endpoint. It starts the node locked, syncs, and serves the control socket
 //! `DIR/control.sock` until SIGTERM. Log lines go to stderr through `tracing`, never a frame.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -88,6 +89,9 @@ pub(crate) struct Probe(#[cfg(all(test, feature = "test-seams"))] Option<Arc<Pro
 pub(crate) struct ProbeLog {
     pub core: std::sync::OnceLock<Core>,
     seen: Mutex<Vec<Seen>>,
+    /// While set, no reply write makes progress: a client that does not read and whose
+    /// socket buffer is full.
+    stall_writes: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(all(test, feature = "test-seams"))]
@@ -102,6 +106,11 @@ pub(crate) enum Seen {
 
 #[cfg(all(test, feature = "test-seams"))]
 impl ProbeLog {
+    pub fn stall_writes(&self, on: bool) {
+        self.stall_writes
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn seen(&self) -> Vec<Seen> {
         self.seen
             .lock()
@@ -122,6 +131,9 @@ const SESSIONS_WAIT: Duration = Duration::from_secs(30);
 const HEALTH_SAVE_EVERY: Duration = Duration::from_secs(60);
 /// A reply that the client does not take within this time closes the connection.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// A client with more replies than this waiting for it does not read them: the connection
+/// closes (its requests produce replies faster than it takes them).
+const QUEUED_REPLIES: usize = 16;
 
 /// What every connection task reads.
 struct Shared {
@@ -152,6 +164,15 @@ impl Shared {
         }
         #[cfg(not(all(test, feature = "test-seams")))]
         let _ = step;
+    }
+
+    /// The service tests' stand-in for a client that does not read (`ProbeLog::stall_writes`).
+    fn writes_stalled(&self) -> bool {
+        #[cfg(all(test, feature = "test-seams"))]
+        if let Some(p) = &self.probe.0 {
+            return p.stall_writes.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
     }
 
     fn note_released(&self, unlock_running: bool) {
@@ -545,11 +566,35 @@ impl Session {
     }
 }
 
+/// Writes the replies of `out` in order, each bounded by `WRITE_WAIT`. A task of its own, so
+/// the connection never waits for a write itself (finding F4) and `send` is never cancelled
+/// half-way through a frame. It returns at the first reply that the client does not take:
+/// `out` drops, and the connection sees it through `Sender::closed`.
+async fn write_replies(
+    shared: Arc<Shared>,
+    mut wr: OwnedWriteHalf,
+    mut out: mpsc::Receiver<Reply>,
+) {
+    while let Some(reply) = out.recv().await {
+        if !write(&shared, &mut wr, &reply).await {
+            return;
+        }
+    }
+}
+
+/// Queues `reply` for the writer; false when the client does not read its replies.
+fn queue(outbox: &mut VecDeque<Reply>, reply: Reply) -> bool {
+    outbox.push_back(reply);
+    outbox.len() <= QUEUED_REPLIES
+}
+
 /// What a connection does next.
 enum Next {
     Stop,
     Limit,
     Idle,
+    /// The writer handed a reply on, or it gave up (`false`: the client does not read).
+    Wrote(bool),
     OpReply(Reply),
     Finished(Finished),
     Incoming(Option<Incoming>),
@@ -560,7 +605,9 @@ enum Next {
 /// reserves the session slot first (rule 1); then only this connection may run the privileged
 /// requests (rule 2). Every way out of a session goes through [`end_session`] (rule 5), and the
 /// connection waits for the end of the stream, the session limit and the service stop at all
-/// times (rule 4), also while the unlock or the operation runs.
+/// times (rule 4), also while the unlock or the operation runs and while a reply waits for the
+/// client (F4): replies go through `outbox` to a writer task, in the same `select!`. After a
+/// session ends, its last replies are written (bounded), so the core locks first.
 async fn connection(
     stream: UnixStream,
     shared: Arc<Shared>,
@@ -578,9 +625,13 @@ async fn connection(
         warn!("refused a control connection of uid {uid}");
         return;
     }
-    let (rd, mut wr) = stream.into_split();
+    let (rd, wr) = stream.into_split();
     let (tx, mut incoming) = mpsc::channel(1);
     let reader = tokio::spawn(read_requests(rd, tx));
+    let (out, out_rx) = mpsc::channel(1);
+    let mut writer = tokio::spawn(write_replies(Arc::clone(&shared), wr, out_rx));
+    // The replies that the writer has not taken yet, in order.
+    let mut outbox: VecDeque<Reply> = VecDeque::new();
     let mut session: Option<Session> = None;
     // The replies after the session ended; `None`: the client is gone.
     let last: Option<Vec<Reply>> = loop {
@@ -593,6 +644,15 @@ async fn connection(
             tokio::select! {
                 biased;
                 () = stopping(&mut stop) => Next::Stop,
+                // The writer gave up on a reply that the client did not take.
+                () = out.closed() => Next::Wrote(false),
+                permit = out.reserve(), if !outbox.is_empty() => match permit {
+                    Ok(permit) => {
+                        permit.send(outbox.pop_front().expect("the outbox is not empty"));
+                        Next::Wrote(true)
+                    }
+                    Err(_) => Next::Wrote(false),
+                },
                 Some(reply) = op_reply(op) => Next::OpReply(reply),
                 finished = finished_of(reservation) => Next::Finished(finished),
                 () = sleep_until_some(deadline) => Next::Limit,
@@ -617,8 +677,13 @@ async fn connection(
                 debug!("closed an idle control connection");
                 break None;
             }
+            Next::Wrote(true) => {}
+            Next::Wrote(false) => {
+                end_session(&shared, session.take(), CLIENT_GONE).await;
+                break None;
+            }
             Next::OpReply(reply) => {
-                if !write(&mut wr, &reply).await {
+                if !queue(&mut outbox, reply) {
                     end_session(&shared, session.take(), CLIENT_GONE).await;
                     break None;
                 }
@@ -626,7 +691,7 @@ async fn connection(
             Next::Finished(Finished::Unlock(result)) => match result {
                 Some(Ok(())) => {
                     info!("session {conn}: unlocked");
-                    if !write(&mut wr, &Reply::Unlocked).await {
+                    if !queue(&mut outbox, Reply::Unlocked) {
                         end_session(&shared, session.take(), CLIENT_GONE).await;
                         break None;
                     }
@@ -668,7 +733,7 @@ async fn connection(
                 match request(&shared, conn, &mut session, req) {
                     Ok(None) => {}
                     Ok(Some(reply)) => {
-                        if !write(&mut wr, &reply).await {
+                        if !queue(&mut outbox, reply) {
                             end_session(&shared, session.take(), CLIENT_GONE).await;
                             break None;
                         }
@@ -685,10 +750,25 @@ async fn connection(
         }
     };
     reader.abort();
-    for reply in last.unwrap_or_default() {
-        if !write(&mut wr, &reply).await {
-            break;
+    let Some(last) = last else {
+        writer.abort();
+        return;
+    };
+    // The session is over (the core is locked): the replies still waiting, then the last ones,
+    // within one `WRITE_WAIT`.
+    outbox.extend(last);
+    let flush = async {
+        for reply in outbox {
+            if out.send(reply).await.is_err() {
+                return;
+            }
         }
+        drop(out);
+        let _ = (&mut writer).await;
+    };
+    let flushed = timeout(WRITE_WAIT, flush).await.is_ok();
+    if !flushed {
+        writer.abort();
     }
 }
 
@@ -719,8 +799,14 @@ async fn sleep_until_some(deadline: Option<Instant>) {
 }
 
 /// Writes `reply`, bounded; false when the client does not take it.
-async fn write(wr: &mut OwnedWriteHalf, reply: &Reply) -> bool {
-    matches!(timeout(WRITE_WAIT, send(wr, reply)).await, Ok(Ok(())))
+async fn write(shared: &Shared, wr: &mut OwnedWriteHalf, reply: &Reply) -> bool {
+    let write = async {
+        while shared.writes_stalled() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        send(wr, reply).await
+    };
+    matches!(timeout(WRITE_WAIT, write).await, Ok(Ok(())))
 }
 
 /// What an ended session leaves for its client: the replies of the operation that the client

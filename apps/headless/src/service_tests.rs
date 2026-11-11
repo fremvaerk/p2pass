@@ -937,6 +937,105 @@ async fn sigterm_during_a_session_locks_then_shuts_down() {
     let _lock = lock_node(&paths).unwrap();
 }
 
+/// A session whose client stops reading: unlocked, the writes stalled, then a request whose
+/// reply the client does not take. Returns the time of the stall.
+async fn stalled_session(
+    paths: &Paths,
+    opts: ServiceOpts,
+) -> (Running, Arc<ProbeLog>, UnixStream, Instant) {
+    make_device(paths);
+    let (svc, probe) = start_probed(paths, opts).await;
+    let mut a = client::connect(paths).await.unwrap();
+    assert_eq!(ask(&mut a, unlock(PASSWORD)).await, Reply::Unlocked);
+    probe.stall_writes(true);
+    let stalled = Instant::now();
+    send(&mut a, &Request::ListVaults).await.unwrap();
+    // The service now waits for the client to take the reply.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(probe.core().lock_state(), LockState::Unlocked);
+    (svc, probe, a, stalled)
+}
+
+/// Well inside `WRITE_WAIT`: the bound of an end of a session that a stalled write must not
+/// delay (F4).
+const AT_ONCE: Duration = Duration::from_secs(3);
+
+// F4: SIGTERM ends a session whose client does not read at once, not after the write timeout.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_locks_at_once_while_a_reply_waits_for_the_client() {
+    let (_tmp, paths) = temp_paths();
+    let (svc, probe, mut a, _) = stalled_session(&paths, opts()).await;
+    let asked = Instant::now();
+    let stopped = tokio::spawn(svc.stop());
+    probe.wait_releases(1).await;
+    assert!(asked.elapsed() < AT_ONCE, "{:?}", asked.elapsed());
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    // The client reads again: the stalled reply, then why the session ended, then the close.
+    probe.stall_writes(false);
+    assert!(matches!(next_reply(&mut a).await, Reply::Vaults { .. }));
+    assert_kind(&next_reply(&mut a).await, ErrorKind::Failed);
+    assert_closed(&mut a).await;
+    stopped.await.unwrap().unwrap();
+    assert_eq!(
+        probe.stops()[0],
+        (StopStep::ConnectionsEnded, LockState::Locked)
+    );
+}
+
+// F4: the session limit ends a session whose client does not read on time.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_limit_locks_on_time_while_a_reply_waits_for_the_client() {
+    let (_tmp, paths) = temp_paths();
+    let mut opts = opts();
+    opts.session_limit = Duration::from_secs(2);
+    let (svc, probe, mut a, stalled) = stalled_session(&paths, opts).await;
+    probe.wait_releases(1).await;
+    assert!(
+        stalled.elapsed() < opts.session_limit + AT_ONCE,
+        "{:?}",
+        stalled.elapsed()
+    );
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    probe.stall_writes(false);
+    assert!(matches!(next_reply(&mut a).await, Reply::Vaults { .. }));
+    assert_kind(&next_reply(&mut a).await, ErrorKind::Failed);
+    assert_closed(&mut a).await;
+    svc.stop().await.unwrap();
+}
+
+// F4: the end of the client's stream ends a session whose reply waits, at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_eof_locks_at_once_while_a_reply_waits_for_the_client() {
+    let (_tmp, paths) = temp_paths();
+    let (svc, probe, mut a, _) = stalled_session(&paths, opts()).await;
+    let closed = Instant::now();
+    a.shutdown().await.unwrap();
+    probe.wait_releases(1).await;
+    assert!(closed.elapsed() < AT_ONCE, "{:?}", closed.elapsed());
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    probe.stall_writes(false);
+    svc.stop().await.unwrap();
+}
+
+// F4: a client that sends requests and never reads their replies does not grow the queue
+// without a bound: the connection closes and the session locks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_never_reads_is_closed() {
+    let (_tmp, paths) = temp_paths();
+    let (svc, probe, mut a, _) = stalled_session(&paths, opts()).await;
+    for _ in 0..QUEUED_REPLIES * 2 {
+        if send(&mut a, &Request::Status).await.is_err() {
+            break;
+        }
+    }
+    let flooded = Instant::now();
+    probe.wait_releases(1).await;
+    assert!(flooded.elapsed() < AT_ONCE, "{:?}", flooded.elapsed());
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    probe.stall_writes(false);
+    svc.stop().await.unwrap();
+}
+
 // Rule 3 of the session contract.
 #[tokio::test(flavor = "multi_thread")]
 async fn confirm_for_an_unknown_request_is_ignored() {
