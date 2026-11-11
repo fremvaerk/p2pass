@@ -10,7 +10,10 @@ use std::time::Duration;
 use p2pass_core::{
     CoreEvent, Error, Invite, InviteTicket, JoinRequestId, Node, PeerId, Transport, VaultId, covers,
 };
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::{
+    self,
+    error::{RecvError, TryRecvError},
+};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use tracing::{info, warn};
@@ -40,6 +43,9 @@ const ADMIT_WAIT: Duration = Duration::from_secs(60);
 /// The answer to a join dialog: the core's confirm timeout (2 minutes), so a lost
 /// `JoinConfirmClosed` cannot keep the operation waiting until the session limit.
 const ANSWER_WAIT: Duration = Duration::from_secs(120);
+/// The proof reads at most this many queued events before a check (finding P2): a stream of
+/// events cannot keep it from its deadline, and a queued close still wins over a proof.
+const EVENT_BATCH: usize = 64;
 /// The first sync of a joined vault (design §4.4 `join`).
 pub const FIRST_SYNC_WAIT: Duration = Duration::from_secs(120);
 
@@ -226,6 +232,28 @@ impl Dialog {
     }
 }
 
+/// What an event means for the proof of `dialog`: the request's close ends it with "not
+/// admitted", the no-ack of its join with "may not have received the key".
+fn proof_event(dialog: &Dialog, event: &CoreEvent) -> Option<Reply> {
+    match event {
+        CoreEvent::JoinConfirmClosed { request } if *request == dialog.request => {
+            Some(not_admitted())
+        }
+        e if dialog.no_ack_of(e) => Some(not_synced(NO_KEY)),
+        _ => None,
+    }
+}
+
+/// The queued events, read by [`InviteSteps::queued`].
+enum Queued {
+    /// None is left.
+    Empty,
+    /// `EVENT_BATCH` were read and more wait.
+    More,
+    /// One of them ends the proof.
+    End(Reply),
+}
+
 /// The waits of one invite, after it was created.
 struct InviteSteps<'a, T: Transport> {
     node: &'a Node<T>,
@@ -258,15 +286,20 @@ impl<T: Transport> InviteSteps<'_, T> {
             Ok(target) => target,
             Err(e) => return failed(format!("read the version vector: {e}")),
         };
-        if let Err(reply) = self.admitted(&dialog, was_member).await {
-            return reply;
+        // P1: a member already (it left and joins again) shows nothing new in the store, and no
+        // event names its admit: no separate `Admitted`. The proof alone decides ("admitted,
+        // synced" from a vector after the allow, "not admitted" on the request's close).
+        if !was_member {
+            if let Err(reply) = self.admitted(&dialog).await {
+                return reply;
+            }
+            say(self.replies, Reply::Admitted);
+            info!(
+                "vault {}: admitted device {}",
+                self.vault.to_hex(),
+                dialog.joiner.to_hex()
+            );
         }
-        say(self.replies, Reply::Admitted);
-        info!(
-            "vault {}: admitted device {}",
-            self.vault.to_hex(),
-            dialog.joiner.to_hex()
-        );
         self.proof(&dialog, &target, allowed_at, sync_wait).await
     }
 
@@ -314,21 +347,14 @@ impl<T: Transport> InviteSteps<'_, T> {
 
     /// The client's answer to `request` (rule 3: an answer to another request is ignored),
     /// within the core's 2 minutes. `Err` ends the invite. An answer that is ready together
-    /// with the cancel counts: the client gave it.
+    /// with the cancel counts: the client gave it. The events come last, so they cannot keep
+    /// the answer, the cancel or the deadline waiting; a close that is still queued after an
+    /// "allow" ends the next step.
     async fn answer(&mut self, request: JoinRequestId) -> Result<bool, Reply> {
         let over = Instant::now() + self.answer_wait;
         loop {
             tokio::select! {
                 biased;
-                event = self.events.recv() => match event {
-                    // The joiner went away, or the dialog's 2 minutes passed.
-                    Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == request => {
-                        return Err(not_admitted());
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
-                    Err(RecvError::Closed) => return Err(failed("the core stopped")),
-                },
                 Some(answer) = self.answers.recv() => match answer {
                     Answer::Confirm { request: r, allow } if r == request.0 => {
                         self.node.invite().confirm(request, allow);
@@ -345,31 +371,40 @@ impl<T: Transport> InviteSteps<'_, T> {
                     self.node.invite().confirm(request, false);
                     return Err(not_admitted());
                 }
+                event = self.events.recv() => match event {
+                    // The joiner went away, or the dialog's 2 minutes passed.
+                    Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == request => {
+                        return Err(not_admitted());
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
+                    Err(RecvError::Closed) => return Err(failed("the core stopped")),
+                },
             }
         }
     }
 
-    /// After the "allow": waits until the core admitted the confirmed joiner. A new member is
-    /// admitted once it is a valid member of the vault. A device that is a member already (it
-    /// left and joins again) is admitted once the admit announces it (`VaultsChanged`, which
-    /// the admit sends also on a re-join). The request's `JoinConfirmClosed` (an "allow" that
+    /// After the "allow", for a joiner that was no member: waits until it is a valid member
+    /// of the vault (a fact of the store). The request's `JoinConfirmClosed` (an "allow" that
     /// admitted nothing) ends it with "not admitted".
-    async fn admitted(&mut self, dialog: &Dialog, was_member: bool) -> Result<(), Reply> {
+    async fn admitted(&mut self, dialog: &Dialog) -> Result<(), Reply> {
         let by = Instant::now() + ADMIT_WAIT;
         loop {
-            if !was_member && self.is_member(dialog.joiner) {
+            if self.is_member(dialog.joiner) {
                 return Ok(());
             }
             tokio::select! {
                 biased;
                 // The core may have admitted the device (K4).
                 _ = cancelled(self.cancel) => return Err(not_synced(SESSION_ENDED)),
+                () = sleep_until(by) => {
+                    return Err(failed("the new device did not appear as a member of the vault"));
+                }
                 event = self.events.recv() => match event {
                     // An "allow" that admitted nothing (R10).
                     Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == dialog.request => {
                         return Err(not_admitted());
                     }
-                    Ok(CoreEvent::VaultsChanged) if was_member => return Ok(()),
                     Ok(e) if dialog.no_ack_of(&e) => {
                         say(self.replies, Reply::Admitted);
                         return Err(not_synced(NO_KEY));
@@ -379,9 +414,6 @@ impl<T: Transport> InviteSteps<'_, T> {
                     Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
                     Err(RecvError::Closed) => return Err(failed("the core stopped")),
                 },
-                () = sleep_until(by) => {
-                    return Err(failed("the new device did not appear as a member of the vault"));
-                }
             }
         }
     }
@@ -398,7 +430,9 @@ impl<T: Transport> InviteSteps<'_, T> {
 
     /// The restore proof: a vector of the joiner, received at `allowed_at` or later, that
     /// covers `target`, within `sync_wait`. The request's `JoinConfirmClosed` ends it with "not
-    /// admitted"; an event wins over a proof that is ready at the same time.
+    /// admitted". The cancel and the deadline come before the events (P2); each check of the
+    /// proof first reads the queued events (at most `EVENT_BATCH`), so a queued close wins
+    /// over a proof.
     async fn proof(
         &mut self,
         dialog: &Dialog,
@@ -413,14 +447,6 @@ impl<T: Transport> InviteSteps<'_, T> {
             tokio::select! {
                 biased;
                 _ = cancelled(self.cancel) => return not_synced(SESSION_ENDED),
-                event = self.events.recv() => match event {
-                    Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == dialog.request => {
-                        return not_admitted();
-                    }
-                    Ok(e) if dialog.no_ack_of(&e) => return not_synced(NO_KEY),
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return not_synced(NOT_CONFIRMED),
-                },
                 () = sleep_until(over) => {
                     return if self.forked() {
                         not_synced(FORKED)
@@ -428,13 +454,44 @@ impl<T: Transport> InviteSteps<'_, T> {
                         not_synced(NOT_CONFIRMED)
                     };
                 }
-                _ = poll.tick() => {
-                    if let Some(reply) = self.proven(dialog.joiner, target, allowed_at) {
-                        return reply;
+                _ = poll.tick() => match self.queued(dialog) {
+                    Queued::End(reply) => return reply,
+                    // More events wait: the next pass reads them first.
+                    Queued::More => {}
+                    Queued::Empty => {
+                        if let Some(reply) = self.proven(dialog.joiner, target, allowed_at) {
+                            return reply;
+                        }
                     }
-                }
+                },
+                event = self.events.recv() => match event {
+                    Ok(e) => {
+                        if let Some(reply) = proof_event(dialog, &e) {
+                            return reply;
+                        }
+                    }
+                    Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
+                    Err(RecvError::Closed) => return not_synced(NOT_CONFIRMED),
+                },
             }
         }
+    }
+
+    /// Reads the events that are queued now, at most `EVENT_BATCH`.
+    fn queued(&mut self, dialog: &Dialog) -> Queued {
+        for _ in 0..EVENT_BATCH {
+            match self.events.try_recv() {
+                Ok(e) => {
+                    if let Some(reply) = proof_event(dialog, &e) {
+                        return Queued::End(reply);
+                    }
+                }
+                Err(TryRecvError::Lagged(n)) => warn!("{n} core events missed"),
+                Err(TryRecvError::Empty) => return Queued::Empty,
+                Err(TryRecvError::Closed) => return Queued::End(not_synced(NOT_CONFIRMED)),
+            }
+        }
+        Queued::More
     }
 
     /// `Synced` (or the fork reason) once a vector of `joiner` that the node received at
@@ -754,6 +811,24 @@ mod tests {
         LinkEnd,
         watch::Sender<CancelReason>,
     ) {
+        let (op, mut end, cancel) = allow_join(net, n, c, vault, sync_wait, cut_after_join).await;
+        assert_eq!(next(&mut end).await, Reply::Admitted);
+        (op, end, cancel)
+    }
+
+    /// [`admit`] up to the "allow" and the cut, without the `Admitted` reply.
+    async fn allow_join(
+        net: &MemNetwork,
+        n: &Dev,
+        c: &Dev,
+        vault: VaultId,
+        sync_wait: Duration,
+        cut_after_join: bool,
+    ) -> (
+        tokio::task::JoinHandle<Reply>,
+        LinkEnd,
+        watch::Sender<CancelReason>,
+    ) {
         let (link, mut end, cancel) = test_link();
         let op = tokio::spawn(invite(n.node.clone(), vault, sync_wait, link));
         let Reply::InviteCode { code, .. } = next(&mut end).await else {
@@ -787,8 +862,187 @@ mod tests {
             net.set_path(n.id(), c.id(), PathKind::Relayed);
         }
         assert_eq!(joined, vault);
-        assert_eq!(next(&mut end).await, Reply::Admitted);
         (op, end, cancel)
+    }
+
+    /// `InviteSteps::run` on `n` that reads the events of `events` instead of the core's, so a
+    /// test decides their order.
+    fn steps_on(
+        n: &Dev,
+        vault: VaultId,
+        sync_wait: Duration,
+        mut events: broadcast::Receiver<CoreEvent>,
+    ) -> (
+        tokio::task::JoinHandle<Reply>,
+        LinkEnd,
+        watch::Sender<CancelReason>,
+    ) {
+        let (link, end, cancel) = test_link();
+        let node = n.node.clone();
+        let op = tokio::spawn(async move {
+            let Link {
+                replies,
+                mut answers,
+                mut cancel,
+            } = link;
+            let steps = InviteSteps {
+                node: &node,
+                vault,
+                answer_wait: WAIT,
+                replies: &replies,
+                answers: &mut answers,
+                cancel: &mut cancel,
+                events: &mut events,
+            };
+            steps.run(sync_wait).await
+        });
+        (op, end, cancel)
+    }
+
+    /// A `JoinConfirm` of request 1 from `peer` (for [`steps_on`]; the core has no such dialog,
+    /// so the "allow" changes nothing there).
+    fn confirm_of(vault: VaultId, peer: PeerId) -> CoreEvent {
+        CoreEvent::JoinConfirm {
+            request: JoinRequestId(1),
+            vault,
+            peer,
+            device_name: "member".into(),
+            vault_name: "Shared".into(),
+            sas: Sas(123_456),
+            relayed: false,
+        }
+    }
+
+    /// Up to the "allow" of request 1 through [`steps_on`]; then lets the operation run on.
+    async fn allowed(
+        end: &mut LinkEnd,
+        tx: &broadcast::Sender<CoreEvent>,
+        vault: VaultId,
+        peer: PeerId,
+    ) {
+        tx.send(confirm_of(vault, peer)).unwrap();
+        assert!(matches!(
+            next(end).await,
+            Reply::JoinRequested { request: 1, .. }
+        ));
+        end.answers
+            .send(Answer::Confirm {
+                request: 1,
+                allow: true,
+            })
+            .await
+            .unwrap();
+        // This current-thread runtime runs the operation here: it takes the answer.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Every reply that `end` holds now.
+    fn said(end: &mut LinkEnd) -> Vec<Reply> {
+        let mut said = Vec::new();
+        while let Ok(reply) = end.replies.try_recv() {
+            said.push(reply);
+        }
+        said
+    }
+
+    // P1: for a joiner that is a member already, an unrelated `VaultsChanged` after the
+    // "allow" is no admit: no `Admitted`, and the request's close ends it in `proof()` (P3).
+    #[tokio::test]
+    async fn an_unrelated_vaults_changed_does_not_admit_an_existing_member() {
+        let net = MemNetwork::new();
+        let n = dev(&net, SLOW);
+        let vault = shared_vault(&n, &["one"]);
+        let m = second_member(n.core(), vault);
+        let (tx, events) = broadcast::channel(16);
+        let (op, mut end, _cancel) = steps_on(&n, vault, WAIT, events);
+        allowed(&mut end, &tx, vault, m.peer_id()).await;
+        tx.send(CoreEvent::VaultsChanged).unwrap();
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(CoreEvent::JoinConfirmClosed {
+            request: JoinRequestId(1),
+        })
+        .unwrap();
+        let out = outcome(op).await;
+        assert!(
+            matches!(
+                out,
+                Reply::Error {
+                    kind: ErrorKind::Denied,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let said = said(&mut end);
+        assert!(!said.contains(&Reply::Admitted), "{said:?}");
+        n.stop().await;
+    }
+
+    // P1: a lost event (a lagged receiver) does not make the invite of a joiner that is a
+    // member already fail with "did not appear as a member": the deadline of the proof ends it.
+    #[tokio::test]
+    async fn a_lagged_receiver_does_not_fail_an_existing_member() {
+        let net = MemNetwork::new();
+        let n = dev(&net, SLOW);
+        let vault = shared_vault(&n, &["one"]);
+        let m = second_member(n.core(), vault);
+        let (tx, events) = broadcast::channel(4);
+        let wait = Duration::from_secs(2);
+        let (op, mut end, _cancel) = steps_on(&n, vault, wait, events);
+        allowed(&mut end, &tx, vault, m.peer_id()).await;
+        // The admit's `VaultsChanged`, then more events than the receiver holds: it is lost.
+        tx.send(CoreEvent::VaultsChanged).unwrap();
+        for _ in 0..10 {
+            tx.send(CoreEvent::EntriesChanged { vault }).unwrap();
+        }
+        let out = timeout(Duration::from_secs(90), op)
+            .await
+            .expect("no outcome")
+            .unwrap();
+        assert_eq!(out, not_synced(NOT_CONFIRMED));
+        n.stop().await;
+    }
+
+    // P2: a stream of unrelated events that never pauses does not keep `proof()` past its
+    // deadline.
+    #[tokio::test]
+    async fn sustained_events_do_not_hold_the_proof_past_its_deadline() {
+        let net = MemNetwork::new();
+        let n = dev(&net, SLOW);
+        let vault = shared_vault(&n, &["one"]);
+        let m = second_member(n.core(), vault);
+        // A large channel and a flood of more events per round than tokio's budget lets one
+        // poll take: the receiver is never empty when the operation polls it.
+        let (tx, events) = broadcast::channel(1 << 16);
+        let wait = Duration::from_secs(2);
+        let (op, mut end, _cancel) = steps_on(&n, vault, wait, events);
+        allowed(&mut end, &tx, vault, m.peer_id()).await;
+        // Takes the round-2 code from `admitted()` into `proof()`.
+        tx.send(CoreEvent::VaultsChanged).unwrap();
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        let started = Instant::now();
+        let flood = tokio::spawn(async move {
+            while tx.receiver_count() > 0 {
+                for _ in 0..2000 {
+                    let _ = tx.send(CoreEvent::EntriesChanged { vault });
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let out = timeout(wait + Duration::from_secs(5), op).await;
+        flood.abort();
+        let out = out
+            .expect("the events kept the proof past its deadline")
+            .unwrap();
+        assert_eq!(out, not_synced(NOT_CONFIRMED));
+        assert!(started.elapsed() < wait + Duration::from_secs(5));
+        n.stop().await;
     }
 
     /// `joiner` joins `vault` through an invite of `inviter`, directly, with an "allow".
@@ -950,15 +1204,16 @@ mod tests {
         let vault = shared_vault(&n, &["one", "two"]);
         joined_then_left(&n, &c, vault).await;
         n.clock.fetch_add(60_000, Ordering::SeqCst);
-        let (op, mut end, _cancel) = admit(&net, &n, &c, vault, WAIT, true).await;
-        // No session can run: only the vector from before the leave exists.
+        // C is a member already: no `Admitted` reply (P1), only the outcome.
+        let (op, mut end, _cancel) = allow_join(&net, &n, &c, vault, WAIT, true).await;
+        // No session can run: only the vector from before the leave exists. No reply (no
+        // `Admitted` for a member, P1) and no outcome.
+        let early = timeout(Duration::from_secs(3), end.replies.recv()).await;
+        assert!(early.is_err(), "a reply without a new vector: {early:?}");
         assert!(
-            timeout(Duration::from_secs(3), end.replies.recv())
-                .await
-                .is_err(),
+            !op.is_finished(),
             "the vector from before the leave proved the restore"
         );
-        assert!(!op.is_finished());
         net.set_path(n.id(), c.id(), PathKind::Direct);
         assert_eq!(outcome(op).await, Reply::Synced);
         assert_eq!(c.titles(vault), n.titles(vault));
