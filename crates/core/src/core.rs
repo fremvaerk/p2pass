@@ -1019,7 +1019,9 @@ impl Core {
         Ok(Some(crypto::topic(&TopicKey::from_bytes(*bytes))))
     }
 
-    pub(crate) fn now_ms(&self) -> u64 {
+    /// Wall ms of the core clock: the time base of `PeerVector::at`,
+    /// `MemberHealth::received_all_at` and `InviteTicket::expires_at`.
+    pub fn now_ms(&self) -> u64 {
         self.inner.cfg.clock.now_ms()
     }
 

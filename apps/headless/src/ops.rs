@@ -127,11 +127,23 @@ fn say(replies: &mpsc::UnboundedSender<Reply>, reply: Reply) {
 /// node's version vector at the "allow"; only a `VersionVector` from that joiner that covers it
 /// is proof, read from `sync_health()` every second until `sync_wait` after the admit. A member
 /// that another device admits, or that arrives through sync, during the invite counts for
-/// nothing.
+/// nothing. Only a vector that the node received after the "allow" counts (finding N1): a
+/// device that left and joins again keeps its old vector on the node, from before the leave.
 pub async fn invite<T: Transport>(
     node: Node<T>,
     vault: VaultId,
     sync_wait: Duration,
+    link: Link,
+) -> Reply {
+    invite_with(node, vault, sync_wait, ANSWER_WAIT, link).await
+}
+
+/// [`invite`] with the bound of the answer to the join dialog (a test seam, finding N2).
+async fn invite_with<T: Transport>(
+    node: Node<T>,
+    vault: VaultId,
+    sync_wait: Duration,
+    answer_wait: Duration,
     link: Link,
 ) -> Reply {
     let Link {
@@ -164,6 +176,7 @@ pub async fn invite<T: Transport>(
     let steps = InviteSteps {
         node: &node,
         vault,
+        answer_wait,
         replies: &replies,
         answers: &mut answers,
         cancel: &mut cancel,
@@ -217,6 +230,8 @@ impl Dialog {
 struct InviteSteps<'a, T: Transport> {
     node: &'a Node<T>,
     vault: VaultId,
+    /// `ANSWER_WAIT`, shorter in a test.
+    answer_wait: Duration,
     replies: &'a mpsc::UnboundedSender<Reply>,
     answers: &'a mut mpsc::Receiver<Answer>,
     cancel: &'a mut watch::Receiver<CancelReason>,
@@ -229,17 +244,21 @@ impl<T: Transport> InviteSteps<'_, T> {
             Ok(dialog) => dialog,
             Err(reply) => return reply,
         };
+        // Before the answer, so the admit cannot have run yet.
+        let was_member = self.is_member(dialog.joiner);
         match self.answer(dialog.request).await {
             Ok(true) => {}
             Ok(false) => return not_admitted(),
             Err(reply) => return reply,
         }
-        // The restore target: the node's records at the "allow".
+        // N1: only a vector received from now on proves the restore (the health map's time
+        // base). The restore target: the node's records at the "allow".
+        let allowed_at = self.node.core().now_ms();
         let target = match self.node.own_vector(self.vault) {
             Ok(target) => target,
             Err(e) => return failed(format!("read the version vector: {e}")),
         };
-        if let Err(reply) = self.admitted(&dialog).await {
+        if let Err(reply) = self.admitted(&dialog, was_member).await {
             return reply;
         }
         say(self.replies, Reply::Admitted);
@@ -248,7 +267,7 @@ impl<T: Transport> InviteSteps<'_, T> {
             self.vault.to_hex(),
             dialog.joiner.to_hex()
         );
-        self.proof(&dialog, &target, sync_wait).await
+        self.proof(&dialog, &target, allowed_at, sync_wait).await
     }
 
     /// Until a device that holds the invite asks to join this vault: `JoinRequested`.
@@ -297,7 +316,7 @@ impl<T: Transport> InviteSteps<'_, T> {
     /// within the core's 2 minutes. `Err` ends the invite. An answer that is ready together
     /// with the cancel counts: the client gave it.
     async fn answer(&mut self, request: JoinRequestId) -> Result<bool, Reply> {
-        let over = Instant::now() + ANSWER_WAIT;
+        let over = Instant::now() + self.answer_wait;
         loop {
             tokio::select! {
                 biased;
@@ -330,28 +349,29 @@ impl<T: Transport> InviteSteps<'_, T> {
         }
     }
 
-    /// After the "allow": waits until the confirmed joiner is a valid member of the vault.
-    async fn admitted(&mut self, dialog: &Dialog) -> Result<(), Reply> {
+    /// After the "allow": waits until the core admitted the confirmed joiner. A new member is
+    /// admitted once it is a valid member of the vault. A device that is a member already (it
+    /// left and joins again) is admitted once the admit announces it (`VaultsChanged`, which
+    /// the admit sends also on a re-join). The request's `JoinConfirmClosed` (an "allow" that
+    /// admitted nothing) ends it with "not admitted".
+    async fn admitted(&mut self, dialog: &Dialog, was_member: bool) -> Result<(), Reply> {
         let by = Instant::now() + ADMIT_WAIT;
         loop {
-            if self.is_member(dialog.joiner) {
+            if !was_member && self.is_member(dialog.joiner) {
                 return Ok(());
             }
             tokio::select! {
+                biased;
                 // The core may have admitted the device (K4).
                 _ = cancelled(self.cancel) => return Err(not_synced(SESSION_ENDED)),
-                () = sleep_until(by) => {
-                    return Err(failed("the new device did not appear as a member of the vault"));
-                }
                 event = self.events.recv() => match event {
                     // An "allow" that admitted nothing (R10).
                     Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == dialog.request => {
                         return Err(not_admitted());
                     }
+                    Ok(CoreEvent::VaultsChanged) if was_member => return Ok(()),
                     Ok(e) if dialog.no_ack_of(&e) => {
-                        if self.is_member(dialog.joiner) {
-                            say(self.replies, Reply::Admitted);
-                        }
+                        say(self.replies, Reply::Admitted);
                         return Err(not_synced(NO_KEY));
                     }
                     // `VaultsChanged`, or anything: the loop reads the members again.
@@ -359,6 +379,9 @@ impl<T: Transport> InviteSteps<'_, T> {
                     Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
                     Err(RecvError::Closed) => return Err(failed("the core stopped")),
                 },
+                () = sleep_until(by) => {
+                    return Err(failed("the new device did not appear as a member of the vault"));
+                }
             }
         }
     }
@@ -373,11 +396,14 @@ impl<T: Transport> InviteSteps<'_, T> {
         }
     }
 
-    /// The restore proof: a vector of the joiner that covers `target`, within `sync_wait`.
+    /// The restore proof: a vector of the joiner, received at `allowed_at` or later, that
+    /// covers `target`, within `sync_wait`. The request's `JoinConfirmClosed` ends it with "not
+    /// admitted"; an event wins over a proof that is ready at the same time.
     async fn proof(
         &mut self,
         dialog: &Dialog,
         target: &BTreeMap<PeerId, u64>,
+        allowed_at: u64,
         sync_wait: Duration,
     ) -> Reply {
         let over = Instant::now() + sync_wait;
@@ -385,7 +411,16 @@ impl<T: Transport> InviteSteps<'_, T> {
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                biased;
                 _ = cancelled(self.cancel) => return not_synced(SESSION_ENDED),
+                event = self.events.recv() => match event {
+                    Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == dialog.request => {
+                        return not_admitted();
+                    }
+                    Ok(e) if dialog.no_ack_of(&e) => return not_synced(NO_KEY),
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return not_synced(NOT_CONFIRMED),
+                },
                 () = sleep_until(over) => {
                     return if self.forked() {
                         not_synced(FORKED)
@@ -393,13 +428,8 @@ impl<T: Transport> InviteSteps<'_, T> {
                         not_synced(NOT_CONFIRMED)
                     };
                 }
-                event = self.events.recv() => match event {
-                    Ok(e) if dialog.no_ack_of(&e) => return not_synced(NO_KEY),
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return not_synced(NOT_CONFIRMED),
-                },
                 _ = poll.tick() => {
-                    if let Some(reply) = self.proven(dialog.joiner, target) {
+                    if let Some(reply) = self.proven(dialog.joiner, target, allowed_at) {
                         return reply;
                     }
                 }
@@ -407,8 +437,14 @@ impl<T: Transport> InviteSteps<'_, T> {
         }
     }
 
-    /// `Synced` (or the fork reason) once a vector of `joiner` covers `target`.
-    fn proven(&self, joiner: PeerId, target: &BTreeMap<PeerId, u64>) -> Option<Reply> {
+    /// `Synced` (or the fork reason) once a vector of `joiner` that the node received at
+    /// `allowed_at` or later covers `target`.
+    fn proven(
+        &self,
+        joiner: PeerId,
+        target: &BTreeMap<PeerId, u64>,
+        allowed_at: u64,
+    ) -> Option<Reply> {
         let health = match self.node.sync_health() {
             Ok(health) => health,
             Err(e) => {
@@ -421,7 +457,7 @@ impl<T: Transport> InviteSteps<'_, T> {
             m.peer == joiner
                 && m.last_vector
                     .as_ref()
-                    .is_some_and(|lv| covers(&lv.marks, target))
+                    .is_some_and(|lv| lv.at >= allowed_at && covers(&lv.marks, target))
         });
         if !covered {
             return None;
@@ -565,6 +601,9 @@ fn join_error(e: &Error) -> Reply {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use p2pass_core::model::{Entry, EntryBody, Login};
     use p2pass_core::testutil::{
         PAIRED_PASSWORD, TEST_NOW_MS, core_in, foreign_record, insert_foreign_record,
@@ -590,6 +629,8 @@ mod tests {
     struct Dev {
         _dir: tempfile::TempDir,
         node: Node<MemTransport>,
+        /// The manual clock of the core (wall ms).
+        clock: Arc<AtomicU64>,
     }
 
     impl Dev {
@@ -624,11 +665,15 @@ mod tests {
     /// A set-up, unlocked device on `net` (`KdfParams::TEST`, a manual clock).
     fn dev(net: &MemNetwork, recheck_after: Duration) -> Dev {
         let dir = tempfile::tempdir().unwrap();
-        let (core, _, _) = core_in(dir.path());
+        let (core, _, clock) = core_in(dir.path());
         core.setup(PAIRED_PASSWORD).unwrap();
         let transport = net.transport(core.peer_id());
         let node = Node::start_with(core, transport, NodeOptions { recheck_after });
-        Dev { _dir: dir, node }
+        Dev {
+            _dir: dir,
+            node,
+            clock,
+        }
     }
 
     fn login(title: &str) -> Entry {
@@ -879,6 +924,159 @@ mod tests {
             .unwrap();
         timeout(WAIT, session.finish()).await.unwrap().unwrap();
         assert_eq!(outcome(op).await, Reply::Synced, "the proof waited for M");
+        c.stop().await;
+        n.stop().await;
+    }
+
+    /// C joins the node's vault, the node holds a vector of C that covers all of it, then C
+    /// leaves: C deletes the vault, but the node still lists C and keeps that vector.
+    async fn joined_then_left(n: &Dev, c: &Dev, vault: VaultId) {
+        join_direct(n, c, vault).await;
+        until("the node holds a covering vector of C", || {
+            holds_all_of(n, vault, c.id())
+        })
+        .await;
+        timeout(WAIT, c.node.leave(vault)).await.unwrap().unwrap();
+        assert!(is_member(n, vault, c.id()));
+        assert!(holds_all_of(n, vault, c.id()), "the old vector stays");
+    }
+
+    // N1: a device that left and joins again is proven only by a vector that the node
+    // received after the "allow", not by its vector from before the leave.
+    #[tokio::test]
+    async fn a_rejoin_is_proven_only_by_a_vector_after_the_allow() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one", "two"]);
+        joined_then_left(&n, &c, vault).await;
+        n.clock.fetch_add(60_000, Ordering::SeqCst);
+        let (op, mut end, _cancel) = admit(&net, &n, &c, vault, WAIT, true).await;
+        // No session can run: only the vector from before the leave exists.
+        assert!(
+            timeout(Duration::from_secs(3), end.replies.recv())
+                .await
+                .is_err(),
+            "the vector from before the leave proved the restore"
+        );
+        assert!(!op.is_finished());
+        net.set_path(n.id(), c.id(), PathKind::Direct);
+        assert_eq!(outcome(op).await, Reply::Synced);
+        assert_eq!(c.titles(vault), n.titles(vault));
+        c.stop().await;
+        n.stop().await;
+    }
+
+    // N1: the core sends `JoinConfirmClosed` after the "allow" (its admit stored nothing): the
+    // invite ends with "not admitted", also for a device that is still a member from before,
+    // and says no `Admitted`. The clock stays, so the old vector would pass the time check.
+    #[tokio::test]
+    async fn a_join_confirm_closed_after_the_allow_is_not_admitted() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one"]);
+        joined_then_left(&n, &c, vault).await;
+        let (link, mut end, _cancel) = test_link();
+        let op = tokio::spawn(invite(n.node.clone(), vault, WAIT, link));
+        let Reply::InviteCode { code, .. } = next(&mut end).await else {
+            panic!("no invite code");
+        };
+        // `accept_relayed`: the joiner's stream survives a relayed path, so the admit sees it.
+        let session = timeout(WAIT, c.node.invite().accept_relayed(&code))
+            .await
+            .unwrap()
+            .unwrap();
+        let Reply::JoinRequested {
+            request, relayed, ..
+        } = next(&mut end).await
+        else {
+            panic!("no JoinRequested");
+        };
+        assert!(!relayed, "the dialog opens direct");
+        // The allow, and the path turns relayed before the core admits: the commit of a direct
+        // dialog stores nothing on a relayed path.
+        end.answers
+            .try_send(Answer::Confirm {
+                request,
+                allow: true,
+            })
+            .unwrap();
+        net.set_path(n.id(), c.id(), PathKind::Relayed);
+        let out = outcome(op).await;
+        assert!(
+            matches!(
+                out,
+                Reply::Error {
+                    kind: ErrorKind::Denied,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let mut said = Vec::new();
+        while let Ok(reply) = end.replies.try_recv() {
+            said.push(reply);
+        }
+        assert!(!said.contains(&Reply::Admitted), "{said:?}");
+        let joined = timeout(WAIT, session.finish()).await.unwrap();
+        assert!(matches!(joined, Err(Error::JoinRejected)), "{joined:?}");
+        c.stop().await;
+        n.stop().await;
+    }
+
+    // N2: the operation's own bound of the answer, shorter than the core's 2 minutes: the
+    // operation declines the open dialog and reports "not admitted".
+    #[tokio::test]
+    async fn the_answer_has_its_own_bound() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one"]);
+        let mut events = n.core().events();
+        let (link, mut end, _cancel) = test_link();
+        let bound = Duration::from_secs(2);
+        let op = tokio::spawn(invite_with(n.node.clone(), vault, WAIT, bound, link));
+        let Reply::InviteCode { code, .. } = next(&mut end).await else {
+            panic!("no invite code");
+        };
+        let session = timeout(WAIT, c.node.invite().accept(&code))
+            .await
+            .unwrap()
+            .unwrap();
+        let Reply::JoinRequested { request, .. } = next(&mut end).await else {
+            panic!("no JoinRequested");
+        };
+        let asked = Instant::now();
+        // Nobody answers.
+        let out = outcome(op).await;
+        let waited = asked.elapsed();
+        assert!(
+            matches!(
+                out,
+                Reply::Error {
+                    kind: ErrorKind::Denied,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert!(
+            waited >= bound - Duration::from_millis(100) && waited < Duration::from_secs(30),
+            "{waited:?}"
+        );
+        // The core's dialog closed on the decline, and the joiner was refused.
+        timeout(WAIT, async {
+            loop {
+                match events.recv().await {
+                    Ok(CoreEvent::JoinConfirmClosed { request: r }) if r.0 == request => break,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => panic!("events closed"),
+                }
+            }
+        })
+        .await
+        .expect("no JoinConfirmClosed");
+        let joined = timeout(WAIT, session.finish()).await.unwrap();
+        assert!(matches!(joined, Err(Error::JoinRejected)), "{joined:?}");
+        assert!(!is_member(&n, vault, c.id()));
         c.stop().await;
         n.stop().await;
     }
