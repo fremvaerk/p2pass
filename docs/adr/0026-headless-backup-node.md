@@ -40,14 +40,22 @@ Option 1. The design is `docs/superpowers/specs/2026-11-10-backup-node-design.md
 - Commands: `init`, `run`, `join`, `invite`, `status`, `allow-relay`. No `read`, no write
   commands, no vault creation.
 - `invite` is the restore: it stays after the admit until a version vector from the new device
-  received after the Allow covers the node's state at the admit, and reports "admitted, synced",
-  "admitted, not synced yet" or "not admitted". A local completion of the node is never proof.
+  covers the restore target, and reports "admitted, synced", "admitted, not synced yet" or "not
+  admitted". The target is the node's own version vector at the Allow (`Node::own_vector`): the
+  contiguous marks per author. It proves a full copy only when it names every record that the
+  node holds (`OwnVector::complete`): a record past a gap (an interrupted checkpoint) or a row
+  with a damaged author is not in it, so then `invite` says "the node's copy of this vault has
+  gaps; a full copy cannot be proven" and never "synced"; a fork has its own reason. Only a
+  vector that the node recorded after the Allow counts, by the node's observation counter
+  (`Node::observation_mark`), not by the wall time, so a step back of the clock cannot let a
+  vector from before a leave prove a re-join. A local completion of the node is never proof.
   The proof binds to the confirmed joiner (`CoreEvent::JoinConfirm` carries the vault and the
   peer).
 - `status` answers from `Node::sync_health()` (a read-only query, no new event for the desktop).
   It exits 1 for a service that does not answer, a node with no vault, a `Paused` vault, a fork,
-  or no sync with another member within `--max-age` (24 hours by default). The health times
-  survive a restart in a node-owned file, `DIR/health.json`.
+  or no sync with another member within `--max-age` (24 hours by default). The
+  `received_all_at` times survive a restart in a node-owned file, `DIR/health.json`; the last
+  vectors (`peer_has_all_at`) do not, until each member sends one again.
 - The node's sessions re-check at 6 minutes, longer than the desktop's 5, so the desktop's
   re-check vectors always reach the node and give the proof.
 - Relayed joins (a change in core and in the desktop's join sheet and confirm dialog): see
@@ -61,7 +69,9 @@ Option 1. The design is `docs/superpowers/specs/2026-11-10-backup-node-design.md
   and act as this device for sync, but not read entries without the master password. A TPM or
   `systemd-creds` key store stays later.
 - **Control socket.** Access is limited to the node's own uid and root. The password and the
-  invite code cross it; both ends zeroize their buffers. The socket is also the base that the
+  invite code cross it as lower-case hex, so the JSON parser borrows them from the zeroized
+  frame and keeps no copy of its own; both ends zeroize their buffers. A reply that waits for a
+  client that does not read never delays the end of a session (the core locks first). The socket is also the base that the
   phase-2 `ext.sock` can share (same framing).
 - **The node's password is needed for a restore.** A forgotten password makes the node no backup.
   The lost laptop stays a member of the vault (ADR 0008: no removal in v1).

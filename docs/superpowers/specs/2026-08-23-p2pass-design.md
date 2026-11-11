@@ -604,6 +604,29 @@ before that first sync can still collide; fork detection catches them.
    `VersionVector` again after 5 minutes without traffic; a difference starts
    backfill. This is allowed after `Done`. Each re-check `VersionVector`
    follows a `Members` frame (amended 2026-11-02, SQ44).
+   Amended 2026-11-11 (ADR 0026): the interval is per node
+   (`NodeOptions::recheck_after`, `Node::start_with`; default 5 minutes, the
+   desktop's). In an idle session only the side whose timer fires first sends
+   its re-check vector: a frame in or out resets the timer, and the other side
+   answers only when it lacks records. The headless backup node uses 6
+   minutes, longer than the desktop's 5, so the desktop's vector reaches the
+   node in every idle cycle; a unit test of the node pins this order. If the
+   desktop's interval reached the node's, the node's vector would fire first,
+   and the node's restore proof and its `received_all_at` refresh would stop
+   (fail safe: "not synced yet", a `status` alarm after `--max-age`).
+   **Sync-health observations** (amended 2026-11-11, ADR 0026): each session
+   reports what it proves of its peer: the peer's first or re-check
+   `VersionVector` (never a `Done` vector, which names what the sender expects
+   to hold) with the time of receipt and a per-node observation number, and
+   the time this device held every record the peer offered (a completed
+   exchange, or a re-check vector that names nothing this device lacks). The
+   node keeps them in memory. `Node::sync_health()` returns them per vault and
+   member, with the `SyncStatus` and the forked authors; `Node::own_vector()`
+   returns this device's vector and whether it names every stored record (no
+   record past a gap, no row with a damaged author); `Node::observation_mark()`
+   returns the last observation number, so a caller can tell a later vector
+   from an earlier one whatever the clock did. The backup node's restore
+   proof and its `status` read them.
 
 **Triggers and retry**: app start, unlock, transport connectivity/discovery
 events, local write. Additionally, per peer: a failed connection attempt or a
@@ -1247,6 +1270,7 @@ crates/core/            # p2pass-core: model, crypto, log, index, sync, Transpor
 crates/net-iroh/        # Transport impl on iroh
 crates/ffi/             # uniffi bindings (phase 3)
 apps/desktop/           # Slint + Rust desktop app
+apps/headless/          # `p2pass-headless` backup node for Linux (phase 1.5, ADR 0026)
 apps/mobile/            # Slint iOS app, XcodeGen project (phase 3)
 apps/extension/         # Chrome MV3 (TypeScript, Vite)
 apps/native-host/       # Native Messaging shim

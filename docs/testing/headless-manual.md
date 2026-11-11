@@ -60,8 +60,8 @@ sudo systemctl enable --now p2pass-headless
 |---|---|
 | `init [--name NAME]` | Creates the device identity and the master password. Run once, before the service starts. |
 | `run` | The service. Starts locked, syncs, serves `control.sock`, stops on SIGTERM. |
-| `join` | Asks for the master password, then the invite code (both echo off). Shows a 6-digit code to compare with the other device. Asks `y/N` for a relayed path. |
-| `invite [VAULT_ID] [--sync-wait SECONDS]` | Asks for the master password, lists the vaults if no id is given, shows the invite code (terminal only) and waits for the new device. `--sync-wait` bounds the wait after the admit (default 600). |
+| `join` | Asks for the invite code, then the master password (both echo off), so the node unlocks only after you have the code. Shows a 6-digit code to compare with the other device. Asks `y/N` for a relayed path. |
+| `invite [VAULT_ID] [--sync-wait SECONDS]` | Asks for the master password, lists the vaults if no id is given, shows the invite code (terminal only) and waits for the new device. `--sync-wait` bounds the wait after the admit (default 600, at most 900). The whole `invite` session has at most 15 minutes: then the service locks again, and an admitted device gets `admitted, not synced yet`. |
 | `status [--max-age HOURS]` | Prints the sync health; exit 0 only if the backup is healthy (below). Default 24 hours. |
 | `allow-relay VAULT_ID on\|off` | The per-vault "Allow relayed sync" toggle. Applies at once. |
 
@@ -92,10 +92,14 @@ on a device it has not reached.
    [y/N]`. If the join goes through a relay, the node shows the relay line first: "This join
    goes through a relay (end-to-end encrypted). Allow also turns on relayed sync for this vault
    on this device."
-5. Wait for the last line. `invite` ends with one of three outcomes:
+5. Wait for the last line. `admitted, synced` normally comes about 5 minutes after the new Mac
+   shows its entries: the proof is the new Mac's next re-check of the sync. Do not press Ctrl-C
+   before the last line. `invite` ends with one of three outcomes:
    - `admitted, synced`: the new device proved that it holds every record. Exit 0.
    - `admitted, not synced yet: <reason>`: the wait ended after the admit. The records reach the
      new Mac when both run. The new Mac must show its entries before you trust the restore. Exit 1.
+     The reasons "a forked device in this vault" and "the node's copy of this vault has gaps"
+     mean that the node cannot prove a full copy at all: compare the entries on the new Mac.
    - `not admitted` (or `not admitted: <reason>`): declined, timed out or failed. Exit 1.
 6. Repeat steps 2–5 for each vault. Check that the new Mac shows the entries.
 
@@ -149,8 +153,8 @@ fails with "already has a device" or "is held by another process" and changes no
 ### H2 — join
 
 1. On the Mac, open a vault and create an invite (the code is selectable text with a Copy button).
-2. On the host: `ssh -t user@172.16.16.10 sudo -u p2pass p2pass-headless join`. Type the node's
-   password, then paste the code.
+2. On the host: `ssh -t user@172.16.16.10 sudo -u p2pass p2pass-headless join`. Paste the code,
+   then type the node's password.
 3. Compare the printed `Code: NNNNNN` with the Mac's confirm dialog. Allow on the Mac.
 
 Expected: the node prints `Code: NNNNNN`, the same six digits as the Mac; after Allow it prints
@@ -216,31 +220,46 @@ Expected: the service starts without a person (`systemctl status`), the edit rea
 
 During and after H2 and H5:
 
-1. Search for the real strings without putting them in argv or history. Use bash, and a shell
+1. Run `invite > /tmp/out.txt 2>&1` over SSH with a terminal, then read `/tmp/out.txt`. (Step 2
+   searches this file, so run this step first.)
+2. Search for the real strings without putting them in argv or history. Use bash, and a shell
    whose history does not record the `read` input (type each secret at the `read` prompt, not in a
    command). First run `history -a` so that this session's history is in `~/.bash_history`. Then,
-   for each of the master password and the invite code, read it once, run every search, and unset it:
+   for each of the master password and the invite code, run this block once and type the secret
+   at its `read`:
 
    ```bash
-   IFS= read -rs P; [ -n "$P" ] || echo "EMPTY: type the secret" >&2
-   sudo journalctl -u p2pass-headless --no-pager | grep -cFf <(printf '%s\n' "$P")
-   grep -cFf <(printf '%s\n' "$P") ~/.bash_history
-   grep -cFf <(printf '%s\n' "$P") /tmp/out.txt    # after step 3
+   IFS= read -rs P
+   if [ -n "$P" ]; then
+     sudo journalctl -u p2pass-headless --no-pager | grep -cFf <(printf '%s\n' "$P")
+     grep -cFf <(printf '%s\n' "$P") ~/.bash_history
+     grep -cFf <(printf '%s\n' "$P") /tmp/out.txt
+     # The control socket carries the secret as lower-case hex: search the journal for it too.
+     H=$(printf '%s' "$P" | od -An -tx1 | tr -d ' \n')
+     sudo journalctl -u p2pass-headless --no-pager | grep -cFf <(printf '%s\n' "$H")
+     unset H
+   else
+     echo "EMPTY: type the secret" >&2
+   fi
    unset P
    ```
 
    (`-F` is a fixed string; the string goes through a file descriptor, not argv. An empty `P`
-   would match every line, so do not run the searches if the message shows.) Each count must be 0.
-2. Read `ps aux | grep p2pass` during `invite`: no secret in it.
-3. Run `invite > /tmp/out.txt 2>&1` over SSH with a terminal, then read `/tmp/out.txt`.
+   would match every line, so the block then skips the searches and prints `EMPTY`: run it
+   again.) Each count must be 0.
+3. Read `ps aux | grep p2pass` during `invite`: no secret in it.
 4. `sudo find /var/lib/p2pass -printf '%M %u %p\n'`.
 5. While the service runs: `pid=$(systemctl show -p MainPID --value p2pass-headless)`, then
    `grep -i core /proc/$pid/limits` and `cat /proc/sys/kernel/core_pattern`. During `invite`,
-   in a second shell: `grep -i core /proc/$(pgrep -u p2pass -n -f 'p2pass-headless invite')/limits`.
+   in a second shell: `cpid=$(pgrep -u p2pass -n -f 'p2pass-headless invite')` and
+   `grep -i core /proc/$cpid/limits`. Then, still during `invite`, for each of `$pid` and
+   `$cpid`: `stat -c %U /proc/<pid>/status`, and `sudo -u p2pass cat /proc/<pid>/environ`.
 
 Expected: no password and no invite code in the journal, history, `ps` output or `/tmp/out.txt`
 (the code is on the terminal only); directories `drwx------`, files `-rw-------`; core file size
-limit 0 (soft and hard) for both `run` and the client.
+limit 0 (soft and hard) for both `run` and the client. Both processes are not dumpable: `stat`
+prints `root` (the kernel gives the `/proc/<pid>` files of a process that is not dumpable to
+root), and `cat .../environ` as `p2pass` fails with "Permission denied".
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
@@ -249,14 +268,18 @@ limit 0 (soft and hard) for both `run` and the client.
 
 1. Start `invite`, type the password, then press Ctrl-C at the code. Run `status`; start `invite`
    again.
-2. Start `join` over SSH, type the password, then kill the SSH session (close the terminal).
-3. Read `journalctl -u p2pass-headless`. Run `status`.
-4. As another local user: `sudo -u nobody p2pass-headless --dir /var/lib/p2pass status; echo exit $?`
+2. Start `join` over SSH, paste the code, type the password, then kill the SSH session (close the
+   terminal).
+3. Start `invite`, type the password and pick the vault. On the Mac, join with the code. When
+   the node asks `Does the new device show the same code? Allow? [y/N]`, press Ctrl-C.
+4. Read `journalctl -u p2pass-headless`. Run `status`.
+5. As another local user: `sudo -u nobody p2pass-headless --dir /var/lib/p2pass status; echo exit $?`
    (`--dir` is a global flag: it comes before the command).
 
 Expected: each time the journal has `session N: locked (<reason>)` and the service keeps syncing;
 `status` works (exit 0 if the backup is healthy); a new `invite` asks for the password again.
-Another user cannot reach `control.sock`: step 4 prints an error with "Permission denied" (the directory is 0700) and exits 1.
+After step 3 the Mac shows "Join was rejected" and does not list the vault.
+Another user cannot reach `control.sock`: step 5 prints an error with "Permission denied" (the directory is 0700) and exits 1.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
