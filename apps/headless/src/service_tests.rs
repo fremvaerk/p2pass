@@ -19,7 +19,7 @@ use super::*;
 use crate::frame::{MAX_FRAME, read_frame, write_frame};
 use crate::paths::{core_config, lock_node, save_device_name};
 use crate::prompt::Prompt;
-use crate::proto::{ErrorKind, Reply, Request, VaultReport};
+use crate::proto::{ErrorKind, HexSecret, Reply, Request, VaultReport};
 use crate::{client, status};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -215,7 +215,7 @@ async fn next_reply(s: &mut UnixStream) -> Reply {
 
 fn unlock(password: &str) -> Request {
     Request::Unlock {
-        password: Zeroizing::new(password.into()),
+        password: HexSecret::encode(password),
     }
 }
 
@@ -660,6 +660,53 @@ async fn second_unlock_on_one_connection_is_a_protocol_error() {
     svc.stop().await.unwrap();
 }
 
+// F3: a password or an invite code that is not hex is a protocol error; one with a JSON escape
+// is a malformed frame. Neither unlocks the core or runs an operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_that_is_not_hex_is_refused() {
+    let (_tmp, paths) = temp_paths();
+    make_device(&paths);
+    let (svc, probe) = start_probed(&paths, opts()).await;
+    // The password as text, not as hex.
+    let mut s = client::connect(&paths).await.unwrap();
+    let reply = ask(
+        &mut s,
+        Request::Unlock {
+            password: HexSecret::from_text(PASSWORD),
+        },
+    )
+    .await;
+    assert_kind(&reply, ErrorKind::Protocol);
+    assert_closed(&mut s).await;
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    // Hex with JSON escapes: closed without a reply.
+    let mut s = UnixStream::connect(paths.socket()).await.unwrap();
+    write_frame(
+        &mut s,
+        br#"{"type":"Unlock","password":"\u0037\u0030\u0037\u0037"}"#,
+    )
+    .await
+    .unwrap();
+    assert_closed(&mut s).await;
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    assert!(probe.releases().is_empty(), "no session started");
+    // An invite code that is not hex ends the session, and the core locks.
+    let mut s = client::connect(&paths).await.unwrap();
+    assert_eq!(ask(&mut s, unlock(PASSWORD)).await, Reply::Unlocked);
+    let reply = ask(
+        &mut s,
+        Request::Join {
+            code: HexSecret::from_text("P2PASS1:code"),
+        },
+    )
+    .await;
+    assert_kind(&reply, ErrorKind::Protocol);
+    assert_closed(&mut s).await;
+    probe.wait_releases(1).await;
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    svc.stop().await.unwrap();
+}
+
 // Review Focus 2.
 #[tokio::test(flavor = "multi_thread")]
 async fn privileged_request_before_unlock_is_a_protocol_error() {
@@ -675,7 +722,7 @@ async fn privileged_request_before_unlock_is_a_protocol_error() {
                 allow: true,
             },
             Request::Join {
-                code: Zeroizing::new("P2PASS1:code".into()),
+                code: HexSecret::encode("P2PASS1:code"),
             },
             Request::RelayConsent { yes: true },
         ]
@@ -890,6 +937,7 @@ async fn confirm_for_an_unknown_request_is_ignored() {
     let Reply::InviteCode { code, .. } = ask(&mut a, create_invite(vault)).await else {
         panic!("no invite code");
     };
+    let code = code.decode().unwrap();
     let accept = c.node.invite().accept(&code);
     let session = tokio::time::timeout(WAIT, accept).await.unwrap().unwrap();
     let Reply::JoinRequested {
@@ -952,6 +1000,7 @@ async fn disconnect_during_invite_cancels_the_invite_and_locks() {
     let Reply::InviteCode { code, .. } = ask(&mut a, create_invite(vault)).await else {
         panic!("no invite code");
     };
+    let code = code.decode().unwrap();
     drop(a);
     probe.wait_releases(1).await;
     assert_eq!(probe.core().lock_state(), LockState::Locked);
@@ -989,7 +1038,7 @@ async fn disconnect_during_join_aborts_and_locks() {
     send(
         &mut a,
         &Request::Join {
-            code: Zeroizing::new(ticket.code.clone()),
+            code: HexSecret::encode(&ticket.code),
         },
     )
     .await

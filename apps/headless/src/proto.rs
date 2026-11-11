@@ -1,14 +1,14 @@
 //! The messages of the control socket (design §4.4a): JSON objects with a `"type"` tag, one per
 //! frame (`frame.rs`). Ids are lower-case hex strings. The password and the invite code are
-//! zeroizing strings, and every encoded message goes into a zeroizing buffer.
+//! [`HexSecret`]s, and every encoded message goes into a zeroizing buffer.
 
 use std::fmt;
 use std::io;
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeOwned, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncWrite};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::frame::{read_frame, write_frame};
 
@@ -19,11 +19,11 @@ use crate::frame::{read_frame, write_frame};
 pub enum Request {
     Status,
     AllowRelay { vault: String, on: bool },
-    Unlock { password: Zeroizing<String> },
+    Unlock { password: HexSecret },
     ListVaults,
     CreateInvite { vault: String, sync_wait: u64 },
     Confirm { request: u64, allow: bool },
-    Join { code: Zeroizing<String> },
+    Join { code: HexSecret },
     RelayConsent { yes: bool },
 }
 
@@ -38,7 +38,7 @@ pub enum Reply {
         vaults: Vec<VaultLine>,
     },
     InviteCode {
-        code: Zeroizing<String>,
+        code: HexSecret,
         expires_at: u64,
     },
     JoinRequested {
@@ -114,6 +114,94 @@ pub struct MemberReport {
 pub struct VaultLine {
     pub vault: String,
     pub name: String,
+}
+
+/// A secret on the control socket (the master password, an invite code): the lower-case hex of
+/// its UTF-8 bytes (finding F3). A hex string has no JSON escape, so serde_json borrows it from
+/// the frame, which `read_frame` zeroizes, and never copies it into its own scratch buffer,
+/// which nothing zeroizes. A string that has an escape is refused as a malformed frame. The
+/// text is in a zeroizing buffer of exact size; [`HexSecret::decode`] gives the secret in another.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HexSecret(Zeroizing<String>);
+
+impl HexSecret {
+    /// The hex of `secret`.
+    pub fn encode(secret: &str) -> HexSecret {
+        let mut buf = Zeroizing::new(vec![0; secret.len() * 2]);
+        hex::encode_to_slice(secret.as_bytes(), &mut buf)
+            .expect("the buffer has twice the length of the secret");
+        // The buffer moves into the string: no copy.
+        let text = String::from_utf8(std::mem::take(&mut *buf)).expect("hex digits are ASCII");
+        HexSecret(Zeroizing::new(text))
+    }
+
+    /// The secret; `None` when the text is not lower-case hex of UTF-8 bytes. The secret is
+    /// never outside a zeroizing buffer, also on the error paths.
+    pub fn decode(&self) -> Option<Zeroizing<String>> {
+        let text = self.0.as_bytes();
+        let lower_hex = text.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !lower_hex || !text.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut bytes = Zeroizing::new(vec![0; text.len() / 2]);
+        hex::decode_to_slice(text, &mut bytes).ok()?;
+        match String::from_utf8(std::mem::take(&mut *bytes)) {
+            Ok(secret) => Some(Zeroizing::new(secret)),
+            Err(e) => {
+                e.into_bytes().zeroize();
+                None
+            }
+        }
+    }
+
+    /// Any text as the hex (a test of a client that sends a bad one).
+    #[cfg(test)]
+    pub fn from_text(text: &str) -> HexSecret {
+        HexSecret(Zeroizing::new(text.to_owned()))
+    }
+}
+
+impl fmt::Debug for HexSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HexSecret(..)")
+    }
+}
+
+impl Serialize for HexSecret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for HexSecret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<HexSecret, D::Error> {
+        /// Takes only a string that borrows from the input: one with no escape.
+        struct Borrowed;
+
+        impl<'de> Visitor<'de> for Borrowed {
+            type Value = HexSecret;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a hex string without escapes")
+            }
+
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<HexSecret, E> {
+                Ok(HexSecret(Zeroizing::new(v.to_owned())))
+            }
+
+            // An escaped string: the error text never quotes it.
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<HexSecret, E> {
+                Err(E::custom("a secret with a JSON escape"))
+            }
+
+            fn visit_string<E: de::Error>(self, mut v: String) -> Result<HexSecret, E> {
+                v.zeroize();
+                Err(E::custom("a secret with a JSON escape"))
+            }
+        }
+
+        deserializer.deserialize_str(Borrowed)
+    }
 }
 
 // Hand-written, so a password or an invite code never reaches a log line or a test failure.
@@ -270,24 +358,102 @@ mod tests {
     #[test]
     fn debug_never_shows_a_password_or_a_code() {
         let unlock = Request::Unlock {
-            password: Zeroizing::new("hunter2".into()),
+            password: HexSecret::encode("hunter2"),
         };
         let join = Request::Join {
-            code: Zeroizing::new("p2pass-code".into()),
+            code: HexSecret::encode("p2pass-code"),
         };
         let code = Reply::InviteCode {
-            code: Zeroizing::new("p2pass-code".into()),
+            code: HexSecret::encode("p2pass-code"),
             expires_at: 9,
         };
+        let hex = |s: &str| hex::encode(s);
         for text in [
             format!("{unlock:?}"),
             format!("{join:?}"),
             format!("{code:?}"),
+            format!("{:?}", HexSecret::encode("hunter2")),
         ] {
-            assert!(
-                !text.contains("hunter2") && !text.contains("p2pass-code"),
-                "{text}"
-            );
+            for secret in ["hunter2", "p2pass-code"] {
+                assert!(
+                    !text.contains(secret) && !text.contains(&hex(secret)),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// A secret that JSON must escape when it is sent as text.
+    const ODD: &str = "a\"b\\c\nd é ü";
+
+    /// `msg` through a frame and back.
+    async fn round_trip<T: Serialize + DeserializeOwned>(msg: &T) -> (Zeroizing<Vec<u8>>, T) {
+        let body = encode(msg).unwrap();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &body).await.unwrap();
+        let back = recv::<_, T>(&mut &wire[..]).await.unwrap().unwrap();
+        (body, back)
+    }
+
+    // F3: a secret crosses the socket with no JSON escape, so serde_json borrows it from the
+    // zeroized frame and never copies it into its own scratch buffer.
+    #[tokio::test]
+    async fn secrets_cross_the_socket_without_an_escape() {
+        let unlock = Request::Unlock {
+            password: HexSecret::encode(ODD),
+        };
+        let join = Request::Join {
+            code: HexSecret::encode(ODD),
+        };
+        for req in [unlock, join] {
+            let (body, back) = round_trip(&req).await;
+            assert!(!body.contains(&b'\\'), "{}", String::from_utf8_lossy(&body));
+            assert_eq!(back, req);
+            let (Request::Unlock { password: secret } | Request::Join { code: secret }) = back
+            else {
+                panic!("not a secret request");
+            };
+            assert_eq!(secret.decode().unwrap().as_str(), ODD);
+        }
+        let code = Reply::InviteCode {
+            code: HexSecret::encode(ODD),
+            expires_at: 9,
+        };
+        let (body, back) = round_trip(&code).await;
+        assert!(!body.contains(&b'\\'), "{}", String::from_utf8_lossy(&body));
+        let Reply::InviteCode { code, expires_at } = back else {
+            panic!("not an invite code");
+        };
+        assert_eq!((code.decode().unwrap().as_str(), expires_at), (ODD, 9));
+    }
+
+    #[test]
+    fn a_secret_that_is_not_lower_case_hex_of_utf8_does_not_decode() {
+        assert_eq!(HexSecret::encode("").decode().unwrap().as_str(), "");
+        assert_eq!(HexSecret::encode("pw").0.as_str(), "7077");
+        for bad in ["zz", "707", "7O77", "7A77", "ff", "c3", " 7077"] {
+            assert!(HexSecret::from_text(bad).decode().is_none(), "{bad:?}");
+        }
+    }
+
+    // F3: an escaped secret would pass through serde_json's scratch buffer: the frame is
+    // refused, and the error text does not quote it.
+    #[tokio::test]
+    async fn recv_refuses_an_escaped_secret() {
+        for body in [
+            br#"{"type":"Unlock","password":"\u0037\u0030"}"#.as_slice(),
+            br#"{"type":"Join","code":"70\n77"}"#.as_slice(),
+            br#"{"type":"InviteCode","code":"\"7077\"","expires_at":1}"#.as_slice(),
+        ] {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, body).await.unwrap();
+            let err = if std::str::from_utf8(body).unwrap().contains("InviteCode") {
+                recv::<_, Reply>(&mut &wire[..]).await.unwrap_err()
+            } else {
+                recv::<_, Request>(&mut &wire[..]).await.unwrap_err()
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(!err.to_string().contains("70"), "{err}");
         }
     }
 

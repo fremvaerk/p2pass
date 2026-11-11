@@ -816,6 +816,9 @@ fn request(
             if session.is_some() {
                 return Err(protocol("a session has one unlock"));
             }
+            let Some(password) = password.decode() else {
+                return Err(protocol("the password is not hex"));
+            };
             // Rule 1: the slot first, then the unlock.
             let Some(mut reservation) = shared.slot.try_reserve(conn) else {
                 return Err(error(
@@ -858,6 +861,9 @@ fn request(
             Ok(None)
         }
         Request::Join { code } => {
+            let Some(code) = code.decode() else {
+                return Err(protocol("the invite code is not hex"));
+            };
             let node = shared.node.clone();
             start_op(session, |link| ops::join(node, code, link))?;
             info!("session {conn}: join");

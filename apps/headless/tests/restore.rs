@@ -430,13 +430,17 @@ fn restore_drill_without_the_original_device() {
     );
     assert_eq!(c.logins(vault), want);
 
-    // No secret in any output of the node, but the code on the test seam's stdout.
+    // No secret in any output of the node, also not as the hex of the socket (F3), but the
+    // code on the test seam's stdout.
     for p in [&init, &svc, &join, &invite] {
         let log = p.log();
-        assert!(!log.contains(PASSWORD), "{}: {log}", p.name);
-        assert!(!log.contains(&ticket.code), "{}: {log}", p.name);
+        for secret in [PASSWORD, &ticket.code] {
+            assert!(!log.contains(secret), "{}: {log}", p.name);
+            assert!(!log.contains(&hex::encode(secret)), "{}: {log}", p.name);
+        }
     }
     assert!(!svc.log().contains(&code), "{}", svc.log());
+    assert!(!svc.log().contains(&hex::encode(&code)), "{}", svc.log());
 
     // A real SIGTERM stops the service: the socket is gone and the node lock is free.
     let pid = rustix::process::Pid::from_child(&svc.child);

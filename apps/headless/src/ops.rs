@@ -19,7 +19,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::proto::{ErrorKind, Reply};
+use crate::proto::{ErrorKind, HexSecret, Reply};
 use crate::session::CancelReason;
 
 /// The reasons of `NotSyncedYet` (copy texts of the plan).
@@ -180,7 +180,7 @@ async fn invite_with<T: Transport>(
     say(
         &replies,
         Reply::InviteCode {
-            code: code.clone(),
+            code: HexSecret::encode(&code),
             expires_at,
         },
     );
@@ -844,6 +844,7 @@ mod tests {
         let Reply::InviteCode { code, .. } = next(&mut end).await else {
             panic!("no invite code");
         };
+        let code = code.decode().unwrap();
         let session = timeout(WAIT, c.node.invite().accept(&code))
             .await
             .unwrap()
@@ -1118,6 +1119,7 @@ mod tests {
         let Reply::InviteCode { code, .. } = next(&mut end).await else {
             panic!("no invite code");
         };
+        let code = code.decode().unwrap();
         // A admits M; M's member record reaches the node through sync, and M sends the node
         // a vector that covers all of it.
         join_direct(&a, &m, vault).await;
@@ -1169,6 +1171,7 @@ mod tests {
         let Reply::InviteCode { code, .. } = next(&mut end).await else {
             panic!("no invite code");
         };
+        let code = code.decode().unwrap();
         // A member record of a device M, as another member's session would bring it.
         let m = second_member(n.core(), vault);
         assert!(is_member(&n, vault, m.peer_id()));
@@ -1319,6 +1322,7 @@ mod tests {
         let Reply::InviteCode { code, .. } = next(&mut end).await else {
             panic!("no invite code");
         };
+        let code = code.decode().unwrap();
         // `accept_relayed`: the joiner's stream survives a relayed path, so the admit sees it.
         let session = timeout(WAIT, c.node.invite().accept_relayed(&code))
             .await
@@ -1376,6 +1380,7 @@ mod tests {
         let Reply::InviteCode { code, .. } = next(&mut end).await else {
             panic!("no invite code");
         };
+        let code = code.decode().unwrap();
         let session = timeout(WAIT, c.node.invite().accept(&code))
             .await
             .unwrap()
@@ -1432,6 +1437,7 @@ mod tests {
         let Reply::InviteCode { code, .. } = next(&mut end).await else {
             panic!("no invite code");
         };
+        let code = code.decode().unwrap();
         let session = timeout(WAIT, c.node.invite().accept(&code))
             .await
             .unwrap()

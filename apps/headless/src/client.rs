@@ -7,11 +7,10 @@ use anyhow::{Context, anyhow, bail};
 use p2pass_core::VaultId;
 use tokio::net::UnixStream;
 use tokio::time::timeout;
-use zeroize::Zeroizing;
 
 use crate::paths::Paths;
 use crate::prompt::Prompt;
-use crate::proto::{ErrorKind, Reply, Request, recv, send};
+use crate::proto::{ErrorKind, HexSecret, Reply, Request, recv, send};
 use crate::session::SESSION_LIMIT;
 use crate::status::{one_line, rfc3339};
 
@@ -157,7 +156,12 @@ async fn open_session(paths: &Paths, prompt: &mut dyn Prompt) -> anyhow::Result<
     paths.require_device()?;
     let password = prompt.secret("Master password of this node: ")?;
     let mut stream = connect(paths).await?;
-    tell(&mut stream, &Request::Unlock { password }).await?;
+    let unlock = Request::Unlock {
+        password: HexSecret::encode(&password),
+    };
+    drop(password);
+    tell(&mut stream, &unlock).await?;
+    drop(unlock);
     match next_within(&mut stream, UNLOCK_WAIT).await? {
         Reply::Unlocked => Ok(stream),
         Reply::Error {
@@ -224,6 +228,9 @@ pub async fn invite(
         };
         match reply {
             Reply::InviteCode { code, expires_at } => {
+                let Some(code) = code.decode() else {
+                    bail!("not admitted: the service gave an unexpected answer");
+                };
                 prompt.show_secret(&code)?;
                 prompt.say(&format!(
                     "Expires {}. Paste this code on the new device.",
@@ -278,9 +285,12 @@ pub async fn join(paths: &Paths, prompt: &mut dyn Prompt) -> anyhow::Result<()> 
     let mut stream = open_session(paths, prompt).await?;
     let typed = prompt.secret("Invite code: ")?;
     // A pasted code may come with spaces around it.
-    let code = Zeroizing::new(typed.trim().to_owned());
+    let join = Request::Join {
+        code: HexSecret::encode(typed.trim()),
+    };
     drop(typed);
-    tell(&mut stream, &Request::Join { code }).await?;
+    tell(&mut stream, &join).await?;
+    drop(join);
     let mut joined = false;
     loop {
         let reply = match next_within(&mut stream, SESSION_WAIT).await {
