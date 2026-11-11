@@ -1036,6 +1036,69 @@ async fn a_client_that_never_reads_is_closed() {
     svc.stop().await.unwrap();
 }
 
+/// A prompt that answers every question and records what it asked.
+#[derive(Default)]
+struct Recorder(Vec<String>);
+
+impl Prompt for Recorder {
+    fn secret(&mut self, label: &str) -> anyhow::Result<Zeroizing<String>> {
+        self.0.push(label.to_owned());
+        Ok(Zeroizing::new("answer".into()))
+    }
+    fn line(&mut self, label: &str) -> anyhow::Result<String> {
+        self.0.push(label.to_owned());
+        Ok("1".into())
+    }
+    fn yes_no(&mut self, question: &str) -> anyhow::Result<bool> {
+        self.0.push(question.to_owned());
+        Ok(false)
+    }
+    fn show_secret(&mut self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn say(&mut self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+// F10 (design §4.4): `join` asks the invite code first, then the password, both before the
+// connection, so the node is never unlocked while the user fetches the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn join_asks_the_code_before_the_password() {
+    let (_tmp, paths) = temp_paths();
+    make_device(&paths);
+    // No service: both are asked, then the connect fails.
+    let mut prompt = Recorder::default();
+    let err = client::join(&paths, &mut prompt).await.unwrap_err();
+    assert!(
+        err.to_string().starts_with("the service does not run"),
+        "{err}"
+    );
+    assert_eq!(
+        prompt.0,
+        ["Invite code: ", "Master password of this node: "]
+    );
+}
+
+// F11: a client's `CreateInvite` with a wait above the session limit is a protocol error.
+#[tokio::test(flavor = "multi_thread")]
+async fn create_invite_with_a_wait_above_the_session_limit_is_refused() {
+    let (_tmp, paths) = temp_paths();
+    let (_, vault) = make_device(&paths);
+    let (svc, probe) = start_probed(&paths, opts()).await;
+    let mut a = client::connect(&paths).await.unwrap();
+    assert_eq!(ask(&mut a, unlock(PASSWORD)).await, Reply::Unlocked);
+    let req = Request::CreateInvite {
+        vault: vault.to_hex(),
+        sync_wait: u64::MAX,
+    };
+    assert_kind(&ask(&mut a, req).await, ErrorKind::Protocol);
+    assert_closed(&mut a).await;
+    probe.wait_releases(1).await;
+    assert_eq!(probe.core().lock_state(), LockState::Locked);
+    svc.stop().await.unwrap();
+}
+
 // Rule 3 of the session contract.
 #[tokio::test(flavor = "multi_thread")]
 async fn confirm_for_an_unknown_request_is_ignored() {

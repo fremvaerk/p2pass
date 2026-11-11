@@ -32,7 +32,7 @@ commands:
   status [--max-age HOURS]
   allow-relay VAULT_ID on|off
   join
-  invite [VAULT_ID] [--sync-wait SECONDS]";
+  invite [VAULT_ID] [--sync-wait SECONDS]   (SECONDS at most 900, the session limit)";
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd {
@@ -174,7 +174,14 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
             while let Some(a) = r.next() {
                 match a.as_str() {
                     "--sync-wait" => {
-                        sync_wait = Some(number(&value(&mut r, "--sync-wait")?, "--sync-wait")?)
+                        let wait = number(&value(&mut r, "--sync-wait")?, "--sync-wait")?;
+                        if wait > session::SESSION_LIMIT.as_secs() {
+                            return Err(format!(
+                                "--sync-wait takes at most {} seconds (the session limit)",
+                                session::SESSION_LIMIT.as_secs()
+                            ));
+                        }
+                        sync_wait = Some(wait);
                     }
                     s if !s.starts_with("--") && vault.is_none() => vault = Some(vault_id(s)?),
                     other => return Err(format!("unknown argument {other:?}")),
@@ -357,6 +364,26 @@ mod tests {
                 sync_wait: Some(5)
             }
         ));
+    }
+
+    // F11: the whole `invite` session has at most 15 minutes; a longer wait is a usage error
+    // (and `Instant::now() + sync_wait` cannot overflow).
+    #[test]
+    fn sync_wait_above_the_session_limit_is_a_usage_error() {
+        assert!(matches!(
+            cmd("invite --sync-wait 900"),
+            Cmd::Invite {
+                sync_wait: Some(900),
+                ..
+            }
+        ));
+        for wait in ["901", &u64::MAX.to_string()] {
+            let err = parse(args(&format!("invite --sync-wait {wait}"))).unwrap_err();
+            assert_eq!(
+                err,
+                "--sync-wait takes at most 900 seconds (the session limit)"
+            );
+        }
     }
 
     #[test]

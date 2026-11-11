@@ -151,7 +151,8 @@ async fn tell(stream: &mut UnixStream, req: &Request) -> anyhow::Result<()> {
 }
 
 /// The start of `join` and `invite`: the master password (asked before the connection, so the
-/// service's idle close never meets a slow typist), the connection, `Unlock`.
+/// service's idle close never meets a slow typist), the connection, `Unlock`. `join` asks its
+/// invite code before this (design §4.4), so the node is not unlocked while the user fetches it.
 async fn open_session(paths: &Paths, prompt: &mut dyn Prompt) -> anyhow::Result<UnixStream> {
     paths.require_device()?;
     let password = prompt.secret("Master password of this node: ")?;
@@ -282,13 +283,15 @@ pub async fn invite(
 /// `join`: this node joins a vault of another device (design §4.4, §4.8). `Ok` once the vault
 /// is joined, with the first sync's outcome on stdout.
 pub async fn join(paths: &Paths, prompt: &mut dyn Prompt) -> anyhow::Result<()> {
-    let mut stream = open_session(paths, prompt).await?;
+    paths.require_device()?;
+    // Design §4.4: the code first, then the password (in `open_session`).
     let typed = prompt.secret("Invite code: ")?;
     // A pasted code may come with spaces around it.
     let join = Request::Join {
         code: HexSecret::encode(typed.trim()),
     };
     drop(typed);
+    let mut stream = open_session(paths, prompt).await?;
     tell(&mut stream, &join).await?;
     drop(join);
     let mut joined = false;

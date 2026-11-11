@@ -36,6 +36,17 @@ mod tests {
         assert_eq!(limit.maximum, Some(0));
     }
 
+    // F6: nothing else checks `PR_SET_DUMPABLE` (the macOS build of `check.sh` never compiles
+    // it); this runs on a Linux build.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protect_process_marks_the_process_not_dumpable() {
+        use rustix::process::{DumpableBehavior, dumpable_behavior};
+
+        protect_process().unwrap();
+        assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
+    }
+
     #[test]
     fn protect_process_sets_a_private_umask() {
         use rustix::fs::Mode;

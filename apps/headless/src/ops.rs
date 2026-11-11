@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use p2pass_core::{
     CoreEvent, Error, Invite, InviteTicket, JoinRequestId, Node, OwnVector, PeerId, Transport,
-    VaultId, covers,
+    TransportError, VaultId, covers,
 };
 use tokio::sync::broadcast::{
     self,
@@ -662,6 +662,12 @@ fn join_error(e: &Error) -> Reply {
             "the other device did not admit this device; create a new invite",
         ),
         Error::Schema(_) => failed("this is not an invite code"),
+        // The request went out on a direct path that then moved to a relay, or a direct-only
+        // join's path moved while it waited (design §4.8 step 1): the inviter may have burned
+        // the invite, and a new one may go through the relay with consent.
+        Error::Transport(TransportError::RelayOnly) => {
+            failed("the connection moved to a relay; create a new invite and try again")
+        }
         e => failed(format!("the join failed: {e}")),
     }
 }
@@ -1544,6 +1550,16 @@ mod tests {
         assert!(covers(&c.node.own_vector(vault).unwrap().marks, &target));
         c.stop().await;
         n.stop().await;
+    }
+
+    // F5: a direct join whose path moved to a relay (or whose request write failed after a
+    // direct connect) is a normal join failure since design §4.8: a new invite may work.
+    #[test]
+    fn a_relay_only_join_failure_asks_for_a_new_invite() {
+        assert_eq!(
+            join_error(&Error::Transport(TransportError::RelayOnly)),
+            failed("the connection moved to a relay; create a new invite and try again")
+        );
     }
 
     #[tokio::test]

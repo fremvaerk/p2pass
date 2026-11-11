@@ -353,8 +353,9 @@ fn restore_drill_without_the_original_device() {
     let mut events = a.core().events();
     let ticket = a.node.invite().create(vault).unwrap();
     let mut join = Proc::spawn("join", dir, &["join"]);
-    join.write(PASSWORD);
+    // The invite code first, then the password (design §4.4).
     join.write(&ticket.code);
+    join.write(PASSWORD);
     let (request, joiner_name, sas, relayed) = rt.block_on(join_confirm(&mut events));
     assert_eq!(joiner_name, "backup node");
     assert!(!relayed, "a direct join on loopback");

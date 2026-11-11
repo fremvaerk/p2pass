@@ -939,6 +939,11 @@ fn request(
             let Ok(vault) = VaultId::from_hex(&vault) else {
                 return Err(protocol("not a vault id"));
             };
+            // The session ends within its limit anyway; a longer wait is no request of the
+            // client (`invite --sync-wait` refuses it), and `Instant + wait` must not overflow.
+            if sync_wait > SESSION_LIMIT.as_secs() {
+                return Err(protocol("a sync wait above the session limit"));
+            }
             let node = shared.node.clone();
             start_op(session, |link| {
                 ops::invite(node, vault, Duration::from_secs(sync_wait), link)
@@ -1091,6 +1096,14 @@ mod tests {
 
     /// A wall time far from the small test times.
     const NOW: u64 = 1_000_000_000_000;
+
+    // F7 (ruling R8): the node's re-check interval must stay longer than the desktop's, or
+    // the node's vector fires first in an idle session and the desktop's never arrives (no
+    // `received_all_at` refresh, no restore proof).
+    #[test]
+    fn the_node_rechecks_later_than_the_desktop() {
+        assert!(NODE_RECHECK > NodeOptions::default().recheck_after);
+    }
 
     #[test]
     fn peer_uid_check_refuses_another_uid() {
