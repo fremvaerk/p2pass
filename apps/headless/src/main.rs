@@ -233,7 +233,7 @@ fn run_command(g: Global, cmd: Cmd) -> anyhow::Result<bool> {
             Ok(true)
         }
         Cmd::Run => {
-            let opts = ServiceOpts { net: net_opts(&g) };
+            let opts = ServiceOpts::new(net_opts(&g));
             block_on(service::run(&paths, opts))?;
             Ok(true)
         }

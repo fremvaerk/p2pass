@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tracing::{debug, info, warn};
 
-use crate::health_file::HealthFloors;
+use crate::health_file::{HealthFloors, not_ahead};
 use crate::init::default_name;
 use crate::paths::{Paths, core_config, load_device_name, lock_node};
 use crate::proto::{
@@ -43,6 +43,22 @@ pub struct NetOpts {
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceOpts {
     pub net: NetOpts,
+    /// A control connection with no complete request for this long is closed (default
+    /// [`IDLE_CLOSE`]).
+    pub idle_close: Duration,
+}
+
+/// The default of [`ServiceOpts::idle_close`].
+pub const IDLE_CLOSE: Duration = Duration::from_secs(60);
+
+impl ServiceOpts {
+    /// `net` with the default for everything else.
+    pub fn new(net: NetOpts) -> ServiceOpts {
+        ServiceOpts {
+            net,
+            idle_close: IDLE_CLOSE,
+        }
+    }
 }
 
 /// The node's re-check interval: longer than the desktop's 5 minutes, so the desktop's
@@ -52,8 +68,6 @@ pub const NODE_RECHECK: Duration = Duration::from_secs(6 * 60);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// How often the health floors are merged and, if they changed, saved (plan call P1).
 const HEALTH_SAVE_EVERY: Duration = Duration::from_secs(60);
-/// A control connection with no request for this long is closed.
-const IDLE_WAIT: Duration = Duration::from_secs(60);
 /// A reply that the client does not take within this time closes the connection.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 
@@ -64,6 +78,8 @@ struct Shared {
     device_name: String,
     /// The service's effective uid.
     me: u32,
+    /// `ServiceOpts::idle_close`.
+    idle_close: Duration,
 }
 
 /// Runs the service until SIGTERM or SIGINT.
@@ -87,6 +103,8 @@ pub async fn run(paths: &Paths, opts: ServiceOpts) -> anyhow::Result<()> {
 /// lock, the core (locked), the iroh endpoint, the node, the control socket. Stop (Review Focus
 /// 1): no new connection, the open ones end, the core locks, the node shuts down, the transport
 /// closes, the health floors are saved, the socket is removed, and the lock is released last.
+/// The node shutdown and the transport close are bounded each on its own (`stop_steps`); one
+/// that does not finish makes the result an error, after every later step ran.
 pub async fn run_until(
     paths: &Paths,
     opts: ServiceOpts,
@@ -112,7 +130,7 @@ pub async fn run_until(
     if core.lock_state() == LockState::NeedsSetup {
         return Err(paths.no_device());
     }
-    let floors = HealthFloors::load(&paths.health()).unwrap_or_else(|e| {
+    let floors = HealthFloors::load(&paths.health(), now_ms()).unwrap_or_else(|e| {
         warn!("{e:#}; the health times start empty");
         HealthFloors::default()
     });
@@ -143,6 +161,7 @@ pub async fn run_until(
         floors: Mutex::new(floors),
         device_name,
         me: rustix::process::geteuid().as_raw(),
+        idle_close: opts.idle_close,
     });
     let served = match bind_socket(paths) {
         Ok(listener) => {
@@ -153,14 +172,7 @@ pub async fn run_until(
     };
     // No session exists before Task 7: nothing to cancel. Locking a locked core does nothing.
     shared.node.core().lock();
-    let stopped = timeout(SHUTDOWN_WAIT, async {
-        shared.node.shutdown().await;
-        transport.close().await;
-    })
-    .await;
-    if stopped.is_err() {
-        warn!("the node did not stop within {SHUTDOWN_WAIT:?}");
-    }
+    let stopped = stop_steps(shared.node.shutdown(), transport.close(), SHUTDOWN_WAIT).await;
     save_floors(paths, &shared, true);
     if served.is_ok() {
         match std::fs::remove_file(paths.socket()) {
@@ -170,7 +182,36 @@ pub async fn run_until(
         }
     }
     info!("stopped");
-    served
+    // The lock is released when `_lock` drops, after this.
+    served.and(stopped)
+}
+
+/// The node shutdown, then the transport close, each bounded by `wait` on its own: the close
+/// runs also when the shutdown did not finish. A step that does not finish is logged, and the
+/// result is an error.
+async fn stop_steps(
+    node_shutdown: impl Future<Output = ()>,
+    transport_close: impl Future<Output = ()>,
+    wait: Duration,
+) -> anyhow::Result<()> {
+    let mut incomplete = Vec::new();
+    if timeout(wait, node_shutdown).await.is_err() {
+        incomplete.push(format!("the node did not stop within {wait:?}"));
+    }
+    if timeout(wait, transport_close).await.is_err() {
+        incomplete.push(format!("the transport did not close within {wait:?}"));
+    }
+    for step in &incomplete {
+        warn!("{step}");
+    }
+    if incomplete.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "shutdown did not complete: {}",
+            incomplete.join("; ")
+        ))
+    }
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -253,7 +294,13 @@ async fn serve(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            Some(joined) = conns.join_next(), if !conns.is_empty() => {
+                if let Err(e) = joined
+                    && e.is_panic()
+                {
+                    warn!("a control connection task panicked: {e}");
+                }
+            }
             _ = save.tick() => save_floors(paths, shared, false),
             event = events.recv(), if events_open => match event {
                 Ok(event) => log_event(&event),
@@ -294,9 +341,7 @@ fn save_floors(paths: &Paths, shared: &Shared, always: bool) {
         }
     };
     let mut floors = shared.floors.lock().unwrap_or_else(PoisonError::into_inner);
-    if (floors.merge(&health) || always)
-        && let Err(e) = floors.save(&paths.health())
-    {
+    if let Err(e) = floors.merge_and_save(&health, now_ms(), &paths.health(), always) {
         warn!("{e:#}");
     }
 }
@@ -317,7 +362,7 @@ async fn connection(mut stream: UnixStream, shared: Arc<Shared>) {
     }
     loop {
         // The error text never quotes the frame (`recv`), so it may be logged.
-        let req = match timeout(IDLE_WAIT, recv::<_, Request>(&mut stream)).await {
+        let req = match timeout(shared.idle_close, recv::<_, Request>(&mut stream)).await {
             Ok(Ok(Some(req))) => req,
             Ok(Ok(None)) => return,
             Ok(Err(e)) => {
@@ -404,6 +449,7 @@ fn status_report(shared: &Shared) -> p2pass_core::Result<StatusReport> {
         let record_count = core.vault().record_count(v.vault)?;
         vaults.push((v, own, record_count));
     }
+    let now = now_ms();
     let floors = shared.floors.lock().unwrap_or_else(PoisonError::into_inner);
     let vaults = vaults
         .into_iter()
@@ -417,14 +463,14 @@ fn status_report(shared: &Shared) -> p2pass_core::Result<StatusReport> {
             members: v
                 .members
                 .iter()
-                .map(|m| member_report(m, floors.get(v.vault, m.peer), &own))
+                .map(|m| member_report(m, floors.get(v.vault, m.peer), &own, now))
                 .collect(),
         })
         .collect();
     Ok(StatusReport {
         device_id: core.peer_id().to_hex(),
         device_name: shared.device_name.clone(),
-        now: now_ms(),
+        now,
         vaults,
     })
 }
@@ -440,7 +486,10 @@ fn member_report(
     m: &MemberHealth,
     floor: Option<u64>,
     own: &BTreeMap<PeerId, u64>,
+    now: u64,
 ) -> MemberReport {
+    // A floor far after now is from before a step back of the clock (`health_file`).
+    let floor = floor.filter(|at| not_ahead(*at, now));
     MemberReport {
         peer: m.peer.to_hex(),
         name: m.name.clone(),
@@ -470,6 +519,9 @@ mod tests {
 
     use super::*;
 
+    /// A wall time far from the small test times.
+    const NOW: u64 = 1_000_000_000_000;
+
     #[test]
     fn peer_uid_check_refuses_another_uid() {
         assert!(allowed(501, 501));
@@ -493,7 +545,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            member_report(&m, Some(200), &own),
+            member_report(&m, Some(200), &own, NOW),
             MemberReport {
                 peer: a.to_hex(),
                 name: Some("laptop".into()),
@@ -501,19 +553,25 @@ mod tests {
                 peer_has_all_at: Some(90),
             }
         );
-        assert_eq!(member_report(&m, Some(50), &own).received_all_at, Some(100));
-        assert_eq!(member_report(&m, None, &own).received_all_at, Some(100));
+        assert_eq!(
+            member_report(&m, Some(50), &own, NOW).received_all_at,
+            Some(100)
+        );
+        assert_eq!(
+            member_report(&m, None, &own, NOW).received_all_at,
+            Some(100)
+        );
         let never = MemberHealth {
             received_all_at: None,
             last_vector: None,
             ..m.clone()
         };
         assert_eq!(
-            member_report(&never, Some(50), &own).received_all_at,
+            member_report(&never, Some(50), &own, NOW).received_all_at,
             Some(50)
         );
-        assert_eq!(member_report(&never, None, &own).received_all_at, None);
-        assert_eq!(member_report(&never, None, &own).peer_has_all_at, None);
+        assert_eq!(member_report(&never, None, &own, NOW).received_all_at, None);
+        assert_eq!(member_report(&never, None, &own, NOW).peer_has_all_at, None);
         // A vector that lacks a record of this node.
         let behind = MemberHealth {
             last_vector: Some(PeerVector {
@@ -522,7 +580,63 @@ mod tests {
             }),
             ..m
         };
-        assert_eq!(member_report(&behind, None, &own).peer_has_all_at, None);
+        assert_eq!(
+            member_report(&behind, None, &own, NOW).peer_has_all_at,
+            None
+        );
+    }
+
+    #[test]
+    fn member_report_ignores_a_floor_far_after_now() {
+        use crate::health_file::AHEAD_LIMIT_MS;
+
+        let m = MemberHealth {
+            peer: PeerId([1; 32]),
+            name: None,
+            received_all_at: Some(100),
+            last_vector: None,
+        };
+        let own = BTreeMap::new();
+        // The node's clock stepped back after the floor was saved.
+        let ahead = NOW + AHEAD_LIMIT_MS + 1;
+        assert_eq!(
+            member_report(&m, Some(ahead), &own, NOW).received_all_at,
+            Some(100)
+        );
+        assert_eq!(
+            member_report(&m, Some(NOW + AHEAD_LIMIT_MS), &own, NOW).received_all_at,
+            Some(NOW + AHEAD_LIMIT_MS)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_step_that_hangs_still_closes_the_transport_and_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let wait = Duration::from_millis(50);
+        // The node shutdown never finishes: the transport close still runs.
+        let closed = AtomicBool::new(false);
+        let close = async {
+            closed.store(true, Ordering::SeqCst);
+        };
+        let err = stop_steps(std::future::pending(), close, wait)
+            .await
+            .unwrap_err();
+        assert!(closed.load(Ordering::SeqCst));
+        assert_eq!(
+            err.to_string(),
+            "shutdown did not complete: the node did not stop within 50ms"
+        );
+        // The transport close never finishes.
+        let err = stop_steps(async {}, std::future::pending(), wait)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "shutdown did not complete: the transport did not close within 50ms"
+        );
+        // Both finish.
+        stop_steps(async {}, async {}, wait).await.unwrap();
     }
 
     #[test]
@@ -577,8 +691,8 @@ mod service_tests {
     }
 
     /// A set-up device named "node" (as `init` leaves it, but with the fast test KDF: the service
-    /// never unlocks it) with a vault "Shared".
-    fn make_device(paths: &Paths) -> (PeerId, VaultId) {
+    /// never unlocks it), with no vault.
+    fn make_bare_device(paths: &Paths) -> Core {
         let core = Core::open(CoreConfig {
             db_path: paths.db(),
             keystore: KeyStore::file(paths.keys()).unwrap(),
@@ -588,20 +702,24 @@ mod service_tests {
         })
         .unwrap();
         core.setup("pw").unwrap();
-        let vault = core.vault().create("Shared").unwrap();
         save_device_name(paths, "node").unwrap();
+        core
+    }
+
+    /// [`make_bare_device`] with a vault "Shared".
+    fn make_device(paths: &Paths) -> (PeerId, VaultId) {
+        let core = make_bare_device(paths);
+        let vault = core.vault().create("Shared").unwrap();
         (core.peer_id(), vault)
     }
 
     fn opts() -> ServiceOpts {
-        ServiceOpts {
-            net: NetOpts {
-                relay: false,
-                mdns: false,
-                pkarr: false,
-                loopback: true,
-            },
-        }
+        ServiceOpts::new(NetOpts {
+            relay: false,
+            mdns: false,
+            pkarr: false,
+            loopback: true,
+        })
     }
 
     fn now_ms() -> u64 {
@@ -618,10 +736,14 @@ mod service_tests {
 
     /// Starts the service and waits (bounded) until its socket accepts.
     async fn start(paths: &Paths) -> Running {
+        start_with(paths, opts()).await
+    }
+
+    async fn start_with(paths: &Paths, opts: ServiceOpts) -> Running {
         let (stop, stopped) = oneshot::channel::<()>();
         let p = paths.clone();
         let task = tokio::spawn(async move {
-            run_until(&p, opts(), async {
+            run_until(&p, opts, async {
                 let _ = stopped.await;
             })
             .await
@@ -796,6 +918,45 @@ mod service_tests {
         ));
         // `status` prints the report and fails: the vault has no other member.
         assert!(!status::status(&paths, 24).await.unwrap());
+        svc.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_fails_on_a_node_without_a_vault() {
+        // Ruling R13: a node that holds no vault backs up nothing.
+        let (_tmp, paths) = temp_paths();
+        drop(make_bare_device(&paths));
+        let svc = start(&paths).await;
+        let mut s = client::connect(&paths).await.unwrap();
+        let Reply::Status(report) = ask(&mut s, Request::Status).await else {
+            panic!("not a status reply");
+        };
+        assert!(report.vaults.is_empty(), "{report:?}");
+        assert!(!status::status(&paths, 24).await.unwrap());
+        svc.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_connections_are_closed() {
+        let (_tmp, paths) = temp_paths();
+        make_device(&paths);
+        let mut opts = opts();
+        opts.idle_close = Duration::from_millis(300);
+        let svc = start_with(&paths, opts).await;
+        // A client that sends nothing.
+        let mut silent = UnixStream::connect(paths.socket()).await.unwrap();
+        // A client that stops inside a frame.
+        let mut partial = UnixStream::connect(paths.socket()).await.unwrap();
+        partial.write_all(&10u32.to_ne_bytes()).await.unwrap();
+        partial.write_all(b"{").await.unwrap();
+        assert_closed(&mut silent).await;
+        assert_closed(&mut partial).await;
+        // A client that asks in time is answered.
+        let mut s = client::connect(&paths).await.unwrap();
+        assert!(matches!(
+            ask(&mut s, Request::Status).await,
+            Reply::Status(_)
+        ));
         svc.stop().await.unwrap();
     }
 

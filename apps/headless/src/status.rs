@@ -4,16 +4,21 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 use crate::client;
+use crate::health_file::not_ahead;
 use crate::paths::Paths;
 use crate::proto::{Reply, Request, StatusReport};
 
 const HOUR_MS: u64 = 3_600_000;
 
-/// The `status` exit rule (design §4.4): a failure for a `Paused` vault, for a vault with a
-/// forked author, and for a vault where no other member has a `received_all_at` within
-/// `max_age_ms` of `report.now` (a vault with no other member included). One line per failure.
+/// The `status` exit rule (design §4.4): a failure for a node with no vault (ruling R13), for a
+/// `Paused` vault, for a vault with a forked author, and for a vault where no other member has a
+/// `received_all_at` within `max_age_ms` of `report.now` (a vault with no other member
+/// included). One line per failure.
 pub fn verdict(report: &StatusReport, max_age_ms: u64) -> Result<(), Vec<String>> {
     let mut failures = Vec::new();
+    if report.vaults.is_empty() {
+        failures.push("no vault to back up yet".to_owned());
+    }
     for v in &report.vaults {
         if v.status == "Paused" {
             failures.push(format!(
@@ -24,8 +29,10 @@ pub fn verdict(report: &StatusReport, max_age_ms: u64) -> Result<(), Vec<String>
         if v.forked {
             failures.push(format!("vault {}: a forked device was detected", v.vault));
         }
-        // A time after `now` (the other device's clock) counts as fresh.
-        let fresh = |at: u64| report.now.saturating_sub(at) <= max_age_ms;
+        // Every time comes from this node's clock. A little after `now` is clock noise; far
+        // after `now`, the clock stepped back, and the time proves nothing.
+        let fresh =
+            |at: u64| not_ahead(at, report.now) && report.now.saturating_sub(at) <= max_age_ms;
         if v.members.is_empty() {
             failures.push(format!("vault {}: no other member device", v.vault));
         } else if !v
@@ -116,8 +123,8 @@ pub fn render(report: &StatusReport) -> String {
 /// Asks the service for its report (10 s at most), prints it on stdout and each failure of
 /// [`verdict`] on stderr. True when there is no failure.
 pub async fn status(paths: &Paths, max_age_hours: u64) -> anyhow::Result<bool> {
-    let mut stream = client::connect(paths).await?;
-    let report = match client::ask(&mut stream, &Request::Status).await? {
+    // One 10 s deadline for the connect and the answer (design §4.4 `status`).
+    let report = match client::request(paths, &Request::Status).await? {
         Some(Reply::Status(report)) => report,
         None => {
             eprintln!("p2pass-headless: the service does not answer");
@@ -189,10 +196,31 @@ mod tests {
                 false,
                 vec![member(None), member(Some(NOW - 24 * HOUR)), member(Some(1))],
             ),
-            // A time after `now` (another clock) counts as fresh.
-            vault(3, "Syncing", false, vec![member(Some(NOW + HOUR))]),
+            // Every time comes from this node's clock; a few minutes after `now` is clock
+            // noise and still counts.
+            vault(3, "Syncing", false, vec![member(Some(NOW + 5 * 60_000))]),
         ]);
         assert_eq!(verdict(&r, 24 * HOUR), Ok(()));
+    }
+
+    #[test]
+    fn verdict_fails_when_there_is_no_vault() {
+        let lines = failures(&report(vec![]));
+        assert_eq!(lines, ["no vault to back up yet"]);
+    }
+
+    #[test]
+    fn verdict_treats_a_time_far_after_now_as_not_fresh() {
+        // The node's clock stepped back: such a time proves nothing about the last sync.
+        let r = report(vec![vault(
+            1,
+            "InSync",
+            false,
+            vec![member(Some(NOW + 5 * 60_000 + 1))],
+        )]);
+        let lines = failures(&r);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("24 hours"), "{lines:?}");
     }
 
     #[test]

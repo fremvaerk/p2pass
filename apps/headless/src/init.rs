@@ -50,8 +50,13 @@ pub fn init(
         bail!("the master password is empty");
     }
     core.setup(&password)?;
-    // The core does not store its own name; `run` reads it from here.
-    save_device_name(paths, &name)?;
+    // The core does not store its own name; `run` reads it from here (ruling R12).
+    save_device_name(paths, &name).with_context(|| {
+        format!(
+            "the device is set up, but its name was not kept; `run` will use the default name {:?}",
+            default_name()
+        )
+    })?;
     let id = core.peer_id();
     println!("device {}", id.to_hex());
     Ok(id)
@@ -122,6 +127,25 @@ mod tests {
             crate::paths::load_device_name(&paths).unwrap(),
             Some(default_name())
         );
+    }
+
+    #[test]
+    fn init_says_run_uses_the_default_name_when_the_name_is_not_kept() {
+        let (_tmp, paths) = temp_paths();
+        // A directory in the way makes the rename of the name file fail after the setup.
+        std::fs::create_dir(paths.device_name()).unwrap();
+        let err = init(&paths, Some("node".into()), &mut scripted("pw-1", "pw-1")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&format!(
+                "`run` will use the default name {:?}",
+                default_name()
+            )),
+            "{text}"
+        );
+        // The device itself is set up.
+        let core = Core::open(core_config(&paths, "x".into()).unwrap()).unwrap();
+        assert_eq!(core.lock_state(), LockState::Locked);
     }
 
     #[test]

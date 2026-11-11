@@ -70,9 +70,10 @@ pub fn load_device_name(paths: &Paths) -> anyhow::Result<Option<String>> {
     let Some(bytes) = read_private(&path, NAME_FILE_LIMIT)? else {
         return Ok(None);
     };
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| anyhow::anyhow!("{} is not UTF-8", path.display()))
+    let name =
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{} is not UTF-8", path.display()))?;
+    // A file edited by hand often ends with a line break.
+    Ok(Some(name.trim_end().to_owned()))
 }
 
 /// A temp file name that no earlier run left behind: `RandomState` keys are random per process
@@ -84,7 +85,9 @@ fn temp_suffix() -> u64 {
 
 /// Writes `bytes` to `path` with mode 0600: a new temp file in the same directory (created
 /// exclusively, so it never follows a symlink), `fsync`, a rename onto `path`, then an `fsync`
-/// of the directory. On an error the temp file is removed and `path` is unchanged.
+/// of the directory. On an error before the rename the temp file is removed and `path` is
+/// unchanged. An error from the directory `fsync` comes after the rename: `path` then holds the
+/// new bytes, but the rename may not survive a power loss.
 pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -117,11 +120,10 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&temp);
         return Err(e).with_context(|| format!("write {}", path.display()));
     }
-    // The rename is durable once the directory is synced; a failure here leaves a valid file.
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    // The rename is durable once the directory is synced.
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("sync {} after the rename", dir.display()))
 }
 
 /// Reads `path` without following a symlink, at most `limit` bytes; `None` when it is missing.
@@ -328,6 +330,9 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+        // A file edited by hand ends with a line break; the name does not.
+        write_private(&paths.device_name(), b"box\n").unwrap();
+        assert_eq!(load_device_name(&paths).unwrap().as_deref(), Some("box"));
     }
 
     #[test]

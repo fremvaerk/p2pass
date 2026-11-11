@@ -1,10 +1,15 @@
-//! Process protection (design §4.4): no core dump, no ptrace or memory read by the same user.
+//! Process protection (design §4.4): no core dump, no ptrace or memory read by the same user,
+//! and no file, directory or socket that others can read for even a moment.
 
 use anyhow::Context;
-use rustix::process::{Resource, Rlimit, setrlimit};
+use rustix::fs::Mode;
+use rustix::process::{Resource, Rlimit, setrlimit, umask};
 
-/// Sets the core dump limit to 0 and, on Linux, marks the process not dumpable. Call it first.
+/// Sets the umask to 0o077 (every file, directory and socket this process creates is private to
+/// its user from the first moment; the explicit `chmod`s stay), the core dump limit to 0, and, on
+/// Linux, marks the process not dumpable. Call it first, before any thread starts.
 pub fn protect_process() -> anyhow::Result<()> {
+    umask(Mode::from_raw_mode(0o077));
     setrlimit(
         Resource::Core,
         Rlimit {
@@ -29,5 +34,17 @@ mod tests {
         let limit = rustix::process::getrlimit(Resource::Core);
         assert_eq!(limit.current, Some(0));
         assert_eq!(limit.maximum, Some(0));
+    }
+
+    #[test]
+    fn protect_process_sets_a_private_umask() {
+        use rustix::fs::Mode;
+        use rustix::process::umask;
+
+        protect_process().unwrap();
+        // umask can only be read by setting it: set the expected value and put back what was read.
+        let seen = umask(Mode::from_raw_mode(0o077));
+        umask(seen);
+        assert_eq!(seen.as_raw_mode() & 0o777, 0o077);
     }
 }
