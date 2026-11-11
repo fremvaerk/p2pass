@@ -16,19 +16,32 @@ cargo test -p p2pass-desktop --lib --features measure-first-frame first_frame
 cargo clippy -p p2pass-headless --all-targets --features test-seams -- -D warnings
 cargo test -p p2pass-headless --features test-seams
 
-# p2pass-headless never enables a test feature or its own test seams in a normal build.
-headless_tree=$(cargo tree -p p2pass-headless -e features --edges normal)
-grep -E 'test-keystore|mem-transport|testutil|test-support|dev-node|test-seams' <<<"$headless_tree" \
+# p2pass-headless never enables a test feature or its own test seams in a normal build. The
+# resolved features of each package are read with `--format '{p} {f}'` (the `-e features` edge
+# kind prints no feature nodes together with `--edges normal`, so a grep on it never matches).
+# The tree is read first, so a `cargo tree` failure stops the script. The self-check reads the
+# tree again with `--features test-seams` and needs the grep to match: a guard that cannot see
+# features fails the script.
+headless_forbidden='test-keystore|mem-transport|testutil|test-support|dev-node|test-seams'
+headless_tree=$(cargo tree -p p2pass-headless --edges normal --format '{p} {f}')
+grep -E "$headless_forbidden" <<<"$headless_tree" \
     && { echo "check: p2pass-headless enables a test feature in a normal build" >&2; exit 1; } || true
+headless_probe=$(cargo tree -p p2pass-headless --edges normal --format '{p} {f}' --features test-seams)
+grep -qE "$headless_forbidden" <<<"$headless_probe" \
+    || { echo "check: the feature guard of p2pass-headless cannot see features" >&2; exit 1; }
 
 # p2pass-desktop never enables the core test features (R6) or its own test seams (R183) in a
 # non-test build. The tree is read first, so a `cargo tree` failure stops the script instead of
 # passing the guard.
-desktop_tree=$(cargo tree -p p2pass-desktop -e features --edges normal)
+desktop_tree=$(cargo tree -p p2pass-desktop --edges normal --format '{p} {f}')
 grep -E 'test-keystore|mem-transport|testutil' <<<"$desktop_tree" \
     && { echo "check: p2pass-desktop enables a core test feature in a normal build" >&2; exit 1; } || true
 grep -E 'test-seams' <<<"$desktop_tree" \
     && { echo "check: p2pass-desktop enables its test seams in a normal build" >&2; exit 1; } || true
+# Self-check: with its test seams on, the desktop tree must show them.
+desktop_probe=$(cargo tree -p p2pass-desktop --edges normal --format '{p} {f}' --features test-seams)
+grep -qE 'test-seams' <<<"$desktop_probe" \
+    || { echo "check: the feature guard of p2pass-desktop cannot see features" >&2; exit 1; }
 
 # The core allowlist of the desktop (§3; plan 1D "Core and net-iroh API as built").
 [[ -f apps/desktop/src/core_api.rs ]] \

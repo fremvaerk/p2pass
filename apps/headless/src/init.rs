@@ -116,6 +116,14 @@ mod tests {
     }
 
     #[test]
+    fn init_refuses_a_dir_with_a_wrong_mode_and_creates_no_file() {
+        let (tmp, paths) = temp_paths();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(init(&paths, None, &mut scripted("pw-1", "pw-1")).is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn init_refuses_a_password_mismatch() {
         let (_tmp, paths) = temp_paths();
         let err = init(&paths, None, &mut scripted("pw-1", "pw-2")).unwrap_err();
@@ -127,11 +135,14 @@ mod tests {
     #[test]
     fn init_refuses_a_dir_that_has_a_device() {
         let (_tmp, paths) = temp_paths();
-        init(&paths, None, &mut scripted("pw-1", "pw-1")).unwrap();
+        let first = init(&paths, None, &mut scripted("pw-1", "pw-1")).unwrap();
         let err = init(&paths, None, &mut scripted("pw-2", "pw-2")).unwrap_err();
         assert!(err.to_string().contains("already has a device"), "{err}");
         let core = Core::open(core_config(&paths, "x".into()).unwrap()).unwrap();
         assert_eq!(core.lock_state(), LockState::Locked);
+        assert!(core.unlock("pw-2").is_err());
+        core.unlock("pw-1").unwrap();
+        assert_eq!(core.peer_id(), first);
     }
 
     #[test]
