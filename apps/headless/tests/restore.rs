@@ -369,15 +369,20 @@ fn restore_drill_without_the_original_device() {
     assert_eq!(join.out_line("synced"), "synced");
     join.wait_success();
 
-    // Two more logins, and the node has every one of them.
+    // Two more logins, and the node has every one of them: first the node holds as many
+    // records of the vault as A (a re-check vector that A sent before its last saves can give
+    // a fresh `received_all_at` without them), then a `received_all_at` after the saves.
     a.save(vault, "forum");
     a.save(vault, "phone");
     let last_save = now_ms();
     let a_id = a.core().peer_id().to_hex();
+    let a_records = a.core().vault().record_count(vault).unwrap();
     let deadline = Instant::now() + STEP;
     loop {
         let status = status_json(dir);
-        if received_all_at(&status, &a_id).is_some_and(|at| at >= last_save) {
+        if status["vaults"][0]["record_count"].as_u64() == Some(a_records)
+            && received_all_at(&status, &a_id).is_some_and(|at| at >= last_save)
+        {
             break;
         }
         assert!(

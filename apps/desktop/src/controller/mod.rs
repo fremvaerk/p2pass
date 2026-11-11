@@ -815,6 +815,7 @@ impl<T: Transport> AppController<T> {
                 vault_name,
                 sas,
                 relayed,
+                ..
             } => self.on_join_confirm(Modal::JoinConfirm {
                 request,
                 device_name,

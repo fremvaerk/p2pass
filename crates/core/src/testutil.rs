@@ -244,6 +244,19 @@ pub fn insert_foreign_record(core: &Core, vault: VaultId, record: &Record) {
     assert_eq!(report.stored, 1, "the foreign record is new");
 }
 
+/// `ingest_records` of `record` as if it arrived from another device; the number of records
+/// stored, or the ingest error (`Error::Forked` for a second record under one seq, after the
+/// fork mark committed).
+pub fn try_insert_foreign_record(
+    core: &Core,
+    vault: VaultId,
+    record: &Record,
+) -> crate::Result<usize> {
+    Ok(core
+        .ingest_records(vault, vec![record.clone()], false)?
+        .stored)
+}
+
 /// The master password of the cores `paired_cores` returns.
 pub const PAIRED_PASSWORD: &str = "paired password";
 

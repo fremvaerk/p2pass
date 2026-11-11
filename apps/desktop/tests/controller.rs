@@ -949,6 +949,8 @@ fn handle_event_rules() {
         vault_name: "Work".into(),
         sas: Sas(111_222),
         relayed: false,
+        vault: VaultId([7; 32]),
+        peer: PeerId([8; 32]),
     };
     // R91: each new request asks for attention.
     assert_eq!(c.handle_event(join(1)), [Followup::Attention]);
@@ -7394,6 +7396,8 @@ fn join_confirm_vm_has_the_relay_line_only_when_relayed() {
             vault_name: "Work".into(),
             sas: Sas(123_456),
             relayed,
+            vault: VaultId([7; 32]),
+            peer: PeerId([8; 32]),
         });
         drop(followups);
         let vm = rig.guard(d).join_confirm_vm().expect("the dialog");
@@ -7565,6 +7569,8 @@ fn quit_drops_join_requests() {
         vault_name: "Work".into(),
         sas: Sas(111_222),
         relayed: false,
+        vault: VaultId([7; 32]),
+        peer: PeerId([8; 32]),
     };
     let vault = VaultId::random();
     c.ui.modals.push_back(Modal::Confirm {
@@ -7597,6 +7603,8 @@ fn attention_once_per_new_request() {
             vault_name: "Work".into(),
             sas: Sas(1),
             relayed: false,
+            vault: VaultId([7; 32]),
+            peer: PeerId([8; 32]),
         },
         CoreEvent::JoinConfirmClosed {
             request: JoinRequestId(1),
@@ -7607,6 +7615,8 @@ fn attention_once_per_new_request() {
             vault_name: "Work".into(),
             sas: Sas(2),
             relayed: false,
+            vault: VaultId([7; 32]),
+            peer: PeerId([8; 32]),
         },
         CoreEvent::VaultsChanged,
     ]
@@ -7637,6 +7647,8 @@ fn allow_waits_after_a_new_front_request() {
         vault_name: "Work".into(),
         sas: Sas(111_222),
         relayed: false,
+        vault: VaultId([7; 32]),
+        peer: PeerId([8; 32]),
     };
     let ms = Duration::from_millis;
     for n in 1..=3 {
@@ -7707,6 +7719,8 @@ fn a_request_closes_only_its_own_invite_sheet() {
         vault_name: vault.into(),
         sas: Sas(111_222),
         relayed: false,
+        vault: VaultId([7; 32]),
+        peer: PeerId([8; 32]),
     };
     let closed = |n: u64| CoreEvent::JoinConfirmClosed {
         request: JoinRequestId(n),
@@ -7775,6 +7789,8 @@ fn prompts_go_behind_join_requests() {
         vault_name: "Work".into(),
         sas: Sas(111_222),
         relayed: false,
+        vault: VaultId([7; 32]),
+        peer: PeerId([8; 32]),
     });
     drop(followups);
     c.leave_vault_prompt(work);

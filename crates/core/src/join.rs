@@ -13,9 +13,10 @@
 //!    passed deadline, a locked core (the table alone is not trusted: its lock burn runs in a
 //!    task) or a wrong proof (`crypto::verify_hmac256`, constant time) → reject. A relayed
 //!    stream is not refused here, whatever the vault's relay toggle says (§4.8 step 3).
-//! 2. `CoreEvent::JoinConfirm` with the code and `relayed` (the path of the stream now); wait
-//!    at most 2 minutes for `InviteApi::confirm`, racing the lock watch and the end of the
-//!    stream. "No", the timeout, a lock or the end → `CoreEvent::JoinConfirmClosed` and reject.
+//! 2. `CoreEvent::JoinConfirm` with the vault, the joiner's peer id, the code and `relayed`
+//!    (the path of the stream now); wait at most 2 minutes for `InviteApi::confirm`, racing the
+//!    lock watch and the end of the stream (a lock since the claim wins over an answer that is
+//!    ready at the same time). "No", the timeout, a lock or the end → `CoreEvent::JoinConfirmClosed` and reject.
 //!    A dialog that opened direct (`relayed == false`) consents to a direct join only: the
 //!    handler reads the path every `PATH_POLL` during the dialog, and a relayed path ends the
 //!    join as a "no" does. A dialog that opened relayed stays relayed.
@@ -239,6 +240,8 @@ pub(crate) async fn handle_join_request(
     let relayed = stream.path() == PathKind::Relayed;
     core.broadcast(CoreEvent::JoinConfirm {
         request,
+        vault: req.vault,
+        peer,
         device_name: req.device_name.clone(),
         vault_name: claim.vault_name.clone(),
         sas: claim.sas,
@@ -249,12 +252,15 @@ pub(crate) async fn handle_join_request(
     let mut probe = [0u8; 1];
     let allowed = loop {
         tokio::select! {
-            answer = &mut answer => break matches!(answer, Ok(Ok(true))),
+            // A lock since the claim wins over an answer that is ready at the same time, also
+            // after a new unlock: the dialog belongs to the session that the lock ended.
+            biased;
             _ = lock_rx.changed() => break false,
             // The joiner sends nothing before the answer: a byte, the end of the stream or an
             // error ends the join. (`read` is cancel safe: no byte is lost when another arm
             // wins.)
             _ = stream.read(&mut probe) => break false,
+            answer = &mut answer => break matches!(answer, Ok(Ok(true))),
             // A dialog without the relay line consents to a direct join only: a relayed path
             // ends it like a "no".
             () = tokio::time::sleep(PATH_POLL), if !relayed => {
@@ -913,6 +919,8 @@ mod tests {
 
     struct Confirm {
         request: JoinRequestId,
+        vault: VaultId,
+        peer: PeerId,
         device_name: String,
         vault_name: String,
         sas: Sas,
@@ -923,12 +931,16 @@ mod tests {
         match bounded("JoinConfirm", next_event(events, is_confirm)).await {
             CoreEvent::JoinConfirm {
                 request,
+                vault,
+                peer,
                 device_name,
                 vault_name,
                 sas,
                 relayed,
             } => Confirm {
                 request,
+                vault,
+                peer,
                 device_name,
                 vault_name,
                 sas,
@@ -1026,6 +1038,9 @@ mod tests {
         assert_eq!(c.sas, js.sas(), "both screens show one code");
         assert_eq!(c.device_name, "test device");
         assert_eq!(c.vault_name, "Shared");
+        // R15: the vault by id, and the joiner as the transport authenticated it.
+        assert_eq!(c.vault, p.vault);
+        assert_eq!(c.peer, p.b_id());
         p.a.invite().confirm(c.request, true);
         assert_eq!(bounded("finish", js.finish()).await.unwrap(), p.vault);
         // B holds the vault, by name, with both members; A lists B under its device name.
@@ -1259,6 +1274,80 @@ mod tests {
         assert_eq!(read_to_end(&mut dial).await, rejected_frame());
         assert_eq!(invites.len(), 0, "burned");
         assert!(!seen(&mut events, is_confirm));
+    }
+
+    /// A lock since the claim wins over an "allow" that is ready at the same time, also when
+    /// the core is unlocked again before the handler runs (a dialog of an earlier session, a
+    /// new session now): the handler rejects. No node here, so no task burns anything.
+    #[tokio::test]
+    async fn a_lock_since_the_claim_wins_over_a_ready_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = set_up(dir.path());
+        let vault = a.vault().create("Shared").unwrap();
+        let invites = std::sync::Arc::new(Invites::default());
+        let confirms = std::sync::Arc::new(Confirms::default());
+        let net = MemNetwork::new();
+        let joiner = PeerId([0x56; 32]);
+        let inviter = net.transport(a.peer_id());
+        let mut events = a.events();
+        // An unbiased `select!` picks a ready arm at random: 12 rounds pass by chance only
+        // 1 time in 4096.
+        for round in 0..12u8 {
+            let secret = [round + 1; 32];
+            invites
+                .add(vault, &secret, Instant::now() + Duration::from_secs(600))
+                .unwrap();
+            let mut dial = net
+                .transport(joiner)
+                .connect(a.peer_id(), None, PathPolicy::DirectOnly)
+                .await
+                .unwrap();
+            let (from, accepted) = inviter.accept().await.unwrap();
+            assert_eq!(from, joiner);
+            let req = Request {
+                vault,
+                proof: proof(&secret, a.peer_id(), joiner),
+                enc_key: fresh_enc_key(),
+                device_name: "raw joiner".into(),
+            };
+            // A task on this (current-thread) runtime: it runs only while the test awaits.
+            let handler = tokio::spawn({
+                let (a, invites, confirms) = (a.clone(), invites.clone(), confirms.clone());
+                async move {
+                    handle_join_request(&a, &invites, &confirms, joiner, accepted, req).await;
+                }
+            });
+            let request = loop {
+                if let CoreEvent::JoinConfirm { request, .. } =
+                    bounded("the dialog", next_event(&mut events, is_confirm)).await
+                {
+                    break request;
+                }
+            };
+            // The handler waits in its dialog. A lock, a new unlock and the "allow" are all
+            // ready when it runs again.
+            a.lock();
+            a.unlock(PAIRED_PASSWORD).unwrap();
+            confirms.answer(request, true);
+            // The first answer frame: `JoinRejected`, not `JoinAccepted`.
+            let mut len = [0u8; 4];
+            bounded("the answer", dial.read_exact(&mut len))
+                .await
+                .unwrap();
+            let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+            bounded("the answer", dial.read_exact(&mut body))
+                .await
+                .unwrap();
+            let frame = [&len[..], &body].concat();
+            assert!(
+                frame == rejected_frame(),
+                "round {round}: the allow won over the lock (a {}-byte answer, not JoinRejected)",
+                frame.len()
+            );
+            drop(dial);
+            bounded("the handler ends", handler).await.unwrap();
+            assert_eq!(member_rows(&a, vault, joiner), 0, "round {round}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

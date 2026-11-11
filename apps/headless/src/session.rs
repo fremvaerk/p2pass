@@ -13,10 +13,11 @@
 //! Rules 2 to 4 (which requests a session takes, the confirm of a named request, the watch on
 //! the stream and the deadline) live in the connection task (`service.rs`) and in `ops.rs`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use p2pass_core::{Core, Node, Transport};
+use p2pass_core::{Core, Error, Node, Transport};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -38,6 +39,12 @@ pub struct Slot {
     core: Core,
     /// The connection that holds the slot.
     held: Mutex<Option<ConnId>>,
+    /// The service stops: an unlock that has not begun does not begin, and one that ends now
+    /// is locked again at once (finding K3).
+    closing: AtomicBool,
+    /// Test seam: the unlock thread sleeps this long before and after `Core::unlock`.
+    #[cfg(test)]
+    unlock_delays: Mutex<(Duration, Duration)>,
 }
 
 impl Slot {
@@ -45,7 +52,28 @@ impl Slot {
         Arc::new(Slot {
             core,
             held: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            #[cfg(test)]
+            unlock_delays: Mutex::new((Duration::ZERO, Duration::ZERO)),
         })
+    }
+
+    /// The service stops: no unlock takes effect from now on. Call it before the sessions are
+    /// cancelled and before the last lock.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn set_unlock_delays(&self, before: Duration, after: Duration) {
+        *self
+            .unlock_delays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (before, after);
     }
 
     /// The slot for `conn`, or `None` while another connection holds it (reply `Busy`).
@@ -126,10 +154,33 @@ impl Reservation {
     }
 
     /// Starts `Core::unlock(password)` on a blocking thread (Argon2 takes long). The password is
-    /// zeroized when the unlock returns.
+    /// zeroized when the unlock returns. After `Slot::close`, the thread does not unlock
+    /// (`Error::Locked`), also when it starts late; an unlock that ends after the close is
+    /// locked again at once and returns `Error::Locked`.
     pub fn start_unlock(&mut self, password: Zeroizing<String>) {
-        let core = self.slot.core.clone();
-        self.unlock = Some(tokio::task::spawn_blocking(move || core.unlock(&password)));
+        let slot = Arc::clone(&self.slot);
+        #[cfg(test)]
+        let (before, after) = *self
+            .slot
+            .unlock_delays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.unlock = Some(tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            std::thread::sleep(before);
+            if slot.is_closing() {
+                return Err(Error::Locked);
+            }
+            let unlocked = slot.core.unlock(&password);
+            #[cfg(test)]
+            std::thread::sleep(after);
+            // A close before the unlock returned: the stop sequence may have locked already.
+            if unlocked.is_ok() && slot.is_closing() {
+                slot.core.lock();
+                return Err(Error::Locked);
+            }
+            unlocked
+        }));
     }
 
     /// The signal that ends the operation, for `ops::link`.
@@ -272,6 +323,49 @@ mod tests {
         assert_eq!(node.core().lock_state(), LockState::Locked);
         assert!(!slot.is_held());
         assert!(slot.try_reserve(2).is_some());
+        node.shutdown().await;
+    }
+
+    // K3: an unlock thread that starts after the service began to stop does not unlock.
+    #[tokio::test]
+    async fn an_unlock_that_starts_after_close_does_not_unlock() {
+        let (_dir, node) = node();
+        let slot = Slot::new(node.core().clone());
+        slot.set_unlock_delays(Duration::from_millis(300), Duration::ZERO);
+        let mut r = slot.try_reserve(1).unwrap();
+        r.start_unlock(Zeroizing::new(PAIRED_PASSWORD.into()));
+        slot.close();
+        let finished = r.finished().await;
+        assert!(
+            matches!(finished, Finished::Unlock(Some(Err(Error::Locked)))),
+            "the unlock went on after close"
+        );
+        assert_eq!(node.core().lock_state(), LockState::Locked);
+        r.release(&node).await;
+        node.shutdown().await;
+    }
+
+    // K3: an unlock that returns after the service began to stop is locked again at once.
+    #[tokio::test]
+    async fn an_unlock_that_ends_after_close_locks_again() {
+        let (_dir, node) = node();
+        let slot = Slot::new(node.core().clone());
+        slot.set_unlock_delays(Duration::ZERO, Duration::from_millis(500));
+        let mut r = slot.try_reserve(1).unwrap();
+        r.start_unlock(Zeroizing::new(PAIRED_PASSWORD.into()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while node.core().lock_state() != LockState::Unlocked {
+            assert!(tokio::time::Instant::now() < deadline, "no unlock");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        slot.close();
+        let finished = r.finished().await;
+        assert!(
+            matches!(finished, Finished::Unlock(Some(Err(Error::Locked)))),
+            "the unlock stood after close"
+        );
+        assert_eq!(node.core().lock_state(), LockState::Locked);
+        r.release(&node).await;
         node.shutdown().await;
     }
 

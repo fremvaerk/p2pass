@@ -323,6 +323,8 @@ async fn two_cores_pair_and_converge() {
     assert_eq!(join.vault_id(), vault);
     let CoreEvent::JoinConfirm {
         request,
+        vault: confirm_vault,
+        peer,
         device_name,
         vault_name,
         sas,
@@ -334,6 +336,8 @@ async fn two_cores_pair_and_converge() {
     assert_eq!(sas, join.sas(), "both screens show one code");
     assert_eq!(device_name, "B device");
     assert_eq!(vault_name, "Shared");
+    assert_eq!(confirm_vault, vault);
+    assert_eq!(peer, pb, "the joiner as the transport authenticated it");
     assert!(!relayed, "a direct join");
     na.invite().confirm(request, true);
     assert_eq!(

@@ -434,6 +434,8 @@ async fn serve(
     // Review Focus 1: each connection ends its session first: it cancels the operation, waits
     // for it and locks the core (rule 5). Only a connection that does not end in time is
     // aborted; its reservation then locks the core as it drops.
+    // K3: no unlock takes effect from now on, also one whose thread starts late.
+    shared.slot.close();
     stop.send_replace(true);
     let ended = timeout(SESSIONS_WAIT, async {
         while let Some(joined) = conns.join_next().await {

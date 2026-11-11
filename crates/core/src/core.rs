@@ -111,8 +111,13 @@ pub enum CoreEvent {
     /// turns on relayed sync for this vault on this device." Allow turns the toggle on. A
     /// dialog with `relayed == false` allows a direct join only: if the path moves to a relay,
     /// core declines the join and sends `JoinConfirmClosed`.
+    ///
+    /// `vault` is the vault of the invite, and `peer` the joining device as the transport
+    /// authenticated it: after an "allow" that admits it, `peer` is the new member.
     JoinConfirm {
         request: JoinRequestId,
+        vault: VaultId,
+        peer: PeerId,
         device_name: String,
         vault_name: String,
         sas: Sas,
