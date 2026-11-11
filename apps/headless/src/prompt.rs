@@ -30,7 +30,7 @@ fn is_yes(answer: &str) -> bool {
 const LINE_LIMIT: usize = 1024;
 
 /// Reads one answer byte by byte (no buffer keeps a secret behind). `0x03` (Ctrl-C, which arrives
-/// as a byte while `ISIG` is off) cancels. `0x7f` and `0x08` delete the last character. `\n` or
+/// as a byte while `ISIG` is off) cancels, and so does Ctrl-D at an empty line. `0x7f` and `0x08` delete the last character. `\n` or
 /// `\r` ends the line.
 fn read_answer<R: Read>(input: &mut R) -> anyhow::Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(LINE_LIMIT));
@@ -45,6 +45,14 @@ fn read_answer<R: Read>(input: &mut R) -> anyhow::Result<Zeroizing<String>> {
         match byte[0] {
             b'\n' | b'\r' => break,
             0x03 => bail!("cancelled"),
+            // Ctrl-D: the end of input at an empty line, nothing otherwise.
+            0x04 if bytes.is_empty() => bail!("cancelled"),
+            0x04 => {}
+            // Ctrl-U: clear the line, and zeroize what it removes.
+            0x15 => {
+                bytes.fill(0);
+                bytes.clear();
+            }
             0x7f | 0x08 => {
                 // Remove one whole UTF-8 character.
                 while let Some(last) = bytes.pop() {
@@ -53,6 +61,8 @@ fn read_answer<R: Read>(input: &mut R) -> anyhow::Result<Zeroizing<String>> {
                     }
                 }
             }
+            // No other control byte enters an answer.
+            0x00..=0x1f => {}
             b => {
                 if bytes.len() == LINE_LIMIT {
                     bail!("input too long");
@@ -239,6 +249,18 @@ mod tests {
         assert_eq!(*answer(b"abx\x7fc\n").unwrap(), "abc");
         assert_eq!(*answer("a\u{e9}\x7fb\n".as_bytes()).unwrap(), "ab");
         assert_eq!(*answer(b"\x7f\x08a\n").unwrap(), "a");
+    }
+
+    #[test]
+    fn ctrl_d_on_an_empty_line_cancels_and_is_ignored_otherwise() {
+        assert_eq!(answer(b"\x04").unwrap_err().to_string(), "cancelled");
+        assert_eq!(*answer(b"ab\x04c\n").unwrap(), "abc");
+    }
+
+    #[test]
+    fn ctrl_u_clears_the_line_and_other_control_bytes_are_ignored() {
+        assert_eq!(*answer(b"abc\x15xy\n").unwrap(), "xy");
+        assert_eq!(*answer(b"a\x01\x09\x1bb\n").unwrap(), "ab");
     }
 
     #[test]

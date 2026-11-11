@@ -101,7 +101,7 @@ pub fn lock_node(paths: &Paths) -> anyhow::Result<File> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
 
@@ -143,9 +143,16 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let start = Instant::now();
-        assert!(lock_node(&paths).is_err());
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // A blocking open would hang this thread, so wait for it with a deadline. A stuck thread
+        // leaks in a failing test, which is acceptable.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(lock_node(&paths).is_err());
+        });
+        let refused = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lock_node blocked on a FIFO");
+        assert!(refused);
     }
 
     #[test]
