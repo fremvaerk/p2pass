@@ -217,12 +217,21 @@ Expected: the service starts without a person (`systemctl status`), the edit rea
 During and after H2 and H5:
 
 1. Search for the real strings without putting them in argv or history. Use bash, and a shell
-   whose history does not record the `read` input (type them at the `read` prompt, not in a
-   command). For each of the master password and the invite code:
-   `read -rs P; sudo journalctl -u p2pass-headless --no-pager | grep -cFf <(printf '%s\n' "$P"); unset P`
-   (`-F` is a fixed string; the string goes through a file descriptor, not argv). The count must be 0.
-2. Search the shell history the same way (`grep -cFf <(printf '%s\n' "$P") ~/.bash_history`), and
-   read `ps aux | grep p2pass` during `invite`.
+   whose history does not record the `read` input (type each secret at the `read` prompt, not in a
+   command). First run `history -a` so that this session's history is in `~/.bash_history`. Then,
+   for each of the master password and the invite code, read it once, run every search, and unset it:
+
+   ```bash
+   IFS= read -rs P; [ -n "$P" ] || echo "EMPTY: type the secret" >&2
+   sudo journalctl -u p2pass-headless --no-pager | grep -cFf <(printf '%s\n' "$P")
+   grep -cFf <(printf '%s\n' "$P") ~/.bash_history
+   grep -cFf <(printf '%s\n' "$P") /tmp/out.txt    # after step 3
+   unset P
+   ```
+
+   (`-F` is a fixed string; the string goes through a file descriptor, not argv. An empty `P`
+   would match every line, so do not run the searches if the message shows.) Each count must be 0.
+2. Read `ps aux | grep p2pass` during `invite`: no secret in it.
 3. Run `invite > /tmp/out.txt 2>&1` over SSH with a terminal, then read `/tmp/out.txt`.
 4. `sudo find /var/lib/p2pass -printf '%M %u %p\n'`.
 5. While the service runs: `pid=$(systemctl show -p MainPID --value p2pass-headless)`, then
