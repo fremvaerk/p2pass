@@ -9,6 +9,8 @@ cargo clippy -p p2pass-core --all-targets --features mem-transport -- -D warning
 cargo test -p p2pass-core --features mem-transport
 cargo clippy -p p2pass-net-iroh --all-targets --features dev-node -- -D warnings
 cargo test -p p2pass-net-iroh --features dev-node --test two_process
+# The dev tool's own unit tests: the only tests of ruling R9(2) (`--yes` never gives relay consent).
+cargo test -p p2pass-net-iroh --features dev-node --bin p2pass-node
 # The opt-in first-frame measurement of the desktop (Task 13, R169): not in a default build, so it is
 # built and tested here on its own.
 cargo clippy -p p2pass-desktop --features measure-first-frame --lib -- -D warnings
