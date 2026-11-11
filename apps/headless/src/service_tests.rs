@@ -234,6 +234,18 @@ fn assert_kind(reply: &Reply, want: ErrorKind) {
     );
 }
 
+/// A connection that the service took: it answered a `Status`, so its uid check is done. A
+/// client that closes before that check is never served (macOS answers the check of a closed
+/// peer with `ENOTCONN`), so a test that disconnects at once needs this first.
+async fn connected(paths: &Paths) -> UnixStream {
+    let mut s = client::connect(paths).await.unwrap();
+    assert!(matches!(
+        ask(&mut s, Request::Status).await,
+        Reply::Status(_)
+    ));
+    s
+}
+
 /// The service closed `s` without a reply.
 async fn assert_closed(s: &mut UnixStream) {
     match tokio::time::timeout(Duration::from_secs(5), read_frame(s))
@@ -771,7 +783,7 @@ async fn disconnect_during_a_running_unlock_leaves_the_core_locked() {
     let (_tmp, paths) = temp_paths();
     make_slow_device(&paths);
     let (svc, probe) = start_probed(&paths, opts()).await;
-    let mut a = client::connect(&paths).await.unwrap();
+    let mut a = connected(&paths).await;
     send(&mut a, &unlock(PASSWORD)).await.unwrap();
     drop(a);
     probe.wait_releases(1).await;
@@ -790,7 +802,7 @@ async fn old_cleanup_never_locks_a_newer_session() {
     make_slow_device(&paths);
     let (svc, probe) = start_probed(&paths, opts()).await;
     // A session that ends during its unlock: its cleanup waits for the unlock.
-    let mut a = client::connect(&paths).await.unwrap();
+    let mut a = connected(&paths).await;
     send(&mut a, &unlock(PASSWORD)).await.unwrap();
     drop(a);
     // A new session cannot start before that cleanup released the slot.
