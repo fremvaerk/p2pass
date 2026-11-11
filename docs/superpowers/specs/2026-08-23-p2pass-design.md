@@ -62,6 +62,9 @@ considered and rejected: see `docs/adr/README.md`.
 - **Stored in plaintext locally only**: member lists, peer address hints,
   connected-app ACLs (browsers and CLI clients). These never leave the
   device except member records, which travel to vault members.
+- **Relayed joins** (amended 2026-11-10, ADR 0002 and 0026): a join may go through a relay after
+  consent on both sides. The relay sees the same metadata (IP addresses, time, sizes) and never
+  the data, which stays end-to-end encrypted.
 
 ### 2.2 Why "no relays" is defined the way it is
 
@@ -76,6 +79,11 @@ self-hostable. Because direct connectivity is not universal, the strict rule
 is the default and the relayed data path is an explicit per-vault opt-in
 (§2 Reachability). A strict "no relay at all" mode (`RelayMode::Disabled`:
 LAN, public IP, or UPnP/NAT-PMP only) is a configuration option.
+
+Amended 2026-11-10 (ADR 0002, 0026): the strict rule also covers joins. A join connects direct
+first; only if no direct path exists does the joiner ask for consent to a relayed path, and the
+inviter's Allow on a confirm dialog with the relay line is its consent (§6). A relayed join turns
+on "Allow relayed sync" for that vault on the side that consented.
 
 ## 3. Architecture
 
@@ -125,6 +133,11 @@ pub trait Transport: Send + Sync {
 }
 
 pub enum PathPolicy { DirectOnly, AllowRelay }
+// Amended 2026-11-10 (ADR 0002): a join also starts `DirectOnly`. If that fails with `RelayOnly`
+// before the `JoinRequest` leaves, the join API returns `RelayConsentRequired`, and the UI may
+// retry with `AllowRelay` and the same invite code after the joiner's consent. The inviter
+// accepts a relayed join stream whatever its vault toggle says; its consent is the Allow on a
+// confirm dialog that carries the relay line (§6).
 
 pub trait Stream: AsyncRead + AsyncWrite + Send {
     fn peer(&self) -> PeerId;
@@ -194,6 +207,10 @@ it accepts at most 4 in-flight inbound connections per source address.
 - **Device encryption key**: an independent X25519 keypair generated alongside
   it (no Ed25519→X25519 conversion), published in the device's member records.
   Stored like the signing key.
+- **Node key store** (amended 2026-11-10, ADR 0026): the headless backup node has no keychain. It
+  keeps the device keys and the vault topic keys in `KeyStore::File`: files of mode 0600 in a
+  0700 directory (`DIR/keys/`), account names `device-identity` and `topic-key/<hex>` only. It
+  never stores a biometric item. See §4.5 for the plaintext exception.
 - **Local key**: 32 bytes = Argon2id(master password, per-device 16-byte
   salt). Parameters: m=64 MiB, t=3, p=4 on desktop; tuned lower on mobile
   during phase 3; the parameters used are stored next to the salt.
@@ -460,6 +477,13 @@ transaction, so an interrupted rebuild is simply redone.
 Nothing secret is ever written to disk in plaintext. Deleting the SQLite file
 = leaving all vaults on this device.
 
+Amended 2026-11-10 (ADR 0026): the headless backup node is the one exception. Its key file
+(`DIR/keys/`, §4.1) holds the device keys and the topic keys in plaintext, protected by file mode
+0600 in a 0700 directory. The reason (the user's decision): a 0600 file is enough for now. A
+copied disk lets an attacker sync ciphertext and act as this device for sync, but not read entries
+without the master password; the local key and the vault keys are never on disk. A TPM or
+`systemd-creds` store stays later.
+
 ## 5. Sync protocol
 
 Per-author `seq` numbers are contiguous, so "I have everything from author A
@@ -614,7 +638,11 @@ Every await in the join protocol is wrapped in a timeout.
 
 **Join** —
 
-1. Joiner connects to `inviter` (via hints, then discovery).
+1. Joiner connects to `inviter` (via hints, then discovery), direct first. Amended 2026-11-10
+   (ADR 0002): if only a relayed path exists, the connect fails with `RelayOnly` before any
+   request is sent, and the join API returns `RelayConsentRequired`. After the joiner's consent
+   (it also turns on "Allow relayed sync" for the vault) the joiner connects again with
+   `AllowRelay` and the same code. A `RelayOnly` after the request has left is a normal failure.
 2. Joiner sends `JoinRequest { vault_id, proof = HMAC(secret, inviter_id || joiner_id), enc_key, device_name }`.
 3. Inviter **claims** the invite under a mutex (state `Pending → Claimed`);
    a second `JoinRequest` for the same invite gets `JoinRejected`. It verifies
@@ -625,6 +653,12 @@ Every await in the join protocol is wrapped in a timeout.
    The joiner displays it; the inviter's **confirm dialog** shows it too:
    "*device_name* wants to join *vault name*. Code: **123 456** — does the
    joining device show the same code? Allow?" — with a 2-minute timeout.
+   Amended 2026-11-10: the inviter accepts a relayed stream whatever its vault toggle says. If
+   the path is relayed when the dialog opens, the dialog adds: "This join goes through a relay
+   (end-to-end encrypted). Allow also turns on relayed sync for this vault on this device."; Allow
+   is then the inviter's relay consent and turns the toggle on in the admit transaction. A dialog
+   without that line keeps the join direct-only: a move to a relay before the admit declines and
+   burns the invite. The dialog closes (`JoinConfirmClosed`) after an Allow that admits nothing.
    Decline or timeout → burn, `JoinRejected`, connection closed. Binding the
    SAS to the transport session means an attacker who photographed the invite
    QR cannot pass unnoticed: their session would show a different code on the
@@ -1198,8 +1232,10 @@ invite, join, lock), a standalone/headless CLI, an MCP server,
   cycle-repair rule), tags, attachments and large files (chunked records
   beyond the 64 KiB entry limit; they must ship together with log
   compaction, because the append-only log keeps every version on every
-  device — ADR 0023), a standalone (headless) CLI that links core with its
-  own device identity and sync, for servers and CI (ADR 0024), CLI write
+  device — ADR 0023), the standalone (headless) binary is built as the
+  backup node (phase 1.5, ADR 0026; `p2pass-headless`, no `read`); still later: `read` on the node
+  (a second place where secrets are readable), the TPM / `systemd-creds` key store,
+  `status --require DEVICE`, a macOS build of the node, `.deb` packages, CLI write
   commands and `inject`/`run` templating.
 
 ## 11. Repository layout
@@ -1326,6 +1362,7 @@ docs/
 | Phase | Deliverable | Done when |
 |---|---|---|
 | 1 | core + net-iroh + macOS desktop | Two Macs create/join a vault via QR with SAS, CRUD all entry kinds (incl. `Secret` with text and bytes fields), sync over internet (direct) and LAN, correct pause + opt-in on relay-only paths, lock/unlock with Touch ID |
+| 1.5 | headless backup node (ADR 0026) | The automated tests are green, `scripts/check.sh` passes, and the manual checks H1–H9 of `docs/testing/headless-manual.md` pass on a Debian host and a Mac: install with a 0700 data directory, join by paste with the SAS check, sync with `status` exit 0, stale-backup detection, the restore drill with the original laptop off ("admitted, synced"), reboot, no secrets in logs or argv, an interrupted session leaves the node locked, a relayed join and restore |
 | 2 | Chrome extension + native host + CLI + connected-app ACL | Autofill, save-on-submit, popup search/copy, TOTP, passkeys with OS fallback, per-client vault access, origin binding and CLI tests green; sops decrypts with `SOPS_AGE_KEY_CMD` and the AWS CLI authenticates with the `credential_process` wrapper (§9.7) |
 | 3 | iOS app + AutoFill/passkey extension | Phone joins a vault via QR, autofills in Safari/apps |
 | 4 | ssh-agent | `ssh` uses a key from a vault with optional confirm |

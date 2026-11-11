@@ -1,6 +1,6 @@
 # 0024 — CLI as a read-only companion of the desktop app
 
-Status: accepted · Date: 2026-10-31
+Status: accepted · Date: 2026-10-31, note 2026-11-10 (option 2 built in part as the backup node, ADR 0026)
 
 ## Context
 The user wants p2pass secrets in a terminal, read by other tools without
@@ -157,3 +157,11 @@ Option 1 + a + iii, in phase 2 together with the extension.
 - Non-goals of this decision: write commands, vault administration
   (create, invite, join, lock), a standalone/headless CLI, an MCP server,
   `inject`/`run` templating, an AWS command, attachments and large files.
+
+## Note 2026-11-10 — the headless option is built in part
+Option 2 (a standalone binary that links the core, with its own device identity and sync) is now
+built as the headless backup node, ADR 0026 (`apps/headless`, `p2pass-headless`). It has no
+`read` (the user, 2026-11-10: "let's skip read for now"), no write commands and no vault
+creation. A `read` on the node needs its own design: it would make the node a second place
+where secrets are readable. The desktop-companion decision (option 1 + a + iii) for `p2pass read`
+is unchanged.

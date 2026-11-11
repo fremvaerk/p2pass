@@ -1,0 +1,24 @@
+[Unit]
+Description=p2pass headless backup node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=p2pass
+ExecStart=/usr/local/bin/p2pass-headless run
+Restart=on-failure
+RestartSec=5
+# /var/lib/p2pass, owned by p2pass, mode 0700 (the data directory holds the key file).
+StateDirectory=p2pass
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0
+# AF_NETLINK: iroh reads the network interfaces and routes.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

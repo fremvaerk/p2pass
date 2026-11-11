@@ -1,6 +1,6 @@
 # 0019 — Phase order and v1 non-goals (incl. no export/backup)
 
-Status: accepted · Date: 2026-08-23, revised 2026-09-20 (backup decision), revised 2026-10-31 (`Secret` kind in phase 1, CLI in phase 2; ADR 0023, 0024)
+Status: accepted · Date: 2026-08-23, revised 2026-09-20 (backup decision), revised 2026-10-31 (`Secret` kind in phase 1, CLI in phase 2; ADR 0023, 0024), noted 2026-11-10 (backup node, ADR 0026)
 
 ## Context
 Six surfaces (core, macOS, extension, iOS, ssh-agent, Android/Linux/Windows)
@@ -31,3 +31,10 @@ CLI.
 ## Consequences
 - Each phase gets its own implementation plan.
 - Users with a single device have no safety net until export ships.
+
+## Note 2026-11-10 — the backup node
+An always-on Linux machine running the headless backup node (ADR 0026, phase 1.5) is now the
+recommended backup: it is a full member that syncs all the time and can restore a new Mac through
+an invite. "Paired devices are the backup" still holds; the node is the paired device that stays
+on. Encrypted export/backup is still later, and a user with a single device and no node still has
+no safety net.

@@ -1,6 +1,6 @@
 # 0002 — iroh for networking; relays for signaling only, relayed data as per-vault opt-in
 
-Status: accepted · Date: 2026-08-23, revised 2026-09-20
+Status: accepted · Date: 2026-08-23, revised 2026-09-20, amended 2026-11-10 (relayed join)
 
 ## Context
 Requirement: sync from anywhere on the internet, "preferably no relays", Rust
@@ -37,3 +37,24 @@ sees vault data, and rendezvous infrastructure must be open and self-hostable.
 - iroh's public relays are free; self-hosting is documented later.
 - A Nostr-based discovery backend (free public relays, ephemeral events —
   prior art: Bramble) is a possible later second rendezvous network.
+
+## Amendment 2026-11-10 — a join may use a relay after consent on both sides
+Part of ADR 0026 (the backup node), design §4.8. Until now every join needed a direct path (the
+joiner always connected with `DirectOnly`). A restore from the backup node on a network without
+a direct path needs a relayed join.
+
+- The joiner connects `DirectOnly` first. If that fails with `RelayOnly` before any
+  `JoinRequest` was sent, the join API returns `RelayConsentRequired`; the UI asks the joiner
+  for consent and retries with `AllowRelay` and the same invite code. A `RelayOnly` after the
+  request has left is a normal failure ("create a new invite").
+- The inviter accepts a relayed join stream whatever its vault toggle says. The confirm dialog
+  carries a relay line when the path is relayed; Allow on that dialog is the inviter's consent.
+  A dialog that opened without the line stays direct-only: a move to a relay before the admit
+  declines and burns the invite. Any Allow that admits nothing ends with `JoinConfirmClosed`.
+- A relayed join turns on "Allow relayed sync" for the vault on the side that consented: the
+  joiner if it gave its consent, the inviter if its user allowed a dialog with the relay line.
+  The two sides can differ; a later relay-only sync then pauses and shows it.
+- The SAS stays sound: the relay forwards one end-to-end QUIC/TLS session, and the SAS comes
+  from its exported keying material. The cost is metadata (IP addresses, time, sizes). The wire
+  messages, the invite format, the 10-minute single-use invite and the direct-only default of
+  sync do not change.

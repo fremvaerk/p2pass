@@ -33,3 +33,4 @@ a new one is added and the old one's status updated.
 | [0023](0023-secret-entry-kind.md) | `Secret` entry kind: named text or bytes fields in one record (phase 1) |
 | [0024](0024-cli-desktop-companion.md) | Read-only CLI as a companion of the desktop app; pair once, approve each vault once (phase 2) |
 | [0025](0025-ui-slint-no-web-engine.md) | Slint for the desktop and iOS apps, no web engine (supersedes 0018); extension popup stays React |
+| [0026](0026-headless-backup-node.md) | Headless backup node: a full member on Linux with a file key store; relayed joins (phase 1.5) |
