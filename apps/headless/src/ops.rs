@@ -1,0 +1,937 @@
+//! The operations of an unlocked session (design §4.4, §4.4a, §4.5, §4.8): `invite` (the restore
+//! of a new device) and `join` (this node joins a vault of another device). Each runs as the
+//! session's worker task and talks to its connection through a [`Link`]: replies go out on
+//! `replies`, the client's answers come in on `answers`, and `cancel` ends the operation
+//! cooperatively (the session's cleanup, `session.rs`). The return value is the last reply.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use p2pass_core::{
+    CoreEvent, Error, Invite, InviteTicket, JoinRequestId, Node, PeerId, Transport, VaultId, covers,
+};
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
+use tracing::{info, warn};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::proto::{ErrorKind, Reply};
+use crate::session::CancelReason;
+
+/// The reasons of `NotSyncedYet` (copy texts of the plan).
+pub const NOT_CONFIRMED: &str =
+    "the new device has not confirmed all records yet; check it before you trust the restore";
+pub const NO_KEY: &str = "the new device may not have received the key; create a new invite";
+pub const FORKED: &str = "a forked device in this vault; a full copy is not possible";
+pub const FIRST_SYNC: &str = "the first sync has not completed yet; the service goes on syncing";
+
+/// The reason of a cancel without its own reason (a dropped session).
+const ENDED: &str = "the session ended";
+/// How often the restore proof and the first sync are checked.
+const POLL: Duration = Duration::from_secs(1);
+/// An invite that nobody uses is over after this (the core's invite timer).
+const INVITE_WAIT: Duration = Duration::from_secs(10 * 60);
+/// After an "allow", the new member shows within this time, or the join admitted nothing.
+const ADMIT_WAIT: Duration = Duration::from_secs(60);
+/// The first sync of a joined vault (design §4.4 `join`).
+pub const FIRST_SYNC_WAIT: Duration = Duration::from_secs(120);
+
+/// A client's answer that the connection hands to the running operation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Answer {
+    Confirm { request: u64, allow: bool },
+    RelayConsent { yes: bool },
+}
+
+/// The operation's side of its connection.
+pub struct Link {
+    /// Replies to send now, in order. Unbounded: an operation never waits for its connection,
+    /// so a cleanup that waits for the operation cannot wait on a full channel.
+    pub replies: mpsc::UnboundedSender<Reply>,
+    pub answers: mpsc::Receiver<Answer>,
+    /// A reason, or a dropped sender: the session ends; clean up and return.
+    pub cancel: watch::Receiver<CancelReason>,
+}
+
+/// The connection's side of a [`Link`].
+pub struct LinkEnd {
+    pub replies: mpsc::UnboundedReceiver<Reply>,
+    pub answers: mpsc::Sender<Answer>,
+}
+
+/// A new link whose operation stops on `cancel`.
+pub fn link(cancel: watch::Receiver<CancelReason>) -> (Link, LinkEnd) {
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+    let (answer_tx, answer_rx) = mpsc::channel(4);
+    (
+        Link {
+            replies: reply_tx,
+            answers: answer_rx,
+            cancel,
+        },
+        LinkEnd {
+            replies: reply_rx,
+            answers: answer_tx,
+        },
+    )
+}
+
+/// Waits for the cancel and returns its reason.
+async fn cancelled(cancel: &mut watch::Receiver<CancelReason>) -> &'static str {
+    match cancel.wait_for(Option::is_some).await {
+        Ok(reason) => reason.unwrap_or(ENDED),
+        Err(_) => ENDED,
+    }
+}
+
+fn error(kind: ErrorKind, message: impl Into<String>) -> Reply {
+    Reply::Error {
+        kind,
+        message: message.into(),
+    }
+}
+
+fn failed(message: impl Into<String>) -> Reply {
+    error(ErrorKind::Failed, message)
+}
+
+fn not_synced(reason: &str) -> Reply {
+    Reply::NotSyncedYet {
+        reason: reason.into(),
+    }
+}
+
+fn not_admitted() -> Reply {
+    error(ErrorKind::Denied, "the device was not admitted")
+}
+
+/// A reply that the connection may no longer take: the session ends then, and the cancel
+/// follows.
+fn say(replies: &mpsc::UnboundedSender<Reply>, reply: Reply) {
+    let _ = replies.send(reply);
+}
+
+/// `invite` (design §4.4, §4.5): an invite for `vault`, the confirm of the join that uses it,
+/// and the restore proof. The last reply is `Synced`, `NotSyncedYet`, or an error ("not
+/// admitted").
+///
+/// The joiner is the member that is new after the admit (plan call P5). The restore target is
+/// the node's version vector at the "allow"; only a `VersionVector` from the joiner that covers
+/// it is proof, read from `sync_health()` every second until `sync_wait` after the admit.
+pub async fn invite<T: Transport>(
+    node: Node<T>,
+    vault: VaultId,
+    sync_wait: Duration,
+    link: Link,
+) -> Reply {
+    let Link {
+        replies,
+        mut answers,
+        mut cancel,
+    } = link;
+    let core = node.core();
+    let before = match member_set(&node, vault) {
+        Ok(set) => set,
+        Err(Error::NotFound) => return error(ErrorKind::NotFound, "no such vault on this device"),
+        Err(e) => return failed(format!("read the members of the vault: {e}")),
+    };
+    // A `JoinConfirm` names the vault only by its name.
+    let vault_name = match core.vault().list() {
+        Ok(list) => list.into_iter().find(|v| v.id == vault).map(|v| v.name),
+        Err(e) => return failed(format!("read the vaults: {e}")),
+    };
+    let Some(vault_name) = vault_name else {
+        return error(ErrorKind::NotFound, "no such vault on this device");
+    };
+    // Subscribed before the invite exists, so no event of its join is missed.
+    let mut events = core.events();
+    let InviteTicket { code, expires_at } = match node.invite().create(vault) {
+        Ok(ticket) => ticket,
+        Err(e) => return failed(format!("create the invite: {e}")),
+    };
+    // Design §4.4: the plain `String` of the code is never kept.
+    let code = Zeroizing::new(code);
+    say(
+        &replies,
+        Reply::InviteCode {
+            code: code.clone(),
+            expires_at,
+        },
+    );
+    info!("vault {}: invite created", vault.to_hex());
+    let steps = InviteSteps {
+        node: &node,
+        vault,
+        vault_name,
+        before,
+        replies: &replies,
+        answers: &mut answers,
+        cancel: &mut cancel,
+        events: &mut events,
+    };
+    let out = steps.run(sync_wait).await;
+    cancel_invite(&node, code, expires_at);
+    match &out {
+        Reply::Synced => info!("vault {}: restore confirmed", vault.to_hex()),
+        Reply::NotSyncedYet { reason } => {
+            info!("vault {}: not synced yet: {reason}", vault.to_hex())
+        }
+        _ => info!("vault {}: nobody was admitted", vault.to_hex()),
+    }
+    out
+}
+
+/// The valid members of `vault`.
+fn member_set<T: Transport>(
+    node: &Node<T>,
+    vault: VaultId,
+) -> p2pass_core::Result<BTreeSet<PeerId>> {
+    Ok(node
+        .core()
+        .vault()
+        .members(vault)?
+        .into_iter()
+        .map(|m| m.peer)
+        .collect())
+}
+
+/// Burns the invite of `code` if nobody claimed it (a claimed invite is gone already), and
+/// zeroizes the code.
+fn cancel_invite<T: Transport>(node: &Node<T>, mut code: Zeroizing<String>, expires_at: u64) {
+    // The buffer moves into the ticket and back out; it is never copied.
+    let mut ticket = InviteTicket {
+        code: std::mem::take(&mut *code),
+        expires_at,
+    };
+    node.invite().cancel(&ticket);
+    ticket.code.zeroize();
+}
+
+/// The waits of one invite, after it was created.
+struct InviteSteps<'a, T: Transport> {
+    node: &'a Node<T>,
+    vault: VaultId,
+    vault_name: String,
+    /// The members before the invite.
+    before: BTreeSet<PeerId>,
+    replies: &'a mpsc::UnboundedSender<Reply>,
+    answers: &'a mut mpsc::Receiver<Answer>,
+    cancel: &'a mut watch::Receiver<CancelReason>,
+    events: &'a mut broadcast::Receiver<CoreEvent>,
+}
+
+impl<T: Transport> InviteSteps<'_, T> {
+    async fn run(mut self, sync_wait: Duration) -> Reply {
+        let request = match self.dialog().await {
+            Ok(request) => request,
+            Err(reply) => return reply,
+        };
+        match self.answer(request).await {
+            Ok(true) => {}
+            Ok(false) => return not_admitted(),
+            Err(reply) => return reply,
+        }
+        // The restore target: the node's records at the "allow".
+        let target = match self.node.own_vector(self.vault) {
+            Ok(target) => target,
+            Err(e) => return failed(format!("read the version vector: {e}")),
+        };
+        let joiner = match self.admitted(request).await {
+            Ok(joiner) => joiner,
+            Err(reply) => return reply,
+        };
+        say(self.replies, Reply::Admitted);
+        info!(
+            "vault {}: admitted device {}",
+            self.vault.to_hex(),
+            joiner.to_hex()
+        );
+        self.proof(joiner, &target, sync_wait).await
+    }
+
+    /// Until a device that holds the invite asks to join: `JoinRequested`.
+    async fn dialog(&mut self) -> Result<JoinRequestId, Reply> {
+        let over = Instant::now() + INVITE_WAIT;
+        loop {
+            tokio::select! {
+                reason = cancelled(self.cancel) => return Err(failed(reason)),
+                () = sleep_until(over) => {
+                    return Err(failed("nobody used the invite within 10 minutes"));
+                }
+                event = self.events.recv() => match event {
+                    Ok(CoreEvent::JoinConfirm {
+                        request,
+                        device_name,
+                        vault_name,
+                        sas,
+                        relayed,
+                    }) if vault_name == self.vault_name => {
+                        say(self.replies, Reply::JoinRequested {
+                            request: request.0,
+                            device_name,
+                            sas: sas.to_string(),
+                            relayed,
+                        });
+                        return Ok(request);
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
+                    Err(RecvError::Closed) => return Err(failed("the core stopped")),
+                },
+                // Nothing to answer yet.
+                Some(_) = self.answers.recv() => {}
+            }
+        }
+    }
+
+    /// The client's answer to `request` (rule 3: an answer to another request is ignored).
+    /// `Err` ends the invite.
+    async fn answer(&mut self, request: JoinRequestId) -> Result<bool, Reply> {
+        loop {
+            tokio::select! {
+                reason = cancelled(self.cancel) => {
+                    // Declines the open dialog (a lock follows and would close it too).
+                    self.node.invite().confirm(request, false);
+                    return Err(failed(reason));
+                }
+                event = self.events.recv() => match event {
+                    // The joiner went away, or the dialog's 2 minutes passed.
+                    Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == request => {
+                        return Err(not_admitted());
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
+                    Err(RecvError::Closed) => return Err(failed("the core stopped")),
+                },
+                Some(answer) = self.answers.recv() => match answer {
+                    Answer::Confirm { request: r, allow } if r == request.0 => {
+                        self.node.invite().confirm(request, allow);
+                        return Ok(allow);
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// After the "allow": the member that is new since the invite (plan call P5).
+    async fn admitted(&mut self, request: JoinRequestId) -> Result<PeerId, Reply> {
+        let by = Instant::now() + ADMIT_WAIT;
+        loop {
+            if let Some(joiner) = self.new_member() {
+                return Ok(joiner);
+            }
+            tokio::select! {
+                reason = cancelled(self.cancel) => return Err(failed(reason)),
+                () = sleep_until(by) => {
+                    return Err(failed("the new device did not appear as a member of the vault"));
+                }
+                event = self.events.recv() => match event {
+                    // An "allow" that admitted nothing (R10).
+                    Ok(CoreEvent::JoinConfirmClosed { request: r }) if r == request => {
+                        return Err(not_admitted());
+                    }
+                    Ok(CoreEvent::JoinAdmittedNoAck { vault_name, .. })
+                        if vault_name == self.vault_name =>
+                    {
+                        if self.new_member().is_some() {
+                            say(self.replies, Reply::Admitted);
+                        }
+                        return Err(not_synced(NO_KEY));
+                    }
+                    // `VaultsChanged`, or anything: the loop reads the members again.
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(n)) => warn!("{n} core events missed"),
+                    Err(RecvError::Closed) => return Err(failed("the core stopped")),
+                },
+            }
+        }
+    }
+
+    fn new_member(&self) -> Option<PeerId> {
+        match member_set(self.node, self.vault) {
+            Ok(now) => now.difference(&self.before).next().copied(),
+            Err(e) => {
+                warn!("read the members of the vault: {e}");
+                None
+            }
+        }
+    }
+
+    /// The restore proof: a vector of `joiner` that covers `target`, within `sync_wait`.
+    async fn proof(
+        &mut self,
+        joiner: PeerId,
+        target: &BTreeMap<PeerId, u64>,
+        sync_wait: Duration,
+    ) -> Reply {
+        let over = Instant::now() + sync_wait;
+        let mut poll = interval(POLL);
+        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancelled(self.cancel) => return not_synced(NOT_CONFIRMED),
+                () = sleep_until(over) => {
+                    return match self.forked() {
+                        true => not_synced(FORKED),
+                        false => not_synced(NOT_CONFIRMED),
+                    };
+                }
+                event = self.events.recv() => match event {
+                    Ok(CoreEvent::JoinAdmittedNoAck { vault_name, .. })
+                        if vault_name == self.vault_name =>
+                    {
+                        return not_synced(NO_KEY);
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return not_synced(NOT_CONFIRMED),
+                },
+                _ = poll.tick() => {
+                    if let Some(reply) = self.proven(joiner, target) {
+                        return reply;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Synced` (or the fork reason) once a vector of `joiner` covers `target`.
+    fn proven(&self, joiner: PeerId, target: &BTreeMap<PeerId, u64>) -> Option<Reply> {
+        let health = match self.node.sync_health() {
+            Ok(health) => health,
+            Err(e) => {
+                warn!("read the sync health: {e}");
+                return None;
+            }
+        };
+        let v = health.into_iter().find(|v| v.vault == self.vault)?;
+        let covered = v.members.iter().any(|m| {
+            m.peer == joiner
+                && m.last_vector
+                    .as_ref()
+                    .is_some_and(|lv| covers(&lv.marks, target))
+        });
+        if !covered {
+            return None;
+        }
+        // A forked author's records stop below its fork: no device can have a full copy.
+        Some(if v.forked.is_empty() {
+            Reply::Synced
+        } else {
+            not_synced(FORKED)
+        })
+    }
+
+    fn forked(&self) -> bool {
+        self.node.sync_health().is_ok_and(|health| {
+            health
+                .iter()
+                .any(|v| v.vault == self.vault && !v.forked.is_empty())
+        })
+    }
+}
+
+/// `join` (design §4.4, §4.8): this node joins the vault of the invite `code`. Direct first;
+/// when only a relayed path exists, `RelayConsentNeeded`, and `accept_relayed` after a yes.
+/// `Sas`, then `Joined`; then "Allow relayed sync" goes on for the vault (§4.6), and the last
+/// reply says whether the first sync with the inviter completed (bounded).
+pub async fn join<T: Transport>(node: Node<T>, mut code: Zeroizing<String>, link: Link) -> Reply {
+    let Link {
+        replies,
+        mut answers,
+        mut cancel,
+    } = link;
+    // The inviter, for the first-sync wait. `Invite` zeroizes its secret when it drops.
+    let inviter = match Invite::decode(&code) {
+        Ok(invite) => invite.inviter,
+        Err(_) => return failed("this is not an invite code"),
+    };
+    let accepted = tokio::select! {
+        reason = cancelled(&mut cancel) => return failed(reason),
+        accepted = node.invite().accept(&code) => accepted,
+    };
+    let session = match accepted {
+        Ok(session) => session,
+        // No request went out, so the same code is safe to use again (§4.8 step 1).
+        Err(Error::RelayConsentRequired) => {
+            say(&replies, Reply::RelayConsentNeeded);
+            let yes = loop {
+                tokio::select! {
+                    reason = cancelled(&mut cancel) => return failed(reason),
+                    answer = answers.recv() => match answer {
+                        Some(Answer::RelayConsent { yes }) => break yes,
+                        Some(Answer::Confirm { .. }) => {}
+                        None => return failed(ENDED),
+                    },
+                }
+            };
+            if !yes {
+                return error(
+                    ErrorKind::Denied,
+                    "no join: only a relayed path is available, and the relay was declined",
+                );
+            }
+            let accepted = tokio::select! {
+                reason = cancelled(&mut cancel) => return failed(reason),
+                accepted = node.invite().accept_relayed(&code) => accepted,
+            };
+            match accepted {
+                Ok(session) => session,
+                Err(e) => return join_error(&e),
+            }
+        }
+        Err(e) => return join_error(&e),
+    };
+    // The last `accept*` is done.
+    code.zeroize();
+    drop(code);
+    say(
+        &replies,
+        Reply::Sas {
+            sas: session.sas().to_string(),
+        },
+    );
+    // Dropping `finish` on a cancel ends the join stream: the inviter's dialog closes.
+    let joined = tokio::select! {
+        reason = cancelled(&mut cancel) => return failed(reason),
+        joined = session.finish() => joined,
+    };
+    let vault = match joined {
+        Ok(vault) => vault,
+        Err(e) => return join_error(&e),
+    };
+    info!("joined vault {}", vault.to_hex());
+    say(
+        &replies,
+        Reply::Joined {
+            vault: vault.to_hex(),
+        },
+    );
+    // §4.6: relayed sync is on for every vault that the node joins.
+    if let Err(e) = node.core().vault().set_allow_relay(vault, true) {
+        warn!("vault {}: turn on relayed sync: {e}", vault.to_hex());
+    }
+    let over = Instant::now() + FIRST_SYNC_WAIT;
+    let mut poll = interval(POLL);
+    poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = cancelled(&mut cancel) => return not_synced(FIRST_SYNC),
+            () = sleep_until(over) => return not_synced(FIRST_SYNC),
+            _ = poll.tick() => {
+                if received_all(&node, vault, inviter) {
+                    return Reply::Synced;
+                }
+            }
+        }
+    }
+}
+
+/// The node held every record that `peer` offered at least once.
+fn received_all<T: Transport>(node: &Node<T>, vault: VaultId, peer: PeerId) -> bool {
+    node.sync_health().is_ok_and(|health| {
+        health.iter().any(|v| {
+            v.vault == vault
+                && v.members
+                    .iter()
+                    .any(|m| m.peer == peer && m.received_all_at.is_some())
+        })
+    })
+}
+
+fn join_error(e: &Error) -> Reply {
+    match e {
+        // One error for every refusal (no oracle, §6).
+        Error::JoinRejected => error(
+            ErrorKind::Denied,
+            "the other device did not admit this device; create a new invite",
+        ),
+        Error::Schema(_) => failed("this is not an invite code"),
+        e => failed(format!("the join failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::AssertUnwindSafe;
+
+    use p2pass_core::model::{Entry, EntryBody, Login};
+    use p2pass_core::testutil::{
+        PAIRED_PASSWORD, TEST_NOW_MS, core_in, foreign_record, insert_foreign_record,
+        second_member, vault_key,
+    };
+    use p2pass_core::transport::mem::{MemNetwork, MemTransport};
+    use p2pass_core::{
+        Core, CoreEvent, FolderFilter, Hlc, JoinRequestId, NodeOptions, PathKind, PeerId, Sas,
+        covers,
+    };
+    use tokio::sync::broadcast::{self, error::RecvError};
+    use tokio::time::{Instant, timeout};
+
+    use super::*;
+
+    /// The bound of every wait on the network.
+    const WAIT: Duration = Duration::from_secs(60);
+    /// The node's re-check interval (`service::NODE_RECHECK`).
+    const SLOW: Duration = Duration::from_secs(6 * 60);
+    /// The new device's re-check interval: its vector reaches the node soon after a transfer.
+    const FAST: Duration = Duration::from_secs(1);
+
+    struct Dev {
+        _dir: tempfile::TempDir,
+        node: Node<MemTransport>,
+    }
+
+    impl Dev {
+        fn core(&self) -> &Core {
+            self.node.core()
+        }
+
+        fn id(&self) -> PeerId {
+            self.core().peer_id()
+        }
+
+        fn titles(&self, vault: VaultId) -> Vec<(String, Option<String>)> {
+            let mut list: Vec<_> = self
+                .core()
+                .entry()
+                .list(vault, FolderFilter::All)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.title, e.username))
+                .collect();
+            list.sort();
+            list
+        }
+
+        async fn stop(self) {
+            timeout(WAIT, self.node.shutdown())
+                .await
+                .expect("the node stops");
+        }
+    }
+
+    /// A set-up, unlocked device on `net` (`KdfParams::TEST`, a manual clock).
+    fn dev(net: &MemNetwork, recheck_after: Duration) -> Dev {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _, _) = core_in(dir.path());
+        core.setup(PAIRED_PASSWORD).unwrap();
+        let transport = net.transport(core.peer_id());
+        let node = Node::start_with(core, transport, NodeOptions { recheck_after });
+        Dev { _dir: dir, node }
+    }
+
+    fn login(title: &str) -> Entry {
+        Entry::new(EntryBody::Login(Login {
+            title: title.into(),
+            username: format!("{title}-user"),
+            password: "pw".into(),
+            urls: vec![],
+            totp_secret: None,
+            notes: String::new(),
+        }))
+    }
+
+    /// A vault "Shared" on `d` with one login per title.
+    fn shared_vault(d: &Dev, titles: &[&str]) -> VaultId {
+        let vault = d.core().vault().create("Shared").unwrap();
+        for t in titles {
+            d.core().entry().save(vault, &login(t)).unwrap();
+        }
+        vault
+    }
+
+    /// A link with the test as the connection; the third value cancels.
+    fn test_link() -> (Link, LinkEnd, watch::Sender<CancelReason>) {
+        let (cancel, cancelled) = watch::channel(None);
+        let (link, end) = link(cancelled);
+        (link, end, cancel)
+    }
+
+    async fn next(end: &mut LinkEnd) -> Reply {
+        timeout(WAIT, end.replies.recv())
+            .await
+            .expect("no reply in time")
+            .expect("the operation ended")
+    }
+
+    async fn outcome(op: tokio::task::JoinHandle<Reply>) -> Reply {
+        timeout(WAIT, op)
+            .await
+            .expect("the operation did not end")
+            .unwrap()
+    }
+
+    /// The next `JoinConfirm` on an inviter's events: request, code, relayed.
+    async fn join_confirm(
+        events: &mut broadcast::Receiver<CoreEvent>,
+    ) -> (JoinRequestId, Sas, bool) {
+        timeout(WAIT, async {
+            loop {
+                match events.recv().await {
+                    Ok(CoreEvent::JoinConfirm {
+                        request,
+                        sas,
+                        relayed,
+                        ..
+                    }) => return (request, sas, relayed),
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => panic!("events closed"),
+                }
+            }
+        })
+        .await
+        .expect("no JoinConfirm")
+    }
+
+    /// The invite op on `n` up to `Admitted`, with `c` joining: returns the op. When
+    /// `cut_after_join`, the path turns relayed as soon as the join is done, so no session of
+    /// the vault can run (neither side allows relayed sync).
+    async fn admit(
+        net: &MemNetwork,
+        n: &Dev,
+        c: &Dev,
+        vault: VaultId,
+        sync_wait: Duration,
+        cut_after_join: bool,
+    ) -> (
+        tokio::task::JoinHandle<Reply>,
+        LinkEnd,
+        watch::Sender<CancelReason>,
+    ) {
+        let (link, mut end, cancel) = test_link();
+        let op = tokio::spawn(invite(n.node.clone(), vault, sync_wait, link));
+        let Reply::InviteCode { code, .. } = next(&mut end).await else {
+            panic!("no invite code");
+        };
+        let session = timeout(WAIT, c.node.invite().accept(&code))
+            .await
+            .unwrap()
+            .unwrap();
+        let Reply::JoinRequested {
+            request,
+            sas,
+            relayed,
+            device_name,
+        } = next(&mut end).await
+        else {
+            panic!("no JoinRequested");
+        };
+        assert_eq!(sas, session.sas().to_string());
+        assert_eq!(device_name, "test device");
+        assert!(!relayed);
+        end.answers
+            .send(Answer::Confirm {
+                request,
+                allow: true,
+            })
+            .await
+            .unwrap();
+        let joined = timeout(WAIT, session.finish()).await.unwrap().unwrap();
+        if cut_after_join {
+            net.set_path(n.id(), c.id(), PathKind::Relayed);
+        }
+        assert_eq!(joined, vault);
+        assert_eq!(next(&mut end).await, Reply::Admitted);
+        (op, end, cancel)
+    }
+
+    #[tokio::test]
+    async fn invite_reports_synced_only_after_the_new_device_covers_the_target() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one", "two", "three"]);
+        let (op, mut end, _cancel) = admit(&net, &n, &c, vault, WAIT, true).await;
+        // No session can run: no vector of the new device, so no outcome.
+        assert!(
+            timeout(Duration::from_secs(3), end.replies.recv())
+                .await
+                .is_err(),
+            "an outcome without a vector of the new device"
+        );
+        assert!(!op.is_finished());
+        net.set_path(n.id(), c.id(), PathKind::Direct);
+        assert_eq!(outcome(op).await, Reply::Synced);
+        // The new device holds every record of the target.
+        let target = n.node.own_vector(vault).unwrap();
+        assert!(covers(&c.node.own_vector(vault).unwrap(), &target));
+        assert_eq!(c.titles(vault), n.titles(vault));
+        assert_eq!(n.titles(vault).len(), 3);
+        c.stop().await;
+        n.stop().await;
+    }
+
+    #[tokio::test]
+    async fn invite_reports_not_synced_after_sync_wait() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one"]);
+        let wait = Duration::from_secs(2);
+        let (op, _end, _cancel) = admit(&net, &n, &c, vault, wait, true).await;
+        let admitted = Instant::now();
+        assert_eq!(
+            outcome(op).await,
+            Reply::NotSyncedYet {
+                reason: "the new device has not confirmed all records yet; check it before you trust the restore".into()
+            }
+        );
+        assert!(admitted.elapsed() >= wait - Duration::from_millis(100));
+        c.stop().await;
+        n.stop().await;
+    }
+
+    #[tokio::test]
+    async fn invite_reports_not_synced_with_a_forked_member() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one"]);
+        // A member M with two different records under seq 1: the node marks M forked.
+        let m = second_member(n.core(), vault);
+        let vk = vault_key(n.core(), vault);
+        let hlc = |ms| Hlc {
+            wall_ms: TEST_NOW_MS - ms,
+            counter: 0,
+        };
+        let first = foreign_record(&m, vault, &login("m1"), hlc(2000), 1, None, &vk);
+        insert_foreign_record(n.core(), vault, &first);
+        let second = foreign_record(&m, vault, &login("m2"), hlc(1000), 1, None, &vk);
+        // The helper asserts a stored record and panics on the fork, after the mark committed.
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            insert_foreign_record(n.core(), vault, &second)
+        }));
+        assert_eq!(n.node.sync_health().unwrap()[0].forked, [m.peer_id()]);
+        let started = Instant::now();
+        let (op, _end, _cancel) = admit(&net, &n, &c, vault, WAIT, false).await;
+        assert_eq!(
+            outcome(op).await,
+            Reply::NotSyncedYet {
+                reason: "a forked device in this vault; a full copy is not possible".into()
+            }
+        );
+        // The proof came (the new device covers the capped target); the fork is the reason.
+        assert!(started.elapsed() < WAIT - Duration::from_secs(10));
+        let target = n.node.own_vector(vault).unwrap();
+        assert!(covers(&c.node.own_vector(vault).unwrap(), &target));
+        c.stop().await;
+        n.stop().await;
+    }
+
+    #[tokio::test]
+    async fn join_turns_on_relayed_sync_for_the_vault() {
+        let net = MemNetwork::new();
+        let (a, j) = (
+            dev(&net, NodeOptions::default().recheck_after),
+            dev(&net, SLOW),
+        );
+        let vault = shared_vault(&a, &["one", "two"]);
+        let mut events = a.core().events();
+        let ticket = a.node.invite().create(vault).unwrap();
+        let (link, mut end, _cancel) = test_link();
+        let op = tokio::spawn(join(
+            j.node.clone(),
+            Zeroizing::new(ticket.code.clone()),
+            link,
+        ));
+        let (request, sas, relayed) = join_confirm(&mut events).await;
+        assert!(!relayed);
+        assert_eq!(
+            next(&mut end).await,
+            Reply::Sas {
+                sas: sas.to_string()
+            }
+        );
+        a.node.invite().confirm(request, true);
+        assert_eq!(
+            next(&mut end).await,
+            Reply::Joined {
+                vault: vault.to_hex()
+            }
+        );
+        assert_eq!(outcome(op).await, Reply::Synced);
+        assert!(j.core().vault().allow_relay(vault).unwrap());
+        // The inviter follows its own consent: a direct join leaves its toggle off (§4.8).
+        assert!(!a.core().vault().allow_relay(vault).unwrap());
+        assert_eq!(j.titles(vault), a.titles(vault));
+        j.stop().await;
+        a.stop().await;
+    }
+
+    #[tokio::test]
+    async fn join_on_relay_only_path_asks_consent_then_joins() {
+        let net = MemNetwork::new();
+        let (a, j) = (
+            dev(&net, NodeOptions::default().recheck_after),
+            dev(&net, SLOW),
+        );
+        let vault = shared_vault(&a, &["one"]);
+        net.set_path(a.id(), j.id(), PathKind::Relayed);
+        let mut events = a.core().events();
+        let ticket = a.node.invite().create(vault).unwrap();
+        // "No": no join, and no request went out.
+        let (link, mut end, _cancel) = test_link();
+        let op = tokio::spawn(join(
+            j.node.clone(),
+            Zeroizing::new(ticket.code.clone()),
+            link,
+        ));
+        assert_eq!(next(&mut end).await, Reply::RelayConsentNeeded);
+        end.answers
+            .send(Answer::RelayConsent { yes: false })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome(op).await,
+                Reply::Error {
+                    kind: ErrorKind::Denied,
+                    ..
+                }
+            ),
+            "a declined consent is no join"
+        );
+        assert!(j.core().vault().ids().unwrap().is_empty());
+        // "Yes" with the same code: the invite is still pending.
+        let (link, mut end, _cancel) = test_link();
+        let op = tokio::spawn(join(
+            j.node.clone(),
+            Zeroizing::new(ticket.code.clone()),
+            link,
+        ));
+        assert_eq!(next(&mut end).await, Reply::RelayConsentNeeded);
+        // A confirm is no answer to the consent question.
+        end.answers
+            .send(Answer::Confirm {
+                request: 1,
+                allow: true,
+            })
+            .await
+            .unwrap();
+        end.answers
+            .send(Answer::RelayConsent { yes: true })
+            .await
+            .unwrap();
+        let (request, sas, relayed) = join_confirm(&mut events).await;
+        assert!(relayed, "the inviter's dialog shows the relay line");
+        assert_eq!(
+            next(&mut end).await,
+            Reply::Sas {
+                sas: sas.to_string()
+            }
+        );
+        a.node.invite().confirm(request, true);
+        assert_eq!(
+            next(&mut end).await,
+            Reply::Joined {
+                vault: vault.to_hex()
+            }
+        );
+        // Both sides consented, so the first sync runs through the relay.
+        assert_eq!(outcome(op).await, Reply::Synced);
+        assert!(j.core().vault().allow_relay(vault).unwrap());
+        assert!(a.core().vault().allow_relay(vault).unwrap());
+        assert_eq!(j.titles(vault), a.titles(vault));
+        j.stop().await;
+        a.stop().await;
+    }
+}

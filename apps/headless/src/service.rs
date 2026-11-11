@@ -14,19 +14,23 @@ use p2pass_core::{
     VaultId, covers,
 };
 use p2pass_net_iroh::{IrohConfig, IrohTransport, RelayChoice};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tracing::{debug, info, warn};
 
 use crate::health_file::{HealthFloors, not_ahead};
 use crate::init::default_name;
+use crate::ops::{self, Answer, Link, LinkEnd};
 use crate::paths::{Paths, core_config, load_device_name, lock_node};
 use crate::proto::{
-    ErrorKind, MemberReport, Reply, Request, StatusReport, VaultReport, recv, send,
+    ErrorKind, MemberReport, Reply, Request, StatusReport, VaultLine, VaultReport, recv, send,
 };
+use crate::session::{ConnId, Finished, Reservation, SESSION_LIMIT, Slot};
 
 /// The network flags of `run` (design §4.6).
 #[derive(Clone, Copy, Debug)]
@@ -43,9 +47,11 @@ pub struct NetOpts {
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceOpts {
     pub net: NetOpts,
-    /// A control connection with no complete request for this long is closed (default
-    /// [`IDLE_CLOSE`]).
+    /// A control connection without a session and with no complete request for this long is
+    /// closed (default [`IDLE_CLOSE`]).
     pub idle_close: Duration,
+    /// An unlocked session ends after this long (default [`SESSION_LIMIT`], ruling R6).
+    pub session_limit: Duration,
 }
 
 /// The default of [`ServiceOpts::idle_close`].
@@ -57,7 +63,51 @@ impl ServiceOpts {
         ServiceOpts {
             net,
             idle_close: IDLE_CLOSE,
+            session_limit: SESSION_LIMIT,
         }
+    }
+}
+
+/// The steps of the stop sequence (Review Focus 1), in order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StopStep {
+    /// Every connection ended; each session cancelled its operation and locked the core.
+    ConnectionsEnded,
+    CoreLocked,
+    NodeStopped,
+    TransportClosed,
+    SocketRemoved,
+}
+
+/// What the service tests observe (`ProbeLog`); empty outside them.
+#[derive(Default)]
+pub(crate) struct Probe(#[cfg(all(test, feature = "test-seams"))] Option<Arc<ProbeLog>>);
+
+/// The core of the service, each released session and each stop step, for the service tests.
+#[cfg(all(test, feature = "test-seams"))]
+#[derive(Default)]
+pub(crate) struct ProbeLog {
+    pub core: std::sync::OnceLock<Core>,
+    seen: Mutex<Vec<Seen>>,
+}
+
+#[cfg(all(test, feature = "test-seams"))]
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Seen {
+    /// A session released the slot; `unlock_running`: its unlock still ran when the release
+    /// began.
+    Released { unlock_running: bool },
+    /// A stop step, with the lock state of the core right after it.
+    Stop(StopStep, LockState),
+}
+
+#[cfg(all(test, feature = "test-seams"))]
+impl ProbeLog {
+    pub fn seen(&self) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -66,6 +116,9 @@ impl ServiceOpts {
 pub const NODE_RECHECK: Duration = Duration::from_secs(6 * 60);
 /// How long the node and the transport get to stop.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+/// How long the open sessions get to end at a stop: an unlock that still derives its key is
+/// waited for (rule 5).
+const SESSIONS_WAIT: Duration = Duration::from_secs(30);
 /// How often the health floors are merged and, if they changed, saved (plan call P1).
 const HEALTH_SAVE_EVERY: Duration = Duration::from_secs(60);
 /// A reply that the client does not take within this time closes the connection.
@@ -80,6 +133,39 @@ struct Shared {
     me: u32,
     /// `ServiceOpts::idle_close`.
     idle_close: Duration,
+    /// `ServiceOpts::session_limit`.
+    session_limit: Duration,
+    /// The one unlocked session (design §4.4a).
+    slot: Arc<Slot>,
+    #[cfg(all(test, feature = "test-seams"))]
+    probe: Probe,
+}
+
+impl Shared {
+    fn note_stop(&self, step: StopStep) {
+        #[cfg(all(test, feature = "test-seams"))]
+        if let Some(p) = &self.probe.0 {
+            let state = self.node.core().lock_state();
+            p.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Seen::Stop(step, state));
+        }
+        #[cfg(not(all(test, feature = "test-seams")))]
+        let _ = step;
+    }
+
+    fn note_released(&self, unlock_running: bool) {
+        #[cfg(all(test, feature = "test-seams"))]
+        if let Some(p) = &self.probe.0 {
+            p.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Seen::Released { unlock_running });
+        }
+        #[cfg(not(all(test, feature = "test-seams")))]
+        let _ = unlock_running;
+    }
 }
 
 /// Runs the service until SIGTERM or SIGINT.
@@ -110,6 +196,16 @@ pub async fn run_until(
     opts: ServiceOpts,
     shutdown: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
+    run_inner(paths, opts, shutdown, Probe::default()).await
+}
+
+/// [`run_until`], observed by `probe` (the service tests).
+async fn run_inner(
+    paths: &Paths,
+    opts: ServiceOpts,
+    shutdown: impl Future<Output = ()>,
+    probe: Probe,
+) -> anyhow::Result<()> {
     paths.require_device()?;
     let _lock = lock_node(paths)?;
     // The name only labels this device on the others, so a missing or bad file is no reason to
@@ -130,6 +226,12 @@ pub async fn run_until(
     if core.lock_state() == LockState::NeedsSetup {
         return Err(paths.no_device());
     }
+    #[cfg(all(test, feature = "test-seams"))]
+    if let Some(p) = &probe.0 {
+        let _ = p.core.set(core.clone());
+    }
+    #[cfg(not(all(test, feature = "test-seams")))]
+    let Probe() = probe;
     let floors = HealthFloors::load(&paths.health(), now_ms()).unwrap_or_else(|e| {
         warn!("{e:#}; the health times start empty");
         HealthFloors::default()
@@ -149,6 +251,7 @@ pub async fn run_until(
         on_off(opts.net.mdns),
         on_off(opts.net.pkarr),
     );
+    let slot = Slot::new(core.clone());
     let node = Node::start_with(
         core,
         transport.clone(),
@@ -162,6 +265,10 @@ pub async fn run_until(
         device_name,
         me: rustix::process::geteuid().as_raw(),
         idle_close: opts.idle_close,
+        session_limit: opts.session_limit,
+        slot,
+        #[cfg(all(test, feature = "test-seams"))]
+        probe,
     });
     let served = match bind_socket(paths) {
         Ok(listener) => {
@@ -170,9 +277,19 @@ pub async fn run_until(
         }
         Err(e) => Err(e),
     };
-    // No session exists before Task 7: nothing to cancel. Locking a locked core does nothing.
+    shared.note_stop(StopStep::ConnectionsEnded);
+    // Every session locked the core at its end (rule 5); this lock is the last guard.
     shared.node.core().lock();
-    let stopped = stop_steps(shared.node.shutdown(), transport.close(), SHUTDOWN_WAIT).await;
+    shared.note_stop(StopStep::CoreLocked);
+    let node_stopped = async {
+        shared.node.shutdown().await;
+        shared.note_stop(StopStep::NodeStopped);
+    };
+    let transport_closed = async {
+        transport.close().await;
+        shared.note_stop(StopStep::TransportClosed);
+    };
+    let stopped = stop_steps(node_stopped, transport_closed, SHUTDOWN_WAIT).await;
     save_floors(paths, &shared, true);
     if served.is_ok() {
         match std::fs::remove_file(paths.socket()) {
@@ -180,6 +297,7 @@ pub async fn run_until(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!("remove {}: {e}", paths.socket().display()),
         }
+        shared.note_stop(StopStep::SocketRemoved);
     }
     info!("stopped");
     // The lock is released when `_lock` drops, after this.
@@ -278,6 +396,8 @@ async fn serve(
     shutdown: impl Future<Output = ()>,
 ) {
     let mut conns = JoinSet::new();
+    let (stop, stopped) = watch::channel(false);
+    let mut next_conn: ConnId = 0;
     let mut save = tokio::time::interval_at(Instant::now() + HEALTH_SAVE_EVERY, HEALTH_SAVE_EVERY);
     save.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut events_open = true;
@@ -287,7 +407,8 @@ async fn serve(
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    conns.spawn(connection(stream, Arc::clone(shared)));
+                    next_conn += 1;
+                    conns.spawn(connection(stream, Arc::clone(shared), next_conn, stopped.clone()));
                 }
                 Err(e) => {
                     warn!("accept on the control socket: {e}");
@@ -310,7 +431,35 @@ async fn serve(
         }
     }
     drop(listener);
-    conns.shutdown().await;
+    // Review Focus 1: each connection ends its session first: it cancels the operation, waits
+    // for it and locks the core (rule 5). Only a connection that does not end in time is
+    // aborted; its reservation then locks the core as it drops.
+    stop.send_replace(true);
+    let ended = timeout(SESSIONS_WAIT, async {
+        while let Some(joined) = conns.join_next().await {
+            if let Err(e) = joined
+                && e.is_panic()
+            {
+                warn!("a control connection task panicked: {e}");
+            }
+        }
+    })
+    .await;
+    if ended.is_err() {
+        warn!("a control connection did not end within {SESSIONS_WAIT:?}; aborting it");
+        conns.shutdown().await;
+        // The aborted session's reservation locked as it dropped; its cleanup task frees the
+        // slot once the worker and the unlock ended, and locks again (rule 5).
+        let freed = timeout(SESSIONS_WAIT, async {
+            while shared.slot.is_held() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        if freed.is_err() {
+            warn!("an aborted session did not end its cleanup");
+        }
+    }
 }
 
 /// Logs a state change of the node.
@@ -346,9 +495,77 @@ fn save_floors(paths: &Paths, shared: &Shared, always: bool) {
     }
 }
 
-/// One control connection: the uid check, then one reply per request. A malformed or
-/// oversize frame, an idle connection or a protocol error closes it.
-async fn connection(mut stream: UnixStream, shared: Arc<Shared>) {
+/// The last reply of a session that the limit ended (design §4.4a: at most 15 minutes).
+const SESSION_TIME_LIMIT: &str = "the session reached its time limit; this node is locked again";
+/// The last reply of a session that SIGTERM ended.
+const SERVICE_STOPPING: &str = "the service is stopping; this node is locked again";
+/// The reason of a session whose client went away.
+const CLIENT_GONE: &str = "the client went away";
+
+/// What the reader task of a connection hands over.
+enum Incoming {
+    Request(Request),
+    /// The end of the stream.
+    End,
+    /// A malformed or oversize frame.
+    Bad(std::io::Error),
+}
+
+/// Reads requests until the end of the stream or a bad frame. A task of its own, so the
+/// connection can wait for other things at the same time (`read_frame` is not cancel safe).
+async fn read_requests(mut rd: OwnedReadHalf, tx: mpsc::Sender<Incoming>) {
+    loop {
+        let incoming = match recv::<_, Request>(&mut rd).await {
+            Ok(Some(req)) => Incoming::Request(req),
+            Ok(None) => Incoming::End,
+            Err(e) => Incoming::Bad(e),
+        };
+        let last = !matches!(incoming, Incoming::Request(_));
+        if tx.send(incoming).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// The session of a connection that holds the slot.
+struct Session {
+    reservation: Reservation,
+    /// `ServiceOpts::session_limit` after the reservation.
+    deadline: Instant,
+    /// The link of the running operation.
+    op: Option<LinkEnd>,
+}
+
+impl Session {
+    fn unlocked(session: &Option<Session>) -> bool {
+        session
+            .as_ref()
+            .is_some_and(|s| s.reservation.is_unlocked())
+    }
+}
+
+/// What a connection does next.
+enum Next {
+    Stop,
+    Limit,
+    Idle,
+    OpReply(Reply),
+    Finished(Finished),
+    Incoming(Option<Incoming>),
+}
+
+/// One control connection: the uid check, then the requests. Without a session it answers
+/// `Status` and `AllowRelay`, and closes after `idle_close` without a request. An `Unlock`
+/// reserves the session slot first (rule 1); then only this connection may run the privileged
+/// requests (rule 2). Every way out of a session goes through [`end_session`] (rule 5), and the
+/// connection waits for the end of the stream, the session limit and the service stop at all
+/// times (rule 4), also while the unlock or the operation runs.
+async fn connection(
+    stream: UnixStream,
+    shared: Arc<Shared>,
+    conn: ConnId,
+    mut stop: watch::Receiver<bool>,
+) {
     let uid = match stream.peer_cred() {
         Ok(cred) => cred.uid(),
         Err(e) => {
@@ -360,31 +577,208 @@ async fn connection(mut stream: UnixStream, shared: Arc<Shared>) {
         warn!("refused a control connection of uid {uid}");
         return;
     }
-    loop {
-        // The error text never quotes the frame (`recv`), so it may be logged.
-        let req = match timeout(shared.idle_close, recv::<_, Request>(&mut stream)).await {
-            Ok(Ok(Some(req))) => req,
-            Ok(Ok(None)) => return,
-            Ok(Err(e)) => {
-                warn!("closed a control connection: {e}");
-                return;
-            }
-            Err(_) => {
-                debug!("closed an idle control connection");
-                return;
+    let (rd, mut wr) = stream.into_split();
+    let (tx, mut incoming) = mpsc::channel(1);
+    let reader = tokio::spawn(read_requests(rd, tx));
+    let mut session: Option<Session> = None;
+    // The replies after the session ended; `None`: the client is gone.
+    let last: Option<Vec<Reply>> = loop {
+        let next = {
+            let idle = session.is_none();
+            let (reservation, op, deadline) = match session.as_mut() {
+                Some(s) => (Some(&mut s.reservation), s.op.as_mut(), Some(s.deadline)),
+                None => (None, None, None),
+            };
+            tokio::select! {
+                biased;
+                () = stopping(&mut stop) => Next::Stop,
+                Some(reply) = op_reply(op) => Next::OpReply(reply),
+                finished = finished_of(reservation) => Next::Finished(finished),
+                () = sleep_until_some(deadline) => Next::Limit,
+                () = tokio::time::sleep(shared.idle_close), if idle => Next::Idle,
+                msg = incoming.recv() => Next::Incoming(msg),
             }
         };
-        let (reply, close) = answer(&shared, req);
-        if !matches!(
-            timeout(WRITE_WAIT, send(&mut stream, &reply)).await,
-            Ok(Ok(()))
-        ) {
-            return;
+        match next {
+            Next::Stop => {
+                let ended = end_session(&shared, session.take(), SERVICE_STOPPING).await;
+                break Some(ended.map_or_else(Vec::new, |e| {
+                    e.or_else(|| error(ErrorKind::Failed, SERVICE_STOPPING))
+                }));
+            }
+            Next::Limit => {
+                let ended = end_session(&shared, session.take(), SESSION_TIME_LIMIT).await;
+                break Some(ended.map_or_else(Vec::new, |e| {
+                    e.or_else(|| error(ErrorKind::Failed, SESSION_TIME_LIMIT))
+                }));
+            }
+            Next::Idle => {
+                debug!("closed an idle control connection");
+                break None;
+            }
+            Next::OpReply(reply) => {
+                if !write(&mut wr, &reply).await {
+                    end_session(&shared, session.take(), CLIENT_GONE).await;
+                    break None;
+                }
+            }
+            Next::Finished(Finished::Unlock(result)) => match result {
+                Some(Ok(())) => {
+                    info!("session {conn}: unlocked");
+                    if !write(&mut wr, &Reply::Unlocked).await {
+                        end_session(&shared, session.take(), CLIENT_GONE).await;
+                        break None;
+                    }
+                }
+                Some(Err(Error::WrongPassword)) => {
+                    info!("session {conn}: wrong password");
+                    end_session(&shared, session.take(), "wrong password").await;
+                    break Some(vec![error(ErrorKind::WrongPassword, "wrong password")]);
+                }
+                other => {
+                    let why = match other {
+                        Some(Err(e)) => format!("unlock: {e}"),
+                        _ => "the unlock failed".to_owned(),
+                    };
+                    warn!("session {conn}: {why}");
+                    end_session(&shared, session.take(), "the unlock failed").await;
+                    break Some(vec![error(ErrorKind::Failed, why)]);
+                }
+            },
+            Next::Finished(Finished::Worker(reply)) => {
+                let reply =
+                    reply.unwrap_or_else(|| error(ErrorKind::Failed, "the operation failed"));
+                let ended = end_session(&shared, session.take(), "done").await;
+                let mut replies = ended.map_or_else(Vec::new, Ended::all);
+                replies.push(reply);
+                break Some(replies);
+            }
+            Next::Incoming(None | Some(Incoming::End)) => {
+                end_session(&shared, session.take(), CLIENT_GONE).await;
+                break None;
+            }
+            Next::Incoming(Some(Incoming::Bad(e))) => {
+                // The error text never quotes the frame (`recv`), so it may be logged.
+                warn!("closed a control connection: {e}");
+                end_session(&shared, session.take(), CLIENT_GONE).await;
+                break None;
+            }
+            Next::Incoming(Some(Incoming::Request(req))) => {
+                match request(&shared, conn, &mut session, req) {
+                    Ok(None) => {}
+                    Ok(Some(reply)) => {
+                        if !write(&mut wr, &reply).await {
+                            end_session(&shared, session.take(), CLIENT_GONE).await;
+                            break None;
+                        }
+                    }
+                    // A reply, then the close.
+                    Err(reply) => {
+                        let ended = end_session(&shared, session.take(), "a protocol error").await;
+                        let mut replies = ended.map_or_else(Vec::new, Ended::all);
+                        replies.push(reply);
+                        break Some(replies);
+                    }
+                }
+            }
         }
-        if close {
-            return;
+    };
+    reader.abort();
+    for reply in last.unwrap_or_default() {
+        if !write(&mut wr, &reply).await {
+            break;
         }
     }
+}
+
+/// Waits until the service stops.
+async fn stopping(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopped| *stopped).await;
+}
+
+async fn op_reply(op: Option<&mut LinkEnd>) -> Option<Reply> {
+    match op {
+        Some(op) => op.replies.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn finished_of(reservation: Option<&mut Reservation>) -> Finished {
+    match reservation {
+        Some(r) => r.finished().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_until_some(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Writes `reply`, bounded; false when the client does not take it.
+async fn write(wr: &mut OwnedWriteHalf, reply: &Reply) -> bool {
+    matches!(timeout(WRITE_WAIT, send(wr, reply)).await, Ok(Ok(())))
+}
+
+/// What an ended session leaves for its client: the replies of the operation that the client
+/// has not seen yet, then the operation's last reply.
+struct Ended {
+    replies: Vec<Reply>,
+    last: Option<Reply>,
+}
+
+impl Ended {
+    /// The replies, then the last one, or `fallback` when the operation left none.
+    fn or_else(self, fallback: impl FnOnce() -> Reply) -> Vec<Reply> {
+        let mut replies = self.replies;
+        replies.push(self.last.unwrap_or_else(fallback));
+        replies
+    }
+
+    fn all(self) -> Vec<Reply> {
+        let mut replies = self.replies;
+        replies.extend(self.last);
+        replies
+    }
+}
+
+/// Ends `session`, if there is one (rule 5): cancels its operation with `reason`, takes the
+/// operation's last reply, and releases the slot, so the core is locked when this returns.
+async fn end_session(
+    shared: &Shared,
+    session: Option<Session>,
+    reason: &'static str,
+) -> Option<Ended> {
+    let Session {
+        mut reservation,
+        op,
+        ..
+    } = session?;
+    let conn = reservation.conn();
+    reservation.cancel(reason);
+    let mut last = None;
+    if reservation.has_worker() {
+        // The operation ends on the cancel. It starts only after the unlock finished, so the
+        // worker is what finishes here.
+        loop {
+            if let Finished::Worker(reply) = reservation.finished().await {
+                last = reply;
+                break;
+            }
+        }
+    }
+    let mut replies = Vec::new();
+    if let Some(mut op) = op {
+        while let Ok(reply) = op.replies.try_recv() {
+            replies.push(reply);
+        }
+    }
+    shared.note_released(reservation.unlock_running());
+    reservation.release(&shared.node).await;
+    info!("session {conn}: locked ({reason})");
+    Some(Ended { replies, last })
 }
 
 fn error(kind: ErrorKind, message: impl Into<String>) -> Reply {
@@ -394,42 +788,126 @@ fn error(kind: ErrorKind, message: impl Into<String>) -> Reply {
     }
 }
 
-/// The reply to `req`, and whether the connection closes after it.
-fn answer(shared: &Shared, req: Request) -> (Reply, bool) {
+fn protocol(message: &str) -> Reply {
+    error(ErrorKind::Protocol, message)
+}
+
+/// Handles one request. `Ok(Some)`: a reply; `Ok(None)`: none (an answer was handed to the
+/// operation, or ignored); `Err`: a reply, then the session ends and the connection closes.
+fn request(
+    shared: &Shared,
+    conn: ConnId,
+    session: &mut Option<Session>,
+    req: Request,
+) -> Result<Option<Reply>, Reply> {
     match req {
-        Request::Status => match status_report(shared) {
-            Ok(report) => (Reply::Status(report), false),
-            Err(e) => (
-                error(ErrorKind::Failed, format!("read the sync health: {e}")),
-                false,
-            ),
-        },
+        Request::Status => Ok(Some(match status_report(shared) {
+            Ok(report) => Reply::Status(report),
+            Err(e) => error(ErrorKind::Failed, format!("read the sync health: {e}")),
+        })),
         Request::AllowRelay { vault, on } => {
             let Ok(id) = VaultId::from_hex(&vault) else {
-                return (error(ErrorKind::Protocol, "not a vault id"), true);
+                return Err(protocol("not a vault id"));
             };
-            match shared.node.core().vault().set_allow_relay(id, on) {
-                Ok(()) => {
-                    info!("vault {}: relayed sync {}", id.to_hex(), on_off(on));
-                    (Reply::Done, false)
-                }
-                Err(Error::NotFound) => (
-                    error(ErrorKind::NotFound, "no such vault on this device"),
-                    false,
-                ),
-                Err(e) => (error(ErrorKind::Failed, e.to_string()), false),
-            }
+            Ok(Some(allow_relay(shared, id, on)))
         }
-        // The unlocked sessions come with Task 7.
-        Request::Unlock { .. }
-        | Request::ListVaults
-        | Request::CreateInvite { .. }
-        | Request::Confirm { .. }
-        | Request::Join { .. }
-        | Request::RelayConsent { .. } => (
-            error(ErrorKind::NotAllowed, "this request is not available yet"),
-            false,
-        ),
+        Request::Unlock { password } => {
+            if session.is_some() {
+                return Err(protocol("a session has one unlock"));
+            }
+            // Rule 1: the slot first, then the unlock.
+            let Some(mut reservation) = shared.slot.try_reserve(conn) else {
+                return Err(error(
+                    ErrorKind::Busy,
+                    "another join or invite runs on this node",
+                ));
+            };
+            reservation.start_unlock(password);
+            info!("session {conn}: unlocking");
+            *session = Some(Session {
+                reservation,
+                deadline: Instant::now() + shared.session_limit,
+                op: None,
+            });
+            Ok(None)
+        }
+        // Rule 2: only after this connection's own unlock succeeded.
+        _ if !Session::unlocked(session) => Err(protocol("unlock first")),
+        Request::ListVaults => Ok(Some(match shared.node.core().vault().list() {
+            Ok(list) => Reply::Vaults {
+                vaults: list
+                    .into_iter()
+                    .map(|v| VaultLine {
+                        vault: v.id.to_hex(),
+                        name: v.name,
+                    })
+                    .collect(),
+            },
+            Err(e) => error(ErrorKind::Failed, format!("read the vaults: {e}")),
+        })),
+        Request::CreateInvite { vault, sync_wait } => {
+            let Ok(vault) = VaultId::from_hex(&vault) else {
+                return Err(protocol("not a vault id"));
+            };
+            let node = shared.node.clone();
+            start_op(session, |link| {
+                ops::invite(node, vault, Duration::from_secs(sync_wait), link)
+            })?;
+            info!("session {conn}: invite for vault {}", vault.to_hex());
+            Ok(None)
+        }
+        Request::Join { code } => {
+            let node = shared.node.clone();
+            start_op(session, |link| ops::join(node, code, link))?;
+            info!("session {conn}: join");
+            Ok(None)
+        }
+        Request::Confirm { request, allow } => {
+            hand_over(session, Answer::Confirm { request, allow });
+            Ok(None)
+        }
+        Request::RelayConsent { yes } => {
+            hand_over(session, Answer::RelayConsent { yes });
+            Ok(None)
+        }
+    }
+}
+
+/// Starts the one operation of an unlocked session.
+fn start_op<F: Future<Output = Reply> + Send + 'static>(
+    session: &mut Option<Session>,
+    op: impl FnOnce(Link) -> F,
+) -> Result<(), Reply> {
+    let Some(s) = session.as_mut() else {
+        return Err(protocol("unlock first"));
+    };
+    if s.op.is_some() || s.reservation.has_worker() {
+        return Err(protocol("a session runs one invite or join"));
+    }
+    let (link, end) = ops::link(s.reservation.cancel_watch());
+    s.reservation.start_worker(op(link));
+    s.op = Some(end);
+    Ok(())
+}
+
+/// Hands a client's answer to the running operation; without one it is ignored (rule 3: an
+/// answer to no open question).
+fn hand_over(session: &mut Option<Session>, answer: Answer) {
+    if let Some(op) = session.as_ref().and_then(|s| s.op.as_ref()) {
+        // A client that floods answers loses some; the operation reads one per question.
+        let _ = op.answers.try_send(answer);
+    }
+}
+
+/// `AllowRelay` (design §4.6): applied at once, also without a session.
+fn allow_relay(shared: &Shared, id: VaultId, on: bool) -> Reply {
+    match shared.node.core().vault().set_allow_relay(id, on) {
+        Ok(()) => {
+            info!("vault {}: relayed sync {}", id.to_hex(), on_off(on));
+            Reply::Done
+        }
+        Err(Error::NotFound) => error(ErrorKind::NotFound, "no such vault on this device"),
+        Err(e) => error(ErrorKind::Failed, e.to_string()),
     }
 }
 
@@ -651,446 +1129,6 @@ mod tests {
     }
 }
 
-/// The service in-process on loopback (relay, mDNS and pkarr off).
 #[cfg(all(test, feature = "test-seams"))]
-mod service_tests {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    use std::time::SystemTime;
-
-    use p2pass_core::keystore::KeyStore;
-    use p2pass_core::{Clock, Core, CoreConfig, KdfParams, VaultId};
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::UnixStream;
-    use tokio::sync::oneshot;
-    use tokio::task::JoinHandle;
-    use tokio::time::Instant;
-    use zeroize::Zeroizing;
-
-    use super::*;
-    use crate::frame::{MAX_FRAME, read_frame, write_frame};
-    use crate::paths::{core_config, lock_node, save_device_name};
-    use crate::proto::{ErrorKind, Reply, Request, VaultReport};
-    use crate::{client, status};
-
-    const WAIT: Duration = Duration::from_secs(30);
-
-    fn temp_paths() -> (tempfile::TempDir, Paths) {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let paths = Paths {
-            dir: tmp.path().to_path_buf(),
-        };
-        (tmp, paths)
-    }
-
-    fn no_device_text(tmp: &tempfile::TempDir) -> String {
-        format!(
-            "no device in {}; run `p2pass-headless init` first",
-            tmp.path().display()
-        )
-    }
-
-    /// A set-up device named "node" (as `init` leaves it, but with the fast test KDF: the service
-    /// never unlocks it), with no vault.
-    fn make_bare_device(paths: &Paths) -> Core {
-        let core = Core::open(CoreConfig {
-            db_path: paths.db(),
-            keystore: KeyStore::file(paths.keys()).unwrap(),
-            kdf: KdfParams::TEST,
-            clock: Clock::System,
-            device_name: "node".into(),
-        })
-        .unwrap();
-        core.setup("pw").unwrap();
-        save_device_name(paths, "node").unwrap();
-        core
-    }
-
-    /// [`make_bare_device`] with a vault "Shared".
-    fn make_device(paths: &Paths) -> (PeerId, VaultId) {
-        let core = make_bare_device(paths);
-        let vault = core.vault().create("Shared").unwrap();
-        (core.peer_id(), vault)
-    }
-
-    fn opts() -> ServiceOpts {
-        ServiceOpts::new(NetOpts {
-            relay: false,
-            mdns: false,
-            pkarr: false,
-            loopback: true,
-        })
-    }
-
-    fn now_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-    }
-
-    struct Running {
-        stop: oneshot::Sender<()>,
-        task: JoinHandle<anyhow::Result<()>>,
-    }
-
-    /// Starts the service and waits (bounded) until its socket accepts.
-    async fn start(paths: &Paths) -> Running {
-        start_with(paths, opts()).await
-    }
-
-    async fn start_with(paths: &Paths, opts: ServiceOpts) -> Running {
-        let (stop, stopped) = oneshot::channel::<()>();
-        let p = paths.clone();
-        let task = tokio::spawn(async move {
-            run_until(&p, opts, async {
-                let _ = stopped.await;
-            })
-            .await
-        });
-        let deadline = Instant::now() + WAIT;
-        while UnixStream::connect(paths.socket()).await.is_err() {
-            if task.is_finished() {
-                panic!("the service stopped: {:?}", task.await);
-            }
-            assert!(Instant::now() < deadline, "the service did not listen");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        Running { stop, task }
-    }
-
-    impl Running {
-        /// The shutdown signal; waits (bounded) for `run_until` to return.
-        async fn stop(self) -> anyhow::Result<()> {
-            let _ = self.stop.send(());
-            tokio::time::timeout(WAIT, self.task)
-                .await
-                .expect("the service did not stop")
-                .unwrap()
-        }
-    }
-
-    async fn ask(s: &mut UnixStream, req: Request) -> Reply {
-        client::ask(s, &req).await.unwrap().expect("no answer")
-    }
-
-    /// The service closed `s` without a reply.
-    async fn assert_closed(s: &mut UnixStream) {
-        match tokio::time::timeout(Duration::from_secs(5), read_frame(s))
-            .await
-            .expect("the service kept the connection open")
-        {
-            Ok(None) => {}
-            // Linux resets a unix stream whose peer closed with unread data.
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
-            other => panic!("expected a close, got {other:?}"),
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn run_refuses_before_init() {
-        let (tmp, paths) = temp_paths();
-        let err = run_until(&paths, opts(), std::future::pending())
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), no_device_text(&tmp));
-        // Nothing was created: no database, no device key, no lock file, no socket.
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
-        // A database without a master password (an init that stopped half-way) is no device.
-        drop(Core::open(core_config(&paths, "x".into()).unwrap()).unwrap());
-        let err = run_until(&paths, opts(), std::future::pending())
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), no_device_text(&tmp));
-        assert!(!paths.socket().exists());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn clients_refuse_before_init() {
-        // `join` and `invite` join this test in Task 7 (ruling R4).
-        let (tmp, paths) = temp_paths();
-        let err = status::status(&paths, 24).await.unwrap_err();
-        assert_eq!(err.to_string(), no_device_text(&tmp));
-        let err = client::allow_relay(&paths, VaultId([1; 32]), true)
-            .await
-            .unwrap_err();
-        assert_eq!(err.to_string(), no_device_text(&tmp));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn clients_without_a_service_say_it_does_not_run() {
-        let (_tmp, paths) = temp_paths();
-        let (_, vault) = make_device(&paths);
-        let want = format!("the service does not run (no {})", paths.socket().display());
-        let err = status::status(&paths, 24).await.unwrap_err();
-        assert_eq!(err.to_string(), want);
-        let err = client::allow_relay(&paths, vault, true).await.unwrap_err();
-        assert_eq!(err.to_string(), want);
-        // A stale socket file that nobody listens on.
-        drop(std::os::unix::net::UnixListener::bind(paths.socket()).unwrap());
-        let err = status::status(&paths, 24).await.unwrap_err();
-        assert_eq!(err.to_string(), want);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn socket_has_mode_0600() {
-        let (_tmp, paths) = temp_paths();
-        make_device(&paths);
-        // A stale socket from a killed service is replaced.
-        drop(std::os::unix::net::UnixListener::bind(paths.socket()).unwrap());
-        let svc = start(&paths).await;
-        let meta = std::fs::symlink_metadata(paths.socket()).unwrap();
-        assert!(meta.file_type().is_socket());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        svc.stop().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn malformed_frame_closes_the_connection() {
-        let (_tmp, paths) = temp_paths();
-        make_device(&paths);
-        let svc = start(&paths).await;
-        // Not JSON.
-        let mut s = UnixStream::connect(paths.socket()).await.unwrap();
-        write_frame(&mut s, b"not json").await.unwrap();
-        assert_closed(&mut s).await;
-        // JSON, but no request.
-        let mut s = UnixStream::connect(paths.socket()).await.unwrap();
-        write_frame(&mut s, br#"{"type":"Nope"}"#).await.unwrap();
-        assert_closed(&mut s).await;
-        // Not UTF-8.
-        let mut s = UnixStream::connect(paths.socket()).await.unwrap();
-        write_frame(&mut s, b"\xff\xfe").await.unwrap();
-        assert_closed(&mut s).await;
-        // An oversize length: the service reads no body.
-        let mut s = UnixStream::connect(paths.socket()).await.unwrap();
-        let len = u32::try_from(MAX_FRAME + 1).unwrap().to_ne_bytes();
-        s.write_all(&len).await.unwrap();
-        assert_closed(&mut s).await;
-        // A request after a frame that ends early is never answered.
-        let mut s = UnixStream::connect(paths.socket()).await.unwrap();
-        s.write_all(&10u32.to_ne_bytes()).await.unwrap();
-        s.write_all(b"{").await.unwrap();
-        s.shutdown().await.unwrap();
-        assert_closed(&mut s).await;
-        // The service still answers a new connection.
-        let mut s = client::connect(&paths).await.unwrap();
-        assert!(matches!(
-            ask(&mut s, Request::Status).await,
-            Reply::Status(_)
-        ));
-        svc.stop().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn status_answers_while_locked() {
-        let (_tmp, paths) = temp_paths();
-        let (id, vault) = make_device(&paths);
-        let records = Core::open(core_config(&paths, "check".into()).unwrap())
-            .unwrap()
-            .vault()
-            .record_count(vault)
-            .unwrap();
-        let svc = start(&paths).await;
-        let mut s = client::connect(&paths).await.unwrap();
-        let before = now_ms();
-        let Reply::Status(report) = ask(&mut s, Request::Status).await else {
-            panic!("not a status reply");
-        };
-        assert!(report.now >= before && report.now <= now_ms(), "{report:?}");
-        assert_eq!(report.device_id, id.to_hex());
-        assert_eq!(report.device_name, "node");
-        assert_eq!(
-            report.vaults,
-            [VaultReport {
-                vault: vault.to_hex(),
-                status: "NoPeers".into(),
-                forked: false,
-                member_count: 1,
-                record_count: records,
-                members: vec![],
-            }]
-        );
-        // The connection takes a second request.
-        assert!(matches!(
-            ask(&mut s, Request::Status).await,
-            Reply::Status(_)
-        ));
-        // `status` prints the report and fails: the vault has no other member.
-        assert!(!status::status(&paths, 24).await.unwrap());
-        svc.stop().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn status_fails_on_a_node_without_a_vault() {
-        // Ruling R13: a node that holds no vault backs up nothing.
-        let (_tmp, paths) = temp_paths();
-        drop(make_bare_device(&paths));
-        let svc = start(&paths).await;
-        let mut s = client::connect(&paths).await.unwrap();
-        let Reply::Status(report) = ask(&mut s, Request::Status).await else {
-            panic!("not a status reply");
-        };
-        assert!(report.vaults.is_empty(), "{report:?}");
-        assert!(!status::status(&paths, 24).await.unwrap());
-        svc.stop().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn idle_connections_are_closed() {
-        let (_tmp, paths) = temp_paths();
-        make_device(&paths);
-        let mut opts = opts();
-        opts.idle_close = Duration::from_millis(300);
-        let svc = start_with(&paths, opts).await;
-        // A client that sends nothing.
-        let mut silent = UnixStream::connect(paths.socket()).await.unwrap();
-        // A client that stops inside a frame.
-        let mut partial = UnixStream::connect(paths.socket()).await.unwrap();
-        partial.write_all(&10u32.to_ne_bytes()).await.unwrap();
-        partial.write_all(b"{").await.unwrap();
-        assert_closed(&mut silent).await;
-        assert_closed(&mut partial).await;
-        // A client that asks in time is answered.
-        let mut s = client::connect(&paths).await.unwrap();
-        assert!(matches!(
-            ask(&mut s, Request::Status).await,
-            Reply::Status(_)
-        ));
-        svc.stop().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn allow_relay_changes_the_toggle_at_once() {
-        let (_tmp, paths) = temp_paths();
-        let (_, vault) = make_device(&paths);
-        let svc = start(&paths).await;
-        let check = Core::open(core_config(&paths, "check".into()).unwrap()).unwrap();
-        assert!(!check.vault().allow_relay(vault).unwrap());
-        client::allow_relay(&paths, vault, true).await.unwrap();
-        assert!(check.vault().allow_relay(vault).unwrap());
-        client::allow_relay(&paths, vault, false).await.unwrap();
-        assert!(!check.vault().allow_relay(vault).unwrap());
-        // A vault that this device does not hold.
-        let other = VaultId([9; 32]);
-        let err = client::allow_relay(&paths, other, true).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("no vault {} on this device", other.to_hex())
-        );
-        // A vault id that is not hex is a protocol error, and the connection closes.
-        let mut s = client::connect(&paths).await.unwrap();
-        let reply = ask(
-            &mut s,
-            Request::AllowRelay {
-                vault: "nothex".into(),
-                on: true,
-            },
-        )
-        .await;
-        assert!(
-            matches!(
-                reply,
-                Reply::Error {
-                    kind: ErrorKind::Protocol,
-                    ..
-                }
-            ),
-            "{reply:?}"
-        );
-        assert_closed(&mut s).await;
-        svc.stop().await.unwrap();
-    }
-
-    // Temporary: Task 7 replaces it with the session tests.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn privileged_requests_are_not_allowed_yet() {
-        let (_tmp, paths) = temp_paths();
-        let (_, vault) = make_device(&paths);
-        let svc = start(&paths).await;
-        let mut s = client::connect(&paths).await.unwrap();
-        for req in [
-            Request::Unlock {
-                password: Zeroizing::new("pw".into()),
-            },
-            Request::ListVaults,
-            Request::CreateInvite {
-                vault: vault.to_hex(),
-            },
-            Request::Confirm {
-                request: 1,
-                allow: true,
-            },
-            Request::Join {
-                code: Zeroizing::new("code".into()),
-            },
-            Request::RelayConsent { yes: true },
-        ] {
-            let text = format!("{req:?}");
-            let reply = ask(&mut s, req).await;
-            assert!(
-                matches!(
-                    reply,
-                    Reply::Error {
-                        kind: ErrorKind::NotAllowed,
-                        ..
-                    }
-                ),
-                "{text}: {reply:?}"
-            );
-        }
-        // The connection stays usable.
-        assert!(matches!(
-            ask(&mut s, Request::Status).await,
-            Reply::Status(_)
-        ));
-        svc.stop().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn second_run_is_refused_while_one_runs() {
-        let (_tmp, paths) = temp_paths();
-        make_device(&paths);
-        let svc = start(&paths).await;
-        let err = run_until(&paths, opts(), std::future::pending())
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("is held by another process"),
-            "{err}"
-        );
-        // The first service still serves its socket.
-        let mut s = client::connect(&paths).await.unwrap();
-        assert!(matches!(
-            ask(&mut s, Request::Status).await,
-            Reply::Status(_)
-        ));
-        svc.stop().await.unwrap();
-    }
-
-    // In-process: the shutdown future stands in for SIGTERM (ruling R5). Task 7's child-process
-    // test sends the real signal.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn sigterm_unlinks_the_socket_and_releases_the_lock() {
-        let (_tmp, paths) = temp_paths();
-        make_device(&paths);
-        let svc = start(&paths).await;
-        // An open client connection does not hold the shutdown up.
-        let _idle = UnixStream::connect(paths.socket()).await.unwrap();
-        assert!(lock_node(&paths).is_err());
-        svc.stop().await.unwrap();
-        assert!(!paths.socket().exists());
-        let _lock = lock_node(&paths).unwrap();
-        // The health floors were saved at shutdown.
-        let mode = std::fs::metadata(paths.health())
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-        let err = status::status(&paths, 24).await.unwrap_err();
-        assert!(
-            err.to_string().starts_with("the service does not run"),
-            "{err}"
-        );
-    }
-}
+#[path = "service_tests.rs"]
+mod service_tests;

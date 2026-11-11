@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 
 use crate::frame::{read_frame, write_frame};
 
-/// A client's message to the service.
+/// A client's message to the service. `CreateInvite.sync_wait`: the seconds the service waits
+/// after the admit for the restore proof (`invite --sync-wait`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum Request {
@@ -20,7 +21,7 @@ pub enum Request {
     AllowRelay { vault: String, on: bool },
     Unlock { password: Zeroizing<String> },
     ListVaults,
-    CreateInvite { vault: String },
+    CreateInvite { vault: String, sync_wait: u64 },
     Confirm { request: u64, allow: bool },
     Join { code: Zeroizing<String> },
     RelayConsent { yes: bool },
@@ -72,7 +73,6 @@ pub enum ErrorKind {
     Denied,
     Failed,
     Protocol,
-    NotAllowed,
 }
 
 /// The answer to `Status` (design §4.4 `status`). Times are wall ms since the UNIX epoch.
@@ -128,9 +128,10 @@ impl fmt::Debug for Request {
                 .finish(),
             Request::Unlock { .. } => f.write_str("Unlock { .. }"),
             Request::ListVaults => f.write_str("ListVaults"),
-            Request::CreateInvite { vault } => f
+            Request::CreateInvite { vault, sync_wait } => f
                 .debug_struct("CreateInvite")
                 .field("vault", vault)
+                .field("sync_wait", sync_wait)
                 .finish(),
             Request::Confirm { request, allow } => f
                 .debug_struct("Confirm")
@@ -256,13 +257,12 @@ mod tests {
         let back: Reply = serde_json::from_value(json).unwrap();
         assert_eq!(back, reply);
         let err: Reply =
-            serde_json::from_str(r#"{"type":"Error","kind":"NotAllowed","message":"not yet"}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"type":"Error","kind":"Busy","message":"not now"}"#).unwrap();
         assert_eq!(
             err,
             Reply::Error {
-                kind: ErrorKind::NotAllowed,
-                message: "not yet".into()
+                kind: ErrorKind::Busy,
+                message: "not now".into()
             }
         );
     }

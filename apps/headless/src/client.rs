@@ -7,9 +7,13 @@ use anyhow::{Context, anyhow, bail};
 use p2pass_core::VaultId;
 use tokio::net::UnixStream;
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
 use crate::paths::Paths;
+use crate::prompt::Prompt;
 use crate::proto::{ErrorKind, Reply, Request, recv, send};
+use crate::session::SESSION_LIMIT;
+use crate::status::{one_line, rfc3339};
 
 /// How long a client waits for the socket to accept and for an answer (design §4.4 `status`).
 pub const ANSWER_WAIT: Duration = Duration::from_secs(10);
@@ -54,8 +58,6 @@ async fn open(paths: &Paths) -> anyhow::Result<Option<UnixStream>> {
 /// Connects to the service. First [`Paths::require_device`]; then "the service does not run" when
 /// the socket is missing or nobody listens on it, and "the service does not answer" when it does
 /// not take the connection within [`ANSWER_WAIT`].
-// A session connection of `join` and `invite` (Task 7); the service tests use it now.
-#[cfg_attr(not(all(test, feature = "test-seams")), allow(dead_code))]
 pub async fn connect(paths: &Paths) -> anyhow::Result<UnixStream> {
     paths.require_device()?;
     match timeout(ANSWER_WAIT, open(paths)).await {
@@ -101,8 +103,6 @@ pub async fn request(paths: &Paths, req: &Request) -> anyhow::Result<Option<Repl
 }
 
 /// Sends `req` and reads one answer. `None` when no answer comes within [`ANSWER_WAIT`].
-// A session connection of `join` and `invite` (Task 7); the service tests use it now.
-#[cfg_attr(not(all(test, feature = "test-seams")), allow(dead_code))]
 pub async fn ask(stream: &mut UnixStream, req: &Request) -> anyhow::Result<Option<Reply>> {
     let exchange = async {
         send(stream, req).await?;
@@ -121,6 +121,201 @@ pub fn unexpected(reply: Reply) -> anyhow::Error {
     match reply {
         Reply::Error { message, .. } => anyhow!("the service refused: {message}"),
         _ => anyhow!("the service gave an unexpected answer"),
+    }
+}
+
+/// The default of `invite --sync-wait` (design §4.4: 10 minutes).
+pub const SYNC_WAIT: Duration = Duration::from_secs(600);
+/// How long an `Unlock` may take: Argon2 with the desktop cost on a slow server.
+const UNLOCK_WAIT: Duration = Duration::from_secs(120);
+/// The longest wait for the next message of a session: the service ends each session within
+/// its limit.
+const SESSION_WAIT: Duration = Duration::from_secs(SESSION_LIMIT.as_secs() + 60);
+
+/// The relay line of the confirm prompt (design §4.8 step 3).
+pub const RELAY_LINE: &str = "This join goes through a relay (end-to-end encrypted). Allow also turns on relayed sync for this vault on this device.";
+/// The joiner's relay consent (design §4.8 step 2; plan call P3: "the other device").
+pub const RELAY_CONSENT: &str = "Only a relayed path to the other device is available. Continue through a relay? The data stays end-to-end encrypted; the relay sees the IP addresses and the time. This also turns on relayed sync for this vault on this device.";
+
+/// The next message of the session on `stream`, within `wait`.
+async fn next_within(stream: &mut UnixStream, wait: Duration) -> anyhow::Result<Reply> {
+    match timeout(wait, recv::<_, Reply>(stream)).await {
+        Err(_) => bail!("the service does not answer"),
+        Ok(Ok(Some(reply))) => Ok(reply),
+        Ok(Ok(None)) => bail!("the service closed the connection"),
+        Ok(Err(e)) => Err(e).context("talk to the service"),
+    }
+}
+
+async fn tell(stream: &mut UnixStream, req: &Request) -> anyhow::Result<()> {
+    send(stream, req).await.context("talk to the service")
+}
+
+/// The start of `join` and `invite`: the master password (asked before the connection, so the
+/// service's idle close never meets a slow typist), the connection, `Unlock`.
+async fn open_session(paths: &Paths, prompt: &mut dyn Prompt) -> anyhow::Result<UnixStream> {
+    paths.require_device()?;
+    let password = prompt.secret("Master password of this node: ")?;
+    let mut stream = connect(paths).await?;
+    tell(&mut stream, &Request::Unlock { password }).await?;
+    match next_within(&mut stream, UNLOCK_WAIT).await? {
+        Reply::Unlocked => Ok(stream),
+        Reply::Error {
+            kind: ErrorKind::WrongPassword,
+            ..
+        } => bail!("wrong password"),
+        Reply::Error {
+            kind: ErrorKind::Busy,
+            ..
+        } => bail!("another join or invite runs on this node; try again when it ends"),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// `ListVaults` and a numbered pick.
+async fn pick_vault(stream: &mut UnixStream, prompt: &mut dyn Prompt) -> anyhow::Result<VaultId> {
+    let vaults = match ask(stream, &Request::ListVaults).await? {
+        Some(Reply::Vaults { vaults }) => vaults,
+        Some(other) => return Err(unexpected(other)),
+        None => bail!("the service does not answer"),
+    };
+    if vaults.is_empty() {
+        bail!("this node holds no vault yet; run `p2pass-headless join` first");
+    }
+    for (n, v) in vaults.iter().enumerate() {
+        prompt.say(&format!("{}. {} ({})", n + 1, one_line(&v.name), v.vault))?;
+    }
+    let answer = prompt.line("Vault number: ")?;
+    let pick = answer
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| vaults.get(i))
+        .ok_or_else(|| anyhow!("not a vault number: {:?}", answer.trim()))?;
+    VaultId::from_hex(&pick.vault).map_err(|_| anyhow!("the service gave an unexpected answer"))
+}
+
+/// `invite [VAULT_ID]`: the restore of a new device (design §4.4, §4.5). `Ok` only for
+/// "admitted, synced"; every other outcome is the error ("admitted, not synced yet: <reason>"
+/// or "not admitted").
+pub async fn invite(
+    paths: &Paths,
+    vault: Option<VaultId>,
+    sync_wait: Duration,
+    prompt: &mut dyn Prompt,
+) -> anyhow::Result<()> {
+    let mut stream = open_session(paths, prompt).await?;
+    let vault = match vault {
+        Some(vault) => vault,
+        None => pick_vault(&mut stream, prompt).await?,
+    };
+    let req = Request::CreateInvite {
+        vault: vault.to_hex(),
+        sync_wait: sync_wait.as_secs(),
+    };
+    tell(&mut stream, &req).await?;
+    let mut admitted = false;
+    loop {
+        let reply = match next_within(&mut stream, SESSION_WAIT).await {
+            Ok(reply) => reply,
+            Err(e) if admitted => bail!("admitted, not synced yet: {e:#}"),
+            Err(e) => bail!("not admitted: {e:#}"),
+        };
+        match reply {
+            Reply::InviteCode { code, expires_at } => {
+                prompt.show_secret(&code)?;
+                prompt.say(&format!(
+                    "Expires {}. Paste this code on the new device.",
+                    rfc3339(expires_at)
+                ))?;
+            }
+            Reply::JoinRequested {
+                request,
+                device_name,
+                sas,
+                relayed,
+            } => {
+                prompt.say(&format!(
+                    "{} wants to join. Code: {sas}",
+                    one_line(&device_name)
+                ))?;
+                if relayed {
+                    prompt.say(RELAY_LINE)?;
+                }
+                let allow =
+                    prompt.yes_no("Does the new device show the same code? Allow? [y/N] ")?;
+                // The dialog may have closed while the prompt waited: the service then sent
+                // its last reply and closed, so a failed write is read as that reply.
+                let _ = tell(&mut stream, &Request::Confirm { request, allow }).await;
+            }
+            Reply::Admitted => {
+                admitted = true;
+                prompt.say("Admitted. Waiting until the new device confirms every record.")?;
+            }
+            Reply::Synced => {
+                println!("admitted, synced");
+                return Ok(());
+            }
+            Reply::NotSyncedYet { reason } => bail!("admitted, not synced yet: {reason}"),
+            Reply::Error {
+                kind: ErrorKind::Denied,
+                ..
+            } => bail!("not admitted"),
+            Reply::Error {
+                kind: ErrorKind::NotFound,
+                ..
+            } => bail!("no vault {} on this node", vault.to_hex()),
+            Reply::Error { message, .. } => bail!("not admitted: {message}"),
+            _ => bail!("the service gave an unexpected answer"),
+        }
+    }
+}
+
+/// `join`: this node joins a vault of another device (design §4.4, §4.8). `Ok` once the vault
+/// is joined, with the first sync's outcome on stdout.
+pub async fn join(paths: &Paths, prompt: &mut dyn Prompt) -> anyhow::Result<()> {
+    let mut stream = open_session(paths, prompt).await?;
+    let typed = prompt.secret("Invite code: ")?;
+    // A pasted code may come with spaces around it.
+    let code = Zeroizing::new(typed.trim().to_owned());
+    drop(typed);
+    tell(&mut stream, &Request::Join { code }).await?;
+    let mut joined = false;
+    loop {
+        let reply = match next_within(&mut stream, SESSION_WAIT).await {
+            Ok(reply) => reply,
+            Err(e) if joined => {
+                println!("not synced yet: {e:#}");
+                return Ok(());
+            }
+            Err(e) => bail!("not joined: {e:#}"),
+        };
+        match reply {
+            Reply::RelayConsentNeeded => {
+                let yes = prompt.yes_no(&format!("{RELAY_CONSENT} [y/N] "))?;
+                // As for `Confirm` in `invite`: the next read tells what happened.
+                let _ = tell(&mut stream, &Request::RelayConsent { yes }).await;
+            }
+            Reply::Sas { sas } => {
+                prompt.say(&format!("Code: {sas}"))?;
+                prompt.say("Compare it with the confirm dialog on the other device.")?;
+            }
+            Reply::Joined { vault } => {
+                println!("joined {vault}");
+                joined = true;
+            }
+            Reply::Synced => {
+                println!("synced");
+                return Ok(());
+            }
+            Reply::NotSyncedYet { reason } => {
+                println!("not synced yet: {reason}");
+                return Ok(());
+            }
+            Reply::Error { message, .. } => bail!("not joined: {message}"),
+            _ => bail!("the service gave an unexpected answer"),
+        }
     }
 }
 

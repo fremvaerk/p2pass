@@ -4,13 +4,13 @@ mod client;
 mod frame;
 mod health_file;
 mod init;
+mod ops;
 mod paths;
-// `line`, `yes_no`, `show_secret`, `say` and `is_yes` are for `join` and `invite` (Task 7).
-#[allow(dead_code)]
 mod prompt;
 mod protect;
 mod proto;
 mod service;
+mod session;
 mod status;
 
 use std::path::PathBuf;
@@ -242,13 +242,21 @@ fn run_command(g: Global, cmd: Cmd) -> anyhow::Result<bool> {
             block_on(client::allow_relay(&paths, vault, on))?;
             Ok(true)
         }
-        Cmd::Join => not_built("join"),
-        Cmd::Invite { .. } => not_built("invite"),
+        // The device check comes before the terminal opens (Review Focus 4).
+        Cmd::Join => {
+            paths.require_device()?;
+            let mut prompt = open_prompt(&g)?;
+            block_on(client::join(&paths, prompt.as_mut()))?;
+            Ok(true)
+        }
+        Cmd::Invite { vault, sync_wait } => {
+            paths.require_device()?;
+            let mut prompt = open_prompt(&g)?;
+            let wait = sync_wait.map_or(client::SYNC_WAIT, Duration::from_secs);
+            block_on(client::invite(&paths, vault, wait, prompt.as_mut()))?;
+            Ok(true)
+        }
     }
-}
-
-fn not_built(command: &str) -> anyhow::Result<bool> {
-    anyhow::bail!("{command} is not built yet")
 }
 
 fn main() -> ExitCode {

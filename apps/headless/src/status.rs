@@ -84,7 +84,7 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 }
 
 /// One line of text from another device: control characters (tabs, line breaks) become spaces.
-fn one_line(s: &str) -> String {
+pub fn one_line(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

@@ -24,12 +24,6 @@ fn usage_errors_exit_2() {
     }
 }
 
-#[test]
-fn a_command_that_is_not_built_yet_exits_1() {
-    let out = bin().arg("join").output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-}
-
 // Review Focus 4, through `main`: one line on stderr, exit 1, nothing created.
 #[cfg(feature = "test-seams")]
 #[test]
@@ -43,7 +37,14 @@ fn commands_before_init_exit_1_with_the_init_hint() {
         "p2pass-headless: no device in {}; run `p2pass-headless init` first\n",
         tmp.path().display()
     );
-    for args in [vec!["run"], vec!["status"], vec!["allow-relay", &id, "on"]] {
+    // `join` and `invite` refuse before they open the terminal (ruling R4).
+    for args in [
+        vec!["run"],
+        vec!["status"],
+        vec!["allow-relay", &id, "on"],
+        vec!["join"],
+        vec!["invite"],
+    ] {
         let out = bin()
             .arg("--dir")
             .arg(tmp.path())
