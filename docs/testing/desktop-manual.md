@@ -675,8 +675,14 @@ after each pasted code, in every variant below.
 5. A second no-ack message while the first shows queues behind it (one at a time). Click **OK**;
    the next one shows.
 6. Block UDP on B: `sudo scripts/block-udp.sh on`. Make an invite on A; on B paste, **Join**. Pass:
-   B shows "The other Mac is reachable only via relay — joining needs a direct connection" (a
-   join never uses the relay). Then `sudo scripts/block-udp.sh off`.
+   B shows "Only a relayed path to the other Mac is available. Continue through a relay? …" with
+   **Continue** and **Cancel** (design 2026-11-10 §4.8: a join uses a relay only after a consent on
+   both sides). Click **Continue** on B. Pass: B shows a 6-digit code; A's join-confirm dialog
+   shows the same code and the line "This join goes through a relay (end-to-end encrypted). Allow
+   also turns on relayed sync for this vault on this Mac." Click **Decline** on A. Pass: B shows
+   "Join was rejected"; "Allow relayed sync" is unchanged on both Macs (only an Allow turns it on).
+   Then `sudo scripts/block-udp.sh off`. The successful relayed join is checked in
+   `docs/testing/headless-manual.md`.
 
 | Date | macOS | Build | Mac | Result | Evidence |
 |------|-------|-------|-----|--------|----------|
