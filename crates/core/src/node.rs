@@ -56,6 +56,19 @@ impl Default for NodeOptions {
     }
 }
 
+/// The own version vector of a vault (`Node::own_vector`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OwnVector {
+    /// The marks this device sends in a session (forked authors capped).
+    pub marks: BTreeMap<PeerId, u64>,
+    /// The marks name every record of the vault in the store: no author holds a record above
+    /// its contiguous mark (an interrupted checkpoint can leave records past a gap), and no
+    /// row has a damaged author value (`Store::version_vector` skips those). When `false`, a
+    /// vector that covers `marks` does not prove that its sender holds every record of this
+    /// device (design §4.4: damaged records make a full copy impossible to prove).
+    pub complete: bool,
+}
+
 /// Stops the manager when the last `Node` clone drops.
 struct Handle<T: Transport> {
     manager: Arc<Manager<T>>,
@@ -115,17 +128,27 @@ impl<T: Transport> Node<T> {
         self.handle.manager.health()
     }
 
-    /// The version vector of `vault` that this device sends in a session: the highest
-    /// contiguous `seq` per author, each forked author capped below its fork seq (a fork at
-    /// `seq` 1 leaves the author out). A member holds every record of this device when its
-    /// `last_vector` covers this (`covers`). Works while the core is locked; `NotFound` for a
-    /// vault this device does not hold.
-    pub fn own_vector(&self, vault: VaultId) -> Result<BTreeMap<PeerId, u64>> {
+    /// The version vector of `vault` that this device sends in a session (`OwnVector::marks`):
+    /// the highest contiguous `seq` per author, each forked author capped below its fork seq (a
+    /// fork at `seq` 1 leaves the author out). When it is `complete`, a member whose
+    /// `last_vector` covers the marks (`covers`) holds every record of this device. Works while
+    /// the core is locked; `NotFound` for a vault this device does not hold.
+    pub fn own_vector(&self, vault: VaultId) -> Result<OwnVector> {
+        // One store guard: the marks and the completeness describe the same rows.
         let store = self.core().store();
         if store.vault_genesis(vault)?.is_none() {
             return Err(Error::NotFound);
         }
-        Ok(capped_vector(&store, vault)?.0)
+        let (marks, malformed) = capped_vector(&store, vault)?;
+        let complete = malformed == 0 && !store.has_gaps(vault)?;
+        Ok(OwnVector { marks, complete })
+    }
+
+    /// The number of the last observation that `sync_health` holds (`PeerVector::seq`; 0
+    /// before any): every vector that this node records after the call has a higher `seq`.
+    /// Unlike the wall time, a step of the clock does not change the order.
+    pub fn observation_mark(&self) -> u64 {
+        self.handle.manager.observation_mark()
     }
 
     /// A scheduler trigger (§5): dial every member that has no open session now, also one whose
@@ -1063,6 +1086,7 @@ mod tests {
             received_all_at: Some(TEST_NOW_MS),
             last_vector: Some(PeerVector {
                 at: TEST_NOW_MS,
+                seq: 1,
                 marks: first.clone(),
             }),
         };
@@ -1081,7 +1105,10 @@ mod tests {
         );
         // B's first vector came before the session: it does not cover A's records.
         let own = na.own_vector(vault).unwrap();
-        assert!(!covers(&first_b, &own));
+        assert!(own.complete);
+        assert!(!covers(&first_b, &own.marks));
+        // One vector was recorded on each side: the marks name it.
+        assert_eq!((na.observation_mark(), nb.observation_mark()), (1, 1));
         na.shutdown().await;
         nb.shutdown().await;
     }
@@ -1132,6 +1159,7 @@ mod tests {
                 received_all_at: None,
                 last_vector: Some(PeerVector {
                     at: TEST_NOW_MS,
+                    seq: 1,
                     marks
                 }),
             }]
@@ -1184,8 +1212,10 @@ mod tests {
             peer: pb,
             name: Some("b".into()),
             received_all_at: Some(TEST_NOW_MS),
+            // The third vector that A recorded.
             last_vector: Some(PeerVector {
                 at: TEST_NOW_MS,
+                seq: 3,
                 marks: marks(21),
             }),
         };
@@ -1258,10 +1288,55 @@ mod tests {
         assert_eq!(health[0].forked, [pb]);
         // The own vector caps a forked author below its fork seq, as a session does.
         assert_eq!(a.store().version_vector(vault).unwrap().0[&pb], 3);
-        assert_eq!(
-            na.own_vector(vault).unwrap(),
-            BTreeMap::from([(pa, 1), (pb, 1)])
-        );
+        let own = na.own_vector(vault).unwrap();
+        assert_eq!(own.marks, BTreeMap::from([(pa, 1), (pb, 1)]));
+        // A fork is no gap: its own reason (`VaultHealth::forked`).
+        assert!(own.complete);
+        na.shutdown().await;
+    }
+
+    // F1: the own vector is complete only when it names every record of the vault: a record
+    // past a gap (an interrupted checkpoint) or a row with a damaged author makes it incomplete.
+    #[tokio::test]
+    async fn own_vector_is_complete_only_without_gaps_or_damaged_rows() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        a.entry().save(vault, &login("one")).unwrap();
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        let normal = na.own_vector(vault).unwrap();
+        assert!(normal.complete, "{normal:?}");
+        // B's seq 2 without its seq 1: A's marks name B with 0.
+        let records: Vec<crate::record::Record> = (0..2)
+            .map(|i| {
+                let id = b.entry().save(vault, &login(&format!("b{i}"))).unwrap();
+                b.store().records_for_entry(vault, id).unwrap().remove(0)
+            })
+            .collect();
+        insert_foreign_record(&a, vault, &records[1]);
+        let gap = na.own_vector(vault).unwrap();
+        assert_eq!(gap.marks.get(&pb), Some(&0));
+        assert!(!gap.complete, "{gap:?}");
+        // The gap filled: complete again.
+        insert_foreign_record(&a, vault, &records[0]);
+        let filled = na.own_vector(vault).unwrap();
+        assert_eq!(filled.marks.get(&pb), Some(&2));
+        assert!(filled.complete, "{filled:?}");
+        // A's last record gets an author value that is not 32 bytes: the marks skip the row.
+        let damaged = rusqlite::Connection::open(da.path().join("p2pass.db"))
+            .unwrap()
+            .execute(
+                "UPDATE records SET author = x'0102'
+                 WHERE author = ?1
+                   AND seq = (SELECT MAX(seq) FROM records WHERE author = ?1)",
+                [pa.0.to_vec()],
+            )
+            .unwrap();
+        assert_eq!(damaged, 1);
+        let damaged = na.own_vector(vault).unwrap();
+        assert_eq!(damaged.marks[&pa], normal.marks[&pa] - 1);
+        assert!(!damaged.complete, "{damaged:?}");
         na.shutdown().await;
     }
 
@@ -1284,7 +1359,13 @@ mod tests {
         assert_eq!(health[0].members.len(), 1);
         assert_eq!(health[0].members[0].peer, pb);
         assert_eq!(health[0].members[0].received_all_at, Some(TEST_NOW_MS));
-        assert_eq!(na.own_vector(vault).unwrap(), want);
+        assert_eq!(
+            na.own_vector(vault).unwrap(),
+            OwnVector {
+                marks: want,
+                complete: true
+            }
+        );
         assert!(matches!(
             na.own_vector(VaultId([9; 32])),
             Err(Error::NotFound)
@@ -1324,6 +1405,7 @@ mod tests {
         let completion = (Some(TEST_NOW_MS), Some(TEST_NOW_MS));
         assert_eq!(times(&nb, pa), completion);
         assert_eq!(times(&na, pb), completion);
+        let mut mark = nb.observation_mark();
         // Two idle cycles. A's timer (5 min) fires first: its re-check vector reaches B, which
         // lacks nothing and answers nothing, and the frames reset B's timer (6 min) before it
         // fires. So B gets A's vector on every cycle, and A gets none of B's.
@@ -1341,7 +1423,11 @@ mod tests {
             assert_eq!(times(&nb, pa), (Some(now), Some(now)), "cycle {cycle}");
             let health = nb.sync_health().unwrap();
             let last = health[0].members[0].last_vector.clone().unwrap();
-            assert_eq!(last.marks, na.own_vector(vault).unwrap());
+            assert_eq!(last.marks, na.own_vector(vault).unwrap().marks);
+            // A new observation each cycle: above the mark of the last one.
+            assert!(last.seq > mark, "cycle {cycle}: {last:?}");
+            mark = nb.observation_mark();
+            assert_eq!(mark, last.seq);
             assert_eq!(times(&na, pb), completion, "cycle {cycle}: A fires first");
         }
         assert_eq!(

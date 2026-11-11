@@ -2,7 +2,6 @@
 //! core and the iroh endpoint. It starts the node locked, syncs, and serves the control socket
 //! `DIR/control.sock` until SIGTERM. Log lines go to stderr through `tracing`, never a frame.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use p2pass_core::{
-    Core, CoreEvent, Error, LockState, MemberHealth, Node, NodeOptions, PeerId, SyncStatus,
+    Core, CoreEvent, Error, LockState, MemberHealth, Node, NodeOptions, OwnVector, SyncStatus,
     VaultId, covers,
 };
 use p2pass_net_iroh::{IrohConfig, IrohTransport, RelayChoice};
@@ -961,13 +960,10 @@ fn allowed(peer: u32, me: u32) -> bool {
 }
 
 /// One member line of the `Status` reply: the higher of the saved floor and the live
-/// `received_all_at`, and the time of the member's last vector if it covers `own`.
-fn member_report(
-    m: &MemberHealth,
-    floor: Option<u64>,
-    own: &BTreeMap<PeerId, u64>,
-    now: u64,
-) -> MemberReport {
+/// `received_all_at`, and the time of the member's last vector if it covers `own`. An own
+/// vector that is not complete (a gap or a damaged row, finding F1) proves no coverage, so the
+/// line then has no `peer_has_all_at`.
+fn member_report(m: &MemberHealth, floor: Option<u64>, own: &OwnVector, now: u64) -> MemberReport {
     // A floor far after now is from before a step back of the clock (`health_file`).
     let floor = floor.filter(|at| not_ahead(*at, now));
     MemberReport {
@@ -978,7 +974,7 @@ fn member_report(
         peer_has_all_at: m
             .last_vector
             .as_ref()
-            .filter(|v| covers(&v.marks, own))
+            .filter(|v| own.complete && covers(&v.marks, &own.marks))
             .map(|v| v.at),
     }
 }
@@ -995,7 +991,9 @@ fn status_name(status: &SyncStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use p2pass_core::PeerVector;
+    use std::collections::BTreeMap;
+
+    use p2pass_core::{PeerId, PeerVector};
 
     use super::*;
 
@@ -1014,13 +1012,17 @@ mod tests {
     #[test]
     fn member_report_takes_the_higher_time_and_a_covering_vector() {
         let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
-        let own = BTreeMap::from([(a, 3), (b, 2)]);
+        let own = OwnVector {
+            marks: BTreeMap::from([(a, 3), (b, 2)]),
+            complete: true,
+        };
         let m = MemberHealth {
             peer: a,
             name: Some("laptop".into()),
             received_all_at: Some(100),
             last_vector: Some(PeerVector {
                 at: 90,
+                seq: 1,
                 marks: BTreeMap::from([(a, 3), (b, 2)]),
             }),
         };
@@ -1056,13 +1058,24 @@ mod tests {
         let behind = MemberHealth {
             last_vector: Some(PeerVector {
                 at: 90,
+                seq: 2,
                 marks: BTreeMap::from([(a, 3), (b, 1)]),
             }),
-            ..m
+            ..m.clone()
         };
         assert_eq!(
             member_report(&behind, None, &own, NOW).peer_has_all_at,
             None
+        );
+        // F1: this node's copy has a gap or a damaged row: the covering vector proves nothing.
+        let gaps = OwnVector {
+            complete: false,
+            ..own
+        };
+        assert_eq!(member_report(&m, None, &gaps, NOW).peer_has_all_at, None);
+        assert_eq!(
+            member_report(&m, None, &gaps, NOW).received_all_at,
+            Some(100)
         );
     }
 
@@ -1076,7 +1089,10 @@ mod tests {
             received_all_at: Some(100),
             last_vector: None,
         };
-        let own = BTreeMap::new();
+        let own = OwnVector {
+            marks: BTreeMap::new(),
+            complete: true,
+        };
         // The node's clock stepped back after the floor was saved.
         let ahead = NOW + AHEAD_LIMIT_MS + 1;
         assert_eq!(

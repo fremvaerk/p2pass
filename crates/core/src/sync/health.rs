@@ -8,7 +8,11 @@
 //!   its first vector of a session, or a re-check vector (`Observation::PeerVector`). Never a
 //!   `Done` vector: a `Done` names what the sender expects to hold once the exchange is
 //!   complete, not what it holds. The member holds every record of this device when
-//!   `covers(&last_vector.marks, &own_vector)`.
+//!   `covers(&last_vector.marks, &own_vector.marks)` and the own vector is `complete`.
+//!
+//! Each recorded vector gets a number from a counter of the node (`PeerVector::seq`), so a
+//! caller can tell which vectors came after a moment (`Node::observation_mark`) whatever the
+//! wall clock did in between.
 //!
 //! The manager keeps the times in memory only (`HealthMap`); a restart starts with none.
 
@@ -47,8 +51,13 @@ pub struct MemberHealth {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PeerVector {
     /// When this device received the vector (wall ms of the core clock), also when the session
-    /// answers it later (a re-check vector waits for an empty outbound queue).
+    /// answers it later (a re-check vector waits for an empty outbound queue). For display: a
+    /// step of the clock can make a later vector look older.
     pub at: u64,
+    /// The number of this observation on this node: above every `seq` that the node gave
+    /// before and above every `Node::observation_mark` taken before it was recorded. It starts
+    /// at 1 when the node starts and lives in memory only.
+    pub seq: u64,
     /// The highest contiguous `seq` per author, forked authors capped as the session caps
     /// them (`Node::own_vector`).
     pub marks: BTreeMap<PeerId, u64>,
@@ -74,18 +83,32 @@ struct Seen {
 #[derive(Default)]
 pub(crate) struct HealthMap {
     seen: HashMap<(VaultId, PeerId), Seen>,
+    /// The `seq` of the last recorded vector; 0 before any. It only grows (also over `forget`).
+    last_seq: u64,
 }
 
 impl HealthMap {
-    /// Records what a session with `key.1` in `key.0` reported at `now` (wall ms).
+    /// Records what a session with `key.1` in `key.0` reported at `now` (wall ms). A vector
+    /// gets the next `seq`.
     pub(crate) fn record(&mut self, key: (VaultId, PeerId), observation: Observation, now: u64) {
         let seen = self.seen.entry(key).or_default();
         match observation {
             Observation::PeerVector(marks) => {
-                seen.last_vector = Some(PeerVector { at: now, marks });
+                self.last_seq += 1;
+                seen.last_vector = Some(PeerVector {
+                    at: now,
+                    seq: self.last_seq,
+                    marks,
+                });
             }
             Observation::ReceivedAll => seen.received_all_at = Some(now),
         }
+    }
+
+    /// The `seq` of the last recorded vector (0 before any): every vector recorded after this
+    /// call has a higher `seq`.
+    pub(crate) fn mark(&self) -> u64 {
+        self.last_seq
     }
 
     /// `received_all_at` and `last_vector` of `peer` in `vault`.
@@ -131,10 +154,40 @@ mod tests {
         map.record((v, peer), Observation::ReceivedAll, 20);
         map.record((w, peer), Observation::ReceivedAll, 30);
         map.record((v, peer), Observation::ReceivedAll, 40);
-        let vector = PeerVector { at: 10, marks };
+        let vector = PeerVector {
+            at: 10,
+            seq: 1,
+            marks,
+        };
         assert_eq!(map.times(v, peer), (Some(40), Some(vector)));
         map.forget(v);
         assert_eq!(map.times(v, peer), (None, None));
         assert_eq!(map.times(w, peer), (Some(30), None));
+    }
+
+    // F2: the order of the vectors is the order of their records, whatever the wall time.
+    #[test]
+    fn each_vector_gets_a_number_above_every_earlier_mark() {
+        let (v, w) = (VaultId([1; 32]), VaultId([2; 32]));
+        let (p, q) = (PeerId([3; 32]), PeerId([4; 32]));
+        let marks = BTreeMap::from([(p, 1)]);
+        let mut map = HealthMap::default();
+        assert_eq!(map.mark(), 0);
+        map.record((v, p), Observation::PeerVector(marks.clone()), 500);
+        map.record((v, p), Observation::ReceivedAll, 500);
+        // No vector: the mark stays.
+        assert_eq!(map.mark(), 1);
+        let mark = map.mark();
+        // A later vector with an earlier wall time (the clock stepped back).
+        map.record((w, q), Observation::PeerVector(marks.clone()), 100);
+        let (_, later) = map.times(w, q);
+        let later = later.unwrap();
+        assert!(later.seq > mark && later.at < 500, "{later:?}");
+        // A leave drops the times, not the count.
+        map.forget(v);
+        map.forget(w);
+        map.record((v, p), Observation::PeerVector(marks), 100);
+        assert_eq!(map.times(v, p).1.unwrap().seq, 3);
+        assert_eq!(map.mark(), 3);
     }
 }

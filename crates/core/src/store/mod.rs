@@ -440,6 +440,27 @@ impl Store {
         Ok((marks, malformed))
     }
 
+    /// Whether some author of `vault` holds a record above its contiguous mark, in `records` or
+    /// `quarantine`: it lacks `seq` 1 or a `seq` between 1 and its highest (an interrupted
+    /// checkpoint can leave such records). `version_vector` does not name those records.
+    pub fn has_gaps(&self, vault: VaultId) -> Result<bool> {
+        // `UNION` keeps one row per (author, seq): an author has no gap exactly when its seqs
+        // are 1..=n, that is MIN 1 and COUNT n = MAX. A NULL or non-positive seq (damage) is
+        // a gap too.
+        let gaps: bool = self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM (
+                     SELECT author, seq FROM records WHERE vault_id = ?1
+                     UNION
+                     SELECT author, seq FROM quarantine WHERE vault_id = ?1)
+                 GROUP BY author
+                 HAVING MIN(seq) IS NOT 1 OR COUNT(*) IS NOT MAX(seq))",
+            [vault.0],
+            |r| r.get(0),
+        )?;
+        Ok(gaps)
+    }
+
     /// Records of `author` with `seq >= from_seq`, from the log and from quarantine, in `seq`
     /// order, and the number of rows skipped because their wire bytes do not decode (damage:
     /// one such row must not stop the backfill of the others). Quarantined records are

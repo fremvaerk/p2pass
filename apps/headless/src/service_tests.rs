@@ -7,7 +7,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::time::SystemTime;
 
 use p2pass_core::keystore::{KeyStore, MemoryKeyStore};
-use p2pass_core::{Clock, Core, CoreConfig, JoinRequestId, KdfParams, Sas, VaultId};
+use p2pass_core::{Clock, Core, CoreConfig, JoinRequestId, KdfParams, PeerId, Sas, VaultId};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;

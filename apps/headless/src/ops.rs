@@ -4,11 +4,11 @@
 //! `replies`, the client's answers come in on `answers`, and `cancel` ends the operation
 //! cooperatively (the session's cleanup, `session.rs`). The return value is the last reply.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use p2pass_core::{
-    CoreEvent, Error, Invite, InviteTicket, JoinRequestId, Node, PeerId, Transport, VaultId, covers,
+    CoreEvent, Error, Invite, InviteTicket, JoinRequestId, Node, OwnVector, PeerId, Transport,
+    VaultId, covers,
 };
 use tokio::sync::broadcast::{
     self,
@@ -27,6 +27,9 @@ pub const NOT_CONFIRMED: &str =
     "the new device has not confirmed all records yet; check it before you trust the restore";
 pub const NO_KEY: &str = "the new device may not have received the key; create a new invite";
 pub const FORKED: &str = "a forked device in this vault; a full copy is not possible";
+/// The node's own copy cannot be named by a version vector: a record past a gap (an
+/// interrupted checkpoint) or a damaged row (finding F1, design §4.4).
+pub const GAPS: &str = "the node's copy of this vault has gaps; a full copy cannot be proven";
 pub const FIRST_SYNC: &str = "the first sync has not completed yet; the service goes on syncing";
 /// The session ended after the "allow": the core may have admitted the device (finding K4).
 pub const SESSION_ENDED: &str =
@@ -135,6 +138,9 @@ fn say(replies: &mpsc::UnboundedSender<Reply>, reply: Reply) {
 /// that another device admits, or that arrives through sync, during the invite counts for
 /// nothing. Only a vector that the node received after the "allow" counts (finding N1): a
 /// device that left and joins again keeps its old vector on the node, from before the leave.
+/// "After" is the node's observation number (`Node::observation_mark`, finding F2), not the
+/// wall time, so a step back of the clock cannot let the old vector pass. A target that does
+/// not name every record of the node (`OwnVector::complete`, finding F1) never gives `Synced`.
 pub async fn invite<T: Transport>(
     node: Node<T>,
     vault: VaultId,
@@ -254,6 +260,14 @@ enum Queued {
     End(Reply),
 }
 
+/// The restore target of an invite, taken at the "allow".
+struct Target {
+    /// The node's own vector: the records that the joiner must cover.
+    own: OwnVector,
+    /// `Node::observation_mark` at the "allow": only a later vector is proof.
+    mark: u64,
+}
+
 /// The waits of one invite, after it was created.
 struct InviteSteps<'a, T: Transport> {
     node: &'a Node<T>,
@@ -279,13 +293,14 @@ impl<T: Transport> InviteSteps<'_, T> {
             Ok(false) => return not_admitted(),
             Err(reply) => return reply,
         }
-        // N1: only a vector received from now on proves the restore (the health map's time
-        // base). The restore target: the node's records at the "allow".
-        let allowed_at = self.node.core().now_ms();
-        let target = match self.node.own_vector(self.vault) {
-            Ok(target) => target,
+        // N1, F2: only a vector recorded after this mark proves the restore. The restore
+        // target: the node's records at the "allow".
+        let mark = self.node.observation_mark();
+        let own = match self.node.own_vector(self.vault) {
+            Ok(own) => own,
             Err(e) => return failed(format!("read the version vector: {e}")),
         };
+        let target = Target { own, mark };
         // P1: a member already (it left and joins again) shows nothing new in the store, and no
         // event names its admit: no separate `Admitted`. The proof alone decides ("admitted,
         // synced" from a vector after the allow, "not admitted" on the request's close).
@@ -300,7 +315,7 @@ impl<T: Transport> InviteSteps<'_, T> {
                 dialog.joiner.to_hex()
             );
         }
-        self.proof(&dialog, &target, allowed_at, sync_wait).await
+        self.proof(&dialog, &target, sync_wait).await
     }
 
     /// Until a device that holds the invite asks to join this vault: `JoinRequested`.
@@ -428,18 +443,12 @@ impl<T: Transport> InviteSteps<'_, T> {
         }
     }
 
-    /// The restore proof: a vector of the joiner, received at `allowed_at` or later, that
-    /// covers `target`, within `sync_wait`. The request's `JoinConfirmClosed` ends it with "not
+    /// The restore proof: a vector of the joiner, recorded after `target.mark`, that covers
+    /// `target.own`, within `sync_wait`. The request's `JoinConfirmClosed` ends it with "not
     /// admitted". The cancel and the deadline come before the events (P2); each check of the
     /// proof first reads the queued events (at most `EVENT_BATCH`), so a queued close wins
     /// over a proof.
-    async fn proof(
-        &mut self,
-        dialog: &Dialog,
-        target: &BTreeMap<PeerId, u64>,
-        allowed_at: u64,
-        sync_wait: Duration,
-    ) -> Reply {
+    async fn proof(&mut self, dialog: &Dialog, target: &Target, sync_wait: Duration) -> Reply {
         let over = Instant::now() + sync_wait;
         let mut poll = interval(POLL);
         poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -450,6 +459,8 @@ impl<T: Transport> InviteSteps<'_, T> {
                 () = sleep_until(over) => {
                     return if self.forked() {
                         not_synced(FORKED)
+                    } else if !target.own.complete {
+                        not_synced(GAPS)
                     } else {
                         not_synced(NOT_CONFIRMED)
                     };
@@ -459,7 +470,7 @@ impl<T: Transport> InviteSteps<'_, T> {
                     // More events wait: the next pass reads them first.
                     Queued::More => {}
                     Queued::Empty => {
-                        if let Some(reply) = self.proven(dialog.joiner, target, allowed_at) {
+                        if let Some(reply) = self.proven(dialog.joiner, target) {
                             return reply;
                         }
                     }
@@ -494,14 +505,9 @@ impl<T: Transport> InviteSteps<'_, T> {
         Queued::More
     }
 
-    /// `Synced` (or the fork reason) once a vector of `joiner` that the node received at
-    /// `allowed_at` or later covers `target`.
-    fn proven(
-        &self,
-        joiner: PeerId,
-        target: &BTreeMap<PeerId, u64>,
-        allowed_at: u64,
-    ) -> Option<Reply> {
+    /// `Synced` (or the fork or gaps reason) once a vector of `joiner` that the node recorded
+    /// after `target.mark` covers `target.own`.
+    fn proven(&self, joiner: PeerId, target: &Target) -> Option<Reply> {
         let health = match self.node.sync_health() {
             Ok(health) => health,
             Err(e) => {
@@ -514,16 +520,20 @@ impl<T: Transport> InviteSteps<'_, T> {
             m.peer == joiner
                 && m.last_vector
                     .as_ref()
-                    .is_some_and(|lv| lv.at >= allowed_at && covers(&lv.marks, target))
+                    .is_some_and(|lv| lv.seq > target.mark && covers(&lv.marks, &target.own.marks))
         });
         if !covered {
             return None;
         }
-        // A forked author's records stop below its fork: no device can have a full copy.
-        Some(if v.forked.is_empty() {
-            Reply::Synced
-        } else {
+        // A forked author's records stop below its fork: no device can have a full copy. A
+        // record past a gap or a damaged row is not in the target: covering it proves nothing
+        // of those records.
+        Some(if !v.forked.is_empty() {
             not_synced(FORKED)
+        } else if !target.own.complete {
+            not_synced(GAPS)
+        } else {
+            Reply::Synced
         })
     }
 
@@ -1081,7 +1091,7 @@ mod tests {
 
     /// The last vector of `peer` that `d` received covers `d`'s own vector of `vault`.
     fn holds_all_of(d: &Dev, vault: VaultId, peer: PeerId) -> bool {
-        let own = d.node.own_vector(vault).unwrap();
+        let own = d.node.own_vector(vault).unwrap().marks;
         d.node.sync_health().unwrap().iter().any(|v| {
             v.vault == vault
                 && v.members.iter().any(|m| {
@@ -1217,6 +1227,80 @@ mod tests {
         net.set_path(n.id(), c.id(), PathKind::Direct);
         assert_eq!(outcome(op).await, Reply::Synced);
         assert_eq!(c.titles(vault), n.titles(vault));
+        c.stop().await;
+        n.stop().await;
+    }
+
+    // F2: the node's clock steps back after the leave. The vector from before the leave is
+    // still no proof: the proof compares observation numbers, not wall times.
+    #[tokio::test]
+    async fn a_clock_step_back_does_not_let_an_old_vector_prove_a_rejoin() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one", "two"]);
+        joined_then_left(&n, &c, vault).await;
+        n.clock.fetch_sub(60_000, Ordering::SeqCst);
+        let (op, mut end, _cancel) = allow_join(&net, &n, &c, vault, WAIT, true).await;
+        // No session can run: only the vector from before the leave exists.
+        let early = timeout(Duration::from_secs(3), end.replies.recv()).await;
+        assert!(early.is_err(), "a reply without a new vector: {early:?}");
+        assert!(
+            !op.is_finished(),
+            "the vector from before the leave proved the restore"
+        );
+        net.set_path(n.id(), c.id(), PathKind::Direct);
+        assert_eq!(outcome(op).await, Reply::Synced);
+        assert_eq!(c.titles(vault), n.titles(vault));
+        c.stop().await;
+        n.stop().await;
+    }
+
+    /// The reason of an invite whose target cannot name every record of the node (F1).
+    const GAPS_TEXT: &str = "the node's copy of this vault has gaps; a full copy cannot be proven";
+
+    // F1: the node holds a record past a gap (an interrupted checkpoint: M's seq 2 without its
+    // seq 1). The target names M with mark 0, so a vector that covers it proves nothing of M.
+    #[tokio::test]
+    async fn a_gap_in_the_nodes_copy_is_never_synced() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one"]);
+        let m = second_member(n.core(), vault);
+        let vk = vault_key(n.core(), vault);
+        let hlc = Hlc {
+            wall_ms: TEST_NOW_MS - 1000,
+            counter: 0,
+        };
+        let second = foreign_record(&m, vault, &login("m2"), hlc, 2, None, &vk);
+        insert_foreign_record(n.core(), vault, &second);
+        let started = Instant::now();
+        let (op, _end, _cancel) = admit(&net, &n, &c, vault, WAIT, false).await;
+        assert_eq!(outcome(op).await, not_synced(GAPS_TEXT));
+        // The new device covered the target: the outcome came before the wait ended.
+        assert!(started.elapsed() < WAIT - Duration::from_secs(10));
+        c.stop().await;
+        n.stop().await;
+    }
+
+    // F1: a row of the node whose author value is damaged (not 32 bytes): `version_vector`
+    // skips it, so the target does not name that record.
+    #[tokio::test]
+    async fn a_damaged_row_in_the_nodes_copy_is_never_synced() {
+        let net = MemNetwork::new();
+        let (n, c) = (dev(&net, SLOW), dev(&net, FAST));
+        let vault = shared_vault(&n, &["one", "two"]);
+        let damaged = rusqlite::Connection::open(n._dir.path().join("p2pass.db"))
+            .unwrap()
+            .execute(
+                "UPDATE records SET author = x'0102'
+                 WHERE author = ?1
+                   AND seq = (SELECT MAX(seq) FROM records WHERE author = ?1)",
+                [n.id().0.to_vec()],
+            )
+            .unwrap();
+        assert_eq!(damaged, 1);
+        let (op, _end, _cancel) = admit(&net, &n, &c, vault, WAIT, false).await;
+        assert_eq!(outcome(op).await, not_synced(GAPS_TEXT));
         c.stop().await;
         n.stop().await;
     }
@@ -1395,8 +1479,8 @@ mod tests {
         net.set_path(n.id(), c.id(), PathKind::Direct);
         assert_eq!(outcome(op).await, Reply::Synced);
         // The new device holds every record of the target.
-        let target = n.node.own_vector(vault).unwrap();
-        assert!(covers(&c.node.own_vector(vault).unwrap(), &target));
+        let target = n.node.own_vector(vault).unwrap().marks;
+        assert!(covers(&c.node.own_vector(vault).unwrap().marks, &target));
         assert_eq!(c.titles(vault), n.titles(vault));
         assert_eq!(n.titles(vault).len(), 3);
         c.stop().await;
@@ -1450,8 +1534,8 @@ mod tests {
         );
         // The proof came (the new device covers the capped target); the fork is the reason.
         assert!(started.elapsed() < WAIT - Duration::from_secs(10));
-        let target = n.node.own_vector(vault).unwrap();
-        assert!(covers(&c.node.own_vector(vault).unwrap(), &target));
+        let target = n.node.own_vector(vault).unwrap().marks;
+        assert!(covers(&c.node.own_vector(vault).unwrap().marks, &target));
         c.stop().await;
         n.stop().await;
     }

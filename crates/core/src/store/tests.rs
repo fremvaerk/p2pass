@@ -473,6 +473,27 @@ fn contiguous_mark_counts_quarantine() {
     assert_eq!(s.contiguous_mark(test_vault_id(), author()).unwrap(), 3);
 }
 
+// F1: a record above its author's contiguous mark is a gap; the quarantine fills it too.
+#[test]
+fn has_gaps_finds_records_above_the_contiguous_mark() {
+    let (_d, mut s) = open();
+    let vault = test_vault_id();
+    assert!(!s.has_gaps(vault).unwrap(), "an empty vault");
+    add(&mut s, &rec(1));
+    add(&mut s, &rec(2));
+    assert!(!s.has_gaps(vault).unwrap());
+    add(&mut s, &rec(4));
+    assert!(s.has_gaps(vault).unwrap(), "seq 3 is missing");
+    quarantine(&mut s, &rec(3));
+    assert!(!s.has_gaps(vault).unwrap(), "the quarantine holds seq 3");
+    // Another author without its seq 1.
+    let other = identity_n(7);
+    add(&mut s, &rec_by(vault, test_entry_id(), &other, 2, 1000, 0));
+    assert!(s.has_gaps(vault).unwrap(), "the other author lacks seq 1");
+    // Another vault's records do not count.
+    assert!(!s.has_gaps(VaultId([0xee; 32])).unwrap());
+}
+
 #[test]
 fn records_from_includes_quarantined() {
     let (_d, mut s) = open();

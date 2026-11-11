@@ -46,7 +46,7 @@ pub use ids::{EntryId, PeerId, Topic, VaultId};
 pub use ingest::QuarantineReason;
 pub use invite::Invite;
 pub use join::JoinSession;
-pub use node::{InviteApi, InviteTicket, Node, NodeOptions};
+pub use node::{InviteApi, InviteTicket, Node, NodeOptions, OwnVector};
 pub use settings::SettingsApi;
 pub use sync::health::{MemberHealth, PeerVector, VaultHealth, covers};
 pub use transport::{

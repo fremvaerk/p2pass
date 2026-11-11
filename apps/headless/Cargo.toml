@@ -25,6 +25,8 @@ zeroize = { version = "1.9.1", features = ["serde"] }
 [dev-dependencies]
 p2pass-core = { path = "../../crates/core", features = ["testutil"] }
 p2pass-net-iroh = { path = "../../crates/net-iroh", features = ["test-support"] }
+# A damaged store row in the restore-proof tests (the core's own version).
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 tempfile = "3"
 
 [[bin]]

@@ -5203,6 +5203,7 @@ dependencies = [
  "hex",
  "p2pass-core",
  "p2pass-net-iroh",
+ "rusqlite",
  "rustix 1.1.6",
  "serde",
  "serde_json",

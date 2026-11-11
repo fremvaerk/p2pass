@@ -1618,6 +1618,11 @@ impl<T: Transport> Manager<T> {
         self.state().health.record(key, observation, now);
     }
 
+    /// `HealthMap::mark` (`Node::observation_mark`), under the state lock that records.
+    pub(crate) fn observation_mark(&self) -> u64 {
+        self.state().health.mark()
+    }
+
     /// The sync health of every vault in the store (`Node::sync_health`); works while locked.
     /// The store facts are read first, then the status and the times under one state lock (the
     /// state lock is never held while the store is used). A vault that a leave deletes during
