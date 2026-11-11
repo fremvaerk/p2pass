@@ -13,6 +13,13 @@ cargo test -p p2pass-net-iroh --features dev-node --test two_process
 # built and tested here on its own.
 cargo clippy -p p2pass-desktop --features measure-first-frame --lib -- -D warnings
 cargo test -p p2pass-desktop --lib --features measure-first-frame first_frame
+cargo clippy -p p2pass-headless --all-targets --features test-seams -- -D warnings
+cargo test -p p2pass-headless --features test-seams
+
+# p2pass-headless never enables a test feature or its own test seams in a normal build.
+headless_tree=$(cargo tree -p p2pass-headless -e features --edges normal)
+grep -E 'test-keystore|mem-transport|testutil|test-support|dev-node|test-seams' <<<"$headless_tree" \
+    && { echo "check: p2pass-headless enables a test feature in a normal build" >&2; exit 1; } || true
 
 # p2pass-desktop never enables the core test features (R6) or its own test seams (R183) in a
 # non-test build. The tree is read first, so a `cargo tree` failure stops the script instead of

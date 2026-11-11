@@ -1,0 +1,323 @@
+//! `p2pass-headless`: a backup node for p2pass on a Linux server (design 2026-11-10).
+
+mod init;
+// socket() and health() are used by the commands of Tasks 6 to 9.
+#[allow(dead_code)]
+mod paths;
+// Trait methods and helpers are used by the commands of Tasks 6 to 9.
+#[allow(dead_code)]
+mod prompt;
+mod protect;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use p2pass_core::VaultId;
+
+use crate::paths::Paths;
+use crate::prompt::{Prompt, TtyPrompt};
+
+const USAGE: &str = "\
+usage: p2pass-headless [--dir DIR] [--relay default|disabled] [--mdns on|off] [--pkarr on|off] <command>
+
+commands:
+  init [--name NAME]
+  run
+  status [--max-age HOURS]
+  allow-relay VAULT_ID on|off
+  join
+  invite [VAULT_ID] [--sync-wait SECONDS]";
+
+#[derive(Debug, PartialEq)]
+pub enum Cmd {
+    Init {
+        name: Option<String>,
+    },
+    Run,
+    Status {
+        max_age_hours: u64,
+    },
+    AllowRelay {
+        vault: VaultId,
+        on: bool,
+    },
+    Join,
+    Invite {
+        vault: Option<VaultId>,
+        sync_wait: Option<u64>,
+    },
+}
+
+#[derive(Debug)]
+pub struct Global {
+    pub dir: PathBuf,
+    pub relay: bool,
+    pub mdns: bool,
+    pub pkarr: bool,
+    #[cfg(feature = "test-seams")]
+    pub loopback: bool,
+    #[cfg(feature = "test-seams")]
+    pub prompts_from_stdin: bool,
+}
+
+#[derive(Debug)]
+enum Parsed {
+    Help,
+    Run(Global, Cmd),
+}
+
+fn value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    it.next().ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn on_off(s: &str, what: &str) -> Result<bool, String> {
+    match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => Err(format!("{what} takes on or off, not {other:?}")),
+    }
+}
+
+fn vault_id(s: &str) -> Result<VaultId, String> {
+    VaultId::from_hex(s).map_err(|_| format!("not a vault id (64 lowercase hex digits): {s:?}"))
+}
+
+fn number(s: &str, what: &str) -> Result<u64, String> {
+    s.parse()
+        .map_err(|_| format!("{what} takes a number, not {s:?}"))
+}
+
+fn parse(args: Vec<String>) -> Result<Parsed, String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(Parsed::Help);
+    }
+    let mut it = args.into_iter().peekable();
+    let mut g = Global {
+        dir: PathBuf::from("/var/lib/p2pass"),
+        relay: true,
+        mdns: true,
+        pkarr: true,
+        #[cfg(feature = "test-seams")]
+        loopback: false,
+        #[cfg(feature = "test-seams")]
+        prompts_from_stdin: false,
+    };
+    let mut pkarr = None;
+    while let Some(flag) = it.next_if(|a| a.starts_with("--")) {
+        match flag.as_str() {
+            "--dir" => g.dir = PathBuf::from(value(&mut it, &flag)?),
+            "--relay" => {
+                g.relay = match value(&mut it, &flag)?.as_str() {
+                    "default" => true,
+                    "disabled" => false,
+                    other => {
+                        return Err(format!("--relay takes default or disabled, not {other:?}"));
+                    }
+                }
+            }
+            "--mdns" => g.mdns = on_off(&value(&mut it, &flag)?, &flag)?,
+            "--pkarr" => pkarr = Some(on_off(&value(&mut it, &flag)?, &flag)?),
+            #[cfg(feature = "test-seams")]
+            "--loopback" => g.loopback = true,
+            #[cfg(feature = "test-seams")]
+            "--prompts-from-stdin" => g.prompts_from_stdin = true,
+            other => return Err(format!("unknown flag {other}")),
+        }
+    }
+    g.pkarr = pkarr.unwrap_or(g.relay);
+    let command = it.next().ok_or("a command is missing")?;
+    let rest: Vec<String> = it.collect();
+    let cmd = match command.as_str() {
+        "init" => {
+            let mut name = None;
+            let mut r = rest.into_iter();
+            while let Some(a) = r.next() {
+                match a.as_str() {
+                    "--name" => name = Some(value(&mut r, "--name")?),
+                    other => return Err(format!("unknown argument {other:?}")),
+                }
+            }
+            Cmd::Init { name }
+        }
+        "run" => no_args(rest, Cmd::Run)?,
+        "join" => no_args(rest, Cmd::Join)?,
+        "status" => {
+            let mut max_age_hours = 24;
+            let mut r = rest.into_iter();
+            while let Some(a) = r.next() {
+                match a.as_str() {
+                    "--max-age" => {
+                        max_age_hours = number(&value(&mut r, "--max-age")?, "--max-age")?
+                    }
+                    other => return Err(format!("unknown argument {other:?}")),
+                }
+            }
+            Cmd::Status { max_age_hours }
+        }
+        "allow-relay" => match rest.as_slice() {
+            [vault, state] => Cmd::AllowRelay {
+                vault: vault_id(vault)?,
+                on: on_off(state, "allow-relay")?,
+            },
+            _ => return Err("allow-relay takes VAULT_ID and on|off".into()),
+        },
+        "invite" => {
+            let mut vault = None;
+            let mut sync_wait = None;
+            let mut r = rest.into_iter();
+            while let Some(a) = r.next() {
+                match a.as_str() {
+                    "--sync-wait" => {
+                        sync_wait = Some(number(&value(&mut r, "--sync-wait")?, "--sync-wait")?)
+                    }
+                    s if !s.starts_with("--") && vault.is_none() => vault = Some(vault_id(s)?),
+                    other => return Err(format!("unknown argument {other:?}")),
+                }
+            }
+            Cmd::Invite { vault, sync_wait }
+        }
+        other => return Err(format!("unknown command {other:?}")),
+    };
+    Ok(Parsed::Run(g, cmd))
+}
+
+fn no_args(rest: Vec<String>, cmd: Cmd) -> Result<Cmd, String> {
+    match rest.first() {
+        None => Ok(cmd),
+        Some(a) => Err(format!("unknown argument {a:?}")),
+    }
+}
+
+fn open_prompt(_g: &Global) -> anyhow::Result<Box<dyn Prompt>> {
+    #[cfg(feature = "test-seams")]
+    if _g.prompts_from_stdin {
+        return Ok(Box::new(prompt::StdioPrompt));
+    }
+    Ok(Box::new(TtyPrompt::open()?))
+}
+
+fn run_command(g: Global, cmd: Cmd) -> anyhow::Result<()> {
+    let paths = Paths { dir: g.dir.clone() };
+    match cmd {
+        Cmd::Init { name } => {
+            let mut prompt = open_prompt(&g)?;
+            init::init(&paths, name, prompt.as_mut())?;
+            Ok(())
+        }
+        Cmd::Run => not_built("run"),
+        Cmd::Status { .. } => not_built("status"),
+        Cmd::AllowRelay { .. } => not_built("allow-relay"),
+        Cmd::Join => not_built("join"),
+        Cmd::Invite { .. } => not_built("invite"),
+    }
+}
+
+fn not_built(command: &str) -> anyhow::Result<()> {
+    anyhow::bail!("{command} is not built yet")
+}
+
+fn main() -> ExitCode {
+    if let Err(e) = protect::protect_process() {
+        eprintln!("p2pass-headless: {e:#}");
+        return ExitCode::from(1);
+    }
+    let parsed = match parse(std::env::args().skip(1).collect()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("p2pass-headless: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let (g, cmd) = match parsed {
+        Parsed::Help => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Parsed::Run(g, cmd) => (g, cmd),
+    };
+    if p2pass_core::TEST_FEATURES_ENABLED && !cfg!(feature = "test-seams") {
+        eprintln!("p2pass-headless: this build has a core test feature on; refusing to start");
+        return ExitCode::from(1);
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+    match run_command(g, cmd) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("p2pass-headless: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    fn cmd(s: &str) -> Cmd {
+        match parse(args(s)) {
+            Ok(Parsed::Run(_, c)) => c,
+            other => panic!("{s:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn usage_errors_exit_2() {
+        assert!(parse(args("frobnicate")).is_err());
+        assert!(parse(args("allow-relay nothex on")).is_err());
+        assert!(parse(args("allow-relay")).is_err());
+        assert!(parse(args("--relay maybe run")).is_err());
+        assert!(parse(args("--dir")).is_err());
+        assert!(parse(args("")).is_err());
+    }
+
+    #[test]
+    fn every_command_parses() {
+        let id = "ab".repeat(32);
+        assert_eq!(
+            cmd("init --name box"),
+            Cmd::Init {
+                name: Some("box".into())
+            }
+        );
+        assert_eq!(cmd("run"), Cmd::Run);
+        assert_eq!(cmd("status"), Cmd::Status { max_age_hours: 24 });
+        assert_eq!(cmd("status --max-age 6"), Cmd::Status { max_age_hours: 6 });
+        assert!(matches!(
+            cmd(&format!("allow-relay {id} off")),
+            Cmd::AllowRelay { on: false, .. }
+        ));
+        assert_eq!(cmd("join"), Cmd::Join);
+        assert_eq!(
+            cmd("invite"),
+            Cmd::Invite {
+                vault: None,
+                sync_wait: None
+            }
+        );
+        assert!(matches!(
+            cmd(&format!("invite {id} --sync-wait 5")),
+            Cmd::Invite {
+                vault: Some(_),
+                sync_wait: Some(5)
+            }
+        ));
+    }
+
+    #[test]
+    fn global_flags() {
+        match parse(args("--dir d --relay disabled run")) {
+            Ok(Parsed::Run(g, _)) => {
+                assert_eq!(g.dir, PathBuf::from("d"));
+                assert!(!g.relay && !g.pkarr && g.mdns);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
