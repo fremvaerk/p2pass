@@ -19,7 +19,7 @@ On the Mac (Docker through OrbStack must run):
 
 ```sh
 scripts/build-headless-linux.sh      # prints the path of the binary and its size
-file target/x86_64-unknown-linux-musl/release/p2pass-headless   # the path the script printed; says "static-pie linked" (a static binary)
+file <the path the script printed>   # says "static-pie linked" (a static binary)
 ```
 
 The script runs `cross build --release -p p2pass-headless --target x86_64-unknown-linux-musl`,
@@ -176,13 +176,11 @@ and the record count grew; exit 0.
 1. Quit the Mac app. Wait, then run `status --max-age 0` (or a short bound after a wait).
 2. `sudo systemctl stop p2pass-headless`, then `status; echo exit $?`; start the service again.
 3. Turn off "Allow relayed sync" for the vault on the Mac, run the Mac app, block UDP on the host
-   (`sudo nft add table inet blk; sudo nft add chain inet blk out '{ type filter hook output
-   priority 0; }'; sudo nft add rule inet blk out meta l4proto udp drop`, and the same for
-   `input`), wait for the paths to move, run `status`. Remove the table at the end:
+   (`sudo nft add table inet blk`, then for the `output` chain `sudo nft add chain inet blk out '{ type filter hook output priority 0; }'` and `sudo nft add rule inet blk out meta l4proto udp drop`, and for the `input` chain `sudo nft add chain inet blk in '{ type filter hook input priority 0; }'` and `sudo nft add rule inet blk in meta l4proto udp drop`), wait for the paths to move, run `status`. Remove the table at the end:
    `sudo nft delete table inet blk`.
 
 Expected: step 1 exits 1 with "no member device synced with this node in the last 0 hours"; step
-2 prints "the service does not answer" (or an error about the socket) and exits 1; step 3 shows
+2 prints "p2pass-headless: the service does not run (no /var/lib/p2pass/control.sock)" (a stopped service removes its socket; "the service does not answer" is for a service that hangs) and exits 1; step 3 shows
 `Paused`, prints "sync is paused" on stderr and exits 1. After the nft table is removed and the
 Mac toggle is back on, `status` exits 0 again.
 
@@ -218,14 +216,18 @@ Expected: the service starts without a person (`systemctl status`), the edit rea
 
 During and after H2 and H5:
 
-1. `sudo journalctl -u p2pass-headless --no-pager | grep -iE '<password>|<part of the invite code>'`
-   (use the real strings you typed).
-2. `grep` the shell history and `ps aux | grep p2pass` during `invite`.
+1. Search for the real strings without putting them in argv or history. Use bash, and a shell
+   whose history does not record the `read` input (type them at the `read` prompt, not in a
+   command). For each of the master password and the invite code:
+   `read -rs P; sudo journalctl -u p2pass-headless --no-pager | grep -cFf <(printf '%s\n' "$P"); unset P`
+   (`-F` is a fixed string; the string goes through a file descriptor, not argv). The count must be 0.
+2. Search the shell history the same way (`grep -cFf <(printf '%s\n' "$P") ~/.bash_history`), and
+   read `ps aux | grep p2pass` during `invite`.
 3. Run `invite > /tmp/out.txt 2>&1` over SSH with a terminal, then read `/tmp/out.txt`.
 4. `sudo find /var/lib/p2pass -printf '%M %u %p\n'`.
 5. While the service runs: `pid=$(systemctl show -p MainPID --value p2pass-headless)`, then
    `grep -i core /proc/$pid/limits` and `cat /proc/sys/kernel/core_pattern`. During `invite`,
-   in a second shell: `grep -i core /proc/$(pgrep -f 'p2pass-headless invite')/limits`.
+   in a second shell: `grep -i core /proc/$(pgrep -u p2pass -n -f 'p2pass-headless invite')/limits`.
 
 Expected: no password and no invite code in the journal, history, `ps` output or `/tmp/out.txt`
 (the code is on the terminal only); directories `drwx------`, files `-rw-------`; core file size
@@ -240,12 +242,12 @@ limit 0 (soft and hard) for both `run` and the client.
    again.
 2. Start `join` over SSH, type the password, then kill the SSH session (close the terminal).
 3. Read `journalctl -u p2pass-headless`. Run `status`.
-4. As another local user: `sudo -u nobody p2pass-headless status --dir /var/lib/p2pass` (or
-   `nc -U /var/lib/p2pass/control.sock`).
+4. As another local user: `sudo -u nobody p2pass-headless --dir /var/lib/p2pass status; echo exit $?`
+   (`--dir` is a global flag: it comes before the command).
 
 Expected: each time the journal has `session N: locked (<reason>)` and the service keeps syncing;
 `status` works (exit 0 if the backup is healthy); a new `invite` asks for the password again.
-Another user cannot reach `control.sock` (permission denied: the directory is 0700).
+Another user cannot reach `control.sock`: step 4 prints an error with "Permission denied" (the directory is 0700) and exits 1.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|

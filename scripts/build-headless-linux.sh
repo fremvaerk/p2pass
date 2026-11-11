@@ -14,13 +14,13 @@ if grep -E "$forbidden" <<<"$tree"; then
     exit 1
 fi
 
+# The artifact lives under Cargo's effective target directory (build.target-dir, CARGO_TARGET_DIR).
+target_dir=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+bin="$target_dir/$target/release/p2pass-headless"
+
 CARGO_INCREMENTAL=0 cross build --release -p p2pass-headless --target "$target"
 
-bin="target/$target/release/p2pass-headless"
-# CARGO_TARGET_DIR may move the target directory; ask cargo where it is.
-if [[ ! -f "$bin" ]]; then
-    bin="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/$target/release/p2pass-headless"
-fi
 [[ -f "$bin" ]] || { echo "build-headless-linux: no binary at $bin" >&2; exit 1; }
+# cross just built (or found up to date) exactly this path, so it is not a stale copy elsewhere.
 echo "$bin"
-ls -l "$bin" | awk '{print $5 " bytes"}'
+ls -l "$bin" | awk '{print $5 " bytes, modified " $6 " " $7 " " $8}'
