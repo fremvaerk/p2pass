@@ -1170,3 +1170,127 @@ fn password_change_deletes_wrapped_keys_of_other_generations() {
     assert_eq!(s.wrapped_keys(1).unwrap(), [(v1, b"new 1".to_vec())]);
     assert!(s.wrapped_keys(2).unwrap().is_empty());
 }
+
+// Sync details §4: the fingerprint of the records a device keeps.
+fn fp(s: &Store) -> crate::Fingerprint {
+    s.fingerprint(test_vault_id()).unwrap()
+}
+
+fn store_with(seqs: &[u64]) -> (tempfile::TempDir, Store) {
+    let (d, mut s) = open();
+    for &n in seqs {
+        add(&mut s, &rec(n));
+    }
+    (d, s)
+}
+
+#[test]
+fn quarantine_rows_are_in_the_fingerprint() {
+    let (_d, mut s) = store_with(&[1, 2]);
+    let before = fp(&s);
+    assert_eq!(before.records, 2);
+    quarantine(&mut s, &rec(3));
+    let after = fp(&s);
+    assert_eq!(after.records, 3);
+    assert_ne!(after.hash, before.hash);
+    // Another vault's rows do not count.
+    assert_eq!(s.fingerprint(VaultId([0xee; 32])).unwrap().records, 0);
+}
+
+#[test]
+fn a_row_moved_to_quarantine_keeps_the_fingerprint() {
+    let (_d, s) = store_with(&[1, 2, 3]);
+    let before = fp(&s);
+    s.conn
+        .execute_batch(
+            "INSERT INTO quarantine (vault_id, entry_id, author, seq, wall_ms, counter, wire,
+                                     record_hash, vault_key_gen, reason)
+                 SELECT vault_id, entry_id, author, seq, wall_ms, counter, wire, record_hash,
+                        vault_key_gen, 'test' FROM records WHERE seq = 2;",
+        )
+        .unwrap();
+    assert_eq!(fp(&s), before, "a row in both tables counts once");
+    s.conn
+        .execute_batch("DELETE FROM records WHERE seq = 2;")
+        .unwrap();
+    assert_eq!(fp(&s), before, "a moved row keeps its identity");
+}
+
+#[test]
+fn damaged_wire_with_intact_columns_changes_the_fingerprint() {
+    let (_d, s) = store_with(&[1, 2]);
+    let before = fp(&s);
+    // One byte of `wire` changes; `record_hash` and every other column stay.
+    s.conn
+        .execute_batch(
+            "UPDATE records SET wire = CAST(substr(wire, 1, length(wire) - 1) || x'00' AS BLOB)
+             WHERE seq = 2;",
+        )
+        .unwrap();
+    let after = fp(&s);
+    assert_eq!(after.records, before.records);
+    assert_ne!(after.hash, before.hash);
+}
+
+#[test]
+fn malformed_rows_go_in_with_a_marker() {
+    let clean = fp(&store_with(&[1, 2]).1);
+    for (what, sql) in [
+        (
+            "a NULL wire",
+            "UPDATE records SET wire = NULL WHERE seq = 2",
+        ),
+        (
+            "a 3-byte author",
+            "UPDATE records SET author = x'010203' WHERE seq = 2",
+        ),
+        ("a seq of 0", "UPDATE records SET seq = 0 WHERE seq = 2"),
+        (
+            "a TEXT wire that is not UTF-8",
+            "UPDATE records SET wire = CAST(x'ff00' AS TEXT) WHERE seq = 2",
+        ),
+        ("a NULL seq", "UPDATE records SET seq = NULL WHERE seq = 2"),
+        (
+            "a NULL author",
+            "UPDATE records SET author = NULL WHERE seq = 2",
+        ),
+    ] {
+        let (_d, s) = store_with(&[1, 2]);
+        s.conn.execute_batch(sql).unwrap();
+        let damaged = fp(&s);
+        assert_ne!(damaged.hash, clean.hash, "{what}");
+        assert_eq!(damaged.records, 2, "{what}");
+    }
+}
+
+#[test]
+fn a_forked_suffix_and_an_undecodable_row_are_in_it() {
+    let (_d, mut s) = store_with(&[1, 2]);
+    let before = fp(&s);
+    // A fork mark at seq 2 does not take the rows at and above it out of the set.
+    s.tx(|tx| Store::mark_forked(tx, test_vault_id(), author(), 2))
+        .unwrap();
+    assert_eq!(fp(&s), before);
+    add(&mut s, &rec(3));
+    let with_suffix = fp(&s);
+    assert_eq!(with_suffix.records, 3);
+    assert_ne!(with_suffix.hash, before.hash);
+    // A row whose wire bytes do not decode.
+    s.conn
+        .execute_batch("UPDATE records SET wire = x'ff00ff' WHERE seq = 3;")
+        .unwrap();
+    let undecodable = fp(&s);
+    assert_eq!(undecodable.records, 3);
+    assert_ne!(undecodable.hash, with_suffix.hash);
+    assert_ne!(undecodable.hash, before.hash);
+}
+
+#[test]
+fn the_fingerprint_does_not_read_record_hash() {
+    let (_d, s) = store_with(&[1]);
+    let before = fp(&s);
+    s.conn
+        .execute_batch("UPDATE records SET record_hash = zeroblob(32);")
+        .unwrap();
+    assert_eq!(fp(&s), before);
+}

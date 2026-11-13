@@ -159,6 +159,12 @@ impl Store {
         Ok(())
     }
 
+    /// The connection, for tests that change rows with SQL.
+    #[cfg(test)]
+    pub(crate) fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Rows of `vault` in every table that has a `vault_id` column, found from the schema, so
     /// a table added later is counted too (tests of Leave).
     #[cfg(test)]
@@ -459,6 +465,24 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(gaps)
+    }
+
+    /// The fingerprint of `vault`: every row of `records` and `quarantine`, identified by
+    /// (author, seq, BLAKE3 of `wire`) recomputed on each call (not the `record_hash` column), a
+    /// damaged column in as a marker with its raw value. A row moved between the tables, or in
+    /// both, counts once. Never fails on a damaged row.
+    pub fn fingerprint(&self, vault: VaultId) -> Result<crate::Fingerprint> {
+        let mut stmt = self.conn.prepare(
+            "SELECT author, seq, wire FROM records WHERE vault_id = ?1
+             UNION ALL
+             SELECT author, seq, wire FROM quarantine WHERE vault_id = ?1",
+        )?;
+        let mut rows = stmt.query([vault.0])?;
+        let mut builder = crate::fingerprint::Builder::default();
+        while let Some(r) = rows.next()? {
+            builder.add(r.get_ref(0)?, r.get_ref(1)?, r.get_ref(2)?);
+        }
+        Ok(builder.finish(&vault.0))
     }
 
     /// Records of `author` with `seq >= from_seq`, from the log and from quarantine, in `seq`

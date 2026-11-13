@@ -6,6 +6,7 @@ mod core;
 pub mod crypto;
 mod entry;
 pub mod failpoint;
+pub mod fingerprint;
 pub mod generator;
 pub mod hlc;
 pub mod identity;
@@ -40,6 +41,7 @@ pub use crate::core::{
 pub use biometric::{BiometricApi, BiometricStatus};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
 pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
+pub use fingerprint::Fingerprint;
 pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;
 pub use ids::{EntryId, PeerId, Topic, VaultId};

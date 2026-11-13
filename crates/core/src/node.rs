@@ -147,6 +147,19 @@ impl<T: Transport> Node<T> {
         Ok(OwnVector { marks, complete })
     }
 
+    /// The fingerprint of `vault` (`Fingerprint`): the number of records this device keeps for
+    /// it (`records` and `quarantine`) and a hash over their identities. Two devices that keep
+    /// the same records show the same value; the values differ for a short time while a record
+    /// is in transfer. It reads the store on each call. Works while the core is locked;
+    /// `NotFound` for a vault this device does not hold.
+    pub fn fingerprint(&self, vault: VaultId) -> Result<crate::Fingerprint> {
+        let store = self.core().store();
+        if store.vault_genesis(vault)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        store.fingerprint(vault)
+    }
+
     /// The number of the last observation that `sync_health` holds (`PeerVector::seq`; 0
     /// before any): every vector that this node records after the call has a higher `seq`.
     /// Unlike the wall time, a step of the clock does not change the order.
@@ -1115,6 +1128,115 @@ mod tests {
         assert!(!covers(&first_b, &own.marks));
         // One vector was recorded on each side: the marks name it.
         assert_eq!((na.observation_mark(), nb.observation_mark()), (1, 1));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    /// Waits until both nodes show one fingerprint of `vault`; returns it.
+    async fn equal_fingerprints(
+        a: &Node<MemTransport>,
+        b: &Node<MemTransport>,
+        vault: VaultId,
+    ) -> crate::Fingerprint {
+        bounded("equal fingerprints", async {
+            loop {
+                let (fa, fb) = (a.fingerprint(vault).unwrap(), b.fingerprint(vault).unwrap());
+                if fa == fb {
+                    return fa;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn fingerprints_match_after_a_sync() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        a.entry().save(vault, &login("from a")).unwrap();
+        b.entry().save(vault, &login("from b")).unwrap();
+        no_dial(&a, vault, b.peer_id());
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        let f = equal_fingerprints(&na, &nb, vault).await;
+        assert!(f.records >= 2);
+        assert_eq!(na.fingerprint(vault).unwrap().hash, f.hash);
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn one_more_record_changes_the_fingerprint() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        let before = equal_fingerprints(&na, &nb, vault).await;
+        a.entry().save(vault, &login("only on a")).unwrap();
+        let after = na.fingerprint(vault).unwrap();
+        assert_eq!(after.records, before.records + 1);
+        assert_ne!(after.hash, before.hash);
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fingerprint_works_while_locked() {
+        let [da, db] = dirs();
+        let (a, _b, vault) = paired_cores(da.path(), db.path());
+        a.entry().save(vault, &login("x")).unwrap();
+        let net = MemNetwork::new();
+        let na = start(&net, &a);
+        let before = na.fingerprint(vault).unwrap();
+        a.lock();
+        assert_eq!(na.fingerprint(vault).unwrap(), before);
+        assert!(matches!(
+            na.fingerprint(VaultId([0xee; 32])),
+            Err(Error::NotFound)
+        ));
+        na.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_undetected_fork_records_peer_had_all_but_differs_in_fingerprint() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        // Both hold A's first record (the vault meta). B's copy has other wire bytes, the
+        // columns stay, and no fork mark exists: the vectors cover each other.
+        let changed = b
+            .store()
+            .conn_for_test()
+            .execute(
+                "UPDATE records SET wire = substr(wire, 1, length(wire) - 1) || x'00'
+                 WHERE author = ?1 AND seq = 1",
+                [pa.0.as_slice()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        no_dial(&a, vault, pb);
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        let had_all = |node: &Node<MemTransport>, peer: PeerId| {
+            node.sync_health().unwrap()[0]
+                .members
+                .iter()
+                .find(|m| m.peer == peer)
+                .and_then(|m| m.peer_had_all_at)
+        };
+        bounded("PeerHadAll on both sides", async {
+            while had_all(&na, pb).is_none() || had_all(&nb, pa).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let (fa, fb) = (
+            na.fingerprint(vault).unwrap(),
+            nb.fingerprint(vault).unwrap(),
+        );
+        assert_eq!(fa.records, fb.records);
+        assert_ne!(fa.hash, fb.hash, "the documented limit, design 3.2");
         na.shutdown().await;
         nb.shutdown().await;
     }
