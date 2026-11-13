@@ -1220,13 +1220,22 @@ fn a_row_moved_to_quarantine_keeps_the_fingerprint() {
 fn damaged_wire_with_intact_columns_changes_the_fingerprint() {
     let (_d, s) = store_with(&[1, 2]);
     let before = fp(&s);
-    // One byte of `wire` changes; `record_hash` and every other column stay.
+    let wire = |s: &Store| -> Vec<u8> {
+        s.conn
+            .query_row("SELECT wire FROM records WHERE seq = 2", [], |r| r.get(0))
+            .unwrap()
+    };
+    let wire_before = wire(&s);
+    // The last byte of `wire` changes for certain (a fixed byte can equal the old one, and the
+    // signature's top byte is often 0x00); `record_hash` and every other column stay.
     s.conn
         .execute_batch(
-            "UPDATE records SET wire = CAST(substr(wire, 1, length(wire) - 1) || x'00' AS BLOB)
+            "UPDATE records SET wire = CAST(substr(wire, 1, length(wire) - 1) ||
+                 CASE WHEN substr(wire, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB)
              WHERE seq = 2;",
         )
         .unwrap();
+    assert_ne!(wire(&s), wire_before, "the stored wire really differs");
     let after = fp(&s);
     assert_eq!(after.records, before.records);
     assert_ne!(after.hash, before.hash);
