@@ -19,7 +19,9 @@
 //!   (`AppController::lock_now`, `lock.rs`). They read or swap the core state only; no store
 //!   mutex, no KDF, no keychain. Task 12 adds the call of `core.biometric().unlock()` in
 //!   `unlock_touch_id` (`lock.rs`): it only subscribes to core's lock-request watch, reads the
-//!   lock count and returns the future, which `dispatch` runs (R15, R24).
+//!   lock count and returns the future, which `dispatch` runs (R15, R24). The sync details plan
+//!   (Task 6) adds `open_sync_times` (`sync_details.rs`): once at start, before the event loop,
+//!   it reads `health.json`, the core clock and `vault().ids()` (a store read).
 //!
 //! Method shape (review N2), for this module and every later one: a method that starts core
 //! work is an associated function `fn name(this: &Arc<Mutex<Self>>, rt: &RtHandle, ..)`. It

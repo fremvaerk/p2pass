@@ -8,14 +8,20 @@
 //! (`sync_minute_tick`, the bridge's 60 s timer) reads `node.sync_health()` on the blocking pool,
 //! merges it and saves the file when a floor changed: at most one save a minute. The quit
 //! sequence runs one last merge and save before the node stops (`SyncTimesSaver`). A successful
-//! leave drops the vault's floors (`forget_sync_times`). The floors are not session state: sync
-//! runs while locked, and a lock keeps them.
+//! leave drops the vault's floors (`forget_sync_times`); review I2: every merge and the load also
+//! drop the floors of each vault the device no longer holds, so a leave whose completion never
+//! ran (it ended while the app quit) leaves nothing behind. The floors are not session state:
+//! sync runs while locked, and a lock keeps them.
 //!
-//! The floors have their own mutex, which the controller, the tick's worker and the quit share,
-//! so the file I/O stays off the UI thread. It is a leaf lock: the health read is outside it,
-//! and nothing but the merge and the file write runs under it. A forget during a health read
-//! drops that read (`Saved::forgets`), so a read that still holds a left vault does not bring
-//! its floors back.
+//! Locks (review I1: the UI thread never waits for a file write). `Shared::state` holds the
+//! floors; the UI thread takes it, and the tick's worker and the quit take it only to merge, to
+//! take a snapshot (the JSON bytes and the revision) and to mark the snapshot saved. The file
+//! write runs outside it, under `Shared::writer`, which only the worker and the quit take: one
+//! writer at a time, from its snapshot to the end of its write, so an older snapshot never
+//! replaces a newer file. A change during the write raises the revision, and the write then does
+//! not mark the floors saved: the next save writes the change. The health read runs under
+//! `writer` but outside `state`; a forget during the read drops that read (`Saved::forgets`), so a
+//! read that still holds a left vault does not bring its floors back.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -44,7 +50,8 @@ const DAY_SECS: i64 = 86_400;
 /// than `AHEAD_LIMIT_MS` after `now_ms` (a clock step back). `offset_at(t)` is the local offset
 /// from UTC in seconds at wall time `t` (`platform::local_offset_secs`); `at_ms` and `now_ms`
 /// each use their own, so a summer time change between them does not move the day. "Yesterday"
-/// is the local day before the local day of `now_ms`.
+/// is the local day before the local day of `now_ms`. A time up to `AHEAD_LIMIT_MS` ahead that
+/// falls on the next local day is `today` too (review I4).
 pub fn sync_time_text(at_ms: Option<u64>, now_ms: u64, offset_at: impl Fn(u64) -> i32) -> String {
     let Some(at) = at_ms.filter(|at| not_ahead(*at, now_ms)) else {
         return NEVER.into();
@@ -56,7 +63,7 @@ pub fn sync_time_text(at_ms: Option<u64>, now_ms: u64, offset_at: impl Fn(u64) -
     let secs = at_local.rem_euclid(DAY_SECS);
     let clock = format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60);
     match now_local.div_euclid(DAY_SECS) - day {
-        0 => format!("today {clock}"),
+        ..=0 => format!("today {clock}"),
         1 => format!("yesterday {clock}"),
         _ => {
             let (month, day_of_month) = month_and_day(day);
@@ -84,6 +91,19 @@ fn month_and_day(days: i64) -> (usize, i64) {
 
 /// The floors and their file, shared by the controller, the minute tick's worker and the quit.
 #[derive(Default)]
+struct Shared {
+    /// The floors. Never held during a file write or a store read.
+    state: Mutex<Saved>,
+    /// One file writer at a time (the tick's worker or the quit; never the UI thread), from its
+    /// snapshot to the end of its write.
+    writer: Mutex<()>,
+    /// Test seam (`set_sync_save_gate`): runs in each write, after the snapshot and before the
+    /// file write, outside `state`.
+    #[cfg(feature = "test-seams")]
+    save_gate: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+#[derive(Default)]
 struct Saved {
     floors: HealthFloors,
     /// `health.json`. `None` (the tests that do not open it, the snapshot harness): the floors
@@ -91,22 +111,49 @@ struct Saved {
     path: Option<PathBuf>,
     /// Goes up with each forget: a health read that a forget overtook is dropped.
     forgets: u64,
+    /// Goes up with each change of the floors: a write marks the floors saved only when it wrote
+    /// the snapshot of the current revision.
+    revision: u64,
     /// The last save failed. A failure is logged once, until a save succeeds again.
     failing: bool,
 }
 
+/// What a write takes out of `Shared::state`: the file, its bytes and their revision.
+struct Snapshot {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    revision: u64,
+}
+
 impl Saved {
-    /// Writes the file when a floor changed since the last save (now or in a merge whose save
-    /// failed) and there is a file.
-    fn save_if_unsaved(&mut self) {
-        let Some(path) = self.path.as_deref() else {
-            return;
-        };
-        if !self.floors.is_unsaved() {
-            return;
+    /// Drops the floors of each vault not in `held` (the vaults this device holds now).
+    fn retain_vaults(&mut self, held: &[VaultId]) {
+        if self.floors.retain_vaults(held) {
+            self.revision += 1;
         }
-        match health_store::save(&mut self.floors, path) {
-            Ok(()) => self.failing = false,
+    }
+
+    /// The snapshot to write, when a floor changed since the last save (now, or in a merge whose
+    /// save failed or was overtaken) and there is a file.
+    fn snapshot(&self) -> Option<Snapshot> {
+        let path = self.path.clone()?;
+        self.floors.is_unsaved().then(|| Snapshot {
+            path,
+            bytes: self.floors.to_json(),
+            revision: self.revision,
+        })
+    }
+
+    /// The end of the write of the snapshot of `revision`.
+    fn wrote(&mut self, result: Result<(), String>, revision: u64) {
+        match result {
+            Ok(()) => {
+                self.failing = false;
+                // A change during the write stays unsaved.
+                if self.revision == revision {
+                    self.floors.mark_saved();
+                }
+            }
             Err(e) => {
                 if !std::mem::replace(&mut self.failing, true) {
                     eprintln!("p2pass-desktop: could not save the sync times: {e}");
@@ -116,14 +163,14 @@ impl Saved {
     }
 }
 
-fn lock(shared: &Mutex<Saved>) -> MutexGuard<'_, Saved> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The controller's part of the saved times (`AppController::sync_times`).
 #[derive(Default)]
 pub(super) struct SyncTimes {
-    shared: Arc<Mutex<Saved>>,
+    shared: Arc<Shared>,
     /// A tick's worker runs: a tick that comes meanwhile is skipped.
     running: bool,
     /// The ticks that have ended, in any session (tests settle on them).
@@ -135,29 +182,51 @@ pub(super) struct SyncTimes {
 /// (`AppController::sync_times_saver`).
 pub struct SyncTimesSaver<T: Transport> {
     node: Node<T>,
-    shared: Arc<Mutex<Saved>>,
+    shared: Arc<Shared>,
 }
 
 impl<T: Transport> SyncTimesSaver<T> {
-    /// Reads `node.sync_health()`, merges it into the floors at the core clock's time (a saved
-    /// time ahead of the clock goes first, design §6) and saves the file when a floor changed.
-    /// The health read reads the store: call it on the blocking pool. A failed read merges
-    /// nothing, but a change from before is still saved.
+    /// Reads `node.sync_health()`, drops the floors of each vault it does not list (the device
+    /// no longer holds it), merges it at the core clock's time (a saved time ahead of the clock
+    /// goes first, design §6) and writes the file when a floor changed. The health read reads
+    /// the store and the write syncs the file: call it on the blocking pool. A failed read
+    /// merges nothing, but a change from before is still saved.
     pub fn merge_and_save(&self) {
-        let forgets = lock(&self.shared).forgets;
+        let _writer = lock(&self.shared.writer);
+        let forgets = lock(&self.shared.state).forgets;
         let health = self.node.sync_health();
         // After the read, so that no live time is after it.
         let now = self.node.core().now_ms();
-        let mut saved = lock(&self.shared);
-        match health {
-            // A leave ended during the read: the read can still hold the left vault.
-            Ok(_) if saved.forgets != forgets => {}
-            Ok(health) => {
-                saved.floors.merge(&health, now);
+        let snapshot = {
+            let mut saved = lock(&self.shared.state);
+            match health {
+                // A leave ended during the read: the read can still hold the left vault.
+                Ok(_) if saved.forgets != forgets => {}
+                Ok(health) => {
+                    let held: Vec<VaultId> = health.iter().map(|v| v.vault).collect();
+                    saved.retain_vaults(&held);
+                    if saved.floors.merge(&health, now) {
+                        saved.revision += 1;
+                    }
+                }
+                Err(e) => eprintln!("p2pass-desktop: could not read the sync health: {e}"),
             }
-            Err(e) => eprintln!("p2pass-desktop: could not read the sync health: {e}"),
+            saved.snapshot()
+        };
+        let Some(Snapshot {
+            path,
+            bytes,
+            revision,
+        }) = snapshot
+        else {
+            return;
+        };
+        #[cfg(feature = "test-seams")]
+        if let Some(gate) = lock(&self.shared.save_gate).clone() {
+            gate();
         }
-        saved.save_if_unsaved();
+        let result = health_store::write(&path, &bytes);
+        lock(&self.shared.state).wrote(result, revision);
     }
 }
 
@@ -165,16 +234,25 @@ impl<T: Transport> AppController<T> {
     /// Loads the saved times from `path` (design §6: `health.json` in the data directory), at
     /// start, and saves to it from now on. A missing file is no times. A file that does not load
     /// (a symlink, over 1 MiB, bad JSON) is logged once and the times start empty; the next save
-    /// replaces it. A time ahead of the core clock is left out.
+    /// replaces it. A time ahead of the core clock is left out, and so are the floors of a vault
+    /// this device no longer holds (review I2; `vault().ids()`, a store read: at start, before
+    /// the event loop).
     pub fn open_sync_times(&mut self, path: PathBuf) {
         let now = self.node.core().now_ms();
         let floors = health_store::load(&path, now).unwrap_or_else(|e| {
             eprintln!("p2pass-desktop: the saved sync times start empty: {e}");
             HealthFloors::default()
         });
-        let mut saved = lock(&self.sync_times.shared);
+        let held = self.node.core().vault().ids();
+        let mut saved = lock(&self.sync_times.shared.state);
         saved.floors = floors;
         saved.path = Some(path);
+        saved.revision += 1;
+        match held {
+            Ok(held) => saved.retain_vaults(&held),
+            // The next merge drops them.
+            Err(e) => eprintln!("p2pass-desktop: could not read the vault list: {e}"),
+        }
     }
 
     /// The minute tick (`SYNC_MINUTE`, the bridge's timer): one merge and save
@@ -202,14 +280,22 @@ impl<T: Transport> AppController<T> {
         );
     }
 
+    /// Test seam: `gate` runs in each write of the saved times, after its snapshot and right
+    /// before the file write (R183: test builds only).
+    #[cfg(feature = "test-seams")]
+    pub fn set_sync_save_gate(&mut self, gate: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.sync_times.shared.save_gate) = Some(Arc::new(gate));
+    }
+
     /// The minute ticks that have ended, in any session (tests).
     pub fn sync_ticks(&self) -> u64 {
         self.sync_times.ticks
     }
 
-    /// The saved times of `peer` in `vault` (both `None` when there are none).
+    /// The saved times of `peer` in `vault` (both `None` when there are none). It never waits
+    /// for a file write.
     pub fn saved_sync_times(&self, vault: VaultId, peer: PeerId) -> Floor {
-        lock(&self.sync_times.shared).floors.get(vault, peer)
+        lock(&self.sync_times.shared.state).floors.get(vault, peer)
     }
 
     /// The merge and save of the quit sequence (and of the minute tick).
@@ -221,11 +307,13 @@ impl<T: Transport> AppController<T> {
     }
 
     /// `vault` was left (design §6, as the node's `HealthMap::forget`): its saved times go. The
-    /// next tick saves the file without them.
+    /// next tick saves the file without them. It never waits for a file write.
     pub(super) fn forget_sync_times(&mut self, vault: VaultId) {
-        let mut saved = lock(&self.sync_times.shared);
+        let mut saved = lock(&self.sync_times.shared.state);
         saved.forgets += 1;
-        saved.floors.forget(vault);
+        if saved.floors.forget(vault) {
+            saved.revision += 1;
+        }
     }
 }
 
@@ -294,6 +382,15 @@ mod tests {
             sync_time_text(Some(NOW + 4 * MIN), NOW, plus_one_hour),
             "today 08:34"
         );
+    }
+
+    /// A time up to 5 min ahead that falls on the next local day is `today` (review I4): now is
+    /// 2026-11-13 23:58 local, `at` 2026-11-14 00:02 local.
+    #[test]
+    fn a_time_just_ahead_on_the_next_day_is_today() {
+        let now = 1_794_610_680_000;
+        let at = 1_794_610_920_000;
+        assert_eq!(sync_time_text(Some(at), now, plus_one_hour), "today 00:02");
     }
 
     /// The end of summer time (2026-10-25 01:00 UTC, +2 h to +1 h): `at` is 00:30 local on the

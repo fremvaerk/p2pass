@@ -165,6 +165,17 @@ impl HealthFloors {
         dropped
     }
 
+    /// Keeps only the floors of `vaults` (the vaults this device holds now): a vault left while
+    /// its [`HealthFloors::forget`] could not run goes at the next merge or load. True if it
+    /// dropped something.
+    pub fn retain_vaults(&mut self, vaults: &[VaultId]) -> bool {
+        let before = self.floors.len();
+        self.floors.retain(|(v, _), _| vaults.contains(v));
+        let dropped = self.floors.len() != before;
+        self.unsaved |= dropped;
+        dropped
+    }
+
     /// A floor changed since the last [`HealthFloors::mark_saved`].
     pub fn is_unsaved(&self) -> bool {
         self.unsaved
@@ -382,5 +393,32 @@ mod tests {
         f.mark_saved();
         assert!(!f.forget(V));
         assert!(!f.is_unsaved());
+    }
+
+    /// A device keeps the floors only of the vaults it holds: a vault left while the app could
+    /// not run its forget (it quit) goes at the next merge or load.
+    #[test]
+    fn retain_vaults_drops_the_floors_of_other_vaults() {
+        let (w, x) = (VaultId([2; 32]), VaultId([5; 32]));
+        let mut f = HealthFloors::default();
+        f.merge(
+            &[
+                health(V, &[(A, Some(1), None), (B, Some(3), None)]),
+                health(w, &[(A, None, Some(2))]),
+            ],
+            NOW,
+        );
+        f.mark_saved();
+        // `x` has no floor: listing it changes nothing.
+        assert!(f.retain_vaults(&[w, x]));
+        assert!(f.is_unsaved());
+        assert_eq!(f.get(V, A), Floor::default());
+        assert_eq!(f.get(V, B), Floor::default());
+        assert_eq!(f.get(w, A).peer_had_all_at, Some(2));
+        f.mark_saved();
+        assert!(!f.retain_vaults(&[w]));
+        assert!(!f.is_unsaved());
+        assert!(f.retain_vaults(&[]));
+        assert_eq!(f, HealthFloors::default());
     }
 }

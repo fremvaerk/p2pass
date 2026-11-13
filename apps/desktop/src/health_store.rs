@@ -32,12 +32,20 @@ pub fn load(path: &Path, now: u64) -> Result<HealthFloors, String> {
 /// `path` and never follows it. On success the floors are marked saved; a failed save leaves
 /// them unsaved, so the next save tries again.
 pub fn save(floors: &mut HealthFloors, path: &Path) -> Result<(), String> {
-    write_private(path, &floors.to_json()).map_err(|e| format!("{}: {e}", path.display()))?;
+    write(path, &floors.to_json())?;
     floors.mark_saved();
     Ok(())
 }
 
-/// The bytes of `path`, `None` when it is missing. The open does not follow a symlink
+/// Writes `bytes` (a snapshot of `HealthFloors::to_json`) to `path` as [`save`] does, without
+/// the floors: the controller writes outside the lock of its floors (review I1).
+pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_private(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The bytes of `path`, `None` when it is missing. A copy of `read_private` in
+/// `apps/headless/src/paths.rs` (ruling R5: each app keeps its file I/O): a hardening fix of one
+/// belongs in both. The open does not follow a symlink
 /// (`O_NOFOLLOW`) and does not block on a FIFO (`O_NONBLOCK`); the opened file must be a
 /// regular file of the running user, of at most `FILE_LIMIT` bytes.
 fn read_private(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -69,7 +77,8 @@ fn read_private(path: &Path) -> io::Result<Option<Vec<u8>>> {
 /// Writes `bytes` to `path` with mode 0600: a new temp file in the same directory (created
 /// exclusively, so it never follows a symlink), `sync_all`, a rename onto `path`, then a sync of
 /// the directory. On an error before the rename the temp file is removed and `path` is
-/// unchanged.
+/// unchanged. A copy of `write_private` in `apps/headless/src/paths.rs` (ruling R5): a hardening
+/// fix of one belongs in both.
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path
         .file_name()

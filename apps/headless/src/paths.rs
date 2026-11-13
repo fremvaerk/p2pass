@@ -87,7 +87,9 @@ fn temp_suffix() -> u64 {
 /// exclusively, so it never follows a symlink), `fsync`, a rename onto `path`, then an `fsync`
 /// of the directory. On an error before the rename the temp file is removed and `path` is
 /// unchanged. An error from the directory `fsync` comes after the rename: `path` then holds the
-/// new bytes, but the rename may not survive a power loss.
+/// new bytes, but the rename may not survive a power loss. The Mac app keeps a copy for its
+/// `health.json` (`apps/desktop/src/health_store.rs`, ruling R5): a hardening fix of one belongs
+/// in both.
 pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -127,7 +129,8 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 /// Reads `path` without following a symlink, at most `limit` bytes; `None` when it is missing.
-/// It must be a regular file of the running user.
+/// It must be a regular file of the running user. The Mac app keeps a copy for its `health.json`
+/// (`apps/desktop/src/health_store.rs`, ruling R5): a hardening fix of one belongs in both.
 pub fn read_private(path: &Path, limit: u64) -> anyhow::Result<Option<Vec<u8>>> {
     use std::io::Read;
 

@@ -11613,8 +11613,9 @@ fn both_at(at: u64) -> Floor {
 }
 
 /// Design §6: after a sync and a minute tick, `health.json` holds both times of the other
-/// device; a new controller on that file has them before any session (its own node has no
-/// time at all).
+/// device. After a restart of A's node (no session: B is out of reach), the new node has no time,
+/// and a new controller on that file has both before any session. Review I2: a device that does
+/// not hold the vault drops its times at load.
 #[test]
 fn sync_times_survive_a_restart() {
     let mut rig = TestRig::new();
@@ -11623,7 +11624,7 @@ fn sync_times_survive_a_restart() {
         tempfile::tempdir().expect("temp dir"),
     );
     let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
-    let pb = b.peer_id();
+    let (pa, pb) = (a.peer_id(), b.peer_id());
     let da = rig.add_core(a, dir_a);
     let _db = rig.add_core(b, dir_b);
     let path = rig.health_path(da);
@@ -11639,23 +11640,27 @@ fn sync_times_survive_a_restart() {
     );
     assert!(path.exists(), "the tick saved the file");
 
-    // The restart: a new controller on a node that has had no session.
-    let dc = rig.add_unlocked("Mac C");
-    assert!(
-        rig.node(dc)
-            .sync_health()
-            .expect("sync health")
-            .iter()
-            .flat_map(|v| &v.members)
-            .all(|m| m.received_all_at.is_none() && m.peer_had_all_at.is_none()),
+    // The restart: A's node stops, and a new node on the same core starts with no time.
+    rig.net.set_reachable(pa, pb, false);
+    rig.rt.block_on(rig.node(da).shutdown());
+    let node = {
+        let _rt = rig.rt.tokio().enter();
+        Node::start(rig.core(da).clone(), rig.net.transport(pa))
+    };
+    assert_eq!(
+        live_times(&node, vault, pb),
+        Floor::default(),
         "the new node has no time of its own"
     );
-    assert_eq!(rig.guard(dc).saved_sync_times(vault, pb), Floor::default());
+    let mut restarted = AppController::new(node, always_online());
+    assert_eq!(restarted.saved_sync_times(vault, pb), Floor::default());
+    restarted.open_sync_times(path.clone());
+    assert_eq!(restarted.saved_sync_times(vault, pb), both_at(TEST_NOW_MS));
+
+    // A device that does not hold the vault keeps none of its times.
+    let dc = rig.add_unlocked("Mac C");
     rig.guard(dc).open_sync_times(path);
-    assert_eq!(
-        rig.guard(dc).saved_sync_times(vault, pb),
-        both_at(TEST_NOW_MS)
-    );
+    assert_eq!(rig.guard(dc).saved_sync_times(vault, pb), Floor::default());
 }
 
 /// Design §6, Review Focus 3: a successful leave drops the vault's saved times, and the next
@@ -11776,4 +11781,112 @@ fn a_clock_step_back_does_not_block_a_fresh_time() {
         both_at(fresh),
         "the fresh time is saved"
     );
+}
+
+/// Review I1: the UI thread never waits for a file write. While a tick's save waits in its write
+/// (a test seam), a read of the saved times returns at once, and so does the forget of a leave
+/// that ends meanwhile. The blocked save then writes its older snapshot and leaves the newer
+/// change unsaved, so the next tick writes the file without the vault.
+#[test]
+fn a_blocked_save_does_not_block_the_ui_thread() {
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    let pb = b.peer_id();
+    let da = rig.add_core(a, dir_a);
+    let _db = rig.add_core(b, dir_b);
+    let path = rig.health_path(da);
+    rig.guard(da).open_sync_times(path.clone());
+    wait_live_times(&rig, da, vault, pb, both_at(TEST_NOW_MS));
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    rig.guard(da).set_sync_save_gate(move || {
+        let _ = entered_tx.send(());
+        // At most 10 s, so a save that the test does not release cannot hang it.
+        let _ = release_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .recv_timeout(Duration::from_secs(10));
+    });
+    let before = rig.guard(da).sync_ticks();
+    AppController::sync_minute_tick(rig.ctl(da), &rig.handle());
+    entered.recv_timeout(WAIT).expect("the save started");
+
+    let started = Instant::now();
+    assert_eq!(
+        rig.guard(da).saved_sync_times(vault, pb),
+        both_at(TEST_NOW_MS)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the read waited {:?} for the save",
+        started.elapsed()
+    );
+    AppController::leave_vault(rig.ctl(da), &rig.handle(), vault);
+    rig.settle_on(da, |c| !c.is_leaving(vault), Duration::from_secs(8));
+    assert_eq!(
+        rig.guard(da).saved_sync_times(vault, pb),
+        Floor::default(),
+        "the forget ran"
+    );
+    assert_eq!(rig.guard(da).sync_ticks(), before, "the save still waits");
+
+    release.send(()).expect("the save waits");
+    drop(release);
+    rig.settle_on(da, |c| c.sync_ticks() > before, WAIT);
+    let load = || {
+        health_store::load(&path, TEST_NOW_MS)
+            .expect("the file loads")
+            .get(vault, pb)
+    };
+    assert_eq!(load(), both_at(TEST_NOW_MS), "the snapshot of the save");
+    sync_minute(&rig, da);
+    assert_eq!(load(), Floor::default(), "the next tick writes the change");
+}
+
+/// Review I2: a leave whose UI completion never runs (it ends while the app quits) does not
+/// leave the vault's times behind: the quit save drops the floors of every vault the device no
+/// longer holds.
+#[test]
+fn the_quit_save_drops_a_vault_left_without_its_completion() {
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    let pb = b.peer_id();
+    let da = rig.add_core(a, dir_a);
+    let _db = rig.add_core(b, dir_b);
+    let path = rig.health_path(da);
+    rig.guard(da).open_sync_times(path.clone());
+    wait_live_times(&rig, da, vault, pb, both_at(TEST_NOW_MS));
+    sync_minute(&rig, da);
+
+    AppController::leave_vault(rig.ctl(da), &rig.handle(), vault);
+    // No drain from here on: the leave's completion stays queued and never runs.
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !rig.core(da).vault().ids().expect("ids").is_empty() {
+        assert!(Instant::now() < deadline, "the leave did not end");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        rig.guard(da).is_leaving(vault),
+        "the completion did not run"
+    );
+    assert_eq!(
+        rig.guard(da).saved_sync_times(vault, pb),
+        both_at(TEST_NOW_MS)
+    );
+
+    // The quit save (`main.rs` runs it on the blocking pool before the node stops).
+    let saver = rig.guard(da).sync_times_saver();
+    saver.merge_and_save();
+    assert_eq!(rig.guard(da).saved_sync_times(vault, pb), Floor::default());
+    let saved = health_store::load(&path, TEST_NOW_MS).expect("the file loads");
+    assert_eq!(saved.get(vault, pb), Floor::default(), "the file has none");
 }
