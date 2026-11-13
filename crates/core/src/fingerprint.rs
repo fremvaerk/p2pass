@@ -10,12 +10,15 @@ use rusqlite::types::ValueRef;
 /// Domain prefix of the hash input.
 const DOMAIN: &[u8] = b"p2pass fingerprint v1";
 
-/// A value of one column in the identity: a tag, then the raw content. A clean value and a
-/// damaged one never give the same bytes.
-const TAG_CLEAN: u8 = 0;
-const TAG_MALFORMED: u8 = 1;
-const TAG_NULL: u8 = 2;
-const TAG_OTHER_TYPE: u8 = 3;
+/// The type tag of a column value in the identity. Every storage type keeps its complete raw
+/// value, so two different cells never give one identity. `TAG_WIRE_HASH` is a clean `wire`
+/// (a BLOB) as its recomputed BLAKE3.
+const TAG_NULL: u8 = 0;
+const TAG_INTEGER: u8 = 1;
+const TAG_REAL: u8 = 2;
+const TAG_TEXT: u8 = 3;
+const TAG_BLOB: u8 = 4;
+const TAG_WIRE_HASH: u8 = 5;
 
 /// The number of distinct records a device keeps for a vault, and the hash over their identities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,22 +41,15 @@ impl fmt::Display for Fingerprint {
     }
 }
 
-/// A column of another storage type (REAL, TEXT): the raw bytes, so a damaged cell never fails.
-fn put_other(out: &mut Vec<u8>, v: ValueRef<'_>) {
+/// One column value: a type tag and its complete value (NULL, INTEGER as i64, REAL as f64 bits,
+/// TEXT and BLOB length-prefixed). It reads the raw cell, so a damaged cell never fails.
+fn put_value(out: &mut Vec<u8>, v: ValueRef<'_>) {
     match v {
-        ValueRef::Text(t) => put_bytes(
-            out,
-            TAG_OTHER_TYPE,
-            [b"t".as_slice(), t].concat().as_slice(),
-        ),
-        ValueRef::Real(r) => put_bytes(
-            out,
-            TAG_OTHER_TYPE,
-            [b"r".as_slice(), r.to_be_bytes().as_slice()]
-                .concat()
-                .as_slice(),
-        ),
-        _ => put_bytes(out, TAG_OTHER_TYPE, b"?"),
+        ValueRef::Null => put_bytes(out, TAG_NULL, &[]),
+        ValueRef::Integer(i) => put_bytes(out, TAG_INTEGER, &i.to_be_bytes()),
+        ValueRef::Real(r) => put_bytes(out, TAG_REAL, &r.to_bits().to_be_bytes()),
+        ValueRef::Text(t) => put_bytes(out, TAG_TEXT, t),
+        ValueRef::Blob(b) => put_bytes(out, TAG_BLOB, b),
     }
 }
 
@@ -64,8 +60,8 @@ fn put_bytes(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
 }
 
 /// Collects the identities of the rows of a vault from `records` and `quarantine`: (author,
-/// seq, BLAKE3 of `wire`), recomputed from the row, with a marker and the raw values for a
-/// damaged column. Equal identities count once.
+/// seq, BLAKE3 of `wire`), recomputed from the row; any other storage type of a column keeps its
+/// type tag and raw value. Equal identities count once.
 #[derive(Default)]
 pub(crate) struct Builder {
     identities: BTreeSet<Vec<u8>>,
@@ -74,22 +70,11 @@ pub(crate) struct Builder {
 impl Builder {
     pub(crate) fn add(&mut self, author: ValueRef<'_>, seq: ValueRef<'_>, wire: ValueRef<'_>) {
         let mut id = Vec::new();
-        match author {
-            ValueRef::Blob(a) if a.len() == 32 => put_bytes(&mut id, TAG_CLEAN, a),
-            ValueRef::Blob(a) => put_bytes(&mut id, TAG_MALFORMED, a),
-            ValueRef::Null => put_bytes(&mut id, TAG_NULL, &[]),
-            other => put_other(&mut id, other),
-        }
-        match seq {
-            ValueRef::Integer(s) if s > 0 => put_bytes(&mut id, TAG_CLEAN, &s.to_be_bytes()),
-            ValueRef::Integer(s) => put_bytes(&mut id, TAG_MALFORMED, &s.to_be_bytes()),
-            ValueRef::Null => put_bytes(&mut id, TAG_NULL, &[]),
-            other => put_other(&mut id, other),
-        }
+        put_value(&mut id, author);
+        put_value(&mut id, seq);
         match wire {
-            ValueRef::Blob(w) => put_bytes(&mut id, TAG_CLEAN, blake3::hash(w).as_bytes()),
-            ValueRef::Null => put_bytes(&mut id, TAG_NULL, &[]),
-            other => put_other(&mut id, other),
+            ValueRef::Blob(w) => put_bytes(&mut id, TAG_WIRE_HASH, blake3::hash(w).as_bytes()),
+            other => put_value(&mut id, other),
         }
         self.identities.insert(id);
     }

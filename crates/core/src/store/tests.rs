@@ -1234,7 +1234,9 @@ fn damaged_wire_with_intact_columns_changes_the_fingerprint() {
 
 #[test]
 fn malformed_rows_go_in_with_a_marker() {
-    let clean = fp(&store_with(&[1, 2]).1);
+    // One store: the records are sealed with random nonces, so two stores never match.
+    let (_d, s) = store_with(&[1, 2]);
+    let clean = fp(&s);
     for (what, sql) in [
         (
             "a NULL wire",
@@ -1255,9 +1257,13 @@ fn malformed_rows_go_in_with_a_marker() {
             "UPDATE records SET author = NULL WHERE seq = 2",
         ),
     ] {
-        let (_d, s) = store_with(&[1, 2]);
+        s.conn.execute_batch("SAVEPOINT damage").unwrap();
         s.conn.execute_batch(sql).unwrap();
         let damaged = fp(&s);
+        s.conn
+            .execute_batch("ROLLBACK TO damage; RELEASE damage")
+            .unwrap();
+        assert_eq!(fp(&s), clean);
         assert_ne!(damaged.hash, clean.hash, "{what}");
         assert_eq!(damaged.records, 2, "{what}");
     }
@@ -1293,4 +1299,42 @@ fn the_fingerprint_does_not_read_record_hash() {
         .execute_batch("UPDATE records SET record_hash = zeroblob(32);")
         .unwrap();
     assert_eq!(fp(&s), before);
+}
+
+// Every SQLite type keeps its full value in the identity: different malformed cells never give
+// one identity (findings G1).
+#[test]
+fn different_malformed_cells_give_different_identities() {
+    let (_d, s) = store_with(&[1, 2]);
+    let clean = fp(&s);
+    let set = |sql: &str| {
+        s.conn.execute_batch("SAVEPOINT damage").unwrap();
+        s.conn.execute_batch(sql).unwrap();
+        let f = fp(&s);
+        s.conn
+            .execute_batch("ROLLBACK TO damage; RELEASE damage")
+            .unwrap();
+        f
+    };
+    for (a, b) in [
+        ("wire = 7", "wire = 8"),
+        ("author = 7", "author = 8"),
+        ("seq = x'01'", "seq = x'02'"),
+        ("wire = CAST(x'6162' AS TEXT)", "wire = x'6162'"),
+        ("wire = 1.5", "wire = 2.5"),
+        ("author = 'ab'", "author = x'6162'"),
+    ] {
+        let (fa, fb) = (
+            set(&format!("UPDATE records SET {a} WHERE seq = 2")),
+            set(&format!("UPDATE records SET {b} WHERE seq = 2")),
+        );
+        assert_ne!(fa.hash, fb.hash, "{a} vs {b}");
+        assert_ne!(fa.hash, clean.hash, "{a}");
+        assert_eq!((fa.records, fb.records), (2, 2), "{a} vs {b}");
+    }
+    // Two distinct malformed rows stay two identities.
+    s.conn
+        .execute_batch("UPDATE records SET wire = seq;")
+        .unwrap();
+    assert_eq!(fp(&s).records, 2);
 }

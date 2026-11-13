@@ -1203,18 +1203,47 @@ mod tests {
         let [da, db] = dirs();
         let (a, b, vault) = paired_cores(da.path(), db.path());
         let (pa, pb) = (a.peer_id(), b.peer_id());
-        // Both hold A's first record (the vault meta). B's copy has other wire bytes, the
-        // columns stay, and no fork mark exists: the vectors cover each other.
-        let changed = b
-            .store()
-            .conn_for_test()
-            .execute(
-                "UPDATE records SET wire = substr(wire, 1, length(wire) - 1) || x'00'
-                 WHERE author = ?1 AND seq = 1",
-                [pa.0.as_slice()],
-            )
-            .unwrap();
-        assert_eq!(changed, 1);
+        // Both hold A's first record (the vault meta). B holds a second, validly signed record
+        // of A under the same (author, seq) instead: other wire bytes (BLOB), no fork mark, so
+        // the vectors cover each other.
+        let second = crate::testutil::foreign_record(
+            a.identity(),
+            vault,
+            &login("a second record at seq 1"),
+            Hlc {
+                wall_ms: TEST_NOW_MS,
+                counter: 0,
+            },
+            1,
+            None,
+            &crate::testutil::vault_key(&a, vault),
+        );
+        {
+            let mut store = b.store();
+            let deleted = store
+                .conn_for_test()
+                .execute(
+                    "DELETE FROM records WHERE author = ?1 AND seq = 1",
+                    [pa.0.as_slice()],
+                )
+                .unwrap();
+            assert_eq!(deleted, 1);
+            store.tx(|tx| Store::insert_record(tx, &second)).unwrap();
+            let kind: String = store
+                .conn_for_test()
+                .query_row(
+                    "SELECT typeof(wire) FROM records WHERE author = ?1 AND seq = 1",
+                    [pa.0.as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kind, "blob");
+            assert!(store.forked_authors(vault).unwrap().is_empty());
+        }
+        assert_ne!(
+            a.store().fingerprint(vault).unwrap().hash,
+            b.store().fingerprint(vault).unwrap().hash
+        );
         no_dial(&a, vault, pb);
         let net = MemNetwork::new();
         let (na, nb) = (start(&net, &a), start(&net, &b));
