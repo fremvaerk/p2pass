@@ -355,10 +355,11 @@ activation does not reopen it), the App Nap activity's begin and end, the will-b
 observer (a notification posted in the test process), and the place of the window
 (`platform::window`: the centered origin on the clicked display's visible frame, the top-left
 corner for a larger window, displays with negative coordinates, the screen under the mouse, the
-display that a window is on, no move on the same display, and `MoveToActiveSpace` added to the
-other flags). They cannot see the status item, the clicks, the menu, the Dock icon (the activation
-policy), the activation of the app, the close button, App Nap, the camera light, a crash at quit,
-the real displays and Spaces, or whether macOS moves the window and does not switch Spaces.
+display that a window is on, no move on the same display, `MoveToActiveSpace` added to the other
+flags, and in `bridge/tray.rs` the move of a minimized window before its restore). They cannot see
+the status item, the clicks, the menu, the Dock icon (the activation policy), the activation of the
+app, the close button, App Nap, the camera light, a crash at quit, the real displays and Spaces, or
+whether macOS moves the window and does not switch Spaces.
 
 Caution: the app uses its real data directory, as in D8a; use a throwaway master password. Use the
 signed bundle of "Before the run".
@@ -514,8 +515,10 @@ the same entry, and no "p2pass quit unexpectedly" dialog showed.
       shows on display 1, at its place (only a show from the icon moves it). Record what happens
       when the window was on another Space of display 1 (rule: it comes to the active Space).
     - (f) **Minimized.** Move the window to display 1 and minimize it (yellow button). Click the
-      icon on display 2. Pass: the window comes back from the Dock and shows centered on display 2.
-      Record whether it shows at its old place for a moment first.
+      icon on display 2. Pass: the window comes back from the Dock onto display 2, centered, with
+      no jump: the restore animation ends there, and the window does not show at its old place on
+      display 1 first or move after the animation. Then minimize it on display 2 and click the icon
+      on display 2: it comes back at the same place.
 
 Pass: M1 to M16, M19 and M20 (a) to (d) and (f) as described (M5's onboarding part may be "not
 run"); M17, M18 and M20 (e)'s Space record are records.

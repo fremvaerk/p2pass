@@ -41,9 +41,11 @@
 //!   (`order_front`), as Slint's show does nothing for a window that is shown already (on another
 //!   Space). Only a show from the icon (a left click, "Open main window", "Unlock") moves the
 //!   window: to the center of the display of the click (the display is read at the click), when
-//!   the window is on another display; a window on that display stays where it is, and a minimized
-//!   window comes back first. The other shows (an activation, a second start, the join attention,
-//!   the end of a Touch ID prompt) keep its place.
+//!   the window is on another display; a window on that display stays where it is. A minimized
+//!   window moves while it is still in the Dock (AppKit keeps its normal frame there), then comes
+//!   back, so the restore animation ends on the clicked display ([`place_steps`]). The order to the
+//!   front does not run when Slint's show fails. The other shows (an activation, a second start,
+//!   the join attention, the end of a Touch ID prompt) keep its place.
 //! - `render` pushes the Lock/Unlock item ([`push_lock_item`]), only when it changes, and with it
 //!   the App Nap activity: held while the icon's menu has "Lock" (unlocked), ended on a lock and at
 //!   quit ([`end_activity`]).
@@ -227,25 +229,53 @@ fn request_show<T: Transport + 'static>(
 }
 
 /// Opens the window and brings it to the front: the Dock icon, the app unhidden, the window on the
-/// active Space (also out of the Dock when it was minimized), for a show from the icon on the
-/// display of the click (`display`, module docs), then the activation.
+/// active Space, for a show from the icon on the display of the click (`display`, module docs),
+/// also out of the Dock when it was minimized ([`place_steps`]: the move comes first), then the
+/// activation.
 fn show_window(app: &AppWindow, display: Option<Display>) {
     with_hide(HideState::show);
     dock::enter_dock();
     dock::unhide();
     window::follow_active_space();
     let slint_window = app.window();
-    if slint_window.is_minimized() {
-        slint_window.set_minimized(false);
+    for step in place_steps(slint_window.is_minimized(), display) {
+        match step {
+            PlaceStep::Move(display) => window::move_to_display(display),
+            PlaceStep::Restore => slint_window.set_minimized(false),
+        }
     }
-    if let Some(display) = display {
-        window::move_to_display(display);
+    // No order to the front for a window that Slint could not show.
+    match slint_window.show() {
+        Ok(()) => window::order_front(),
+        Err(e) => eprintln!("p2pass-desktop: could not show the window: {e}"),
     }
-    if let Err(e) = slint_window.show() {
-        eprintln!("p2pass-desktop: could not show the window: {e}");
-    }
-    window::order_front();
     dock::activate();
+}
+
+/// A step of [`show_window`] before Slint's show.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PlaceStep {
+    /// The window moves to the display of the click (`window::move_to_display`: only when it is on
+    /// another display).
+    Move(Display),
+    /// A minimized window comes back from the Dock (`deminiaturize:`, animated).
+    Restore,
+}
+
+/// The steps before the show, in their order: `minimized`, the window is in the Dock; `display`,
+/// the display of a click on the icon (`None`: the window keeps its place).
+///
+/// A minimized window moves first, while it is in the Dock: AppKit keeps its normal frame there, so
+/// the move sets where it comes back, and the restore animation does not compete with a move.
+fn place_steps(minimized: bool, display: Option<Display>) -> Vec<PlaceStep> {
+    let mut steps = Vec::new();
+    if let Some(display) = display {
+        steps.push(PlaceStep::Move(display));
+    }
+    if minimized {
+        steps.push(PlaceStep::Restore);
+    }
+    steps
 }
 
 /// The did-become-active notification came (its observer, on the posting thread): the ticket of
@@ -326,9 +356,50 @@ fn lock_item(item: TrayLockItem) -> LockItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{HideState, holds_activity, lock_item, lock_item_changed};
+    use super::{HideState, PlaceStep, holds_activity, lock_item, lock_item_changed, place_steps};
     use crate::controller::TrayLockItem;
     use crate::platform::status_item::LockItem;
+    use crate::platform::window::{Display, Rect};
+
+    fn display() -> Display {
+        let frame = Rect {
+            x: 1440.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        Display {
+            frame,
+            visible: frame,
+        }
+    }
+
+    /// A minimized window that a click on the icon moves goes to the clicked display while it is
+    /// still in the Dock (AppKit keeps its normal frame there), and then comes back: the restore
+    /// animation ends at the new place, with no move after it.
+    #[test]
+    fn a_minimized_window_moves_before_it_restores() {
+        assert_eq!(
+            place_steps(true, Some(display())),
+            [PlaceStep::Move(display()), PlaceStep::Restore]
+        );
+    }
+
+    /// The other cases: only the steps that apply.
+    #[test]
+    fn the_place_steps_without_a_move_or_a_restore() {
+        assert_eq!(
+            place_steps(true, None),
+            [PlaceStep::Restore],
+            "not from the icon"
+        );
+        assert_eq!(
+            place_steps(false, Some(display())),
+            [PlaceStep::Move(display())],
+            "not minimized"
+        );
+        assert_eq!(place_steps(false, None), []);
+    }
 
     /// The close button hides the window; an activation after it shows the window once.
     #[test]

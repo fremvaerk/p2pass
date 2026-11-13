@@ -183,8 +183,9 @@ pub fn click_display(mtm: MainThreadMarker, button_window: Option<&NSWindow>) ->
 }
 
 /// A show from the menu bar icon: the main window moves to the center of `target`'s visible frame
-/// when it is not on `target` ([`placement`]); its size stays. Before the show, after a
-/// minimized window has come back. A window in full screen does not move (it has its own Space).
+/// when it is not on `target` ([`placement`]); its size stays. Before the show; for a minimized
+/// window before it comes back from the Dock (AppKit keeps its normal frame there, so the move sets
+/// where it comes back). A window in full screen does not move (it has its own Space).
 pub fn move_to_display(target: Display) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
