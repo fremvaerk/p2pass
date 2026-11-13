@@ -6,10 +6,8 @@
 //!   a re-check vector of the member that names no record this device lacks.
 //! - `peer_had_all_at`: the last time a vector of the member, received at that time, covered
 //!   this device's own copy, which was complete and had no forked author
-//!   (`Observation::PeerHadAll`, sync details design §3.2): its first vector of a session, a
-//!   re-check vector, or its `Done` when the exchange completes (unlike `last_vector`; the
-//!   `Done` holds once the backfill this device sent before its own `Done` reached the
-//!   member). The session reads the clock before
+//!   (`Observation::PeerHadAll`, sync details design §3.2): its first vector of a session or a
+//!   re-check vector, never a `Done` (as for `last_vector`). The session reads the clock before
 //!   its own snapshot, and the time is that clock value. Coverage by sequence marks only: an
 //!   undetected fork (two different records under one (author, seq)) still covers; the
 //!   fingerprint is the identity check.

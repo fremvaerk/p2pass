@@ -1083,11 +1083,11 @@ mod tests {
         let (na, nb) = (start(&net, &a), start(&net, &b));
         in_sync(&na, vault).await;
         in_sync(&nb, vault).await;
-        let seen_by = |peer: PeerId, first: &BTreeMap<PeerId, u64>| MemberHealth {
+        let seen_by = |peer: PeerId, first: &BTreeMap<PeerId, u64>, had_all| MemberHealth {
             peer,
             name: Some("test device".into()),
             received_all_at: Some(TEST_NOW_MS),
-            peer_had_all_at: Some(TEST_NOW_MS),
+            peer_had_all_at: had_all,
             last_vector: Some(PeerVector {
                 at: TEST_NOW_MS,
                 seq: 1,
@@ -1100,12 +1100,14 @@ mod tests {
                 vault,
                 status: SyncStatus::InSync,
                 forked: vec![],
-                members: vec![seen_by(pb, &first_b)],
+                // B's first vector lacks A's record, and a `Done` is no proof.
+                members: vec![seen_by(pb, &first_b, None)],
             }]
         );
+        // A's first vector covers B's copy.
         assert_eq!(
             nb.sync_health().unwrap()[0].members,
-            [seen_by(pa, &first_a)]
+            [seen_by(pa, &first_a, Some(TEST_NOW_MS))]
         );
         // B's first vector came before the session: it does not cover A's records.
         let own = na.own_vector(vault).unwrap();
@@ -1117,12 +1119,21 @@ mod tests {
         nb.shutdown().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn sync_health_reports_peer_had_all_at() {
         let [da, db] = dirs();
-        let (a, b, vault) = paired_cores(da.path(), db.path());
+        // `paired_cores`, with the handles of both manual clocks.
+        let (a, _, clock_a) = core_in(da.path());
+        let (b, _, clock_b) = core_in(db.path());
+        for core in [&a, &b] {
+            core.setup(PAIRED_PASSWORD).unwrap();
+        }
+        let vault = a.vault().create("paired vault").unwrap();
+        add_peer_member(&a, &b, vault);
+        install_from(&a, &b, vault).unwrap();
         let (pa, pb) = (a.peer_id(), b.peer_id());
-        // Each side holds a record the other lacks: the completion records the time.
+        // Each side holds a record the other lacks: no first vector covers, and the completion
+        // records nothing (a `Done` is a promise, not proof).
         a.entry().save(vault, &login("from a")).unwrap();
         b.entry().save(vault, &login("from b")).unwrap();
         no_dial(&a, vault, pb);
@@ -1130,13 +1141,31 @@ mod tests {
         let (na, nb) = (start(&net, &a), start(&net, &b));
         in_sync(&na, vault).await;
         in_sync(&nb, vault).await;
-        for (node, peer) in [(&na, pb), (&nb, pa)] {
+        let member = |node: &Node<MemTransport>, peer: PeerId| {
             let health = node.sync_health().unwrap();
-            let member = health[0].members.iter().find(|m| m.peer == peer).unwrap();
-            assert_eq!(member.peer_had_all_at, Some(TEST_NOW_MS), "{member:?}");
+            health[0]
+                .members
+                .iter()
+                .find(|m| m.peer == peer)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(member(&na, pb).peer_had_all_at, None);
+        assert_eq!(member(&nb, pa).peer_had_all_at, None);
+        // One idle cycle: the re-check vector of each side covers the other's copy.
+        let later = TEST_NOW_MS + 60_000;
+        for clock in [&clock_a, &clock_b] {
+            clock.store(later, std::sync::atomic::Ordering::SeqCst);
         }
-        // It takes no number of the observation counter: one vector on each side.
-        assert_eq!((na.observation_mark(), nb.observation_mark()), (1, 1));
+        tokio::time::sleep(RECHECK_AFTER + Duration::from_secs(30)).await;
+        for (node, peer) in [(&na, pb), (&nb, pa)] {
+            let m = member(node, peer);
+            assert_eq!(m.peer_had_all_at, Some(later), "{m:?}");
+            // It takes no number of the observation counter: the last number is the vector's.
+            let last = m.last_vector.unwrap();
+            assert_eq!(last.at, later);
+            assert_eq!(node.observation_mark(), last.seq);
+        }
         na.shutdown().await;
         nb.shutdown().await;
     }
