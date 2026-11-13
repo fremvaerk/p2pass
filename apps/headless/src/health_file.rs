@@ -170,6 +170,7 @@ mod tests {
                     peer: *peer,
                     name: None,
                     received_all_at: *at,
+                    peer_had_all_at: None,
                     last_vector: None,
                 })
                 .collect(),

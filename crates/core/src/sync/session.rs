@@ -51,7 +51,10 @@
 //! Sync health. The session reports to `observe` (`Observation`): the peer's first vector and
 //! each re-check vector when it comes (not when it is answered), forked authors capped, as
 //! `PeerVector` (never a `Done` vector); `ReceivedAll` when the `Done` exchange completes and
-//! when a re-check vector names no record this side lacks.
+//! when a re-check vector names no record this side lacks; `PeerHadAll` when the first vector,
+//! a re-check vector or the `Done` of a completed exchange covers the own vector of a complete
+//! own copy with no forked author (`had_all_of_ours`), after the other observations of that
+//! frame.
 //!
 //! Structure. `tokio::io::split` gives a read half and a write half. The read half is in a
 //! `futures::stream::unfold` that keeps the frame being read in its own state, so dropping
@@ -125,6 +128,16 @@ pub(crate) enum Observation {
     /// reported before `on_complete` runs), or a re-check vector of the peer names no record
     /// this device lacks.
     ReceivedAll,
+    /// The peer had every record of this device at `at` (wall ms of the core clock, read before
+    /// the own snapshot; sync details design §3.2): a vector of the peer that came then covers
+    /// the own vector, and the own copy is complete (no gap, no damaged author value) and has
+    /// no forked author. The vector is the peer's first vector (step 3), a re-check vector
+    /// that passes the claim check (step 8), or its `Done` when the exchange completes (step 6,
+    /// reported before `on_complete` runs). A `Done` names what the peer holds once the
+    /// backfill that this side sent before its own `Done` has reached it. Coverage by sequence
+    /// marks only: two different records under one (author, seq) that no device compared yet
+    /// still cover.
+    PeerHadAll { at: u64 },
 }
 
 /// How a session runs.
@@ -626,11 +639,13 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
 
     /// Steps 3 to 5, once, on the peer's first vector. Forked authors are capped in the
     /// peer's vector too (SQ40), so the backfill starts a forked author at
-    /// `min(peer mark, s - 1) + 1`. The capped vector is observed (`PeerVector`).
+    /// `min(peer mark, s - 1) + 1`. The capped vector is observed (`PeerVector`), and
+    /// `PeerHadAll` when it covers the own copy (`had_all_of_ours`).
     fn on_first_vector(&mut self, mut peer: Vector) -> Result<()> {
         let forked = self.forked()?;
         cap_forked(&mut peer, &forked);
         (self.observe)(Observation::PeerVector(peer.clone()));
+        self.observe_had_all(&peer)?;
         self.got_vector = true;
         // A forked own author: the peer's capped mark says nothing about a restore.
         if !forked.contains_key(&self.me) {
@@ -726,9 +741,10 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
     /// write block belongs to the first exchange, and the next session applies the own-author
     /// rule. A forked own author skips the claim check.
     ///
-    /// Then the vector is observed (`PeerVector`), and `ReceivedAll` too when it names no
-    /// record this side lacks. So every re-check vector is observed when it comes, also one
-    /// that waits for an empty queue and one that a later vector replaces before that.
+    /// Then the vector is observed (`PeerVector`), `ReceivedAll` too when it names no record
+    /// this side lacks, and `PeerHadAll` when it covers the own copy (`had_all_of_ours`). So
+    /// every re-check vector is observed when it comes, also one that waits for an empty queue
+    /// and one that a later vector replaces before that.
     fn receive_recheck(&mut self, mut peer: Vector) -> Result<Vector> {
         let forked = self.forked()?;
         cap_forked(&mut peer, &forked);
@@ -743,6 +759,7 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
         if covers(&self.vector()?, &peer) {
             (self.observe)(Observation::ReceivedAll);
         }
+        self.observe_had_all(&peer)?;
         Ok(peer)
     }
 
@@ -832,6 +849,9 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
     /// a device that does not know of the fork and holds only the prefix completes, and one
     /// that holds the author's records at or above the fork seq does not (it stays
     /// "syncing").
+    ///
+    /// A complete exchange reports `ReceivedAll`, then `PeerHadAll` when the peer's `Done`
+    /// covers the own copy (`had_all_of_ours`; an author the `Done` omits does not cover).
     fn on_done(&mut self, peer_done: Vector) -> Result<Flow> {
         if self.got_done {
             return Err(protocol("a second Done"));
@@ -868,9 +888,14 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
         let sent = comparable(&sent, &skip);
         let complete = comparable(&peer_done, &skip) == sent && sent == comparable(&own, &skip);
         if complete {
+            // Read before any effect of the completion, so a store error leaves none.
+            let had_all = self.had_all_of_ours(&peer_done)?;
             self.outcome.complete = true;
-            // Before `on_complete`: a status of `InSync` shows with the time already kept.
+            // Before `on_complete`: a status of `InSync` shows with the times already kept.
             (self.observe)(Observation::ReceivedAll);
+            if let Some(at) = had_all {
+                (self.observe)(Observation::PeerHadAll { at });
+            }
             if let Some(on_complete) = self.on_complete.take() {
                 on_complete();
             }
@@ -993,6 +1018,37 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
         Ok(vector)
     }
 
+    /// The time for `Observation::PeerHadAll`: `Some` when `peer` covers the own vector and
+    /// the own copy is complete (no gap, no damaged author value, as `Node::own_vector`) and
+    /// has no forked author. The own vector caps a forked author, and sync does not send its
+    /// records at and above the fork (SQ40), so a covering vector says nothing of them.
+    ///
+    /// The clock first, then the snapshot (marks, completeness and forked authors under one
+    /// store guard), then the compare (design §3.2). A record written after the clock read is
+    /// in the snapshot or after it, so the claim "at `at` the peer covered every record this
+    /// device held at `at`" holds: in the other order a record written between the snapshot
+    /// and the clock read would be held at `at` and not compared. The clock read is a call
+    /// into the core, so it also cannot come under the store guard.
+    fn had_all_of_ours(&mut self, peer: &Vector) -> Result<Option<u64>> {
+        let at = self.core.now_ms();
+        self.core.test_hook("own_snapshot");
+        let store = self.core.store();
+        let (own, malformed) = capped_vector(&store, self.vault)?;
+        let complete = malformed == 0 && !store.has_gaps(self.vault)?;
+        let forked = !store.forked_authors(self.vault)?.is_empty();
+        drop(store);
+        self.outcome.degraded |= malformed > 0;
+        Ok((complete && !forked && covers(peer, &own)).then_some(at))
+    }
+
+    /// Observes `PeerHadAll` when `peer` covers the own copy (`had_all_of_ours`).
+    fn observe_had_all(&mut self, peer: &Vector) -> Result<()> {
+        if let Some(at) = self.had_all_of_ours(peer)? {
+            (self.observe)(Observation::PeerHadAll { at });
+        }
+        Ok(())
+    }
+
     fn forked(&self) -> Result<BTreeMap<PeerId, u64>> {
         self.core.store().forked_authors(self.vault)
     }
@@ -1009,6 +1065,7 @@ mod tests {
     use std::io;
     use std::path::Path;
     use std::pin::{Pin, pin};
+    use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::task::{Context, Poll, Waker, ready};
 
@@ -1128,6 +1185,22 @@ mod tests {
             .collect();
         assert_eq!(shared.len(), 1, "the cores share one vault");
         shared[0]
+    }
+
+    /// `paired_cores`, with the handle of A's manual clock.
+    fn paired_cores_with_clock(
+        dir_a: &Path,
+        dir_b: &Path,
+    ) -> (Core, Core, VaultId, Arc<AtomicU64>) {
+        let (a, _, clock) = core_in(dir_a);
+        let (b, _, _) = core_in(dir_b);
+        for core in [&a, &b] {
+            core.setup(PAIRED_PASSWORD).unwrap();
+        }
+        let vault = a.vault().create("paired vault").unwrap();
+        add_peer_member(&a, &b, vault);
+        install_from(&a, &b, vault).unwrap();
+        (a, b, vault, clock)
     }
 
     /// An identity whose peer id sorts below `peer`: a fixed one if one does, else a random
@@ -1367,7 +1440,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|o| match o {
                     Observation::PeerVector(v) => Some(v),
-                    Observation::ReceivedAll => None,
+                    Observation::ReceivedAll | Observation::PeerHadAll { .. } => None,
                 })
                 .collect()
         }
@@ -2073,14 +2146,26 @@ mod tests {
         let [obs_a, obs_b] = pair.observed();
         pair.completed().await;
         // Each side saw the peer's first vector, then its own completion (reported before
-        // `on_complete` runs).
+        // `on_complete` runs). A's first vector covers B's records, so B also records that A
+        // had all of them at receipt; B's first vector lacks A's record. Each completion
+        // records it too.
+        let had_all = Observation::PeerHadAll { at: TEST_NOW_MS };
         assert_eq!(
             obs_a.all(),
-            [Observation::PeerVector(first_b), Observation::ReceivedAll]
+            [
+                Observation::PeerVector(first_b),
+                Observation::ReceivedAll,
+                had_all.clone(),
+            ]
         );
         assert_eq!(
             obs_b.all(),
-            [Observation::PeerVector(first_a), Observation::ReceivedAll]
+            [
+                Observation::PeerVector(first_a),
+                had_all.clone(),
+                Observation::ReceivedAll,
+                had_all,
+            ]
         );
         let [oa, ob] = pair.close().await;
         assert!(oa.unwrap().complete && ob.unwrap().complete);
@@ -2111,11 +2196,18 @@ mod tests {
         let (seen_a, seen_b) = (obs_a.all().len(), obs_b.all().len());
 
         // After 5 idle minutes A sends its vector again. It names the push B lacks: B asks
-        // with its own vector, and reports no ReceivedAll. B's vector names nothing that A
-        // lacks: A backfills the push and reports the vector and ReceivedAll.
+        // with its own vector, and reports no ReceivedAll (but PeerHadAll: A holds all of
+        // B's records). B's vector names nothing that A lacks: A backfills the push and
+        // reports the vector and ReceivedAll, and no PeerHadAll (B lacks the push).
         tokio::time::sleep(RECHECK_AFTER + Duration::from_secs(60)).await;
         assert!(b.entry().get(vault, id).is_ok(), "A backfilled the push");
-        assert_eq!(obs_b.all()[seen_b..], [Observation::PeerVector(held_a)]);
+        assert_eq!(
+            obs_b.all()[seen_b..],
+            [
+                Observation::PeerVector(held_a),
+                Observation::PeerHadAll { at: TEST_NOW_MS },
+            ]
+        );
         assert_eq!(
             obs_a.all()[seen_a..],
             [Observation::PeerVector(held_b), Observation::ReceivedAll]
@@ -2396,15 +2488,14 @@ mod tests {
                 .await;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let want: Vec<Observation> = [5, 21]
-            .into_iter()
-            .flat_map(|m| {
-                [
-                    Observation::PeerVector(Vector::from([(me, m)])),
-                    Observation::ReceivedAll,
-                ]
-            })
-            .collect();
+        // Only the second covers A's own vector (21 records).
+        let want = [
+            Observation::PeerVector(Vector::from([(me, 5)])),
+            Observation::ReceivedAll,
+            Observation::PeerVector(Vector::from([(me, 21)])),
+            Observation::ReceivedAll,
+            Observation::PeerHadAll { at: TEST_NOW_MS },
+        ];
         assert_eq!(s.observed.all()[seen..], want[..]);
         // A disconnect before the queue drains keeps them.
         drop(s.raw);
@@ -2478,6 +2569,304 @@ mod tests {
             "{seen:?} covers {own:?}"
         );
         assert_ne!(state(&a), state(&b));
+    }
+
+    // --- PeerHadAll (design §3.2) ---
+
+    #[tokio::test]
+    async fn completion_records_peer_had_all() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // Each side holds a record the other lacks: neither first vector covers the other's
+        // own vector, so only the completion records it.
+        a.entry().save(vault, &login("from a")).unwrap();
+        b.entry().save(vault, &login("from b")).unwrap();
+        let (first_a, first_b) = (marks(&a, vault), marks(&b, vault));
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        let [obs_a, obs_b] = pair.observed();
+        pair.completed().await;
+        for (seen, first) in [(&obs_a, first_b), (&obs_b, first_a)] {
+            assert_eq!(
+                seen.all(),
+                [
+                    Observation::PeerVector(first),
+                    Observation::ReceivedAll,
+                    Observation::PeerHadAll { at: TEST_NOW_MS },
+                ]
+            );
+        }
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_covering_recheck_records_peer_had_all() {
+        let [da, db] = dirs();
+        let (a, b, vault, clock_a) = paired_cores_with_clock(da.path(), db.path());
+        let net = MemNetwork::new();
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        let [obs_a, _] = pair.observed();
+        pair.completed().await;
+        let seen = obs_a.all().len();
+        // A's clock moves on: the observation carries A's clock when B's re-check came.
+        let later = TEST_NOW_MS + 60_000;
+        clock_a.store(later, Ordering::SeqCst);
+        tokio::time::sleep(RECHECK_AFTER + Duration::from_secs(30)).await;
+        assert_eq!(
+            obs_a.all()[seen..],
+            [
+                Observation::PeerVector(marks(&b, vault)),
+                Observation::ReceivedAll,
+                Observation::PeerHadAll { at: later },
+            ]
+        );
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    // Review focus 1: a local record right after a confirmation. The time does not move until a
+    // vector of the peer names the record.
+    #[tokio::test(start_paused = true)]
+    async fn a_vector_that_lacks_a_new_record_records_nothing() {
+        let [da, db] = dirs();
+        let (a, b, vault, clock_a) = paired_cores_with_clock(da.path(), db.path());
+        let net = MemNetwork::new();
+        // Only B re-checks: A's idle time is longer than this test.
+        let setup = Setup {
+            a: SessionOpts {
+                recheck_after: Duration::from_secs(3_600),
+                ..SessionOpts::default()
+            },
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, setup).await;
+        let [obs_a, _] = pair.observed();
+        pair.completed().await;
+        assert_eq!(
+            obs_a.all().last(),
+            Some(&Observation::PeerHadAll { at: TEST_NOW_MS })
+        );
+        let [tap_a, _] = pair.taps();
+        tap_a.drop_next_frame(); // the next frame A writes is the push: it is lost
+        let id = a.entry().save(vault, &login("lost")).unwrap();
+        wait_until("A pushed", || tap_a.dropped() == 1).await;
+        let held_b = marks(&b, vault);
+        assert_ne!(held_b, marks(&a, vault), "B lacks the lost push");
+        let seen = obs_a.all().len();
+        clock_a.store(TEST_NOW_MS + 60_000, Ordering::SeqCst);
+
+        // B's re-check after 5 idle minutes lacks the push: A records the vector (and
+        // ReceivedAll: B holds nothing that A lacks), not PeerHadAll, and backfills the push.
+        tokio::time::sleep(RECHECK_AFTER + Duration::from_secs(60)).await;
+        assert!(b.entry().get(vault, id).is_ok(), "A backfilled the push");
+        assert_eq!(
+            obs_a.all()[seen..],
+            [Observation::PeerVector(held_b), Observation::ReceivedAll]
+        );
+        // B's next re-check names the push: now A records it, with its clock then.
+        let seen = obs_a.all().len();
+        let later = TEST_NOW_MS + 11 * 60_000;
+        clock_a.store(later, Ordering::SeqCst);
+        tokio::time::sleep(RECHECK_AFTER).await;
+        assert_eq!(
+            obs_a.all()[seen..],
+            [
+                Observation::PeerVector(marks(&a, vault)),
+                Observation::ReceivedAll,
+                Observation::PeerHadAll { at: later },
+            ]
+        );
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    /// A session of `a` with a raw peer `b` that sends A's own vector three times: as its
+    /// first vector, in its `Done` (a copy of A's `Done`), and as a re-check after the
+    /// completion. Returns that vector and A's observations once it observed the re-check.
+    async fn observed_with_a_covering_peer(
+        a: &Core,
+        b: &Core,
+        vault: VaultId,
+    ) -> (Vector, Vec<Observation>) {
+        let net = MemNetwork::new();
+        let mut s = start_raw(&net, b.peer_id(), a, vault).await;
+        let vector = s.raw.opening().await;
+        s.raw.send(members_of(b, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vector.clone(),
+            })
+            .await;
+        let done = loop {
+            if let Msg::Done { vector } = s.raw.recv_ok().await {
+                break vector;
+            }
+        };
+        s.raw.send(Msg::Done { vector: done }).await;
+        bounded("A completes", s.complete.notified()).await;
+        s.raw.send(members_of(b, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vector.clone(),
+            })
+            .await;
+        wait_until("A observed the re-check", || {
+            s.observed.vectors().len() == 2
+        })
+        .await;
+        drop(s.raw);
+        let _ = bounded("A ends", s.task).await;
+        (vector.into_iter().collect(), s.observed.all())
+    }
+
+    /// What A observes of a covering peer (`observed_with_a_covering_peer`) when its own copy
+    /// has a gap, a damaged author value or a forked author: the vectors and the completion,
+    /// and never `PeerHadAll`.
+    fn assert_no_peer_had_all(vector: Vector, seen: &[Observation]) {
+        assert_eq!(
+            seen,
+            [
+                Observation::PeerVector(vector.clone()),
+                Observation::ReceivedAll,
+                Observation::PeerVector(vector),
+                Observation::ReceivedAll,
+            ]
+        );
+    }
+
+    // The control for the three tests below: with a complete own copy, the same peer records
+    // `PeerHadAll` on each of its three vectors.
+    #[tokio::test]
+    async fn a_complete_copy_records_peer_had_all_on_each_covering_vector() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        a.entry().save(vault, &login("one")).unwrap();
+        let (vector, seen) = observed_with_a_covering_peer(&a, &b, vault).await;
+        let had_all = Observation::PeerHadAll { at: TEST_NOW_MS };
+        assert_eq!(
+            seen,
+            [
+                Observation::PeerVector(vector.clone()),
+                had_all.clone(),
+                Observation::ReceivedAll,
+                had_all.clone(),
+                Observation::PeerVector(vector),
+                Observation::ReceivedAll,
+                had_all,
+            ]
+        );
+    }
+
+    // F1: a record past a gap. The own vector names B with 0, and the peer's vector covers it.
+    #[tokio::test]
+    async fn a_gap_records_no_peer_had_all() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let records: Vec<Record> = (0..2)
+            .map(|i| {
+                let id = b.entry().save(vault, &login(&format!("b{i}"))).unwrap();
+                b.store().records_for_entry(vault, id).unwrap().remove(0)
+            })
+            .collect();
+        insert_foreign_record(&a, vault, &records[1]);
+        assert!(a.store().has_gaps(vault).unwrap());
+        let (vector, seen) = observed_with_a_covering_peer(&a, &b, vault).await;
+        assert_eq!(vector.get(&b.peer_id()), Some(&0));
+        assert_no_peer_had_all(vector, &seen);
+    }
+
+    // F1: A's last record gets an author value that is not 32 bytes: the marks skip the row.
+    #[tokio::test]
+    async fn a_damaged_author_records_no_peer_had_all() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let pa = a.peer_id();
+        a.entry().save(vault, &login("one")).unwrap();
+        let damaged = rusqlite::Connection::open(da.path().join("p2pass.db"))
+            .unwrap()
+            .execute(
+                "UPDATE records SET author = x'0102'
+                 WHERE author = ?1
+                   AND seq = (SELECT MAX(seq) FROM records WHERE author = ?1)",
+                [pa.0.to_vec()],
+            )
+            .unwrap();
+        assert_eq!(damaged, 1);
+        assert_eq!(a.store().version_vector(vault).unwrap().1, 1);
+        let (vector, seen) = observed_with_a_covering_peer(&a, &b, vault).await;
+        assert_no_peer_had_all(vector, &seen);
+    }
+
+    // SQ40: A holds B's seq 1..=3 and marks B forked at seq 2. The own vector caps B at 1, and
+    // sync sends none of B's records at and above the fork: a covering vector says nothing of
+    // them.
+    #[tokio::test]
+    async fn a_forked_author_records_no_peer_had_all() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let pb = b.peer_id();
+        for i in 0..3 {
+            let id = b.entry().save(vault, &login(&format!("b{i}"))).unwrap();
+            let record = b.store().records_for_entry(vault, id).unwrap().remove(0);
+            insert_foreign_record(&a, vault, &record);
+        }
+        a.store()
+            .tx(|tx| Store::mark_forked(tx, vault, pb, 2))
+            .unwrap();
+        let (vector, seen) = observed_with_a_covering_peer(&a, &b, vault).await;
+        assert_eq!(vector.get(&pb), Some(&1));
+        assert_no_peer_had_all(vector, &seen);
+    }
+
+    // Design §3.2 (Codex 4): the clock first, then the own snapshot. A record written between
+    // the two is in the snapshot, so the peer's vector, which lacks it, records nothing. In
+    // the other order the snapshot would miss the record, and the time read after it would
+    // claim the record.
+    #[tokio::test]
+    async fn peer_had_all_reads_the_clock_before_the_own_snapshot() {
+        let [da, db] = dirs();
+        let (a, b, vault, clock_a) = paired_cores_with_clock(da.path(), db.path());
+        let net = MemNetwork::new();
+        let written = Arc::new(Mutex::new(None));
+        let hook = written.clone();
+        a.set_test_hook("own_snapshot", move |core| {
+            clock_a.store(TEST_NOW_MS + 60_000, Ordering::SeqCst);
+            let id = core.entry().save(vault, &login("between")).unwrap();
+            *hook.lock().unwrap() = Some(id);
+        });
+        let mut s = start_raw(&net, b.peer_id(), &a, vault).await;
+        // A's own vector, before the record.
+        let vector = s.raw.opening().await;
+        s.raw.send(members_of(&b, vault)).await;
+        s.raw
+            .send(Msg::VersionVector {
+                vector: vector.clone(),
+            })
+            .await;
+        // A answers the first vector with the record and its `Done`.
+        let mut answer = Vec::new();
+        loop {
+            match s.raw.recv_ok().await {
+                Msg::Done { .. } => break,
+                m => answer.push(m),
+            }
+        }
+        let id = written.lock().unwrap().expect("the hook ran");
+        let me = a.peer_id();
+        let new_seq = vector.iter().find(|(p, _)| *p == me).unwrap().1 + 1;
+        assert!(
+            answer.iter().any(|m| matches!(m, Msg::Records { items, .. }
+                if ids(items).contains(&(me, new_seq)))),
+            "A sent the record: {answer:?}"
+        );
+        assert!(a.entry().get(vault, id).is_ok());
+        assert_eq!(
+            s.observed.all(),
+            [Observation::PeerVector(vector.into_iter().collect())]
+        );
+        drop(s.raw);
+        let _ = bounded("A ends", s.task).await;
     }
 
     #[tokio::test]

@@ -1612,7 +1612,9 @@ impl<T: Transport> Manager<T> {
     }
 
     /// `observe` of a session with `key.1` in `key.0`: kept in the health map with the time of
-    /// the core clock. Also from a session whose slot was replaced: what it saw stays true.
+    /// the core clock now, except `PeerHadAll`, which keeps the time it carries (the session
+    /// read it before its own snapshot). Also from a session whose slot was replaced: what it
+    /// saw stays true.
     fn observed(&self, key: (VaultId, PeerId), observation: Observation) {
         let now = self.core.now_ms();
         self.state().health.record(key, observation, now);
@@ -1658,12 +1660,13 @@ impl<T: Transport> Manager<T> {
                     .into_iter()
                     .filter(|m| !m.is_self)
                     .map(|m| {
-                        let (received_all_at, last_vector) = st.health.times(vault, m.peer);
+                        let times = st.health.times(vault, m.peer);
                         MemberHealth {
                             peer: m.peer,
                             name: m.name,
-                            received_all_at,
-                            last_vector,
+                            received_all_at: times.received_all_at,
+                            peer_had_all_at: times.peer_had_all_at,
+                            last_vector: times.last_vector,
                         }
                     })
                     .collect(),

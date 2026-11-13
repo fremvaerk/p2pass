@@ -122,9 +122,11 @@ impl<T: Transport> Node<T> {
 
     /// The sync health of every vault on this device, in vault id order (`VaultHealth`): the
     /// status as `sync_status`, the forked authors, and for every other valid member the last
-    /// time this device held every record the member offered (`received_all_at`) and the
-    /// member's last `VersionVector` (`last_vector`). The times live in memory: after a start
-    /// they are `None` until a session reports them. Works while the core is locked.
+    /// time this device held every record the member offered (`received_all_at`), the last
+    /// time a vector of the member, received at that time, covered this device's own copy,
+    /// which was complete and had no forked author (`peer_had_all_at`), and the member's last
+    /// `VersionVector` (`last_vector`). The times live in memory: after a start they are `None`
+    /// until a session reports them. Works while the core is locked.
     pub fn sync_health(&self) -> Result<Vec<VaultHealth>> {
         self.handle.manager.health()
     }
@@ -1085,6 +1087,7 @@ mod tests {
             peer,
             name: Some("test device".into()),
             received_all_at: Some(TEST_NOW_MS),
+            peer_had_all_at: Some(TEST_NOW_MS),
             last_vector: Some(PeerVector {
                 at: TEST_NOW_MS,
                 seq: 1,
@@ -1109,6 +1112,30 @@ mod tests {
         assert!(own.complete);
         assert!(!covers(&first_b, &own.marks));
         // One vector was recorded on each side: the marks name it.
+        assert_eq!((na.observation_mark(), nb.observation_mark()), (1, 1));
+        na.shutdown().await;
+        nb.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_health_reports_peer_had_all_at() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let (pa, pb) = (a.peer_id(), b.peer_id());
+        // Each side holds a record the other lacks: the completion records the time.
+        a.entry().save(vault, &login("from a")).unwrap();
+        b.entry().save(vault, &login("from b")).unwrap();
+        no_dial(&a, vault, pb);
+        let net = MemNetwork::new();
+        let (na, nb) = (start(&net, &a), start(&net, &b));
+        in_sync(&na, vault).await;
+        in_sync(&nb, vault).await;
+        for (node, peer) in [(&na, pb), (&nb, pa)] {
+            let health = node.sync_health().unwrap();
+            let member = health[0].members.iter().find(|m| m.peer == peer).unwrap();
+            assert_eq!(member.peer_had_all_at, Some(TEST_NOW_MS), "{member:?}");
+        }
+        // It takes no number of the observation counter: one vector on each side.
         assert_eq!((na.observation_mark(), nb.observation_mark()), (1, 1));
         na.shutdown().await;
         nb.shutdown().await;
@@ -1158,6 +1185,8 @@ mod tests {
                 peer: pb,
                 name: Some("b".into()),
                 received_all_at: None,
+                // B's first vector names A's one record (its `VaultMeta`).
+                peer_had_all_at: Some(TEST_NOW_MS),
                 last_vector: Some(PeerVector {
                     at: TEST_NOW_MS,
                     seq: 1,
@@ -1213,6 +1242,8 @@ mod tests {
             peer: pb,
             name: Some("b".into()),
             received_all_at: Some(TEST_NOW_MS),
+            // The third vector covers A's 21 records.
+            peer_had_all_at: Some(TEST_NOW_MS),
             // The third vector that A recorded.
             last_vector: Some(PeerVector {
                 at: TEST_NOW_MS,
@@ -1259,6 +1290,7 @@ mod tests {
                 peer: pc,
                 name: None,
                 received_all_at: None,
+                peer_had_all_at: None,
                 last_vector: None,
             }
         );

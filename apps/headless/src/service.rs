@@ -1129,6 +1129,7 @@ mod tests {
             peer: a,
             name: Some("laptop".into()),
             received_all_at: Some(100),
+            peer_had_all_at: None,
             last_vector: Some(PeerVector {
                 at: 90,
                 seq: 1,
@@ -1196,6 +1197,7 @@ mod tests {
             peer: PeerId([1; 32]),
             name: None,
             received_all_at: Some(100),
+            peer_had_all_at: None,
             last_vector: None,
         };
         let own = OwnVector {

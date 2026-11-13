@@ -1020,7 +1020,8 @@ impl Core {
     }
 
     /// Wall ms of the core clock: the time base of `PeerVector::at`,
-    /// `MemberHealth::received_all_at` and `InviteTicket::expires_at`.
+    /// `MemberHealth::received_all_at`, `MemberHealth::peer_had_all_at` and
+    /// `InviteTicket::expires_at`.
     pub fn now_ms(&self) -> u64 {
         self.inner.cfg.clock.now_ms()
     }
@@ -1087,7 +1088,7 @@ impl Core {
 
     /// Sets a one-shot action at the point `name` (`after_derive`, `unlock_after_install`,
     /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`,
-    /// `search_before_mark_lost`, `session_settled`, `session_ingested`,
+    /// `search_before_mark_lost`, `session_settled`, `session_ingested`, `own_snapshot`,
     /// `diagnostics_after_ids`, `biometric_after_match`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(

@@ -1,9 +1,18 @@
 //! Sync health (backup node design §4.4 "Sync health API"): for each vault the sync status and
-//! the forked authors, and for each other member two facts that a session proves:
+//! the forked authors, and for each other member three facts that a session proves:
 //!
 //! - `received_all_at`: the last time this device held every record the member had offered. A
 //!   session reports it (`Observation::ReceivedAll`) when its `Done` exchange completes, and on
 //!   a re-check vector of the member that names no record this device lacks.
+//! - `peer_had_all_at`: the last time a vector of the member, received at that time, covered
+//!   this device's own copy, which was complete and had no forked author
+//!   (`Observation::PeerHadAll`, sync details design §3.2): its first vector of a session, a
+//!   re-check vector, or its `Done` when the exchange completes (unlike `last_vector`; the
+//!   `Done` holds once the backfill this device sent before its own `Done` reached the
+//!   member). The session reads the clock before
+//!   its own snapshot, and the time is that clock value. Coverage by sequence marks only: an
+//!   undetected fork (two different records under one (author, seq)) still covers; the
+//!   fingerprint is the identity check.
 //! - `last_vector`: the last `VersionVector` of the member and when this device received it:
 //!   its first vector of a session, or a re-check vector (`Observation::PeerVector`). Never a
 //!   `Done` vector: a `Done` names what the sender expects to hold once the exchange is
@@ -43,6 +52,10 @@ pub struct MemberHealth {
     pub name: Option<String>,
     /// The last time this device held every record the member had offered.
     pub received_all_at: Option<u64>,
+    /// The last time a vector of the member, received at that time, covered this device's own
+    /// copy, which was complete and had no forked author (the member had every record of this
+    /// device). Coverage by sequence marks only (see the module doc).
+    pub peer_had_all_at: Option<u64>,
     /// The last `VersionVector` of the member (never a `Done` vector).
     pub last_vector: Option<PeerVector>,
 }
@@ -71,25 +84,27 @@ pub fn covers(have: &BTreeMap<PeerId, u64>, target: &BTreeMap<PeerId, u64>) -> b
         .all(|(author, mark)| *mark == 0 || have.get(author).is_some_and(|h| h >= mark))
 }
 
-/// What the sessions reported of one (vault, peer).
-#[derive(Default)]
-struct Seen {
-    received_all_at: Option<u64>,
-    last_vector: Option<PeerVector>,
+/// What the sessions reported of one (vault, peer) (`HealthMap::times`).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Times {
+    pub(crate) received_all_at: Option<u64>,
+    pub(crate) peer_had_all_at: Option<u64>,
+    pub(crate) last_vector: Option<PeerVector>,
 }
 
 /// The health times of every (vault, peer), in memory only (plan call P1). The manager holds it
 /// in its state.
 #[derive(Default)]
 pub(crate) struct HealthMap {
-    seen: HashMap<(VaultId, PeerId), Seen>,
+    seen: HashMap<(VaultId, PeerId), Times>,
     /// The `seq` of the last recorded vector; 0 before any. It only grows (also over `forget`).
     last_seq: u64,
 }
 
 impl HealthMap {
     /// Records what a session with `key.1` in `key.0` reported at `now` (wall ms). A vector
-    /// gets the next `seq`.
+    /// gets the next `seq`. `PeerHadAll` keeps its own time (read before the session's own
+    /// snapshot), not `now`, and takes no `seq`. The latest report wins.
     pub(crate) fn record(&mut self, key: (VaultId, PeerId), observation: Observation, now: u64) {
         let seen = self.seen.entry(key).or_default();
         match observation {
@@ -102,6 +117,7 @@ impl HealthMap {
                 });
             }
             Observation::ReceivedAll => seen.received_all_at = Some(now),
+            Observation::PeerHadAll { at } => seen.peer_had_all_at = Some(at),
         }
     }
 
@@ -111,11 +127,9 @@ impl HealthMap {
         self.last_seq
     }
 
-    /// `received_all_at` and `last_vector` of `peer` in `vault`.
-    pub(crate) fn times(&self, vault: VaultId, peer: PeerId) -> (Option<u64>, Option<PeerVector>) {
-        self.seen
-            .get(&(vault, peer))
-            .map_or((None, None), |s| (s.received_all_at, s.last_vector.clone()))
+    /// The times of `peer` in `vault`; all `None` before any report.
+    pub(crate) fn times(&self, vault: VaultId, peer: PeerId) -> Times {
+        self.seen.get(&(vault, peer)).cloned().unwrap_or_default()
     }
 
     /// Drops every time of `vault` (the vault was left).
@@ -149,20 +163,71 @@ mod tests {
         let peer = PeerId([3; 32]);
         let marks = BTreeMap::from([(peer, 4)]);
         let mut map = HealthMap::default();
-        assert_eq!(map.times(v, peer), (None, None));
+        assert_eq!(map.times(v, peer), Times::default());
         map.record((v, peer), Observation::PeerVector(marks.clone()), 10);
         map.record((v, peer), Observation::ReceivedAll, 20);
         map.record((w, peer), Observation::ReceivedAll, 30);
         map.record((v, peer), Observation::ReceivedAll, 40);
+        map.record((v, peer), Observation::PeerHadAll { at: 45 }, 50);
         let vector = PeerVector {
             at: 10,
             seq: 1,
             marks,
         };
-        assert_eq!(map.times(v, peer), (Some(40), Some(vector)));
+        assert_eq!(
+            map.times(v, peer),
+            Times {
+                received_all_at: Some(40),
+                peer_had_all_at: Some(45),
+                last_vector: Some(vector),
+            }
+        );
         map.forget(v);
-        assert_eq!(map.times(v, peer), (None, None));
-        assert_eq!(map.times(w, peer), (Some(30), None));
+        assert_eq!(map.times(v, peer), Times::default());
+        assert_eq!(
+            map.times(w, peer),
+            Times {
+                received_all_at: Some(30),
+                ..Times::default()
+            }
+        );
+    }
+
+    #[test]
+    fn peer_had_all_is_kept_with_its_own_time() {
+        let v = VaultId([1; 32]);
+        let peer = PeerId([3; 32]);
+        let mut map = HealthMap::default();
+        // The time the session read before its own snapshot, not the time of the record.
+        map.record((v, peer), Observation::PeerHadAll { at: 7 }, 99);
+        assert_eq!(
+            map.times(v, peer),
+            Times {
+                peer_had_all_at: Some(7),
+                ..Times::default()
+            }
+        );
+        // No number of the observation counter: the restore proof counts vectors only.
+        assert_eq!(map.mark(), 0);
+        // The other two times stay as they are, and the latest time wins (also a lower one,
+        // after a step back of the clock).
+        let marks = BTreeMap::from([(peer, 4)]);
+        map.record((v, peer), Observation::PeerVector(marks.clone()), 10);
+        map.record((v, peer), Observation::ReceivedAll, 20);
+        map.record((v, peer), Observation::PeerHadAll { at: 5 }, 30);
+        assert_eq!(map.mark(), 1);
+        assert_eq!(
+            map.times(v, peer),
+            Times {
+                received_all_at: Some(20),
+                peer_had_all_at: Some(5),
+                last_vector: Some(PeerVector {
+                    at: 10,
+                    seq: 1,
+                    marks,
+                }),
+            }
+        );
     }
 
     // F2: the order of the vectors is the order of their records, whatever the wall time.
@@ -175,19 +240,19 @@ mod tests {
         assert_eq!(map.mark(), 0);
         map.record((v, p), Observation::PeerVector(marks.clone()), 500);
         map.record((v, p), Observation::ReceivedAll, 500);
+        map.record((v, p), Observation::PeerHadAll { at: 500 }, 500);
         // No vector: the mark stays.
         assert_eq!(map.mark(), 1);
         let mark = map.mark();
         // A later vector with an earlier wall time (the clock stepped back).
         map.record((w, q), Observation::PeerVector(marks.clone()), 100);
-        let (_, later) = map.times(w, q);
-        let later = later.unwrap();
+        let later = map.times(w, q).last_vector.unwrap();
         assert!(later.seq > mark && later.at < 500, "{later:?}");
         // A leave drops the times, not the count.
         map.forget(v);
         map.forget(w);
         map.record((v, p), Observation::PeerVector(marks), 100);
-        assert_eq!(map.times(v, p).1.unwrap().seq, 3);
+        assert_eq!(map.times(v, p).last_vector.unwrap().seq, 3);
         assert_eq!(map.mark(), 3);
     }
 }
