@@ -69,7 +69,7 @@ sudo systemctl enable --now p2pass-headless
 
 ```
 device <device id> <device name>
-vault <vault id> <NoPeers|Syncing|InSync|Paused> members <n> records <n>
+vault <vault id> <NoPeers|Syncing|InSync|Paused> members <n> records <n> fingerprint <8 hex>
   <member name or id> last received all <time>, has all of ours <time>
 ```
 
@@ -78,6 +78,14 @@ seconds, the node has no vault yet, a vault is `Paused`, a vault has a detected 
 member device has "last received all" within `--max-age`. An open session alone never counts. The
 line says when the node last held everything the member had offered; it cannot know about edits
 on a device it has not reached.
+
+- `records` counts the records the node keeps for the vault, quarantine included.
+- `fingerprint` is the first 8 hex digits of a hash over the identities of those records. A
+  device that keeps the same records shows the same value (the Mac shows it in "Sync details").
+  The values can differ for a few minutes while records are in transfer.
+- "has all of ours" is the last time a vector of the member, received at that time, covered the
+  node's complete copy. Records that the node added later are not in it. Both times of a member
+  survive a restart of the node (`DIR/health.json`).
 
 ## Restore flow (after a lost or broken laptop)
 

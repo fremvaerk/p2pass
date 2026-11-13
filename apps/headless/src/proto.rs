@@ -94,7 +94,12 @@ pub struct VaultReport {
     pub forked: bool,
     /// Every valid member, this device included.
     pub member_count: usize,
+    /// The records this node keeps for the vault, quarantine included (`Fingerprint::records`).
     pub record_count: u64,
+    /// The first 8 hex digits of the vault's fingerprint (`Fingerprint::short`); empty from an
+    /// older service.
+    #[serde(default)]
+    pub fingerprint: String,
     /// Every other valid member.
     pub members: Vec<MemberReport>,
 }
@@ -106,7 +111,8 @@ pub struct MemberReport {
     /// The last time this node held every record the member had offered (also from before a
     /// restart, `health_file.rs`).
     pub received_all_at: Option<u64>,
-    /// When the member's last version vector arrived, if it covers this node's own vector.
+    /// The last time a vector of the member, received at that time, covered this node's complete
+    /// copy (`peer_had_all_at` of core; also from before a restart, `health_file.rs`).
     pub peer_has_all_at: Option<u64>,
 }
 

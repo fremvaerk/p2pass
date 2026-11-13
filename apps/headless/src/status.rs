@@ -104,8 +104,8 @@ pub fn render(report: &StatusReport) -> String {
     for v in &report.vaults {
         let _ = writeln!(
             out,
-            "vault {} {} members {} records {}",
-            v.vault, v.status, v.member_count, v.record_count
+            "vault {} {} members {} records {} fingerprint {}",
+            v.vault, v.status, v.member_count, v.record_count, v.fingerprint
         );
         for m in &v.members {
             let who = m.name.as_deref().map_or_else(|| m.peer.clone(), one_line);
@@ -168,6 +168,7 @@ mod tests {
             forked,
             member_count: members.len() + 1,
             record_count: 3,
+            fingerprint: "3f9a1c07".into(),
             members,
         }
     }
@@ -183,6 +184,19 @@ mod tests {
 
     fn failures(r: &StatusReport) -> Vec<String> {
         verdict(r, 24 * HOUR).unwrap_err()
+    }
+
+    #[test]
+    fn vault_line_has_the_fingerprint() {
+        let r = report(vec![vault(1, "InSync", false, vec![member(Some(NOW))])]);
+        let line = render(&r).lines().nth(1).unwrap().to_owned();
+        assert_eq!(
+            line,
+            format!(
+                "vault {} InSync members 2 records 3 fingerprint 3f9a1c07",
+                "01".repeat(32)
+            )
+        );
     }
 
     #[test]
@@ -309,10 +323,10 @@ mod tests {
         r.vaults[0].member_count = 3;
         let expected = format!(
             "device {aa} node fake line\n\
-             vault {v1} InSync members 3 records 3\n  \
+             vault {v1} InSync members 3 records 3 fingerprint 3f9a1c07\n  \
              laptop A last received all 2000-02-29T00:00:00Z, has all of ours never\n  \
              {dd} last received all never, has all of ours 1970-01-01T00:00:00Z\n\
-             vault {v2} NoPeers members 1 records 3\n",
+             vault {v2} NoPeers members 1 records 3 fingerprint 3f9a1c07\n",
             aa = "aa".repeat(32),
             v1 = "01".repeat(32),
             v2 = "02".repeat(32),

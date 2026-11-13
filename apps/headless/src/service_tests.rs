@@ -441,15 +441,99 @@ async fn malformed_frame_closes_the_connection() {
     svc.stop().await.unwrap();
 }
 
+/// The fingerprint of `vault` as a node over the device in `paths` reads it (the service is
+/// not running).
+async fn fingerprint_of(paths: &Paths, vault: VaultId) -> p2pass_core::Fingerprint {
+    let core = Core::open(core_config(paths, "check".into()).unwrap()).unwrap();
+    let transport = bind_transport(&core, &opts().net).await.unwrap();
+    let node = Node::start(core, transport.clone());
+    let fingerprint = node.fingerprint(vault).unwrap();
+    node.shutdown().await;
+    transport.close().await;
+    fingerprint
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_reports_the_fingerprint() {
+    let (_tmp, paths) = temp_paths();
+    let (_, vault) = make_device(&paths);
+    let expected = fingerprint_of(&paths, vault).await;
+    assert!(expected.records > 0);
+    let svc = start(&paths).await;
+    let mut s = client::connect(&paths).await.unwrap();
+    let Reply::Status(report) = ask(&mut s, Request::Status).await else {
+        panic!("not a status reply");
+    };
+    let v = &report.vaults[0];
+    assert_eq!(v.fingerprint, expected.short());
+    assert_eq!(v.fingerprint.len(), 8);
+    assert_eq!(v.record_count, expected.records);
+    svc.stop().await.unwrap();
+}
+
+// Review Focus 5: a restart does not forget the two member times.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_after_a_restart_keeps_both_times() {
+    let (_tmp, paths) = temp_paths();
+    let (_, vault) = make_device(&paths);
+    let svc = start(&paths).await;
+    // A second member: the peer joins with an "allow".
+    let c = Peer::new("new mac").await;
+    let mut a = client::connect(&paths).await.unwrap();
+    assert_eq!(ask(&mut a, unlock(PASSWORD)).await, Reply::Unlocked);
+    let Reply::InviteCode { code, .. } = ask(&mut a, create_invite(vault)).await else {
+        panic!("no invite code");
+    };
+    let code = code.decode().unwrap();
+    let session = tokio::time::timeout(WAIT, c.node.invite().accept(&code))
+        .await
+        .unwrap()
+        .unwrap();
+    let Reply::JoinRequested { request, .. } = next_reply(&mut a).await else {
+        panic!("no JoinRequested");
+    };
+    send(
+        &mut a,
+        &Request::Confirm {
+            request,
+            allow: true,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT, session.finish())
+        .await
+        .unwrap()
+        .unwrap();
+    let peer = c.core().peer_id();
+    drop(a);
+    c.stop().await;
+    svc.stop().await.unwrap();
+    // The saved floors hold both times of the member (far below the live clock).
+    let json = format!(
+        r#"{{"floors":[{{"vault":"{}","peer":"{}","received_all_at":1000,"peer_had_all_at":2000}}]}}"#,
+        vault.to_hex(),
+        peer.to_hex()
+    );
+    std::fs::write(paths.health(), json).unwrap();
+    let svc = start(&paths).await;
+    let mut s = client::connect(&paths).await.unwrap();
+    let Reply::Status(report) = ask(&mut s, Request::Status).await else {
+        panic!("not a status reply");
+    };
+    let members = &report.vaults[0].members;
+    assert_eq!(members.len(), 1, "{report:?}");
+    assert_eq!(members[0].peer, peer.to_hex());
+    assert_eq!(members[0].received_all_at, Some(1000));
+    assert_eq!(members[0].peer_has_all_at, Some(2000));
+    svc.stop().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn status_answers_while_locked() {
     let (_tmp, paths) = temp_paths();
     let (id, vault) = make_device(&paths);
-    let records = Core::open(core_config(&paths, "check".into()).unwrap())
-        .unwrap()
-        .vault()
-        .record_count(vault)
-        .unwrap();
+    let fingerprint = fingerprint_of(&paths, vault).await;
     let svc = start(&paths).await;
     let mut s = client::connect(&paths).await.unwrap();
     let before = now_ms();
@@ -466,7 +550,8 @@ async fn status_answers_while_locked() {
             status: "NoPeers".into(),
             forked: false,
             member_count: 1,
-            record_count: records,
+            record_count: fingerprint.records,
+            fingerprint: fingerprint.short(),
             members: vec![],
         }]
     );

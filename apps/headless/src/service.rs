@@ -10,8 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use p2pass_core::{
-    Core, CoreEvent, Error, LockState, MemberHealth, Node, NodeOptions, OwnVector, SyncStatus,
-    VaultId, covers,
+    Core, CoreEvent, Error, LockState, MemberHealth, Node, NodeOptions, SyncStatus, VaultId,
 };
 use p2pass_net_iroh::{IrohConfig, IrohTransport, RelayChoice};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -1026,25 +1025,25 @@ fn status_report(shared: &Shared) -> p2pass_core::Result<StatusReport> {
     let core = node.core();
     let mut vaults = Vec::new();
     for v in node.sync_health()? {
-        let own = node.own_vector(v.vault)?;
-        let record_count = core.vault().record_count(v.vault)?;
-        vaults.push((v, own, record_count));
+        let fingerprint = node.fingerprint(v.vault)?;
+        vaults.push((v, fingerprint));
     }
     let now = now_ms();
     let floors = shared.floors.lock().unwrap_or_else(PoisonError::into_inner);
     let vaults = vaults
         .into_iter()
-        .map(|(v, own, record_count)| VaultReport {
+        .map(|(v, fingerprint)| VaultReport {
             vault: v.vault.to_hex(),
             status: status_name(&v.status).to_owned(),
             forked: !v.forked.is_empty(),
             // Ruling R2: this device counts.
             member_count: v.members.len() + 1,
-            record_count,
+            record_count: fingerprint.records,
+            fingerprint: fingerprint.short(),
             members: v
                 .members
                 .iter()
-                .map(|m| member_report(m, floors.get(v.vault, m.peer), &own, now))
+                .map(|m| member_report(m, floors.get(v.vault, m.peer), now))
                 .collect(),
         })
         .collect();
@@ -1061,23 +1060,22 @@ fn allowed(peer: u32, me: u32) -> bool {
     peer == me || peer == 0
 }
 
-/// One member line of the `Status` reply: the higher of the saved floor and the live
-/// `received_all_at`, and the time of the member's last vector if it covers `own`. An own
-/// vector that is not complete (a gap or a damaged row, finding F1) proves no coverage, so the
-/// line then has no `peer_has_all_at`.
-fn member_report(m: &MemberHealth, floor: Floor, own: &OwnVector, now: u64) -> MemberReport {
-    // A floor far after now is from before a step back of the clock (`health_file`).
-    let floor = floor.received_all_at.filter(|at| not_ahead(*at, now));
+/// One member line of the `Status` reply: for each of the two times the higher of the saved
+/// floor and the live time. A saved or live time far after `now` is from before a step back of
+/// the clock and is left out. `peer_has_all_at` is the receipt-time time of core: no check
+/// at display time.
+fn member_report(m: &MemberHealth, floor: Floor, now: u64) -> MemberReport {
+    let higher = |saved: Option<u64>, live: Option<u64>| {
+        // `None` is below every `Some`.
+        saved
+            .filter(|at| not_ahead(*at, now))
+            .max(live.filter(|at| not_ahead(*at, now)))
+    };
     MemberReport {
         peer: m.peer.to_hex(),
         name: m.name.clone(),
-        // `None` is below every `Some`.
-        received_all_at: floor.max(m.received_all_at),
-        peer_has_all_at: m
-            .last_vector
-            .as_ref()
-            .filter(|v| own.complete && covers(&v.marks, &own.marks))
-            .map(|v| v.at),
+        received_all_at: higher(floor.received_all_at, m.received_all_at),
+        peer_has_all_at: higher(floor.peer_had_all_at, m.peer_had_all_at),
     }
 }
 
@@ -1101,9 +1099,7 @@ mod tests {
         }
     }
 
-    use std::collections::BTreeMap;
-
-    use p2pass_core::{PeerId, PeerVector};
+    use p2pass_core::PeerId;
 
     use super::*;
 
@@ -1131,25 +1127,17 @@ mod tests {
     }
 
     #[test]
-    fn member_report_takes_the_higher_time_and_a_covering_vector() {
-        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
-        let own = OwnVector {
-            marks: BTreeMap::from([(a, 3), (b, 2)]),
-            complete: true,
-        };
+    fn member_report_takes_the_higher_saved_or_live_received_all_at() {
+        let a = PeerId([1; 32]);
         let m = MemberHealth {
             peer: a,
             name: Some("laptop".into()),
             received_all_at: Some(100),
-            peer_had_all_at: None,
-            last_vector: Some(PeerVector {
-                at: 90,
-                seq: 1,
-                marks: BTreeMap::from([(a, 3), (b, 2)]),
-            }),
+            peer_had_all_at: Some(90),
+            last_vector: None,
         };
         assert_eq!(
-            member_report(&m, fl(Some(200)), &own, NOW),
+            member_report(&m, fl(Some(200)), NOW),
             MemberReport {
                 peer: a.to_hex(),
                 name: Some("laptop".into()),
@@ -1158,55 +1146,57 @@ mod tests {
             }
         );
         assert_eq!(
-            member_report(&m, fl(Some(50)), &own, NOW).received_all_at,
+            member_report(&m, fl(Some(50)), NOW).received_all_at,
             Some(100)
         );
-        assert_eq!(
-            member_report(&m, fl(None), &own, NOW).received_all_at,
-            Some(100)
-        );
+        assert_eq!(member_report(&m, fl(None), NOW).received_all_at, Some(100));
         let never = MemberHealth {
             received_all_at: None,
-            last_vector: None,
+            peer_had_all_at: None,
             ..m.clone()
         };
         assert_eq!(
-            member_report(&never, fl(Some(50)), &own, NOW).received_all_at,
+            member_report(&never, fl(Some(50)), NOW).received_all_at,
             Some(50)
         );
-        assert_eq!(
-            member_report(&never, fl(None), &own, NOW).received_all_at,
-            None
-        );
-        assert_eq!(
-            member_report(&never, fl(None), &own, NOW).peer_has_all_at,
-            None
-        );
-        // A vector that lacks a record of this node.
-        let behind = MemberHealth {
-            last_vector: Some(PeerVector {
-                at: 90,
-                seq: 2,
-                marks: BTreeMap::from([(a, 3), (b, 1)]),
-            }),
-            ..m.clone()
+        assert_eq!(member_report(&never, fl(None), NOW).received_all_at, None);
+        assert_eq!(member_report(&never, fl(None), NOW).peer_has_all_at, None);
+    }
+
+    #[test]
+    fn member_report_takes_the_higher_saved_or_live_peer_had_all_at() {
+        use p2pass_core::AHEAD_LIMIT_MS;
+
+        let m = |live: Option<u64>| MemberHealth {
+            peer: PeerId([1; 32]),
+            name: None,
+            received_all_at: None,
+            peer_had_all_at: live,
+            last_vector: None,
         };
-        assert_eq!(
-            member_report(&behind, fl(None), &own, NOW).peer_has_all_at,
-            None
-        );
-        // F1: this node's copy has a gap or a damaged row: the covering vector proves nothing.
-        let gaps = OwnVector {
-            complete: false,
-            ..own
+        let saved = |at: Option<u64>| Floor {
+            received_all_at: None,
+            peer_had_all_at: at,
         };
+        let had = |m: &MemberHealth, f: Floor| member_report(m, f, NOW).peer_has_all_at;
+        // The saved time is lower: the live time wins.
+        assert_eq!(had(&m(Some(20)), saved(Some(10))), Some(20));
+        // The saved time is higher: it wins.
+        assert_eq!(had(&m(Some(20)), saved(Some(30))), Some(30));
+        // Only one of them.
+        assert_eq!(had(&m(None), saved(Some(10))), Some(10));
+        assert_eq!(had(&m(Some(20)), saved(None)), Some(20));
+        assert_eq!(had(&m(None), saved(None)), None);
+        // A saved time far after now is from before a step back of the clock: ignored.
+        let ahead = NOW + AHEAD_LIMIT_MS + 1;
+        assert_eq!(had(&m(Some(20)), saved(Some(ahead))), Some(20));
+        assert_eq!(had(&m(None), saved(Some(ahead))), None);
+        // A live time far after now is ignored as well.
+        assert_eq!(had(&m(Some(ahead)), saved(Some(10))), Some(10));
+        // Exactly at the limit still counts.
         assert_eq!(
-            member_report(&m, fl(None), &gaps, NOW).peer_has_all_at,
-            None
-        );
-        assert_eq!(
-            member_report(&m, fl(None), &gaps, NOW).received_all_at,
-            Some(100)
+            had(&m(None), saved(Some(NOW + AHEAD_LIMIT_MS))),
+            Some(NOW + AHEAD_LIMIT_MS)
         );
     }
 
@@ -1221,18 +1211,14 @@ mod tests {
             peer_had_all_at: None,
             last_vector: None,
         };
-        let own = OwnVector {
-            marks: BTreeMap::new(),
-            complete: true,
-        };
         // The node's clock stepped back after the floor was saved.
         let ahead = NOW + AHEAD_LIMIT_MS + 1;
         assert_eq!(
-            member_report(&m, fl(Some(ahead)), &own, NOW).received_all_at,
+            member_report(&m, fl(Some(ahead)), NOW).received_all_at,
             Some(100)
         );
         assert_eq!(
-            member_report(&m, fl(Some(NOW + AHEAD_LIMIT_MS)), &own, NOW).received_all_at,
+            member_report(&m, fl(Some(NOW + AHEAD_LIMIT_MS)), NOW).received_all_at,
             Some(NOW + AHEAD_LIMIT_MS)
         );
     }

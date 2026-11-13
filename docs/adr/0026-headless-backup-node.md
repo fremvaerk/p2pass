@@ -85,3 +85,18 @@ Option 1. The design is `docs/superpowers/specs/2026-11-10-backup-node-design.md
 - Out of scope, later: `read` on the node, a TPM key store, `--require DEVICE`, a macOS build,
   `.deb` packages, device removal.
 - Manual checks H1–H9: `docs/testing/headless-manual.md`.
+
+## Note 2026-11-13: fingerprint and receipt-time coverage
+
+Design: `docs/superpowers/specs/2026-11-13-sync-details-design.md`.
+
+- `status` shows a fingerprint per vault: `vault <id> <status> members <n> records <n>
+  fingerprint <8 hex>`. `records` is now the fingerprint's count (records and quarantine).
+- "has all of ours" no longer comes from a check at display time. It is core's receipt-time
+  `peer_had_all_at`: the time a vector of the member covered this node's complete, fork-free
+  copy, read before the snapshot (design §3.2). A local edit does not move it forward.
+- This corrects two statements above. Since 2026-11-13 both sides of an idle session send
+  re-check vectors (design §3.1). The 6-minute node interval stays (ruling R8) but the proof
+  no longer needs it. The `peer_has_all_at` time is no longer lost at a restart: both times
+  of a member are saved in `DIR/health.json` and shown by `status` before any session.
+- The restore proof (`last_vector`, its `seq`, the target at the Allow) does not change.
