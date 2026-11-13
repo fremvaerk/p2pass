@@ -11784,6 +11784,48 @@ fn a_clock_step_back_does_not_block_a_fresh_time() {
     );
 }
 
+/// Design §6 (final review F2): the file holds 14:00 and the Mac starts with the clock at 11:00.
+/// The load leaves the time out, and the first tick writes that drop (nothing live changes
+/// anything). A later start with the clock past 14:00 then shows no 14:00 time.
+#[test]
+fn a_time_dropped_at_load_is_dropped_from_the_file_by_the_next_tick() {
+    const HOUR: u64 = 3_600_000;
+    let mut rig = TestRig::new();
+    let eleven = now_ms();
+    let two_pm = eleven + 3 * HOUR;
+    let (clock, _wall) = Clock::manual(eleven);
+    let a = rig.add_unlocked_at("Mac A", clock);
+    let work = rig.core(a).vault().create("Work").expect("create vault");
+    rig.settle_on(a, |c| vault_ids(c) == [work], WAIT);
+    let peer = PeerId([7; 32]);
+    let path = rig.health_path(a);
+    let file = format!(
+        r#"{{"floors":[{{"vault":"{}","peer":"{}","received_all_at":{two_pm},"peer_had_all_at":{two_pm}}}]}}"#,
+        work.to_hex(),
+        peer.to_hex()
+    );
+    std::fs::write(&path, file).expect("write the file");
+
+    rig.guard(a).open_sync_times(path.clone());
+    assert_eq!(rig.guard(a).saved_sync_times(work, peer), Floor::default());
+    sync_minute(&rig, a);
+    let later = two_pm + HOUR;
+    assert_eq!(
+        health_store::load(&path, two_pm)
+            .expect("the file loads")
+            .get(work, peer),
+        Floor::default(),
+        "the file no longer holds the time ahead"
+    );
+    assert_eq!(
+        health_store::load(&path, later)
+            .expect("the file loads")
+            .get(work, peer),
+        Floor::default(),
+        "a start after 14:00 shows no 14:00 time"
+    );
+}
+
 /// Review I1: the UI thread never waits for a file write. While a tick's save waits in its write
 /// (a test seam), a read of the saved times returns at once, and so does the forget of a leave
 /// that ends meanwhile. The blocked save then writes its older snapshot and leaves the newer
@@ -12193,6 +12235,48 @@ fn sync_details_refreshes_on_a_sync_event_and_closes_on_lock() {
     rig.guard(d).lock();
     assert!(rig.guard(d).sync_details_vm().is_none(), "a lock closes it");
     assert!(rig.guard(d).ui.sync_details.is_none());
+}
+
+/// Final review F3: an open sheet reads again on `EntriesChanged` and `QuarantineChanged` of its
+/// vault (the fingerprint moves with them), not on those of another vault.
+#[test]
+fn sync_details_refreshes_on_an_entries_event_of_its_vault() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let home = rig.core(d).vault().create("Home").expect("create vault");
+    load_main(&rig, d);
+    open_details(&rig, d, work);
+    let first = details(&rig, d).fingerprint;
+    rig.core(d)
+        .entry()
+        .save(work, &login("Bank", "me"))
+        .expect("save");
+    let second = rig
+        .node(d)
+        .fingerprint(work)
+        .expect("fingerprint")
+        .to_string();
+    assert_ne!(second, first);
+    let followups = rig
+        .guard(d)
+        .handle_event(CoreEvent::EntriesChanged { vault: home });
+    assert!(
+        !followups.contains(&Followup::SyncDetails),
+        "another vault: {followups:?}"
+    );
+    let before = rig.guard(d).sync_details_reads();
+    let followups = rig
+        .guard(d)
+        .handle_event(CoreEvent::EntriesChanged { vault: work });
+    assert!(followups.contains(&Followup::SyncDetails), "{followups:?}");
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    rig.settle_on(
+        d,
+        |c| c.sync_details_reads() > before && !c.sync_details_reading(),
+        WAIT,
+    );
+    assert_eq!(details(&rig, d).fingerprint, second);
 }
 
 /// Review Focus 3: the leave of the shown vault closes the sheet.

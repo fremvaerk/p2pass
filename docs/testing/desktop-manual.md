@@ -531,7 +531,7 @@ records.
 3. Edit an item on the Mac (a save adds one record). Pass: after "In sync" again, close and open
    the sheet and run `status` again: both show the same new fingerprint, and `<n>` is one higher
    than in step 2. "Last confirmed it had all records of this Mac" moves only when a new vector of
-   the node covers the edit (the next session, or the node's re-check after 5 idle minutes):
+   the node covers the edit (the next session, or the node's re-check after 6 idle minutes):
    record the time you saw.
 4. Start a leave of the vault (**Leave vault…**, then **Leave**) and open the menu while the leave
    runs: **Sync details…** is disabled. (Use a throwaway vault: the leave deletes the Mac's copy.)

@@ -796,7 +796,11 @@ impl<T: Transport> AppController<T> {
             }
             CoreEvent::EntriesChanged { vault } | CoreEvent::QuarantineChanged { vault, .. } => {
                 if main {
-                    vec![Followup::ReloadRows(vault)]
+                    // Sync details design §5 (final review F3): an open sheet of the vault
+                    // reads again, so its fingerprint follows a local save.
+                    let mut followups = vec![Followup::ReloadRows(vault)];
+                    followups.extend(self.sync_details_followup(vault));
+                    followups
                 } else {
                     Vec::new()
                 }

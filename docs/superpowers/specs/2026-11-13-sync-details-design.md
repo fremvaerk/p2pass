@@ -39,8 +39,10 @@ Goals:
   negligible chance of a false match, §4).
 - G2. The Mac shows, per vault and per other member device, the two times of §5. They mean what
   the node's `status` times mean, from the same core values (§3.2).
-- G3. In a long idle session the times on both sides stay fresh: each lags the real state by at
-  most about one re-check interval (5 min on the Mac, 6 min on the node).
+- G3. In a long idle session the times on both sides stay fresh. Each side's times refresh from
+  the **other** side's re-checks: the Mac's times lag by up to the node's re-check interval
+  (6 min), the node's by up to the Mac's (5 min). (Corrected 2026-11-13: the first text had the
+  two bounds the other way round.)
 - G4. The Mac keeps the times over an app restart (as the node does in `health.json`).
 - G5. The node's `status` shows the fingerprint on each vault line.
 
