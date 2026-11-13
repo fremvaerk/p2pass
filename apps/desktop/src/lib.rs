@@ -18,6 +18,7 @@ pub mod controller;
 pub mod core_api;
 #[cfg(feature = "measure-first-frame")]
 pub mod first_frame;
+pub mod health_store;
 pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod platform;

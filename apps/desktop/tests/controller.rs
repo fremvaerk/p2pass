@@ -42,10 +42,11 @@ use p2pass_desktop::controller::{
 };
 use p2pass_desktop::core_api::{
     BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
-    EntryId, EntrySummary, Error, Folder, FolderFilter, Identity, JoinRequestId, KdfParams,
+    EntryId, EntrySummary, Error, Floor, Folder, FolderFilter, Identity, JoinRequestId, KdfParams,
     KeyStore, Kind, LockState, Login, MemberInfo, Mode, Node, Passkey, PeerId, Sas, Secret,
     SecretField, SecretValue, SshKey, SyncStatus, TransportError, VaultId, VaultSummary, code,
 };
+use p2pass_desktop::health_store;
 use p2pass_desktop::platform::camera::{CameraAccess, StartError};
 use p2pass_desktop::platform::clipboard::{Clipboard, MemoryClipboard};
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
@@ -249,6 +250,30 @@ impl TestRig {
     /// The memory clipboard of device `d`.
     fn clipboard(&self, d: usize) -> &MemoryClipboard {
         &self.devices[d].clipboard
+    }
+
+    /// `add_unlocked` with the core clock `clock` (sync details Task 6: a manual clock).
+    fn add_unlocked_at(&mut self, name: &str, clock: Clock) -> usize {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let keystore = MemoryKeyStore::default();
+        let core = Core::open(CoreConfig {
+            db_path: dir.path().join("p2pass.sqlite3"),
+            keystore: KeyStore::Memory(keystore.clone()),
+            kdf: KdfParams::TEST,
+            clock,
+            device_name: name.into(),
+        })
+        .expect("core opens");
+        let d = self.push_device(core, dir, Some(keystore), always_online(), true);
+        self.core(d).setup(PASSWORD).expect("setup");
+        self.settle_on(d, |c| c.ui.page == Page::Main, WAIT);
+        d
+    }
+
+    /// The `health.json` path in the data dir of device `d` (sync details Task 6). No device
+    /// uses it until its test calls `open_sync_times`.
+    fn health_path(&self, d: usize) -> std::path::PathBuf {
+        self.dirs[d].path().join("health.json")
     }
 
     /// A new device, set up with `PASSWORD` and settled on page `Main`.
@@ -11538,5 +11563,217 @@ fn keep_running_set_survives_a_lock() {
         keep_running_toggle(&rig.guard(d)),
         (false, true, String::new()),
         "the stored value, usable again"
+    );
+}
+
+// ------------------------------------------- sync details Task 6: the saved sync times
+
+/// The two live times of `peer` in `vault` on `node` (`sync_health`): `received_all_at`,
+/// `peer_had_all_at`.
+fn live_times(node: &Node<MemTransport>, vault: VaultId, peer: PeerId) -> Floor {
+    node.sync_health()
+        .expect("sync health")
+        .iter()
+        .filter(|v| v.vault == vault)
+        .flat_map(|v| &v.members)
+        .find(|m| m.peer == peer)
+        .map_or_else(Floor::default, |m| Floor {
+            received_all_at: m.received_all_at,
+            peer_had_all_at: m.peer_had_all_at,
+        })
+}
+
+/// Runs the UI closures until `node` of device `d` shows `want` as the live times of `peer`.
+fn wait_live_times(rig: &TestRig, d: usize, vault: VaultId, peer: PeerId, want: Floor) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while live_times(rig.node(d), vault, peer) != want {
+        assert!(
+            Instant::now() < deadline,
+            "the live times are {:?}, not {want:?}",
+            live_times(rig.node(d), vault, peer)
+        );
+        rig.drain();
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One minute tick of device `d` (the bridge's 60 s timer), settled.
+fn sync_minute(rig: &TestRig, d: usize) {
+    let before = rig.guard(d).sync_ticks();
+    AppController::sync_minute_tick(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| c.sync_ticks() > before, WAIT);
+}
+
+/// Both times at `at`.
+fn both_at(at: u64) -> Floor {
+    Floor {
+        received_all_at: Some(at),
+        peer_had_all_at: Some(at),
+    }
+}
+
+/// Design §6: after a sync and a minute tick, `health.json` holds both times of the other
+/// device; a new controller on that file has them before any session (its own node has no
+/// time at all).
+#[test]
+fn sync_times_survive_a_restart() {
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    let pb = b.peer_id();
+    let da = rig.add_core(a, dir_a);
+    let _db = rig.add_core(b, dir_b);
+    let path = rig.health_path(da);
+    rig.guard(da).open_sync_times(path.clone());
+    assert_eq!(rig.guard(da).saved_sync_times(vault, pb), Floor::default());
+    // The paired cores have manual clocks at `TEST_NOW_MS`.
+    wait_live_times(&rig, da, vault, pb, both_at(TEST_NOW_MS));
+    assert!(!path.exists(), "no tick yet, no file");
+    sync_minute(&rig, da);
+    assert_eq!(
+        rig.guard(da).saved_sync_times(vault, pb),
+        both_at(TEST_NOW_MS)
+    );
+    assert!(path.exists(), "the tick saved the file");
+
+    // The restart: a new controller on a node that has had no session.
+    let dc = rig.add_unlocked("Mac C");
+    assert!(
+        rig.node(dc)
+            .sync_health()
+            .expect("sync health")
+            .iter()
+            .flat_map(|v| &v.members)
+            .all(|m| m.received_all_at.is_none() && m.peer_had_all_at.is_none()),
+        "the new node has no time of its own"
+    );
+    assert_eq!(rig.guard(dc).saved_sync_times(vault, pb), Floor::default());
+    rig.guard(dc).open_sync_times(path);
+    assert_eq!(
+        rig.guard(dc).saved_sync_times(vault, pb),
+        both_at(TEST_NOW_MS)
+    );
+}
+
+/// Design §6, Review Focus 3: a successful leave drops the vault's saved times, and the next
+/// tick writes the file without them (the node forgot the vault, so no tick adds them again).
+#[test]
+fn leaving_a_vault_drops_its_saved_times() {
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    let pb = b.peer_id();
+    let da = rig.add_core(a, dir_a);
+    let _db = rig.add_core(b, dir_b);
+    let path = rig.health_path(da);
+    rig.guard(da).open_sync_times(path.clone());
+    wait_live_times(&rig, da, vault, pb, both_at(TEST_NOW_MS));
+    sync_minute(&rig, da);
+    assert_eq!(
+        rig.guard(da).saved_sync_times(vault, pb),
+        both_at(TEST_NOW_MS)
+    );
+
+    AppController::leave_vault(rig.ctl(da), &rig.handle(), vault);
+    // The leave first ends the vault's sessions (up to 30 s).
+    rig.settle_on(da, |c| !c.is_leaving(vault), Duration::from_secs(40));
+    assert!(
+        rig.core(da).vault().list().expect("list").is_empty(),
+        "the leave succeeded"
+    );
+    assert_eq!(
+        rig.guard(da).saved_sync_times(vault, pb),
+        Floor::default(),
+        "the leave dropped the saved times"
+    );
+    sync_minute(&rig, da);
+    assert_eq!(rig.guard(da).saved_sync_times(vault, pb), Floor::default());
+    let saved = health_store::load(&path, TEST_NOW_MS).expect("the file loads");
+    assert_eq!(saved.get(vault, pb), Floor::default(), "the file has none");
+}
+
+/// Design §6 (Codex 5), Review Focus 2: the times were saved at 14:00, then the clock steps
+/// back to 12:00. The 14:00 times prove nothing now: the tick drops them. A fresh confirmation
+/// at 12:01 is kept and saved. Both Macs have manual clocks and move together. The vault and
+/// the join are from 11:00, so no record is ahead of 12:00 (the core refuses a record more than
+/// one hour ahead of its clock, and a session with such a record does not complete).
+#[test]
+fn a_clock_step_back_does_not_block_a_fresh_time() {
+    const HOUR: u64 = 3_600_000;
+    let mut rig = TestRig::new();
+    // "11:00": the system time, so that the invite and the join see a real time.
+    let eleven = now_ms();
+    let (two_pm, noon) = (eleven + 3 * HOUR, eleven + HOUR);
+    let (clock_a, wall_a) = Clock::manual(eleven);
+    let (clock_b, wall_b) = Clock::manual(eleven);
+    let set_clocks = |at: u64| {
+        wall_a.store(at, Ordering::SeqCst);
+        wall_b.store(at, Ordering::SeqCst);
+    };
+    let a = rig.add_unlocked_at("Mac A", clock_a);
+    let work = rig.core(a).vault().create("Work").expect("create vault");
+    rig.settle_on(a, |c| vault_ids(c) == [work], WAIT);
+    let b = rig.add_unlocked_at("Mac B", clock_b);
+    let code = ready_invite(&rig, a, work);
+    start_join(&rig, b, &code);
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    let request = rig.guard(a).join_confirm_vm().expect("the request").request;
+    allow(&rig, a, request);
+    rig.settle_on(
+        b,
+        |c| stage(c) == Some(JoinStage::Joined("Work".into())),
+        WAIT,
+    );
+    let (pa, pb) = (rig.core(a).peer_id(), rig.core(b).peer_id());
+    wait_live_times(&rig, a, work, pb, both_at(eleven));
+    let path = rig.health_path(a);
+    rig.guard(a).open_sync_times(path.clone());
+    // A new session (the partition ends every stream) confirms both times at `at`.
+    let confirm_at = |at: u64| {
+        set_clocks(at);
+        rig.net.set_reachable(pa, pb, false);
+        rig.net.set_reachable(pa, pb, true);
+        rig.node(a).sync_now();
+        wait_live_times(&rig, a, work, pb, both_at(at));
+    };
+
+    // Saved at 14:00.
+    confirm_at(two_pm);
+    sync_minute(&rig, a);
+    assert_eq!(rig.guard(a).saved_sync_times(work, pb), both_at(two_pm));
+
+    // The clock steps back to 12:00: the saved 14:00 and the live 14:00 are both ahead.
+    set_clocks(noon);
+    sync_minute(&rig, a);
+    assert_eq!(
+        rig.guard(a).saved_sync_times(work, pb),
+        Floor::default(),
+        "a time ahead of the clock is dropped"
+    );
+    assert_eq!(
+        health_store::load(&path, two_pm)
+            .expect("the file loads")
+            .get(work, pb),
+        Floor::default(),
+        "and the drop is saved"
+    );
+
+    // A fresh confirmation at 12:01.
+    let fresh = noon + 60_000;
+    confirm_at(fresh);
+    sync_minute(&rig, a);
+    assert_eq!(rig.guard(a).saved_sync_times(work, pb), both_at(fresh));
+    assert_eq!(
+        health_store::load(&path, fresh)
+            .expect("the file loads")
+            .get(work, pb),
+        both_at(fresh),
+        "the fresh time is saved"
     );
 }

@@ -2,10 +2,10 @@
 //!
 //! Order: refuse a build with core test features (R6) or the desktop's test seams (R183), the
 //! data directory, the single-instance
-//! lock (R20), the core, the window, the runtime, the transport, the `Node`, the controller and
-//! the bridge (with the menu bar icon), the relay poll, the start read of the device settings
-//! ("Keep running in the menu bar…" and the auto-lock minutes); then the event loop and the quit
-//! sequence (1C carry-forward).
+//! lock (R20), the core, the window, the runtime, the transport, the `Node`, the controller (with
+//! the saved sync times of `health.json`) and the bridge (with the menu bar icon), the relay
+//! poll, the start read of the device settings ("Keep running in the menu bar…" and the
+//! auto-lock minutes); then the event loop and the quit sequence (1C carry-forward).
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("p2pass-desktop is a macOS app (phase 1)");
@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use p2pass_desktop::bridge;
-use p2pass_desktop::controller::{AppController, OnlineCheck};
+use p2pass_desktop::controller::{AppController, OnlineCheck, SyncTimesSaver};
 use p2pass_desktop::core_api::{
     Clock, Core, CoreConfig, KdfParams, KeyStore, Node, TEST_FEATURES_ENABLED,
 };
@@ -101,10 +101,11 @@ fn run() -> Result<(), String> {
         let _rt = rt.tokio().enter();
         Node::start(core.clone(), Arc::clone(&transport))
     };
-    let ctl = Arc::new(Mutex::new(AppController::new(
-        node.clone(),
-        online_check(&transport),
-    )));
+    let mut controller = AppController::new(node.clone(), online_check(&transport));
+    // Sync details design §6: the saved sync times, from `health.json` (mode 0600).
+    controller.open_sync_times(data.join("health.json"));
+    let sync_times = controller.sync_times_saver();
+    let ctl = Arc::new(Mutex::new(controller));
     // Held until the event loop ends: it runs the idle check (R121).
     let _installed = bridge::install(&app, Arc::clone(&ctl), &rt);
     // R33: the relay check, 5 s once, then 2 s every 60 s; it ends at the runtime shutdown.
@@ -120,6 +121,7 @@ fn run() -> Result<(), String> {
         app: app.as_weak(),
         ctl: Arc::clone(&ctl),
         rt,
+        sync_times,
         node,
         transport,
     }))));
@@ -166,6 +168,8 @@ struct QuitParts {
     /// camera of a scan stops.
     ctl: Arc<Mutex<AppController<IrohTransport>>>,
     rt: Rt,
+    /// Sync details design §6: the last merge and save of the saved sync times.
+    sync_times: SyncTimesSaver<IrohTransport>,
     node: Node<IrohTransport>,
     transport: Arc<IrohTransport>,
 }
@@ -174,16 +178,18 @@ impl Quit {
     /// R92: first every join request goes (no answer is sent: core sends no `JoinConfirmClosed`
     /// at shutdown, and its shutdown rejects the joins). R56: then the clipboard (the copy p2pass
     /// put there, if it is still there: its 90 s timer stops with the runtime). R109: then the
-    /// camera of a scan. Then
-    /// `node.shutdown()`, then `transport.close()` (a drop without `close()` keeps the
-    /// connections about 60 s and iroh logs an error, 1C), at most 5 s together; then at most 1 s
-    /// for the runtime (`Rt::quit`, R23). The main thread waits on a std channel, so the bound
-    /// holds also when synchronous work blocks both async workers.
+    /// camera of a scan. Then the last merge and save of the saved sync times (sync details design
+    /// §6: a store read and a file write, on the blocking pool), `node.shutdown()`, then
+    /// `transport.close()` (a drop without `close()` keeps the connections about 60 s and iroh
+    /// logs an error, 1C), at most 5 s together; then at most 1 s for the runtime (`Rt::quit`,
+    /// R23). The main thread waits on a std channel, so the bound holds also when synchronous
+    /// work blocks both async workers.
     fn run(&self) {
         let Some(QuitParts {
             app,
             ctl,
             rt,
+            sync_times,
             node,
             transport,
         }) = self.0.take()
@@ -209,6 +215,9 @@ impl Quit {
         // `node` and `transport` move into the stop future: they drop on the runtime, when it
         // ends or when the shutdown drops it.
         let stop = async move {
+            // Before the node stops: its times are in memory only. A panic in the save is printed
+            // by tokio and does not stop the rest.
+            let _ = tokio::task::spawn_blocking(move || sync_times.merge_and_save()).await;
             node.shutdown().await;
             transport.close().await;
         };

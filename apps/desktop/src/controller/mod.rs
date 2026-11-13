@@ -59,6 +59,7 @@ mod join;
 mod lock;
 mod secret;
 mod settings;
+mod sync_details;
 mod vaults;
 mod window;
 
@@ -81,6 +82,7 @@ pub use settings::{
     AUTO_LOCK_DEFAULT, AutoLockChoice, GeneralState, GeneralVm, PasswordProblem, PasswordState,
     SettingsSection, SettingsSheet, SettingsVm, should_lock,
 };
+pub use sync_details::{SYNC_MINUTE, SyncTimesSaver, sync_time_text};
 pub use vaults::{
     Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Reads,
     RowKey, SidebarRow, SlowTimerProbe, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView,
@@ -271,6 +273,9 @@ pub struct AppController<T: Transport> {
     /// "Keep running in the menu bar when the window closes" (`window.rs`): the cache of the
     /// device setting. Not session state (R13).
     keep_running: window::KeepRunning,
+    /// Sync details design §6: the saved sync times (`health.json`), their minute tick and the
+    /// save at quit (`sync_details.rs`). Not session state: sync runs while locked.
+    sync_times: sync_details::SyncTimes,
     pub ui: UiState,
 }
 
@@ -727,6 +732,7 @@ impl<T: Transport> AppController<T> {
             touch_id_reads: 0,
             touch_id_ends: 0,
             keep_running: window::KeepRunning::default(),
+            sync_times: sync_details::SyncTimes::default(),
             ui: UiState::new(page),
         }
     }

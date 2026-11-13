@@ -30,8 +30,8 @@ use crate::controller::{
     FieldRow, FieldValueForm, FileTarget, FolderChoice, Followup, GeneralVm, GeneratorOptions,
     IDLE_CHECK, IdentityForm, InviteVm, JoinConfirmVm, JoinVm, KindForm,
     LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, NoticeVm, Page, PasskeyForm,
-    RowKey, SecretFieldForm, SettingsSection, SettingsVm, SidebarRow, SshKeyForm, TotpVm, unix_now,
-    unix_now_ms,
+    RowKey, SYNC_MINUTE, SecretFieldForm, SettingsSection, SettingsVm, SidebarRow, SshKeyForm,
+    TotpVm, unix_now, unix_now_ms,
 };
 use crate::core_api::{EntryId, JoinRequestId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
@@ -43,11 +43,13 @@ use crate::{
 
 type Ctl = AppController<IrohTransport>;
 
-/// What `install` starts that lives as long as the window: the 15 s idle check (R121). Keep it
-/// until the event loop ends; dropping it stops the check.
-#[must_use = "dropping it stops the idle check"]
+/// What `install` starts that lives as long as the window: the 15 s idle check (R121) and the
+/// minute tick of the saved sync times (sync details design §6). Keep it until the event loop
+/// ends; dropping it stops both.
+#[must_use = "dropping it stops the idle check and the minute tick"]
 pub struct Installed {
     _idle: slint::Timer,
+    _sync_minute: slint::Timer,
 }
 
 /// Connects `ctl` to `app`, on the UI thread before `app.run()`:
@@ -63,9 +65,11 @@ pub struct Installed {
 /// - Task 12: the first read of the Touch ID status, and the activation observer
 ///   (`on_app_activated`, R145), whose work is posted to the event loop;
 /// - the menu bar icon, the window's close button and the window that opens again on an
-///   activation while the close button has it hidden (`tray.rs`).
+///   activation while the close button has it hidden (`tray.rs`);
+/// - sync details design §6: the 60 s minute tick of the saved sync times
+///   (`sync_minute_tick`), on the UI thread; its merge and save run on the blocking pool.
 ///
-/// The pump, the hook, the callbacks, the timer and the observers hold weak references: the
+/// The pump, the hook, the callbacks, the timers and the observers hold weak references: the
 /// caller keeps `ctl` while the window runs, and the returned [`Installed`] too.
 pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
     let rt = rt.handle();
@@ -114,7 +118,21 @@ pub fn install(app: &AppWindow, ctl: Arc<Mutex<Ctl>>, rt: &Rt) -> Installed {
             }
         }
     });
-    Installed { _idle: idle }
+    // Sync details design §6: the minute tick of the saved sync times, for the app's life (also
+    // while locked: sync runs then too).
+    let sync_minute = slint::Timer::default();
+    sync_minute.start(slint::TimerMode::Repeated, SYNC_MINUTE, {
+        let ctl = Arc::downgrade(&ctl);
+        move || {
+            if let Some(ctl) = ctl.upgrade() {
+                AppController::sync_minute_tick(&ctl, &rt);
+            }
+        }
+    });
+    Installed {
+        _idle: idle,
+        _sync_minute: sync_minute,
+    }
 }
 
 /// The will-sleep observer's action (R122, R128, R135): `on_system_sleep` (⌘L), then a render.

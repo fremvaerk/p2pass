@@ -10,7 +10,8 @@
 //! form, the folder and move sheets, the confirmations and the invite sheet of the vault close.
 //! `Transport(Timeout)` (a session of the vault did not end; the call may already have cut its
 //! sessions or burned its invite) says so in a toast; `NotFound` reloads the vault list; `Locked`
-//! does nothing; any other error says it could not leave.
+//! does nothing; any other error says it could not leave. A successful leave also drops the
+//! vault's saved sync times (sync details design §6), in any session.
 //!
 //! Settings → Devices (R94, §8: read-only), a section of the Settings sheet (`settings.rs`). Per
 //! vault in sidebar order (`vault().list()`), its member devices
@@ -20,6 +21,7 @@
 //! it has none; this device has the label "This Mac". Names come from the other devices
 //! (untrusted text, plain and eliding in the window). A new session empties the sheet (R50).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::settings::SettingsSheet;
@@ -103,12 +105,26 @@ impl<T: Transport> AppController<T> {
             let label = c.vault_name(vault).unwrap_or_else(|| vault_label(""));
             (c.node.leave(vault), label)
         };
+        // Sync details design §6: a successful leave drops the vault's saved sync times. In
+        // `finish`, so in any session: `apply` runs only in the session the leave started in.
+        let left = Arc::new(AtomicBool::new(false));
+        let leave = {
+            let left = Arc::clone(&left);
+            async move {
+                let result = leave.await;
+                left.store(result.is_ok(), Ordering::SeqCst);
+                result
+            }
+        };
         Self::dispatch_finally(
             this,
             rt,
             leave,
             move |c| {
                 c.leaving.remove(&vault);
+                if left.load(Ordering::SeqCst) {
+                    c.forget_sync_times(vault);
+                }
                 Vec::new()
             },
             move |c, result| c.apply_leave(vault, &label, result),
