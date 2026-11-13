@@ -89,6 +89,19 @@ mod tests {
         let loaded = load(&path, NOW).unwrap();
         assert_eq!(loaded, floors);
         assert_eq!(loaded.get(v, a).peer_had_all_at, Some(90));
+        // A second save replaces the file.
+        let b = PeerId([4; 32]);
+        let mut more = loaded;
+        assert!(more.merge(
+            &[health(v, &[(a, Some(200), None), (b, Some(300), None)])],
+            NOW
+        ));
+        save(&mut more, &path).unwrap();
+        let again = load(&path, NOW).unwrap();
+        assert_eq!(again, more);
+        assert_eq!(again.get(v, a).received_all_at, Some(200));
+        assert_eq!(again.get(v, a).peer_had_all_at, Some(90));
+        assert_eq!(again.get(v, b).received_all_at, Some(300));
     }
 
     #[test]

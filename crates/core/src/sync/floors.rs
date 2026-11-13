@@ -235,8 +235,56 @@ mod tests {
         let loaded = HealthFloors::from_json(&f.to_json(), NOW).unwrap();
         assert_eq!(loaded, f);
         assert_eq!(loaded.get(V, A).peer_had_all_at, Some(90));
-        // A lower or missing time keeps the floor.
-        assert!(!f.merge(&[health(V, &[(A, Some(50), None)])], NOW));
+    }
+
+    #[test]
+    fn a_lower_or_missing_time_keeps_the_floor_and_a_higher_one_raises_it() {
+        let w = VaultId([2; 32]);
+        let mut f = HealthFloors::default();
+        assert!(f.merge(&[health(V, &[(A, Some(100), Some(90))])], NOW));
+        let both = |r, p| Floor {
+            received_all_at: Some(r),
+            peer_had_all_at: Some(p),
+        };
+        assert!(!f.merge(&[health(V, &[(A, Some(50), Some(40))])], NOW));
+        assert!(!f.merge(&[health(V, &[(A, None, None)])], NOW));
+        assert_eq!(f.get(V, A), both(100, 90));
+        // Each time on its own: only the higher one moves.
+        assert!(f.merge(&[health(V, &[(A, Some(50), Some(95))])], NOW));
+        assert_eq!(f.get(V, A), both(100, 95));
+        assert!(f.merge(
+            &[
+                health(V, &[(A, Some(200), None)]),
+                health(w, &[(A, Some(7), None), (B, Some(8), None)]),
+            ],
+            NOW
+        ));
+        assert_eq!(f.get(V, A), both(200, 95));
+        let loaded = HealthFloors::from_json(&f.to_json(), NOW).unwrap();
+        assert_eq!(loaded, f);
+        assert_eq!(loaded.get(w, A).received_all_at, Some(7));
+        assert_eq!(loaded.get(w, B).received_all_at, Some(8));
+    }
+
+    #[test]
+    fn a_merge_that_only_drops_a_time_ahead_marks_the_floors_unsaved() {
+        let ahead = NOW + 60 * MIN;
+        let json = format!(
+            r#"{{"floors":[{{"vault":"{}","peer":"{}","received_all_at":{}}}]}}"#,
+            V.to_hex(),
+            A.to_hex(),
+            ahead
+        );
+        // Saved while the clock was ahead, loaded with that clock.
+        let mut f = HealthFloors::from_json(json.as_bytes(), ahead).unwrap();
+        assert_eq!(f.get(V, A).received_all_at, Some(ahead));
+        f.mark_saved();
+        // The clock stepped back; nothing live to take.
+        assert!(f.merge(&[], NOW));
+        assert_eq!(f.get(V, A), Floor::default());
+        assert!(f.is_unsaved());
+        let loaded = HealthFloors::from_json(&f.to_json(), NOW).unwrap();
+        assert_eq!(loaded.get(V, A), Floor::default());
     }
 
     #[test]
