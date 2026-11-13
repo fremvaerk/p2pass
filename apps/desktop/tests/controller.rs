@@ -12244,3 +12244,73 @@ fn sync_details_is_disabled_while_leaving() {
     rig.settle_on(a, |c| !c.is_leaving(work), WAIT);
     assert!(rig.guard(a).sync_details_vm().is_none());
 }
+
+/// Design §5, §6 (fix round 1, J1): each line shows the higher of the saved time and the live
+/// time of its own field. C, a member that is offline (no live time), shows its two saved times,
+/// which differ: "it had all" its `peer_had_all_at`, "this Mac had all" its `received_all_at`. B
+/// syncs (both live times at the clock, `TEST_NOW_MS`): its saved `peer_had_all_at` is older
+/// than the live one, so the live time shows; its saved `received_all_at` is 2 min newer (not
+/// ahead of the clock by more than 5 min), so the saved time shows.
+#[test]
+fn sync_details_shows_the_saved_times() {
+    const HOUR_MS: u64 = 3_600_000;
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    let pb = b.peer_id();
+    let da = rig.add_core(a, dir_a);
+    let _db = rig.add_core(b, dir_b);
+    // The paired cores have manual clocks at `TEST_NOW_MS`.
+    let now = TEST_NOW_MS;
+    wait_live_times(&rig, da, vault, pb, both_at(now));
+    let pc = second_member(rig.core(da), vault).peer_id();
+    assert_eq!(
+        live_times(rig.node(da), vault, pc),
+        Floor::default(),
+        "C is offline"
+    );
+
+    let (c_had_all, c_has_all) = (now - 50 * HOUR_MS, now - 7 * MIN_MS);
+    let (b_had_all, b_has_all) = (now - HOUR_MS, now + 2 * MIN_MS);
+    let row = |peer: PeerId, received: u64, had: u64| {
+        format!(
+            r#"{{"vault":"{}","peer":"{}","received_all_at":{received},"peer_had_all_at":{had}}}"#,
+            vault.to_hex(),
+            peer.to_hex()
+        )
+    };
+    let file = format!(
+        r#"{{"floors":[{},{}]}}"#,
+        row(pc, c_has_all, c_had_all),
+        row(pb, b_has_all, b_had_all)
+    );
+    let path = rig.health_path(da);
+    health_store::write(&path, file.as_bytes()).expect("write the saved times");
+    rig.guard(da).open_sync_times(path);
+    assert_eq!(
+        rig.guard(da).saved_sync_times(vault, pc),
+        Floor {
+            received_all_at: Some(c_has_all),
+            peer_had_all_at: Some(c_had_all),
+        }
+    );
+
+    open_details(&rig, da, vault);
+    let text = |at: u64| sync_time_text(Some(at), now, local_offset_secs);
+    let mut rows = details(&rig, da).devices;
+    rows.sort_by(|x, y| x.name.cmp(&y.name));
+    let mut want = vec![
+        device_row(&short(pc), &text(c_had_all), &text(c_has_all)),
+        device_row("test device", &text(now), &text(b_has_all)),
+    ];
+    want.sort_by(|x, y| x.name.cmp(&y.name));
+    assert_eq!(rows, want);
+    // The four texts differ, so a swap of the two fields or a lost floor changes a line.
+    let texts = [text(c_had_all), text(c_has_all), text(now), text(b_has_all)];
+    for (i, t) in texts.iter().enumerate() {
+        assert!(!texts[i + 1..].contains(t), "{t} twice: {texts:?}");
+    }
+}
