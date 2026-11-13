@@ -37,14 +37,15 @@ pub struct Node<T: Transport> {
 /// How a [`Node`] runs its sessions (`Node::start_with`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NodeOptions {
-    /// Idle time (no frame in or out) before a session sends its version vector again (the
-    /// re-check; at least 1 s). Default 5 minutes, as on the desktop.
+    /// Time with no frame out and no `Records` frame in before a session sends its version
+    /// vector again (the re-check; at least 1 s). Default 5 minutes, as on the desktop.
     ///
-    /// An idle session sends a re-check vector only from the side whose timer fires first: a
-    /// frame in or out resets the timer, and the other side answers that vector with its own
-    /// only when it lacks records. So a device that needs the vectors of its peers (the
-    /// headless node: `received_all_at` and the restore proof of `sync_health`) uses a longer
-    /// interval than its peers.
+    /// Each side of an idle session sends its own re-check vectors: a `Members` or
+    /// `VersionVector` frame in does not reset the timer (design 2026-11-13 §3.1). So both
+    /// sides get a fresh vector of the other at least once per the other's interval, whatever
+    /// the two intervals are. The headless node's longer interval (6 minutes, ruling R8) is not
+    /// needed for that any more and stays harmless. A peer on an older build resets its timer
+    /// on every frame in: it sends a re-check only when its timer fires before this side's.
     pub recheck_after: Duration,
 }
 
@@ -1375,7 +1376,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn longer_recheck_side_receives_the_peers_vector_in_an_idle_session() {
+    async fn both_nodes_receive_vectors_in_an_idle_session() {
         let [da, db] = dirs();
         // `paired_cores`, with the handles of both manual clocks.
         let (a, _, clock_a) = core_in(da.path());
@@ -1405,30 +1406,35 @@ mod tests {
         let completion = (Some(TEST_NOW_MS), Some(TEST_NOW_MS));
         assert_eq!(times(&nb, pa), completion);
         assert_eq!(times(&na, pb), completion);
-        let mut mark = nb.observation_mark();
-        // Two idle cycles. A's timer (5 min) fires first: its re-check vector reaches B, which
-        // lacks nothing and answers nothing, and the frames reset B's timer (6 min) before it
-        // fires. So B gets A's vector on every cycle, and A gets none of B's.
+        let mut marks = [nb.observation_mark(), na.observation_mark()];
+        // Two idle cycles of 6 minutes and 30 s. A's timer (5 min) and B's (6 min) both fire
+        // in each cycle (A at 5 and 10 minutes, B at 6 and 12): a `Members` or `VersionVector`
+        // frame in does not reset a timer, so each side sends its own re-check vector. The
+        // other side lacks nothing and answers nothing, and records the vector.
+        let cycle_len = minutes(6) + Duration::from_secs(30);
         for cycle in 1..=2u64 {
-            let now = TEST_NOW_MS + cycle * 300_000;
+            let now = TEST_NOW_MS + cycle * cycle_len.as_millis() as u64;
             for clock in [&clock_a, &clock_b] {
                 clock.store(now, std::sync::atomic::Ordering::SeqCst);
             }
-            let idle = if cycle == 1 {
-                minutes(5) + Duration::from_secs(30)
-            } else {
-                minutes(5)
-            };
-            tokio::time::sleep(idle).await;
-            assert_eq!(times(&nb, pa), (Some(now), Some(now)), "cycle {cycle}");
-            let health = nb.sync_health().unwrap();
-            let last = health[0].members[0].last_vector.clone().unwrap();
-            assert_eq!(last.marks, na.own_vector(vault).unwrap().marks);
-            // A new observation each cycle: above the mark of the last one.
-            assert!(last.seq > mark, "cycle {cycle}: {last:?}");
-            mark = nb.observation_mark();
-            assert_eq!(mark, last.seq);
-            assert_eq!(times(&na, pb), completion, "cycle {cycle}: A fires first");
+            tokio::time::sleep(cycle_len).await;
+            // What B recorded of A, then what A recorded of B.
+            for (i, (node, other, peer)) in [(&nb, &na, pa), (&na, &nb, pb)].into_iter().enumerate()
+            {
+                let who = ["B of A", "A of B"][i];
+                assert_eq!(
+                    times(node, peer),
+                    (Some(now), Some(now)),
+                    "cycle {cycle}: {who}"
+                );
+                let health = node.sync_health().unwrap();
+                let last = health[0].members[0].last_vector.clone().unwrap();
+                assert_eq!(last.marks, other.own_vector(vault).unwrap().marks);
+                // A new observation each cycle: above the mark of the last one.
+                assert!(last.seq > marks[i], "cycle {cycle}: {who}: {last:?}");
+                marks[i] = node.observation_mark();
+                assert_eq!(marks[i], last.seq);
+            }
         }
         assert_eq!(
             (

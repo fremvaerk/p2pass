@@ -119,8 +119,9 @@ impl ProbeLog {
     }
 }
 
-/// The node's re-check interval: longer than the desktop's 5 minutes, so the desktop's
-/// re-check vectors reach the node (`NodeOptions::recheck_after`, ruling R8).
+/// The node's re-check interval: longer than the desktop's 5 minutes (ruling R8). Both sides
+/// of an idle session send their own re-checks (`NodeOptions::recheck_after`); the longer
+/// interval still makes the re-check vectors of a desktop on an older build reach the node.
 pub const NODE_RECHECK: Duration = Duration::from_secs(6 * 60);
 /// How long the node and the transport get to stop.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
@@ -1097,9 +1098,12 @@ mod tests {
     /// A wall time far from the small test times.
     const NOW: u64 = 1_000_000_000_000;
 
-    // F7 (ruling R8): the node's re-check interval must stay longer than the desktop's, or
-    // the node's vector fires first in an idle session and the desktop's never arrives (no
-    // `received_all_at` refresh, no restore proof).
+    // F7 (ruling R8): the node's re-check interval stays longer than the desktop's. Since
+    // 2026-11-13 each side of an idle session sends its own re-checks (design 2026-11-13
+    // §3.1), so the desktop's vectors reach the node without it: the order is not needed for
+    // fresh times any more. It stays for a desktop on an older build, which resets its timer
+    // on every frame in: there the desktop's timer must fire first, or its vector never comes
+    // (no `received_all_at` refresh, no restore proof).
     #[test]
     fn the_node_rechecks_later_than_the_desktop() {
         assert!(NODE_RECHECK > NodeOptions::default().recheck_after);

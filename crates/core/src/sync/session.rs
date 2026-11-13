@@ -18,7 +18,14 @@
 //!    A change of the vault's member set on this device (`Core::member_changes`: a join
 //!    admitted here, or new members from another session) sends `Members` again, so the peer
 //!    knows a new member before its records or its `Hello` come.
-//! 8. After `recheck_after` with no frame in or out, `VersionVector` again.
+//! 8. After `recheck_after` with no frame out and no `Records` frame in, `VersionVector`
+//!    again. A `Members` or `VersionVector` frame in does not reset the timer, so each side
+//!    of an idle session sends its own re-checks, also while the peer sends its own (before
+//!    2026-11-13 any frame in reset it, and only the side whose timer fired first sent). A
+//!    `Records` frame in does: data flows, and a re-check during a long transfer would make
+//!    the sender backfill again what it sent meanwhile. A frame counts once it is fully read,
+//!    so on a link where one frame takes longer than `recheck_after` (below about 0.9 KB/s) a
+//!    re-check can still come during a transfer, and some records go twice.
 //!
 //! Members first. Every re-check `VersionVector` (step 8, and the one sent when the
 //! local-write channel lagged) follows a `Members` frame, and so does the answer to a re-check
@@ -125,8 +132,13 @@ pub(crate) enum Observation {
 pub(crate) struct SessionOpts {
     /// Send the checkpoint to a fresh peer (step 3; optional for the sender, §5 amended).
     pub send_checkpoint: bool,
-    /// Idle time before the vector is sent again (step 8). At least one second is used.
+    /// Time with no frame out and no `Records` frame in before the vector is sent again
+    /// (step 8). At least one second is used.
     pub recheck_after: Duration,
+    /// Test seam: every frame in resets the re-check timer, as before 2026-11-13 (a peer on
+    /// an older build). Default `false`.
+    #[cfg(test)]
+    pub(crate) inbound_resets_recheck: bool,
 }
 
 impl Default for SessionOpts {
@@ -134,7 +146,20 @@ impl Default for SessionOpts {
         SessionOpts {
             send_checkpoint: true,
             recheck_after: RECHECK_AFTER,
+            #[cfg(test)]
+            inbound_resets_recheck: false,
         }
+    }
+}
+
+impl SessionOpts {
+    /// Whether the frame `msg` of the peer resets the re-check timer (step 8): a `Records`
+    /// frame does (data flows, no re-check is due), any other frame does not.
+    fn resets_recheck(&self, msg: &Msg) -> bool {
+        let records = matches!(msg, Msg::Records { .. });
+        #[cfg(test)]
+        let records = records || self.inbound_resets_recheck;
+        records
     }
 }
 
@@ -477,7 +502,9 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
                 frame = frames.next() => match frame {
                     Some(Ok(msg)) => {
                         self.last_in = Instant::now();
-                        self.touch();
+                        if self.opts.resets_recheck(&msg) {
+                            self.touch();
+                        }
                         self.on_frame(msg)
                     }
                     Some(Err(e)) => Err(e),
@@ -953,7 +980,8 @@ impl<F: FnOnce() + Send, O: Fn(Observation) + Send + Sync> Session<'_, F, O> {
         self.touch();
     }
 
-    /// A frame went in or out: step 8 waits `recheck_after` from now.
+    /// A frame went out, or a `Records` frame came in (`SessionOpts::resets_recheck`): step 8
+    /// waits `recheck_after` from now.
     fn touch(&mut self) {
         self.recheck_at = Instant::now() + self.opts.recheck_after.max(MIN_RECHECK);
     }
@@ -1139,6 +1167,8 @@ mod tests {
         closed: bool,
         drop_frames: usize,
         dropped: usize,
+        /// The time each frame of this end waits before it goes to the peer (`slow_down`).
+        delay: Duration,
         written: Vec<Msg>,
         wakers: Vec<Waker>,
     }
@@ -1166,6 +1196,13 @@ mod tests {
             self.state().dropped
         }
 
+        /// A slow link: from now on each frame this end writes waits `delay` before it goes to
+        /// the peer, so the peer gets one frame per `delay`. The frame counts as written
+        /// (`written`) when the wait starts.
+        fn slow_down(&self, delay: Duration) {
+            self.state().delay = delay;
+        }
+
         fn written(&self) -> Vec<Msg> {
             self.state().written.clone()
         }
@@ -1190,6 +1227,8 @@ mod tests {
         tap: Arc<Tap>,
         pending: Vec<u8>,
         outgoing: Vec<u8>,
+        /// The wait of the frame in `outgoing` (`Tap::slow_down`), until it is written.
+        wait: Option<Pin<Box<tokio::time::Sleep>>>,
     }
 
     impl TapStream {
@@ -1243,6 +1282,13 @@ mod tests {
             let this = self.get_mut();
             this.tap.gate(cx)?;
             this.take_frames();
+            let delay = this.tap.state().delay;
+            if !this.outgoing.is_empty() && !delay.is_zero() {
+                let wait = this
+                    .wait
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+                ready!(wait.as_mut().poll(cx));
+            }
             while !this.outgoing.is_empty() {
                 let n = ready!(Pin::new(&mut this.inner).poll_write(cx, &this.outgoing))?;
                 if n == 0 {
@@ -1250,6 +1296,7 @@ mod tests {
                 }
                 this.outgoing.drain(..n);
             }
+            this.wait = None;
             Pin::new(&mut this.inner).poll_flush(cx)
         }
 
@@ -1359,6 +1406,7 @@ mod tests {
             tap: tap.clone(),
             pending: Vec::new(),
             outgoing: Vec::new(),
+            wait: None,
         });
         let core = core.clone();
         let task = tokio::spawn(async move {
@@ -2076,8 +2124,16 @@ mod tests {
         assert!(oa.unwrap().complete && ob.unwrap().complete);
     }
 
+    /// The `VersionVector` frames `tap` wrote after its `Done`.
+    fn vectors_after_done(tap: &Tap) -> usize {
+        kinds_after_done(tap)
+            .iter()
+            .filter(|k| **k == "VersionVector")
+            .count()
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn equal_recheck_intervals_give_no_vector_to_the_side_that_fires_first() {
+    async fn both_sides_receive_a_vector_in_an_idle_session() {
         let [da, db] = dirs();
         let (a, b, vault) = paired_cores(da.path(), db.path());
         let net = MemNetwork::new();
@@ -2085,32 +2141,216 @@ mod tests {
         let pair = start(&net, &a, &b, Setup::default()).await;
         let [obs_a, obs_b] = pair.observed();
         pair.completed().await;
-        // B's push one minute later is lost: B's timer counts from it, A's from the
-        // completion, so A's fires first (as on a network, where the side that sent the last
-        // frame fires first: the receiver saw that frame later).
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // B's frame 10 s later is lost: B's timer counts from it, A's from the completion, so
+        // A's fires first (as on a network, where the side that sent the last frame fires
+        // first: the receiver saw that frame later). The frame holds the member records after
+        // B added a member; B's re-check carries them to A.
+        tokio::time::sleep(Duration::from_secs(10)).await;
         let [_, tap_b] = pair.taps();
         tap_b.drop_next_frame();
-        let id = b.entry().save(vault, &login("on b")).unwrap();
-        wait_until("B pushed", || tap_b.dropped() == 1).await;
-        let held_a = marks(&a, vault);
-        let (seen_a, seen_b) = (obs_a.all().len(), obs_b.all().len());
+        add_member(&b, vault, &identity_n(7), &b);
+        wait_until("B sent its member records", || tap_b.dropped() == 1).await;
 
-        // At 5 minutes A sends its vector. B lacks nothing of it: B backfills its push and
-        // sends no vector, and A's frames reset B's timer before it fires (at 6 minutes).
-        tokio::time::sleep(Duration::from_secs(5 * 60 + 30)).await;
-        assert!(a.entry().get(vault, id).is_ok(), "B backfilled its push");
-        assert_eq!(
-            obs_b.all()[seen_b..],
-            [Observation::PeerVector(held_a), Observation::ReceivedAll]
-        );
-        assert!(
-            obs_a.all()[seen_a..].is_empty(),
-            "A fired first and got no vector of B: {:?}",
-            obs_a.all()
-        );
+        // In each cycle both sides send their vector, and the other side lacks nothing and
+        // answers nothing. A `Members` or `VersionVector` frame in does not reset the timer,
+        // so the side that fires second still fires.
+        for cycle in 1..=2 {
+            let (seen_a, seen_b) = (obs_a.all().len(), obs_b.all().len());
+            tokio::time::sleep(RECHECK_AFTER + Duration::from_secs(30)).await;
+            let (held_a, held_b) = (marks(&a, vault), marks(&b, vault));
+            assert!(
+                obs_a.all()[seen_a..].contains(&Observation::PeerVector(held_b)),
+                "cycle {cycle}: A got no vector of B: {:?}",
+                obs_a.all()
+            );
+            assert!(
+                obs_b.all()[seen_b..].contains(&Observation::PeerVector(held_a)),
+                "cycle {cycle}: B got no vector of A: {:?}",
+                obs_b.all()
+            );
+        }
         let [oa, ob] = pair.close().await;
         assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn different_intervals_give_vectors_to_both_sides() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // A re-checks after 5 idle minutes (the desktop), B after 6 (the backup node).
+        let setup = Setup {
+            b: SessionOpts {
+                recheck_after: Duration::from_secs(6 * 60),
+                ..SessionOpts::default()
+            },
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, setup).await;
+        let [obs_a, obs_b] = pair.observed();
+        pair.completed().await;
+        let (held_a, held_b) = (marks(&a, vault), marks(&b, vault));
+        // A fires at 5, 10 and 15 minutes, B at 6, 12 and 18. Each 6-minute cycle holds a fire
+        // of each side (the first cycle is 30 s longer, so no fire falls on a cycle's end).
+        for cycle in 1..=3 {
+            let (seen_a, seen_b) = (obs_a.all().len(), obs_b.all().len());
+            let idle = if cycle == 1 {
+                Duration::from_secs(6 * 60 + 30)
+            } else {
+                Duration::from_secs(6 * 60)
+            };
+            tokio::time::sleep(idle).await;
+            assert!(
+                obs_a.all()[seen_a..].contains(&Observation::PeerVector(held_b.clone())),
+                "cycle {cycle}: A got no vector of B: {:?}",
+                obs_a.all()
+            );
+            assert!(
+                obs_b.all()[seen_b..].contains(&Observation::PeerVector(held_a.clone())),
+                "cycle {cycle}: B got no vector of A: {:?}",
+                obs_b.all()
+            );
+        }
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn crossed_rechecks_do_not_loop() {
+        let [da, db] = dirs();
+        let (a, b, _vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // Equal intervals: both timers fire at the same instants, so the re-checks cross.
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        pair.completed().await;
+        tokio::time::sleep(Duration::from_secs(30 * 60)).await;
+        let [tap_a, tap_b] = pair.taps();
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        // Each side sent its own re-checks, at most one per interval. A crossed re-check names
+        // nothing that the other side lacks or holds more of: no answer, no backfill.
+        for tap in [&tap_a, &tap_b] {
+            let after = kinds_after_done(tap);
+            let vectors = vectors_after_done(tap);
+            assert!((1..=30 / 5 + 1).contains(&vectors), "{after:?}");
+            assert!(!after.contains(&"Records"), "{after:?}");
+            assert_members_lead(&after);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inbound_records_delay_the_recheck() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // Both sides re-check after 5 idle minutes (the default).
+        let pair = start(&net, &a, &b, Setup::default()).await;
+        pair.completed().await;
+        let [tap_a, _] = pair.taps();
+        // B pushes one record every 4 minutes for 20 minutes. Each `Records` frame in resets
+        // A's timer before it fires: data flows, no re-check is due.
+        for i in 1..=5 {
+            tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+            let id = b.entry().save(vault, &login(&format!("push {i}"))).unwrap();
+            wait_until("A has the push", || a.entry().get(vault, id).is_ok()).await;
+        }
+        assert_eq!(vectors_after_done(&tap_a), 0, "{:?}", kinds(&tap_a));
+        // 5 minutes after the last push, A sends its re-check.
+        tokio::time::sleep(RECHECK_AFTER + Duration::from_secs(30)).await;
+        assert_eq!(vectors_after_done(&tap_a), 1, "{:?}", kinds(&tap_a));
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_transfer_sends_no_record_twice() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        let me = a.peer_id();
+        // About 720 KiB of records: a backfill of them is three `Records` frames.
+        for _ in 0..12 {
+            a.entry()
+                .save(vault, &padded_entry(EntryId::random(), 60_000))
+                .unwrap();
+        }
+        // A backfills (no checkpoint) and does not re-check during the test; B re-checks after
+        // 5 idle minutes.
+        let setup = Setup {
+            a: SessionOpts {
+                send_checkpoint: false,
+                recheck_after: Duration::from_secs(3_600),
+                ..SessionOpts::default()
+            },
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, setup).await;
+        // The sessions have not run yet: the test has not yielded since `start` spawned them.
+        // Each frame of A reaches B 2 minutes after the one before: `Members` at 2, the vector
+        // at 4, the `Records` frames at 6, 8 and 10, `Done` at 12 minutes. B sends its `Done`
+        // at 4 and then nothing for 6 minutes, more than its interval.
+        let [tap_a, tap_b] = pair.taps();
+        tap_a.slow_down(Duration::from_secs(2 * 60));
+        tokio::time::sleep(Duration::from_secs(13 * 60)).await;
+        assert_eq!(mark(&b, vault, me), 13, "the transfer is over");
+        // Each `Records` frame reset B's timer: no re-check during the transfer.
+        assert_eq!(vectors_after_done(&tap_b), 0, "{:?}", kinds(&tap_b));
+        // B re-checks after the transfer (at 15 and 20 minutes); its vectors name every
+        // record, so A answers nothing.
+        tokio::time::sleep(2 * RECHECK_AFTER).await;
+        assert!(vectors_after_done(&tap_b) >= 1, "{:?}", kinds(&tap_b));
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        let mut sent: BTreeMap<(PeerId, u64), usize> = BTreeMap::new();
+        for (_, frame) in records_frames(&tap_a) {
+            for id in frame {
+                *sent.entry(id).or_default() += 1;
+            }
+        }
+        assert_eq!(sent.len(), 12);
+        assert!(
+            sent.values().all(|n| *n == 1),
+            "a record went twice: {sent:?}"
+        );
+        assert_eq!(state(&a), state(&b));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_rule_peer_still_syncs() {
+        let [da, db] = dirs();
+        let (a, b, vault) = paired_cores(da.path(), db.path());
+        let net = MemNetwork::new();
+        // B runs the rule of an older build (every frame in resets its timer) with the
+        // 6-minute interval of the backup node; A re-checks after 5 minutes.
+        let setup = Setup {
+            b: SessionOpts {
+                recheck_after: Duration::from_secs(6 * 60),
+                inbound_resets_recheck: true,
+                ..SessionOpts::default()
+            },
+            ..Setup::default()
+        };
+        let pair = start(&net, &a, &b, setup).await;
+        pair.completed().await;
+        let [tap_a, tap_b] = pair.taps();
+        tap_a.drop_next_frame(); // the next frame A writes is the push: it is lost
+        let id = a.entry().save(vault, &login("lost")).unwrap();
+        wait_until("A pushed", || tap_a.dropped() == 1).await;
+
+        // A's re-check at 5 minutes names the push: B asks with its own vector, and A
+        // backfills the push.
+        tokio::time::sleep(RECHECK_AFTER + Duration::from_secs(30)).await;
+        assert!(b.entry().get(vault, id).is_ok(), "A backfilled the push");
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(marks(&a, vault), marks(&b, vault));
+        // Two more idle cycles: A's re-checks reset B's timer each time, so B sends none of its
+        // own. Its one vector after `Done` is the answer to A's first re-check.
+        tokio::time::sleep(2 * RECHECK_AFTER).await;
+        let [oa, ob] = pair.close().await;
+        assert!(oa.unwrap().complete && ob.unwrap().complete);
+        assert_eq!(vectors_after_done(&tap_a), 3, "{:?}", kinds(&tap_a));
+        assert_eq!(vectors_after_done(&tap_b), 1, "{:?}", kinds(&tap_b));
     }
 
     #[tokio::test(start_paused = true)]

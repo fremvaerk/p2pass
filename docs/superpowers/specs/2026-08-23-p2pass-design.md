@@ -614,6 +614,24 @@ before that first sync can still collide; fork detection catches them.
    desktop's interval reached the node's, the node's vector would fire first,
    and the node's restore proof and its `received_all_at` refresh would stop
    (fail safe: "not synced yet", a `status` alarm after `--max-age`).
+   Amended 2026-11-13 (sync details design §3.1): the timer resets on each
+   frame out and on each `Records` frame in. An inbound `Members` or
+   `VersionVector` frame no longer resets it, so each side of an idle session
+   sends its own re-check vector, also while the other side sends its own. The
+   reason: with the rule of 2026-11-11 the desktop (5 minutes) always fired
+   first, and it never got a fresh vector of the node in a long idle session.
+   An inbound `Records` frame still resets the timer: during a long transfer
+   the receiver sends nothing, and a re-check then would make the sender keep
+   the old vector until its queue is empty and backfill again what it sent
+   meanwhile. Limit: a frame counts only when it is fully read, so on a link
+   where one frame (up to 256 KiB) takes longer than one interval (below about
+   0.9 KB/s) a re-check can still come during a transfer, and some records go
+   two times; the design accepts this. The answer to a re-check does not
+   change, so two re-checks that cross each get at most a backfill and one own
+   vector, and no loop starts. The node keeps 6 minutes (R8): not needed for fresh
+   vectors any more, and a desktop on an older build (old rule) still gets its
+   vector to the node. Fresh vectors on the desktop need the new build on both
+   sides.
    **Sync-health observations** (amended 2026-11-11, ADR 0026): each session
    reports what it proves of its peer: the peer's first or re-check
    `VersionVector` (never a `Done` vector, which names what the sender expects
