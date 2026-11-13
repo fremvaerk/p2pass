@@ -13,6 +13,7 @@ pub mod idle;
 pub mod sleep;
 pub mod status_item;
 pub mod terminate;
+pub mod window;
 
 pub use device_name::device_name;
 

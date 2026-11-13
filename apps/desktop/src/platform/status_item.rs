@@ -16,10 +16,15 @@
 //! and highlights the menu as it does for every menu bar item (the system look), with no position
 //! to compute. A click on the icon and its menu does not activate the app.
 //!
+//! The display of the click: a left click, "Open main window" and "Unlock" read it at once, before
+//! the action goes to the event loop (`platform::window::click_display`: the screen of the button's
+//! window, else the screen under the mouse), and give it to the `open` closure, so that the window
+//! can open on the display that the user works on.
+//!
 //! As the rest of `platform`, it knows nothing about the controller: it takes the closures of the
-//! three actions and has a setter for the Lock/Unlock item. AppKit, so main thread only. The
-//! caller keeps the [`StatusItem`] until the process ends: the button and the menu items hold
-//! their target weakly.
+//! three actions (`open` with the display of the click) and has a setter for the Lock/Unlock item.
+//! AppKit, so main thread only. The caller keeps the [`StatusItem`] until the process ends: the
+//! button and the menu items hold their target weakly.
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -29,6 +34,8 @@ use objc2_app_kit::{
     NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSObject, NSString};
+
+use super::window::{Display, click_display};
 
 /// The SF Symbol of the icon, and its accessible description.
 const SYMBOL: &str = "key.fill";
@@ -60,7 +67,7 @@ pub fn is_menu_click(kind: NSEventType, modifiers: NSEventModifierFlags) -> bool
 struct Actions {
     item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
-    open: Box<dyn Fn()>,
+    open: Box<dyn Fn(Option<Display>)>,
     lock: Box<dyn Fn()>,
     quit: Box<dyn Fn()>,
 }
@@ -95,7 +102,7 @@ define_class!(
                 .currentEvent()
                 .is_some_and(|e| is_menu_click(e.r#type(), e.modifierFlags()));
             if !menu_click {
-                (actions.open)();
+                (actions.open)(self.click_display());
                 return;
             }
             // Detached again by `menuDidClose:`.
@@ -109,7 +116,7 @@ define_class!(
         /// "Open main window" and "Unlock".
         #[unsafe(method(p2passOpenMainWindow:))]
         fn open_main_window(&self, _sender: Option<&AnyObject>) {
-            (self.ivars().open)();
+            (self.ivars().open)(self.click_display());
         }
 
         /// "Lock".
@@ -132,6 +139,18 @@ impl Target {
         // SAFETY: `NSObject`'s designated initializer.
         unsafe { msg_send![super(this), init] }
     }
+
+    /// The display of the click now (module docs): the screen of the button's window, else the
+    /// screen under the mouse.
+    fn click_display(&self) -> Option<Display> {
+        let mtm = self.mtm();
+        let button_window = self
+            .ivars()
+            .item
+            .button(mtm)
+            .and_then(|button| button.window());
+        click_display(mtm, button_window.as_deref())
+    }
 }
 
 /// The icon in the menu bar, its menu and their target.
@@ -143,11 +162,12 @@ pub struct StatusItem {
 }
 
 impl StatusItem {
-    /// Puts the icon into the menu bar. `open`: a left click, "Open main window" and "Unlock";
-    /// `lock`: "Lock"; `quit`: "Quit". The menu starts with neither Lock nor Unlock.
+    /// Puts the icon into the menu bar. `open`: a left click, "Open main window" and "Unlock",
+    /// with the display of the click (`None` when it is not known); `lock`: "Lock"; `quit`: "Quit".
+    /// The menu starts with neither Lock nor Unlock.
     pub fn new(
         mtm: MainThreadMarker,
-        open: impl Fn() + 'static,
+        open: impl Fn(Option<Display>) + 'static,
         lock: impl Fn() + 'static,
         quit: impl Fn() + 'static,
     ) -> StatusItem {

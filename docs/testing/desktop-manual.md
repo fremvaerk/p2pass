@@ -337,9 +337,10 @@ Pass: steps 1 to 9 as described.
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
 
-## M1–M19 — the menu bar icon and the close button (to run by hand)
+## M1–M20 — the menu bar icon and the close button (to run by hand)
 
-Added with the menu bar icon (2026-11-07), corrected in its fix rounds 1 to 4. Not run yet: the
+Added with the menu bar icon (2026-11-07), corrected in its fix rounds 1 to 4; M20 added on
+2026-11-13 (the window opens on the active Space and on the clicked display). Not run yet: the
 implementer does not launch the app.
 
 What it checks: the automated tests cover the setting (core), the controller's cache, its start
@@ -350,10 +351,14 @@ on-time limit, a missed interval with its observation record, an event lag, the 
 modal panel and its re-seed after it), the bridge's check before a panel and at the activation of
 a shown window (its own handlers, with no real panel), the idle check before an explicit show, the
 click decision (`platform::status_item::is_menu_click`), the hide state of the window (a late
-activation does not reopen it), the App Nap activity's begin and end, and the will-become-active
-observer (a notification posted in the test process). They cannot see the status item, the clicks, the menu,
-the Dock icon (the activation policy), the activation of the app, the close button, App Nap, the
-camera light or a crash at quit.
+activation does not reopen it), the App Nap activity's begin and end, the will-become-active
+observer (a notification posted in the test process), and the place of the window
+(`platform::window`: the centered origin on the clicked display's visible frame, the top-left
+corner for a larger window, displays with negative coordinates, the screen under the mouse, the
+display that a window is on, no move on the same display, and `MoveToActiveSpace` added to the
+other flags). They cannot see the status item, the clicks, the menu, the Dock icon (the activation
+policy), the activation of the app, the close button, App Nap, the camera light, a crash at quit,
+the real displays and Spaces, or whether macOS moves the window and does not switch Spaces.
 
 Caution: the app uses its real data directory, as in D8a; use a throwaway master password. Use the
 signed bundle of "Before the run".
@@ -478,8 +483,42 @@ the same entry, and no "p2pass quit unexpectedly" dialog showed.
     too), then keep working in p2pass (move the mouse, select items) for 30 seconds. Pass: p2pass
     stays unlocked. Set **Lock after** to **15 minutes** and press Escape (state A).
 
-Pass: M1 to M16 and M19 as described (M5's onboarding part may be "not run"); M17 and M18 are
-records.
+20. **The active Space and the clicked display.** Start: A, on a Mac with two displays (display 1
+    and display 2), with **Displays have separate Spaces** on (System Settings → Desktop & Dock →
+    Mission Control; on is the default) and two Spaces on display 1 (Mission Control: **+** at the
+    top). Each part starts with the window not in full screen. The menu bar (with the icon) shows on
+    each display.
+    - (a) **The other display.** Move the window to display 1, then click another app's window on
+      display 2. Click the icon in the menu bar of display 2 with the left button. Pass: the window
+      comes to the front on display 2, centered in it (below its menu bar, above its Dock), with
+      the same size. Then the same with the window hidden: move the window back to display 1,
+      click the close button (state B), and click the icon on display 2. Pass: the window shows
+      centered on display 2.
+    - (b) **The other Space.** Move the window to display 1, Space 1. Go to Space 2 of display 1
+      (Control-Right Arrow or Mission Control) and click another app's window there. Click the
+      icon on display 1 with the left button. Pass: the window shows on Space 2, and macOS stays
+      on Space 2 (no slide to Space 1). Go to Space 1: the window is no longer there. Then the same
+      with the window hidden: close the window on Space 1 (state B), go to Space 2, and click the
+      icon. Pass: the window shows on Space 2, and macOS does not switch Spaces.
+    - (c) **The same display.** Move the window to the top-left area of display 2 and note its
+      place. Click another app's window on display 2, then click the icon on display 2. Pass: the
+      window comes to the front at the same place (it does not move to the center). Click the close
+      button (state B) and click the icon on display 2 again: the window shows at the same place.
+    - (d) **"Open main window" and "Unlock".** Move the window to display 1. Click the icon on
+      display 2 with the right button and choose **Open main window**. Pass: as in (a), the window
+      comes to the front centered on display 2. Then lock (⌘L), move the window to display 1, and
+      choose **Unlock** in the icon's menu on display 2: the window shows the lock screen,
+      centered on display 2.
+    - (e) **The other shows keep the place.** Move the window to display 1 and close it (state B).
+      With the mouse on display 2, open p2pass from Finder (a second start). Pass: the window
+      shows on display 1, at its place (only a show from the icon moves it). Record what happens
+      when the window was on another Space of display 1 (rule: it comes to the active Space).
+    - (f) **Minimized.** Move the window to display 1 and minimize it (yellow button). Click the
+      icon on display 2. Pass: the window comes back from the Dock and shows centered on display 2.
+      Record whether it shows at its old place for a moment first.
+
+Pass: M1 to M16, M19 and M20 (a) to (d) and (f) as described (M5's onboarding part may be "not
+run"); M17, M18 and M20 (e)'s Space record are records.
 
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|

@@ -1,6 +1,7 @@
 //! The menu bar icon and the window's close button ("Keep running in the menu bar when the window
-//! closes"): the glue between `platform::status_item`, `platform::dock`, `platform::activity` and
-//! the controller (`controller/window.rs`). Main thread only: its state is thread-local.
+//! closes"): the glue between `platform::status_item`, `platform::dock`, `platform::activity`,
+//! `platform::window` and the controller (`controller/window.rs`). Main thread only: its state is
+//! thread-local.
 //!
 //! - The close button ([`install_close_handler`]) reads the controller's cache (`close_action`,
 //!   under the guard, which is dropped before a quit starts: `Quit::run` takes it). Hide: a new
@@ -33,6 +34,16 @@
 //! - Every explicit show ([`request_show`]) runs the idle check first (`check_idle_then`, the
 //!   timer's check), and shows the window only when the check has ended: a lock that is due (late
 //!   checks, App Nap) comes before the window shows vault content.
+//! - The place of the window (`platform::window`). The window has `MoveToActiveSpace` (set on the
+//!   first turn of the event loop and again at each show, when the `NSWindow` exists): when it
+//!   comes to the front, it comes to the active Space, and macOS does not switch Spaces. That is
+//!   true for every show and activation. Each show also orders it to the front itself
+//!   (`order_front`), as Slint's show does nothing for a window that is shown already (on another
+//!   Space). Only a show from the icon (a left click, "Open main window", "Unlock") moves the
+//!   window: to the center of the display of the click (the display is read at the click), when
+//!   the window is on another display; a window on that display stays where it is, and a minimized
+//!   window comes back first. The other shows (an activation, a second start, the join attention,
+//!   the end of a Touch ID prompt) keep its place.
 //! - `render` pushes the Lock/Unlock item ([`push_lock_item`]), only when it changes, and with it
 //!   the App Nap activity: held while the icon's menu has "Lock" (unlocked), ended on a lock and at
 //!   quit ([`end_activity`]).
@@ -50,6 +61,7 @@ use crate::core_api::Transport;
 use crate::platform::activity::Activity;
 use crate::platform::dock;
 use crate::platform::status_item::{LockItem, StatusItem};
+use crate::platform::window::{self, Display};
 use crate::runtime::RtHandle;
 
 /// Why the App Nap activity runs (Activity Monitor and `pmset -g assertions` show it).
@@ -170,13 +182,17 @@ pub(super) fn install_status_item(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &R
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
+        // `MoveToActiveSpace` from the start, if Slint has made the `NSWindow` by now (it makes it
+        // when the event loop starts); `show_window` sets it too.
+        window::follow_active_space();
         let open = {
             let link = link.clone();
-            move || {
+            // `display`: the display of the click, read at the click.
+            move |display: Option<Display>| {
                 let link = link.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let (Some(app), Some(ctl)) = (link.app.upgrade(), link.ctl.upgrade()) {
-                        request_show(&app, &ctl);
+                        request_show(&app, &ctl, display);
                     }
                 });
             }
@@ -196,28 +212,39 @@ pub(super) fn install_status_item(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &R
 }
 
 /// An explicit show of the window: the idle check first (`check_idle_then`: a due lock runs at
-/// once), then a render and [`show_window`].
-fn request_show<T: Transport + 'static>(app: &AppWindow, ctl: &Arc<Mutex<AppController<T>>>) {
+/// once), then a render and [`show_window`]. `display`: the display of a click on the icon (the
+/// window moves there); `None` for the other shows (it keeps its place).
+fn request_show<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+    display: Option<Display>,
+) {
     let idle_secs = crate::platform::idle::system_idle_secs();
     AppController::check_idle_then(ctl, idle_secs, || {
         render(app, &AppController::guard(ctl));
-        show_window(app);
+        show_window(app, display);
     });
 }
 
-/// Opens the window and brings it to the front: the Dock icon, the app unhidden, the window (also
-/// out of the Dock when it was minimized), then the activation.
-fn show_window(app: &AppWindow) {
+/// Opens the window and brings it to the front: the Dock icon, the app unhidden, the window on the
+/// active Space (also out of the Dock when it was minimized), for a show from the icon on the
+/// display of the click (`display`, module docs), then the activation.
+fn show_window(app: &AppWindow, display: Option<Display>) {
     with_hide(HideState::show);
     dock::enter_dock();
     dock::unhide();
-    let window = app.window();
-    if window.is_minimized() {
-        window.set_minimized(false);
+    window::follow_active_space();
+    let slint_window = app.window();
+    if slint_window.is_minimized() {
+        slint_window.set_minimized(false);
     }
-    if let Err(e) = window.show() {
+    if let Some(display) = display {
+        window::move_to_display(display);
+    }
+    if let Err(e) = slint_window.show() {
         eprintln!("p2pass-desktop: could not show the window: {e}");
     }
+    window::order_front();
     dock::activate();
 }
 
@@ -237,7 +264,8 @@ pub(super) fn show_if_hidden<T: Transport + 'static>(
 ) -> bool {
     let show = ticket.is_some_and(|ticket| HIDE.get().still_hidden(ticket));
     if show {
-        request_show(app, ctl);
+        // Not from the icon: the window keeps its place.
+        request_show(app, ctl, None);
     }
     show
 }
