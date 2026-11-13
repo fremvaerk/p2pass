@@ -1,6 +1,6 @@
 # p2pass sync details (fingerprint and per-device sync times) — design
 
-Date: 2026-11-13 · Status: draft for the user's approval · Builds on: the backup node
+Date: 2026-11-13 · Status: approved by the user on 2026-11-13 ("go on with the implementation, if codex has reviewed the design"), revised after a Claude builder check and a Codex review (approve with changes, §11) · Builds on: the backup node
 (`docs/superpowers/specs/2026-11-10-backup-node-design.md`, ADR 0026) and the sync design
 (`docs/superpowers/specs/2026-08-23-p2pass-design.md` §5).
 
@@ -92,6 +92,11 @@ while the other side sends re-checks.
   vector until its queue is empty (`pending_recheck`) and then backfill from it, so it would send
   again the records it wrote meanwhile (A4). A `Records` frame in shows that data flows, so no
   re-check is due.
+- Limit (Codex 7): an inbound frame counts only when it is fully decoded. On a link so slow that
+  one frame (up to 256 KiB) takes longer than one interval (below about 0.9 KB/s), a re-check can
+  still fire during a transfer, and the sender can send some records two times. Sync on such a
+  link already restarts often (the desktop's slow-sync text names 21 KB/s). The design accepts
+  this.
 - Cost: while the peer pushes new records more often than once per interval (the user edits on the
   Mac), this side sends no re-check, and the other side's times wait until the pushes stop for one
   interval. The times are then older than the real state, never newer (A1).
@@ -138,6 +143,17 @@ until the peer's next vector, and the value then shows "never" for a few minutes
   a covering vector does not prove that the peer holds them. An incomplete or forked own copy
   never records it (A1; designer's call, after the builder check). Today's node `status` check
   accepts the capped vector; with this change it fails closed on a fork too.
+- **The time and the snapshot (Codex 4):** the session reads the core clock **first**, then takes
+  the own snapshot (marks, completeness and forked authors under one store guard), then compares.
+  The observation carries that time (`PeerHadAll { at }`), and the manager records it as is. A
+  record written after the clock read is in the snapshot or after it, so the claim "at T the peer
+  covered every record this device held at T" holds. `PeerHadAll` does not take a number of the
+  observation counter: the restore proof keeps its own order (`PeerVector` `seq`).
+- **What it proves (Codex 1):** coverage by sequence marks. If an author has two different signed
+  records under one (author, seq) and no device has compared them yet (an undetected fork, which
+  only a misbehaving or restored author device can make), the vectors still cover each other. The
+  fingerprint (§4) is the identity check: in that case the two devices show different
+  fingerprints. The sheet text says so (§5).
 - `MemberHealth` gets `peer_had_all_at: Option<u64>` (wall ms). `received_all_at` and
   `last_vector` stay as they are; the restore proof keeps using `last_vector` and its `seq`.
 - The node's `status` takes "has all of ours" from this value (with the floor of §6), and no longer
@@ -145,18 +161,25 @@ until the peer's next vector, and the value then shows "never" for a few minutes
 
 ## 4. The fingerprint
 
-- Set: every row of the vault in `records` and in `quarantine`. This is the set that sync offers
-  (quarantined records are forwarded too, SQ11) and the set the F1 gap check reads
-  (`Store::has_gaps`).
-- Input: for each row, sorted by (author, seq, record_hash): the author (32 bytes), the seq (8 bytes,
-  big-endian), the `record_hash` (32 bytes, the BLAKE3 of the wire bytes). A row with a NULL or
-  non-positive author or seq goes in with a fixed marker, so a damaged copy never matches a clean
-  one. The exact encoding and the domain prefix (for example `p2pass fingerprint v1` and the vault
-  id) are the builder's.
+- Set: every record of the vault that the device **keeps**: the rows in `records` and in
+  `quarantine` (the set the F1 gap check reads, `Store::has_gaps`). This is not exactly the set
+  that sync sends (Codex 3): sync does not send records at and above a known fork, and skips rows
+  whose wire bytes do not decode. A device with such rows can show a different fingerprint from a
+  device that received everything sync can send. That is correct: they do not keep the same
+  records.
+- Identity of a row: (author, seq, BLAKE3 of the `wire` bytes), **recomputed from `wire`** on each
+  call, not the stored `record_hash` column (Codex 2: damage to `wire` that leaves the columns
+  intact must change the value). A row moved between `records` and `quarantine` keeps its
+  identity, so the move does not change the fingerprint; a row in both tables counts once.
+- Input: the row identities sorted by (author, seq, hash). A row with a NULL or malformed author
+  (not 32 bytes), a NULL or non-positive seq, or a NULL `wire` goes in with a fixed marker and its
+  raw values, so a damaged copy never matches a clean one. The exact encoding and the domain
+  prefix (for example `p2pass fingerprint v1` and the vault id) are the builder's.
 - Output: `Fingerprint { records: u64, hash: [u8; 32] }`, where `records` is the number of rows.
   Display: `<records> records · <first 8 lowercase hex digits of hash>`, for example
   `5 records · 3f9a1c07`. Eight hex digits give a 1 in 4 billion chance that two different sets
-  show the same value. That is enough for a visual check.
+  show the same value. That is enough for a visual check; it is not an authenticated integrity
+  proof.
 - API: a `Node` method (for example `Node::fingerprint(vault) -> Result<Fingerprint>`) that works
   while the core is locked, as `Node::own_vector` does. It reads the store on each call (no cache).
 - Two devices show different values for a short time while a record is in transfer. The text next
@@ -170,13 +193,19 @@ until the peer's next vector, and the value then shows "never" for a few minutes
   - Title "Sync details", and the vault name.
   - "This Mac" and the fingerprint, for example `5 records · 3f9a1c07` (the hash in the monospace
     font).
-  - The line: "Another device holds the same records when it shows the same value. On the backup
+  - The line: "Another device keeps the same records when it shows the same value. On the backup
     node, run `p2pass-headless status`. The values can differ for a few minutes while records are
     in transfer."
   - For each other member device of the vault, in the order of the core's member list: the device
-    name (or the first 8 hex digits of its id when it has no name), then two lines:
-    - "Has all records of this Mac: <time>" — `peer_had_all_at` (with the floor of §6).
-    - "This Mac has all its records: <time>" — `received_all_at` (with the floor of §6).
+    name (or the first 8 hex digits of its id when it has no name), then two lines (Codex 6: the
+    texts say "last confirmed", because a time stays after newer edits):
+    - "Last confirmed it had all records of this Mac: <time>" — `peer_had_all_at` (with the floor
+      of §6).
+    - "Last confirmed this Mac had all its records: <time>" — `received_all_at` (with the floor of
+      §6).
+  - The line under the devices: "Each time is the last time the two devices confirmed it. Records
+    added later are not in it. Compare the fingerprints to see whether both keep the same records
+    now." 
   - `<time>`: "today 14:14", "yesterday 09:02", or "12 Nov 09:02" (local time, 24-hour), or
     "never". A time later than now plus 5 min (a clock step back) shows "never" (as `health_file`
     `not_ahead`).
@@ -194,6 +223,10 @@ until the peer's next vector, and the value then shows "never" for a few minutes
   dependency of core (today a dev-dependency); no `anyhow` in core. The floors now hold two times
   per (vault, peer): `received_all_at` and `peer_had_all_at`. A file of the old format (only
   `received_all_at`) still loads.
+- **Clock step back (Codex 5, also a fix for the node):** before a merge, a saved time later than
+  now plus `AHEAD_LIMIT_MS` is dropped (it proves nothing after a step back of the clock), so a
+  fresh lower time can replace it, and the drop marks the floors as changed so that the next save
+  writes it. Each of the two times is handled on its own.
 - The file **I/O** stays in each app (the builder check found it in `apps/headless/src/paths.rs`:
   `write_private` with temp file + rename, `read_private` with the symlink refusal and the owner
   check, also used by other node code). The node keeps its code; the Mac writes its file with the
@@ -227,9 +260,19 @@ until the peer's next vector, and the value then shows "never" for a few minutes
   record twice; an old-rule peer still syncs.
 - Health: `PeerHadAll` is recorded only when the vector covers the own vector at receipt and the own
   copy is complete and has no forked author; a gap, a damaged row or a fork records nothing.
+- Health: the clock is read before the own snapshot (a test with a record written between the two,
+  if a clock seam allows; otherwise the order is a review item); two devices with equal vectors but
+  different record bytes under one (author, seq) and no fork mark record `PeerHadAll` **and** show
+  different fingerprints (the documented limit of §3.2).
 - Fingerprint: equal for two devices after a sync; different after one more record on one side;
-  includes quarantine rows; a damaged row changes it; works while locked.
-- Floors: the old file format loads; both times merge and save; a time ahead of the clock is dropped.
+  includes quarantine rows; a row moved between `records` and `quarantine` keeps the value;
+  damaged `wire` bytes with intact columns change it; a forked suffix and an undecodable row are in
+  it; works while locked.
+- Floors: the old file format loads; both times merge and save; a time ahead of the clock is
+  dropped at load; after a clock step back, a fresh lower time replaces the saved one, is saved,
+  and survives a restart (for each of the two times).
+- Desktop display: after a new local record the "last confirmed" time does not change until the
+  next confirmation; an offline peer keeps its saved times; a fork stops new times.
 - Desktop: the menu item, the sheet texts, the time format ("today", "yesterday", date, "never"),
   the refresh on a sync event, and the closing on lock; one snapshot.
 - Node: the `status` line with the fingerprint; the member line from `peer_had_all_at`.
@@ -260,5 +303,21 @@ until the peer's next vector, and the value then shows "never" for a few minutes
    and at quit (§6).
 9. An inbound `Records` frame still resets the re-check timer; inbound `Members` and
    `VersionVector` frames do not (§3.1).
+10. The Codex review changes of §11.
+
+## 11. Codex review (2026-11-13): approve with changes
+
+No critical finding. The changes taken in this document (all designer's calls):
+
+1. `PeerHadAll` proves coverage by sequence marks only; an undetected fork is the documented limit,
+   and the fingerprint is the identity check (§3.2, §5 texts, §8).
+2. The fingerprint hashes the `wire` bytes again on each call (§4).
+3. The fingerprint's set is "every record the device keeps", stated as not exactly the set sync
+   sends (§4).
+4. The clock is read before the own snapshot, and the observation carries that time (§3.2).
+5. The floors drop a saved time that is ahead of the clock before a merge, so a fresh lower time
+   replaces it and is saved (§6); this also fixes the node.
+6. The Mac texts say "last confirmed" (§5).
+7. The timer rule's limit on links below about 0.9 KB/s is accepted and stated (§3.1).
 7. The sheet refreshes on open, on sync events and once a minute (§5).
 8. `NODE_RECHECK` stays at 6 min (§3.1).
