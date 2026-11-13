@@ -134,9 +134,11 @@ export global MainState {
     callback cancel-move();
     // Task 9 (R87): "Join a vault…" (the "+" menu of the sidebar, the no-vault window), the
     // vault row's "Invite a device…" and "Leave vault…" (the key of the vault row), and the gear
-    // button (Settings; Task 11: also the menu's "Settings…").
+    // button (Settings; Task 11: also the menu's "Settings…"). Sync details design §5: the vault
+    // row's "Sync details…" (the key of the vault row).
     callback open-join();
     callback invite-device(string);
+    callback sync-details(string);
     callback leave-vault(string);
     callback open-settings();
     // Task 8 (R71): the drag payload of a list row (its key), and a drop of a payload on a

@@ -84,7 +84,10 @@ pub use settings::{
     AUTO_LOCK_DEFAULT, AutoLockChoice, GeneralState, GeneralVm, PasswordProblem, PasswordState,
     SettingsSection, SettingsSheet, SettingsVm, should_lock,
 };
-pub use sync_details::{SYNC_MINUTE, SyncTimesSaver, sync_time_text};
+pub use sync_details::{
+    SYNC_MINUTE, SyncDetailsRead, SyncDetailsSheet, SyncDetailsVm, SyncDeviceRowVm, SyncShown,
+    SyncTimesSaver, sync_time_text,
+};
 pub use vaults::{
     Banner, BannerAction, CreateVaultForm, EntryRow, LOCAL_NETWORK_SETTINGS_URL, MainVm, Reads,
     RowKey, SidebarRow, SlowTimerProbe, SyncMap, Timing, VaultStatusVm, VaultSync, VaultView,
@@ -278,6 +281,8 @@ pub struct AppController<T: Transport> {
     /// Sync details design §6: the saved sync times (`health.json`), their minute tick and the
     /// save at quit (`sync_details.rs`). Not session state: sync runs while locked.
     sync_times: sync_details::SyncTimes,
+    /// Sync details design §5: the read counters of the "Sync details" sheet. Never reset.
+    sync_sheet: sync_details::SheetTrack,
     pub ui: UiState,
 }
 
@@ -332,6 +337,9 @@ pub enum Followup {
     TouchIdStatus,
     /// Task 12 (R145): the automatic Touch ID attempt of the lock screen.
     TouchIdUnlock,
+    /// Sync details design §5: a read of the open "Sync details" sheet
+    /// (`refresh_sync_details`), on the blocking pool.
+    SyncDetails,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -390,6 +398,8 @@ pub struct UiState {
     pub join: Option<JoinSheet>,
     /// Task 9 (R94): the open Settings sheet.
     pub settings: Option<SettingsSheet>,
+    /// Sync details design §5: the open "Sync details" sheet (`sync_details.rs`).
+    pub sync_details: Option<SyncDetailsSheet>,
     /// R95: the "may not have received the key" messages (`JoinAdmittedNoAck`). Not session state:
     /// a new session keeps them, and they show on the main window only, after the next unlock.
     pub notices: VecDeque<NoAckNotice>,
@@ -440,6 +450,7 @@ impl UiState {
             invite: None,
             join: None,
             settings: None,
+            sync_details: None,
             notices: VecDeque::new(),
             sync: SyncMap::new(),
             lan_blocked: false,
@@ -735,6 +746,7 @@ impl<T: Transport> AppController<T> {
             touch_id_ends: 0,
             keep_running: window::KeepRunning::default(),
             sync_times: sync_details::SyncTimes::default(),
+            sync_sheet: sync_details::SheetTrack::default(),
             ui: UiState::new(page),
         }
     }
@@ -809,8 +821,13 @@ impl<T: Transport> AppController<T> {
                     Vec::new()
                 }
             }
-            // The vault's status line, and the window banner; also while locked.
-            CoreEvent::SyncStatus { vault, status } => self.on_sync_status(vault, status),
+            // The vault's status line, and the window banner; also while locked. Sync details
+            // design §5: an open "Sync details" sheet of the vault reads again.
+            CoreEvent::SyncStatus { vault, status } => {
+                let mut followups = self.on_sync_status(vault, status);
+                followups.extend(self.sync_details_followup(vault));
+                followups
+            }
             CoreEvent::LanBlocked { blocked } => {
                 self.on_lan_blocked(blocked);
                 Vec::new()
@@ -922,6 +939,8 @@ impl<T: Transport> AppController<T> {
             join.stop();
         }
         ui.settings = None;
+        // Sync details design §5: it closes on lock, like the other sheets.
+        ui.sync_details = None;
     }
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,
@@ -1161,6 +1180,7 @@ impl<T: Transport> AppController<T> {
                 Followup::Devices => Self::load_devices(this, rt),
                 Followup::TouchIdStatus => Self::read_touch_id(this, rt),
                 Followup::TouchIdUnlock => Self::unlock_touch_id(this, rt),
+                Followup::SyncDetails => Self::refresh_sync_details(this, rt),
                 Followup::Attention => {
                     let hook = Self::guard(this).on_attention.clone();
                     if let Some(hook) = hook {

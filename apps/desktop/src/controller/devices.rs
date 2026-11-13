@@ -7,7 +7,8 @@
 //! takes the vault out of the window at once, and makes older vault-list reads and searches stale
 //! (R100: fresh ones follow; core's `VaultsChanged` reloads too): the selection
 //! goes to the first remaining vault's "All items" (or the no-vault window), and the detail, the
-//! form, the folder and move sheets, the confirmations and the invite sheet of the vault close.
+//! form, the folder and move sheets, the confirmations, the invite sheet and the "Sync details"
+//! sheet of the vault close.
 //! `Transport(Timeout)` (a session of the vault did not end; the call may already have cut its
 //! sessions or burned its invite) says so in a toast; `NotFound` reloads the vault list; `Locked`
 //! does nothing; any other error says it could not leave. A successful leave also drops the
@@ -193,6 +194,10 @@ impl<T: Transport> AppController<T> {
         // The node burned the vault's invite.
         if ui.invite.as_ref().is_some_and(|s| s.vault == vault) {
             ui.invite = None;
+        }
+        // Sync details design §5 (Review Focus 3).
+        if ui.sync_details.as_ref().is_some_and(|s| s.vault == vault) {
+            ui.sync_details = None;
         }
         ui.modals.retain(|m| match m {
             Modal::Confirm { action, .. } => !names_vault(action, vault),

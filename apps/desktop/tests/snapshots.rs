@@ -51,7 +51,8 @@ use p2pass_desktop::controller::{
     InviteSheet, InviteState as Invite, InviteVm, JoinConfirmVm, JoinVm, KindForm, LoginForm,
     MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NoticeVm, OnlineCheck, Page as CtlPage,
     PasswordProblem, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState, SecretFieldForm,
-    SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow, TotpVm, VaultMembers,
+    SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow, SyncDetailsRead,
+    SyncDetailsSheet, SyncDetailsVm, SyncDeviceRowVm, SyncShown, TotpVm, VaultMembers,
     VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
@@ -64,7 +65,7 @@ use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClip
 use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{
     AppWindow, DetailState, EditState, InviteState, JoinConfirmState, JoinState, MainState, Page,
-    SecretEditState, Session, SettingsState, Theme,
+    SecretEditState, Session, SettingsState, SyncDetailsState, Theme,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
@@ -409,6 +410,12 @@ fn main() {
     snapshot("settings-devices", |app| {
         show_main(app, &two_vaults_vm());
         bridge::render_settings(app, Some(&settings_vm()));
+    });
+    // Sync details design §5 (Review Focus 4): the sheet with two other devices, one with a
+    // 512-byte name that elides.
+    snapshot("sync_details_sheet", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_sync_details(app, Some(&sync_details_vm()));
     });
     // Task 11: Settings → General, with the message of a failed set under the picker and
     // "Wrong password" under the current password. Task 12: the Touch ID switch, on.
@@ -5715,6 +5722,31 @@ fn join_waiting_vm() -> JoinVm {
     }
 }
 
+/// The "Sync details" sheet of "Personal": this Mac's fingerprint, the backup node, and a Mac
+/// whose 512-byte name elides.
+fn sync_details_vm() -> SyncDetailsVm {
+    let mut long_name = String::new();
+    while long_name.len() + "MacBook Pro of somebody ".len() <= 512 {
+        long_name.push_str("MacBook Pro of somebody ");
+    }
+    let row = |name: &str, had_all: &str, has_all: &str| SyncDeviceRowVm {
+        name: name.into(),
+        had_all: format!("Last confirmed it had all records of this Mac: {had_all}"),
+        has_all: format!("Last confirmed this Mac had all its records: {has_all}"),
+    };
+    SyncDetailsVm {
+        vault_name: "Personal".into(),
+        fingerprint: "5 records \u{b7} 3f9a1c07".into(),
+        fingerprint_lead: "5 records \u{b7}".into(),
+        fingerprint_hash: "3f9a1c07".into(),
+        devices: vec![
+            row("backup-node", "today 14:14", "today 14:12"),
+            row(&long_name, "yesterday 09:02", "12 Nov 09:02"),
+        ],
+        no_devices: false,
+    }
+}
+
 /// "Personal" with this Mac, a named Mac and one with no name (its id's first 8 hex
 /// characters); "Work" with this Mac alone.
 fn settings_vm() -> SettingsVm {
@@ -5741,8 +5773,8 @@ fn settings_vm() -> SettingsVm {
 }
 
 /// R50 (R36 extended) for Task 9: the invite sheet (its code and QR code), the join sheet (a
-/// typed code in its field) and Settings → Devices (member names) live in globals that outlive
-/// the page. After a lock, `render` leaves their strings blank, the QR image empty, every model
+/// typed code in its field), Settings → Devices (member names) and, sync details design §5, the
+/// "Sync details" sheet (a member name) live in globals that outlive the page. After a lock, `render` leaves their strings blank, the QR image empty, every model
 /// empty and the field gone, and no element of the window exposes the code or a name. The no-ack
 /// message waits (R95), but not on the lock screen.
 fn pairing_sheets_clear_on_lock() -> Result<String, String> {
@@ -5799,7 +5831,8 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
     {
         return Err("the join field does not hold the typed code".into());
     }
-    // Every sheet at once, then the lock.
+    // Every sheet at once, then the lock. Sync details design §5: the "Sync details" sheet
+    // names a device.
     c.ui.invite = Some(InviteSheet {
         vault,
         serial: 4,
@@ -5807,6 +5840,20 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
             code: Zeroizing::new(code.clone()),
             expires_at: u64::MAX,
         },
+    });
+    c.ui.sync_details = Some(SyncDetailsSheet {
+        vault,
+        read: 1,
+        shown: SyncShown::Ready(SyncDetailsRead {
+            fingerprint: "5 records \u{b7} 3f9a1c07".into(),
+            lead: "5 records \u{b7}".into(),
+            hash: "3f9a1c07".into(),
+            devices: vec![SyncDeviceRowVm {
+                name: "Mac Eta".into(),
+                had_all: "Last confirmed it had all records of this Mac: today 14:14".into(),
+                has_all: "Last confirmed this Mac had all its records: today 14:14".into(),
+            }],
+        }),
     });
     let followups = c.handle_event(CoreEvent::JoinAdmittedNoAck {
         device_name: "Mac Yod".into(),
@@ -5817,6 +5864,10 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
     settle();
     if !app.global::<JoinConfirmState>().get_notice_open() {
         return Err("the no-ack message does not show".into());
+    }
+    let details = app.global::<SyncDetailsState>();
+    if !details.get_open() || details.get_devices().row_count() != 1 {
+        return Err("the Sync details sheet does not list the device".into());
     }
     // A join request in front of it (R106 m6: the dialog shows before the lock).
     let followups = c.handle_event(CoreEvent::JoinConfirm {
@@ -5852,6 +5903,16 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         ("no-ack device", confirm.get_notice_device()),
         ("no-ack label", confirm.get_notice_label()),
         ("settings message", settings.get_message()),
+        ("sync details vault", details.get_vault_name()),
+        ("sync details fingerprint", details.get_fingerprint()),
+        (
+            "sync details fingerprint lead",
+            details.get_fingerprint_lead(),
+        ),
+        (
+            "sync details fingerprint hash",
+            details.get_fingerprint_hash(),
+        ),
     ]
     .into_iter()
     .filter(|(_, text)| !text.is_empty())
@@ -5864,6 +5925,8 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         ("an open join request", confirm.get_open()),
         ("an open no-ack message", confirm.get_notice_open()),
         ("an open Settings sheet", settings.get_open()),
+        ("an open Sync details sheet", details.get_open()),
+        ("a Sync details empty line", details.get_no_devices()),
     ] {
         if on {
             left.push(what.into());
@@ -5877,6 +5940,10 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
     if rows > 0 {
         left.push(format!("{rows} device rows"));
     }
+    let rows = details.get_devices().row_count();
+    if rows > 0 {
+        left.push(format!("{rows} Sync details rows"));
+    }
     let exposed = exposing(
         &app,
         &[
@@ -5885,6 +5952,7 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
             "Mac Zed",
             "Mac Yod",
             "Mac Xi",
+            "Mac Eta",
             "654 321",
         ],
     );
@@ -6210,8 +6278,8 @@ fn openers_yield_to_a_join_request() -> Result<String, String> {
 }
 
 /// The controls of Task 9 call their callbacks with the right argument: the "+" menu (New vault…,
-/// Join a vault…), the vault menu (Invite a device…, Leave vault…; both refused while the vault
-/// leaves, by the accessible action, Return, Space and a click, R106), the gear button, the invite sheet (Copy, ⌘C on the code, its 1 s tick, Close,
+/// Join a vault…), the vault menu (Invite a device…, Sync details…, Leave vault…; each refused
+/// while the vault leaves, by the accessible action, Return, Space and a click, R106), the gear button, the invite sheet (Copy, ⌘C on the code, its 1 s tick, Close,
 /// Escape), the join sheet (each edit, Join with the field's text, Cancel), the join request
 /// (its accessible label is the whole sentence; Allow, Decline and Escape answer its request) and
 /// the no-ack message (OK).
@@ -6231,6 +6299,7 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
     main.on_new_folder(log("new-folder"));
     main.on_open_join(mark("open-join"));
     main.on_invite_device(log("invite"));
+    main.on_sync_details(log("sync-details"));
     main.on_leave_vault(log("leave"));
     main.on_open_settings(mark("settings"));
     let invite = app.global::<InviteState>();
@@ -6260,14 +6329,14 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
             one_button(&app, item)?.invoke_accessible_default_action();
             settle();
         }
-        for item in ["Invite a device…", "Leave vault…"] {
+        for item in ["Invite a device…", "Sync details…", "Leave vault…"] {
             one_button(&app, "Actions for Personal")?.invoke_accessible_default_action();
             settle();
             one_button(&app, item)?.invoke_accessible_default_action();
             settle();
         }
         one_button(&app, "Settings")?.invoke_accessible_default_action();
-        // While "Personal" leaves, its Invite and Leave are disabled.
+        // While "Personal" leaves, its Invite, Sync details and Leave are disabled.
         let mut leaving = folders_vm();
         if let Some(row) = leaving.sidebar.iter_mut().find(|r| r.key == personal) {
             row.leaving = true;
@@ -6276,7 +6345,7 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         settle();
         one_button(&app, "Actions for Personal")?.invoke_accessible_default_action();
         settle();
-        for item in ["Invite a device…", "Leave vault…"] {
+        for item in ["Invite a device…", "Sync details…", "Leave vault…"] {
             one_button(&app, item)?.invoke_accessible_default_action();
             settle();
         }
@@ -6447,6 +6516,7 @@ fn pairing_actions_reach_their_callbacks() -> Result<String, String> {
         "new-vault".to_owned(),
         "open-join".into(),
         format!("invite {personal}"),
+        format!("sync-details {personal}"),
         format!("leave {personal}"),
         "settings".into(),
         format!("new-folder {personal}"),

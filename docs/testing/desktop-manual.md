@@ -509,6 +509,36 @@ names. Use the signed bundle of "Before the run".
 | Date | macOS | Build | Result |
 |------|-------|-------|--------|
 
+## SD1 — Sync details: the Mac's fingerprint against the node's `status` (to run by hand)
+
+Added by the sync details plan, Task 7 (design §5, 2026-11-13). Not run yet: the implementer does
+not launch the app. It needs the backup node of `docs/testing/headless-manual.md` (H2 joined it to
+a vault of this Mac; H3 is its sync check) and a signed build of this commit.
+
+What it checks: the controller tests and the golden `sync_details_sheet` pin the texts and the
+layout; only a real run shows that the Mac and the node print the same fingerprint for one set of
+records.
+
+1. On the Mac, open the vault row's "…" menu of the vault that the node holds. Pass: the menu has
+   **Sync details…** after **Invite a device…**. Choose it. Pass: the sheet "Sync details" shows
+   the vault's name, "This Mac" with `<n> records · <8 hex>`, and the node's name with two lines,
+   "Last confirmed it had all records of this Mac: <time>" and "Last confirmed this Mac had all
+   its records: <time>".
+2. Wait until the vault's status line shows "In sync". On the host:
+   `sudo -u p2pass p2pass-headless status; echo exit $?`. Pass: the node's vault line ends with
+   `records <n> fingerprint <8 hex>`, and `<n>` and the 8 hex digits are the same as on the Mac
+   (the sheet reads again on each sync event and once a minute; close and open it to read now).
+3. Edit an item on the Mac (a save adds one record). Pass: after "In sync" again, close and open
+   the sheet and run `status` again: both show the same new fingerprint, and `<n>` is one higher
+   than in step 2. "Last confirmed it had all records of this Mac" moves only when a new vector of
+   the node covers the edit (the next session, or the node's re-check after 5 idle minutes):
+   record the time you saw.
+4. Start a leave of the vault (**Leave vault…**, then **Leave**) and open the menu while the leave
+   runs: **Sync details…** is disabled. (Use a throwaway vault: the leave deletes the Mac's copy.)
+
+| Date | macOS | Build | Result |
+|------|-------|-------|--------|
+
 ## Step 1 — measurements (ADR 0025 asks for Skia numbers)
 
 Added by plan 1D Task 13. The ADR 0025 prototype used FemtoVG (OpenGL) and the software renderer;

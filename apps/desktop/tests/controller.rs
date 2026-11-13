@@ -15,7 +15,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
@@ -37,8 +37,8 @@ use p2pass_desktop::controller::{
     LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget,
     NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PasskeyForm, PasswordState, RowKey, ScanCamera,
     ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SidebarRow,
-    SlowTimerProbe, SshKeyForm, Timing, TrayLockItem, VaultMembers, VaultStatusVm, VaultView,
-    join_text, should_lock,
+    SlowTimerProbe, SshKeyForm, SyncDetailsVm, SyncDeviceRowVm, Timing, TrayLockItem, VaultMembers,
+    VaultStatusVm, VaultView, join_text, should_lock, sync_time_text,
 };
 use p2pass_desktop::core_api::{
     BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
@@ -49,6 +49,7 @@ use p2pass_desktop::core_api::{
 use p2pass_desktop::health_store;
 use p2pass_desktop::platform::camera::{CameraAccess, StartError};
 use p2pass_desktop::platform::clipboard::{Clipboard, MemoryClipboard};
+use p2pass_desktop::platform::local_offset_secs;
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -11889,4 +11890,357 @@ fn the_quit_save_drops_a_vault_left_without_its_completion() {
     assert_eq!(rig.guard(da).saved_sync_times(vault, pb), Floor::default());
     let saved = health_store::load(&path, TEST_NOW_MS).expect("the file loads");
     assert_eq!(saved.get(vault, pb), Floor::default(), "the file has none");
+}
+
+// --------------------------------------------- sync details Task 7: the "Sync details" sheet
+
+const HAD_ALL: &str = "Last confirmed it had all records of this Mac: ";
+const HAS_ALL: &str = "Last confirmed this Mac had all its records: ";
+const MIN_MS: u64 = 60_000;
+
+/// `today HH:MM` of `at` in local time, as the sheet shows a time of the clock's own day.
+fn today_at(at: u64) -> String {
+    let local =
+        i64::try_from(at / 1000).expect("a time in range") + i64::from(local_offset_secs(at));
+    let secs = local.rem_euclid(86_400);
+    format!("today {:02}:{:02}", secs / 3600, secs % 3600 / 60)
+}
+
+/// A device row of the sheet with both times at the same text.
+fn device_row(name: &str, had_all: &str, has_all: &str) -> SyncDeviceRowVm {
+    SyncDeviceRowVm {
+        name: name.into(),
+        had_all: format!("{HAD_ALL}{had_all}"),
+        has_all: format!("{HAS_ALL}{has_all}"),
+    }
+}
+
+/// The sheet of device `d` as the window shows it.
+fn details(rig: &TestRig, d: usize) -> SyncDetailsVm {
+    rig.guard(d)
+        .sync_details_vm()
+        .expect("the Sync details sheet")
+}
+
+/// Opens "Sync details…" of `vault` on device `d` and waits until no read of it runs. A sync
+/// event can start a read too: the newest one applies, so the sheet then shows a read that
+/// started at the open or later.
+fn open_details(rig: &TestRig, d: usize, vault: VaultId) {
+    AppController::open_sync_details(rig.ctl(d), &rig.handle(), vault);
+    rig.settle_on(d, |c| !c.sync_details_reading(), WAIT);
+}
+
+/// The sheet of device `d` reads again (as a sync event or the minute tick asks), settled as in
+/// `open_details`.
+fn refresh_details(rig: &TestRig, d: usize) {
+    AppController::refresh_sync_details(rig.ctl(d), &rig.handle());
+    rig.settle_on(d, |c| !c.sync_details_reading(), WAIT);
+}
+
+/// Mac A and Mac B on manual clocks at `at` (the system time: the invite and the join need a
+/// real time), with Mac B joined to A's vault "Work" through an invite, so that A knows B's name.
+/// Returns A, B, the vault and the two clock handles.
+fn joined_on_manual_clocks(
+    rig: &mut TestRig,
+    at: u64,
+) -> (usize, usize, VaultId, [Arc<AtomicU64>; 2]) {
+    let (clock_a, wall_a) = Clock::manual(at);
+    let (clock_b, wall_b) = Clock::manual(at);
+    let a = rig.add_unlocked_at("Mac A", clock_a);
+    let work = rig.core(a).vault().create("Work").expect("create vault");
+    rig.settle_on(a, |c| vault_ids(c) == [work], WAIT);
+    let b = rig.add_unlocked_at("Mac B", clock_b);
+    let code = ready_invite(rig, a, work);
+    start_join(rig, b, &code);
+    rig.settle_on(a, |c| c.join_confirm_vm().is_some(), WAIT);
+    let request = rig.guard(a).join_confirm_vm().expect("the request").request;
+    allow(rig, a, request);
+    rig.settle_on(
+        b,
+        |c| stage(c) == Some(JoinStage::Joined("Work".into())),
+        WAIT,
+    );
+    (a, b, work, [wall_a, wall_b])
+}
+
+/// Design §5: the sheet shows this Mac's fingerprint as core gives it, and the other member
+/// device by its name with both "last confirmed" times. After both times, B keeps the same
+/// records: the fingerprints are equal.
+#[test]
+fn sync_details_shows_the_fingerprint_and_the_devices() {
+    let mut rig = TestRig::new();
+    let t0 = now_ms();
+    let (a, b, work, _clocks) = joined_on_manual_clocks(&mut rig, t0);
+    let pb = rig.core(b).peer_id();
+    wait_live_times(&rig, a, work, pb, both_at(t0));
+
+    open_details(&rig, a, work);
+    let fingerprint = rig.node(a).fingerprint(work).expect("the fingerprint");
+    let shown = details(&rig, a);
+    assert_eq!(
+        shown,
+        SyncDetailsVm {
+            vault_name: "Work".into(),
+            fingerprint: fingerprint.to_string(),
+            fingerprint_lead: format!("{} records \u{b7}", fingerprint.records),
+            fingerprint_hash: fingerprint.short(),
+            devices: vec![device_row("Mac B", &today_at(t0), &today_at(t0))],
+            no_devices: false,
+        }
+    );
+    assert_eq!(
+        rig.node(b).fingerprint(work).expect("B's fingerprint"),
+        fingerprint,
+        "both keep the same records"
+    );
+    rig.guard(a).close_sync_details();
+    assert!(rig.guard(a).sync_details_vm().is_none(), "Done closes it");
+}
+
+/// Plan call: a vault with no other member says so in place of the device list.
+#[test]
+fn sync_details_without_other_members() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    open_details(&rig, d, work);
+    let shown = details(&rig, d);
+    assert!(shown.no_devices);
+    assert_eq!(shown.devices, []);
+    assert_eq!(
+        shown.fingerprint,
+        rig.node(d)
+            .fingerprint(work)
+            .expect("fingerprint")
+            .to_string()
+    );
+}
+
+/// Review Focus 4: a member that has no name shows the first 8 hex digits of its id; a member
+/// that no session reported shows `never` for both times. B's name comes from its sessions.
+#[test]
+fn sync_details_unnamed_member_shows_its_id() {
+    let mut rig = TestRig::new();
+    let (dir_a, dir_b) = (
+        tempfile::tempdir().expect("temp dir"),
+        tempfile::tempdir().expect("temp dir"),
+    );
+    let (a, b, vault) = paired_cores(dir_a.path(), dir_b.path());
+    let pb = b.peer_id();
+    let da = rig.add_core(a, dir_a);
+    let _db = rig.add_core(b, dir_b);
+    // The paired cores have manual clocks at `TEST_NOW_MS`.
+    wait_live_times(&rig, da, vault, pb, both_at(TEST_NOW_MS));
+    // A member that never syncs: A knows no name for it.
+    let silent = second_member(rig.core(da), vault).peer_id();
+
+    open_details(&rig, da, vault);
+    let mut rows = details(&rig, da).devices;
+    rows.sort_by(|x, y| x.name.cmp(&y.name));
+    let mut want = vec![
+        device_row(
+            "test device",
+            &today_at(TEST_NOW_MS),
+            &today_at(TEST_NOW_MS),
+        ),
+        device_row(&short(silent), "never", "never"),
+    ];
+    want.sort_by(|x, y| x.name.cmp(&y.name));
+    assert_eq!(rows, want);
+}
+
+/// Review Focus 1: a save on this Mac right after a confirmation does not move "it had all
+/// records of this Mac" until a new vector of the other device covers the new record. The
+/// desktop rig has no session tap, so a partition drops the push of the save. The next session
+/// (B's first vector lacks the record; A pushes it, `Done`) moves only "this Mac had all its
+/// records"; the session after it (B's first vector covers A's copy) moves both.
+#[test]
+fn a_local_edit_does_not_move_the_had_all_time() {
+    let mut rig = TestRig::new();
+    let t0 = now_ms();
+    let (a, b, work, clocks) = joined_on_manual_clocks(&mut rig, t0);
+    let set_clocks = |at: u64| {
+        for clock in &clocks {
+            clock.store(at, Ordering::SeqCst);
+        }
+    };
+    let (pa, pb) = (rig.core(a).peer_id(), rig.core(b).peer_id());
+    wait_live_times(&rig, a, work, pb, both_at(t0));
+    open_details(&rig, a, work);
+    assert_eq!(
+        details(&rig, a).devices,
+        [device_row("Mac B", &today_at(t0), &today_at(t0))]
+    );
+    // The text of `at` when the clock shows `now` (`t0` at 23:55 is "yesterday" at `t1`).
+    let at_now = |at: u64, now: u64| sync_time_text(Some(at), now, local_offset_secs);
+
+    // The save, and its push dropped.
+    rig.net.set_reachable(pa, pb, false);
+    let t1 = t0 + 10 * MIN_MS;
+    set_clocks(t1);
+    rig.core(a)
+        .entry()
+        .save(work, &login("Bank", "me"))
+        .expect("save");
+    refresh_details(&rig, a);
+    assert_eq!(
+        details(&rig, a).devices,
+        [device_row("Mac B", &at_now(t0, t1), &at_now(t0, t1))],
+        "a refresh keeps both old times"
+    );
+
+    // The next session completes: A holds all of B's records at t1, but no vector of B covered
+    // the new record.
+    rig.net.set_reachable(pa, pb, true);
+    rig.node(a).sync_now();
+    wait_live_times(
+        &rig,
+        a,
+        work,
+        pb,
+        Floor {
+            received_all_at: Some(t1),
+            peer_had_all_at: Some(t0),
+        },
+    );
+    refresh_details(&rig, a);
+    assert_eq!(
+        details(&rig, a).devices,
+        [device_row("Mac B", &at_now(t0, t1), &today_at(t1))],
+        "only the time of this Mac's copy moves"
+    );
+
+    // The session after it: B's first vector covers the record.
+    let t2 = t1 + 10 * MIN_MS;
+    set_clocks(t2);
+    rig.net.set_reachable(pa, pb, false);
+    rig.net.set_reachable(pa, pb, true);
+    rig.node(a).sync_now();
+    wait_live_times(&rig, a, work, pb, both_at(t2));
+    refresh_details(&rig, a);
+    assert_eq!(
+        details(&rig, a).devices,
+        [device_row("Mac B", &today_at(t2), &today_at(t2))]
+    );
+}
+
+/// Design §5: a `SyncStatus` of the sheet's vault and the minute tick read the sheet again (a
+/// device with no event pump: nothing else reads it); a status of another vault does not. A
+/// lock closes it.
+#[test]
+fn sync_details_refreshes_on_a_sync_event_and_closes_on_lock() {
+    let mut rig = TestRig::new();
+    let d = add_quiet_unlocked(&mut rig, "Mac A");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    let home = rig.core(d).vault().create("Home").expect("create vault");
+    load_main(&rig, d);
+    open_details(&rig, d, work);
+    let fingerprint = || {
+        rig.node(d)
+            .fingerprint(work)
+            .expect("fingerprint")
+            .to_string()
+    };
+    let first = fingerprint();
+    assert_eq!(details(&rig, d).fingerprint, first);
+
+    rig.core(d)
+        .entry()
+        .save(work, &login("Bank", "me"))
+        .expect("save");
+    let second = fingerprint();
+    assert_ne!(second, first);
+    rig.drain();
+    assert_eq!(
+        details(&rig, d).fingerprint,
+        first,
+        "no read without an event"
+    );
+    let status = |vault: VaultId| CoreEvent::SyncStatus {
+        vault,
+        status: SyncStatus::NoPeers,
+    };
+    let followups = rig.guard(d).handle_event(status(home));
+    assert!(
+        !followups.contains(&Followup::SyncDetails),
+        "a status of another vault: {followups:?}"
+    );
+    let before = rig.guard(d).sync_details_reads();
+    let followups = rig.guard(d).handle_event(status(work));
+    assert!(followups.contains(&Followup::SyncDetails), "{followups:?}");
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    rig.settle_on(
+        d,
+        |c| c.sync_details_reads() > before && !c.sync_details_reading(),
+        WAIT,
+    );
+    assert_eq!(details(&rig, d).fingerprint, second);
+
+    // The minute tick.
+    rig.core(d)
+        .entry()
+        .save(work, &login("Mail", "me"))
+        .expect("save");
+    let third = fingerprint();
+    let before = rig.guard(d).sync_details_reads();
+    sync_minute(&rig, d);
+    rig.settle_on(
+        d,
+        |c| c.sync_details_reads() > before && !c.sync_details_reading(),
+        WAIT,
+    );
+    assert_eq!(details(&rig, d).fingerprint, third);
+
+    rig.guard(d).lock();
+    assert!(rig.guard(d).sync_details_vm().is_none(), "a lock closes it");
+    assert!(rig.guard(d).ui.sync_details.is_none());
+}
+
+/// Review Focus 3: the leave of the shown vault closes the sheet.
+#[test]
+fn leaving_the_vault_closes_sync_details() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    let home = rig.core(a).vault().create("Home").expect("create vault");
+    rig.settle_on(a, |c| c.ui.vaults.len() == 2, WAIT);
+    open_details(&rig, a, work);
+    assert!(rig.guard(a).sync_details_vm().is_some());
+
+    AppController::leave_vault(rig.ctl(a), &rig.handle(), work);
+    rig.settle_on(
+        a,
+        |c| !c.is_leaving(work) && vault_ids(c) == [home] && c.reads().idle,
+        WAIT,
+    );
+    assert!(rig.guard(a).sync_details_vm().is_none(), "the sheet closed");
+    assert!(rig.guard(a).ui.sync_details.is_none());
+
+    // The vault that stays still has its sheet.
+    open_details(&rig, a, home);
+    let shown = details(&rig, a);
+    assert_eq!(shown.vault_name, "Home");
+    assert!(shown.no_devices);
+}
+
+/// Design §5: "Sync details…" is not available while the vault is being left: the row shows
+/// the leave and the controller refuses to open the sheet.
+#[test]
+fn sync_details_is_disabled_while_leaving() {
+    let mut rig = TestRig::new();
+    let (a, work) = add_with_vault(&mut rig);
+    rig.guard(a).leave_vault_prompt(work);
+    AppController::confirm_modal(rig.ctl(a), &rig.handle());
+    {
+        let c = rig.guard(a);
+        assert!(c.is_leaving(work));
+        assert!(
+            vault_rows(&vm(&c))
+                .iter()
+                .any(|r| r.key == RowKey::Vault(work) && r.leaving),
+            "the row shows the leave (its menu item is disabled)"
+        );
+    }
+    AppController::open_sync_details(rig.ctl(a), &rig.handle(), work);
+    assert!(rig.guard(a).ui.sync_details.is_none(), "refused");
+    rig.settle_on(a, |c| !c.is_leaving(work), WAIT);
+    assert!(rig.guard(a).sync_details_vm().is_none());
 }

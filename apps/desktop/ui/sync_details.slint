@@ -1,0 +1,174 @@
+// The "Sync details" sheet (sync details design §5). Layout, styling and bindings only: the
+// bridge maps the controller's `SyncDetailsVm` into `SyncDetailsState`
+// (`bridge::render_sync_details`), and no `changed` handler here calls back into Rust (Task 3 m7).
+//
+// The vault's name, this Mac's fingerprint of the vault (the hash in the mono family), and for
+// each other member device its name and its two "last confirmed" times. A device name comes from
+// that device (untrusted text: it elides); a vault name can be 512 bytes (it elides). Done and
+// Escape close the sheet.
+
+import { Theme, TypeScale } from "theme.slint";
+import { ClippedText } from "widgets/clipped_text.slint";
+import { Sheet } from "widgets/sheet.slint";
+
+// One other member device of the vault (`controller::SyncDeviceRowVm`): its name, then
+// "Last confirmed it had all records of this Mac: <time>" and
+// "Last confirmed this Mac had all its records: <time>".
+export struct SyncDeviceRow {
+    name: string,
+    had-all: string,
+    has-all: string,
+}
+
+export global SyncDetailsState {
+    in property <bool> open;
+    // The vault's name (from the sidebar).
+    in property <string> vault-name;
+    // The fingerprint text (`5 records · 3f9a1c07`), or "Loading…" or a failure: the accessible
+    // label of the line. It is drawn as `fingerprint-lead` (`5 records ·`), then, after a gap as
+    // wide as a space, `fingerprint-hash` in the mono family.
+    in property <string> fingerprint;
+    in property <string> fingerprint-lead;
+    in property <string> fingerprint-hash;
+    in property <[SyncDeviceRow]> devices;
+    // A read found no other member of the vault.
+    in property <bool> no-devices;
+
+    callback close();
+}
+
+// A paragraph of help text (§7.2 wrapped help text, as the "About sync" sheet).
+component Help inherits Text {
+    color: Theme.secondary;
+    font-size: TypeScale.body;
+    wrap: word-wrap;
+    line-height-factor: TypeScale.paragraph;
+}
+
+// A group of rows: `card`, radius 10, 1 px `border` (as the cards of Settings).
+component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 10px;
+
+        @children
+    }
+}
+
+// The name of a device: 13/600, one line.
+component DeviceName inherits ClippedText {
+    text-color: Theme.text;
+    font-size: TypeScale.body;
+    font-weight: 600;
+}
+
+// A "last confirmed" line of a device.
+component TimeLine inherits Text {
+    color: Theme.secondary;
+    font-size: TypeScale.caption;
+    wrap: word-wrap;
+}
+
+export component SyncDetailsSheet inherits Sheet {
+    title: "Sync details";
+    card-width: 520px;
+    confirm-text: "Done";
+    init => {
+        self.focus();
+    }
+    dismissed => {
+        SyncDetailsState.close();
+    }
+    confirm => {
+        SyncDetailsState.close();
+    }
+
+    ClippedText {
+        text: SyncDetailsState.vault-name;
+        text-color: Theme.secondary;
+        font-size: TypeScale.body;
+    }
+
+    // This Mac and its fingerprint.
+    Card {
+        DeviceName {
+            text: "This Mac";
+        }
+
+        Rectangle {
+            accessible-role: text;
+            accessible-label: SyncDetailsState.fingerprint;
+            height: fingerprint-line.preferred-height;
+
+            fingerprint-line := HorizontalLayout {
+                alignment: start;
+                spacing: 4px;
+
+                Text {
+                    text: SyncDetailsState.fingerprint-lead;
+                    color: Theme.label;
+                    font-size: TypeScale.body;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                if SyncDetailsState.fingerprint-hash != "": Text {
+                    text: SyncDetailsState.fingerprint-hash;
+                    color: Theme.text;
+                    font-size: TypeScale.body;
+                    font-family: TypeScale.mono;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+
+    Help {
+        text: "Another device keeps the same records when it shows the same value. On the backup node, run p2pass-headless status. The values can differ for a few minutes while records are in transfer.";
+    }
+
+    if SyncDetailsState.no-devices: Help {
+        text: "No other device is a member of this vault.";
+    }
+
+    // The other member devices, in the order of the core's member list.
+    if SyncDetailsState.devices.length > 0: Card {
+        for device[i] in SyncDetailsState.devices: VerticalLayout {
+            spacing: 4px;
+
+            if i > 0: Rectangle {
+                height: 1px;
+                background: Theme.divider;
+            }
+
+            if i > 0: Rectangle {
+                height: 4px;
+            }
+
+            DeviceName {
+                text: device.name;
+            }
+
+            TimeLine {
+                text: device.had-all;
+            }
+
+            TimeLine {
+                text: device.has-all;
+            }
+        }
+    }
+
+    Help {
+        text: "Each time is the last time the two devices confirmed it. Records added later are not in it. Compare the fingerprints to see whether both keep the same records now.";
+    }
+}

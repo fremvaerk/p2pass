@@ -328,6 +328,7 @@ impl<T: Transport> AppController<T> {
             || ui.move_sheet.is_some()
             || ui.invite.is_some()
             || ui.join.is_some()
+            || ui.sync_details.is_some()
             || !ui.modals.is_empty()
             || !ui.notices.is_empty()
     }

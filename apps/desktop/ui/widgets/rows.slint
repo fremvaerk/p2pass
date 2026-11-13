@@ -58,8 +58,9 @@ export component ItemTile inherits Rectangle {
 // bytes, emoji or right-to-left text: they elide, and the row keeps its height.
 //
 // Task 8, Task 9 (R87). A vault row and a folder row have a menu ("…", "Actions for <name>"): a
-// vault "New folder…", "Invite a device…" and "Leave vault…" (the last two disabled while the
-// vault leaves, R93), a folder "Rename folder…" and "Delete folder…". The button covers the count
+// vault "New folder…", "Invite a device…", "Sync details…" (sync details design §5) and "Leave
+// vault…" (the last three disabled while the vault leaves, R93), a folder "Rename folder…" and
+// "Delete folder…". The button covers the count
 // while the pointer is over the row or the button has the keyboard focus; else it is transparent,
 // and it stays in the accessibility tree (opacity does not hide an element there), so a keyboard
 // or VoiceOver user reaches it. It is a sibling of the row's own accessible button, not its
@@ -70,6 +71,7 @@ export component SidebarRowView inherits Rectangle {
     callback clicked();
     callback new-folder();
     callback invite-device();
+    callback sync-details();
     callback leave-vault();
     callback rename-folder();
     callback delete-folder();
@@ -191,6 +193,7 @@ export component SidebarRowView inherits Rectangle {
     property <[ChoiceItem]> actions: root.item.vault-row ? [
         { key: "new-folder", label: "New folder…", disabled: false },
         { key: "invite", label: "Invite a device…", disabled: root.item.leaving },
+        { key: "sync-details", label: "Sync details…", disabled: root.item.leaving },
         { key: "leave", label: "Leave vault…", disabled: root.item.leaving },
     ] : [
         { key: "rename", label: "Rename folder…", disabled: false },
@@ -217,6 +220,8 @@ export component SidebarRowView inherits Rectangle {
                         root.new-folder();
                     } else if root.actions[i].key == "invite" {
                         root.invite-device();
+                    } else if root.actions[i].key == "sync-details" {
+                        root.sync-details();
                     } else if root.actions[i].key == "leave" {
                         root.leave-vault();
                     } else if root.actions[i].key == "rename" {

@@ -2,7 +2,7 @@
 //! the core crate: every other file imports from `crate::core_api`. One re-export per line, and
 //! each line must be in the list "Core and net-iroh API as built" of the phase-1D plan;
 //! `scripts/check.sh` checks it. Tasks 4a and 12 added their names; the sync details plan
-//! (Task 6) added the health floors and the sync health.
+//! (Task 6) added the health floors and the sync health, and its Task 7 the fingerprint.
 //!
 //! `KeyStore` is here only to build `CoreConfig`: `main.rs` writes `KeyStore::Keychain { .. }`
 //! and nothing in the desktop calls its `get`, `put` or `delete`.
@@ -19,6 +19,7 @@ pub use p2pass_core::EntryApi;
 pub use p2pass_core::EntryId;
 pub use p2pass_core::EntrySummary;
 pub use p2pass_core::Error;
+pub use p2pass_core::Fingerprint;
 pub use p2pass_core::Floor;
 pub use p2pass_core::FolderFilter;
 pub use p2pass_core::FolderSummary;

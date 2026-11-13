@@ -31,7 +31,7 @@ use crate::controller::{
     IDLE_CHECK, IdentityForm, InviteVm, JoinConfirmVm, JoinVm, KindForm,
     LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, NEW_ITEM_KINDS, NoticeVm, Page, PasskeyForm,
     RowKey, SYNC_MINUTE, SecretFieldForm, SettingsSection, SettingsVm, SidebarRow, SshKeyForm,
-    TotpVm, unix_now, unix_now_ms,
+    SyncDetailsVm, TotpVm, unix_now, unix_now_ms,
 };
 use crate::core_api::{EntryId, JoinRequestId, Kind, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
@@ -39,6 +39,7 @@ use crate::{
     AppWindow, BannerItem, ChoiceItem, DetailState, EditState, EntryItem, FieldItem, GeneratorItem,
     InviteState, JoinConfirmState, JoinState, MainState, Page as UiPage, SecretEditState,
     SecretFieldItem, Session, SettingsRow, SettingsState, SidebarItem, StatusItem,
+    SyncDetailsState, SyncDeviceRow,
 };
 
 type Ctl = AppController<IrohTransport>;
@@ -275,8 +276,9 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
 }
 
 /// The callbacks of Task 9: the entry points of the sidebar (R87), the invite and join sheets, and
-/// Settings (the join-confirm dialog and the no-ack message: `install_join_confirm_callbacks`). A
-/// key that does not parse does nothing. The code typed into the join field goes into a
+/// Settings (the join-confirm dialog and the no-ack message: `install_join_confirm_callbacks`);
+/// sync details design §5: the vault row's "Sync details…" and its sheet. A key that does not
+/// parse does nothing. The code typed into the join field goes into a
 /// `Zeroizing<String>` at once.
 fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
     let main = app.global::<MainState>();
@@ -299,6 +301,18 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
                 link.call(|ctl, _| AppController::guard(ctl).leave_vault_prompt(vault));
             }
         }
+    });
+    main.on_sync_details({
+        let link = link.clone();
+        move |token| {
+            if let Some(RowKey::Vault(vault)) = RowKey::parse(&token) {
+                link.call(|ctl, rt| AppController::open_sync_details(ctl, rt, vault));
+            }
+        }
+    });
+    app.global::<SyncDetailsState>().on_close({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).close_sync_details())
     });
     main.on_open_settings({
         let link = link.clone();
@@ -1159,6 +1173,8 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
         c.notice_vm().as_ref(),
     );
     render_settings(app, c.settings_vm().filter(|_| main_page).as_ref());
+    // Sync details design §5: the stored text of the sheet's last read (no core call here).
+    render_sync_details(app, c.sync_details_vm().filter(|_| main_page).as_ref());
     // The menu bar icon's Lock/Unlock item, only when it changes (an AppKit menu item; nothing
     // calls back here).
     tray::push_lock_item(c.tray_lock_item());
@@ -1288,6 +1304,31 @@ pub fn render_settings(app: &AppWindow, vm: Option<&SettingsVm>) {
         state.set_rows(rows);
     }
     state.set_message(vm.map_or("", |v| v.message.as_str()).into());
+}
+
+/// The "Sync details" sheet (sync details design §5); `None` empties it. The device list is set
+/// only when it changed. Public for the snapshot tests.
+pub fn render_sync_details(app: &AppWindow, vm: Option<&SyncDetailsVm>) {
+    let state = app.global::<SyncDetailsState>();
+    state.set_open(vm.is_some());
+    state.set_vault_name(vm.map_or("", |v| v.vault_name.as_str()).into());
+    state.set_fingerprint(vm.map_or("", |v| v.fingerprint.as_str()).into());
+    state.set_fingerprint_lead(vm.map_or("", |v| v.fingerprint_lead.as_str()).into());
+    state.set_fingerprint_hash(vm.map_or("", |v| v.fingerprint_hash.as_str()).into());
+    let rows = vm.map_or_else(Vec::new, |v| {
+        v.devices
+            .iter()
+            .map(|d| SyncDeviceRow {
+                name: d.name.as_str().into(),
+                had_all: d.had_all.as_str().into(),
+                has_all: d.has_all.as_str().into(),
+            })
+            .collect()
+    });
+    if let Some(rows) = changed(&state.get_devices(), rows) {
+        state.set_devices(rows);
+    }
+    state.set_no_devices(vm.is_some_and(|v| v.no_devices));
 }
 
 /// Settings → General (R124, R125); `None` empties it. It holds no password: the three fields
