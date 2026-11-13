@@ -23,7 +23,9 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use tracing::{debug, info, warn};
 
-use crate::health_file::{HealthFloors, not_ahead};
+use p2pass_core::{Floor, HealthFloors, not_ahead};
+
+use crate::health_file;
 use crate::init::default_name;
 use crate::ops::{self, Answer, Link, LinkEnd};
 use crate::paths::{Paths, core_config, load_device_name, lock_node};
@@ -253,7 +255,7 @@ async fn run_inner(
     }
     #[cfg(not(all(test, feature = "test-seams")))]
     let Probe() = probe;
-    let floors = HealthFloors::load(&paths.health(), now_ms()).unwrap_or_else(|e| {
+    let floors = health_file::load(&paths.health(), now_ms()).unwrap_or_else(|e| {
         warn!("{e:#}; the health times start empty");
         HealthFloors::default()
     });
@@ -513,7 +515,9 @@ fn save_floors(paths: &Paths, shared: &Shared, always: bool) {
         }
     };
     let mut floors = shared.floors.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Err(e) = floors.merge_and_save(&health, now_ms(), &paths.health(), always) {
+    if let Err(e) =
+        health_file::merge_and_save(&mut floors, &health, now_ms(), &paths.health(), always)
+    {
         warn!("{e:#}");
     }
 }
@@ -1061,9 +1065,9 @@ fn allowed(peer: u32, me: u32) -> bool {
 /// `received_all_at`, and the time of the member's last vector if it covers `own`. An own
 /// vector that is not complete (a gap or a damaged row, finding F1) proves no coverage, so the
 /// line then has no `peer_has_all_at`.
-fn member_report(m: &MemberHealth, floor: Option<u64>, own: &OwnVector, now: u64) -> MemberReport {
+fn member_report(m: &MemberHealth, floor: Floor, own: &OwnVector, now: u64) -> MemberReport {
     // A floor far after now is from before a step back of the clock (`health_file`).
-    let floor = floor.filter(|at| not_ahead(*at, now));
+    let floor = floor.received_all_at.filter(|at| not_ahead(*at, now));
     MemberReport {
         peer: m.peer.to_hex(),
         name: m.name.clone(),
@@ -1089,6 +1093,14 @@ fn status_name(status: &SyncStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// A floor with only `received_all_at`.
+    fn fl(received_all_at: Option<u64>) -> Floor {
+        Floor {
+            received_all_at,
+            peer_had_all_at: None,
+        }
+    }
+
     use std::collections::BTreeMap;
 
     use p2pass_core::{PeerId, PeerVector};
@@ -1137,7 +1149,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            member_report(&m, Some(200), &own, NOW),
+            member_report(&m, fl(Some(200)), &own, NOW),
             MemberReport {
                 peer: a.to_hex(),
                 name: Some("laptop".into()),
@@ -1146,11 +1158,11 @@ mod tests {
             }
         );
         assert_eq!(
-            member_report(&m, Some(50), &own, NOW).received_all_at,
+            member_report(&m, fl(Some(50)), &own, NOW).received_all_at,
             Some(100)
         );
         assert_eq!(
-            member_report(&m, None, &own, NOW).received_all_at,
+            member_report(&m, fl(None), &own, NOW).received_all_at,
             Some(100)
         );
         let never = MemberHealth {
@@ -1159,11 +1171,17 @@ mod tests {
             ..m.clone()
         };
         assert_eq!(
-            member_report(&never, Some(50), &own, NOW).received_all_at,
+            member_report(&never, fl(Some(50)), &own, NOW).received_all_at,
             Some(50)
         );
-        assert_eq!(member_report(&never, None, &own, NOW).received_all_at, None);
-        assert_eq!(member_report(&never, None, &own, NOW).peer_has_all_at, None);
+        assert_eq!(
+            member_report(&never, fl(None), &own, NOW).received_all_at,
+            None
+        );
+        assert_eq!(
+            member_report(&never, fl(None), &own, NOW).peer_has_all_at,
+            None
+        );
         // A vector that lacks a record of this node.
         let behind = MemberHealth {
             last_vector: Some(PeerVector {
@@ -1174,7 +1192,7 @@ mod tests {
             ..m.clone()
         };
         assert_eq!(
-            member_report(&behind, None, &own, NOW).peer_has_all_at,
+            member_report(&behind, fl(None), &own, NOW).peer_has_all_at,
             None
         );
         // F1: this node's copy has a gap or a damaged row: the covering vector proves nothing.
@@ -1182,16 +1200,19 @@ mod tests {
             complete: false,
             ..own
         };
-        assert_eq!(member_report(&m, None, &gaps, NOW).peer_has_all_at, None);
         assert_eq!(
-            member_report(&m, None, &gaps, NOW).received_all_at,
+            member_report(&m, fl(None), &gaps, NOW).peer_has_all_at,
+            None
+        );
+        assert_eq!(
+            member_report(&m, fl(None), &gaps, NOW).received_all_at,
             Some(100)
         );
     }
 
     #[test]
     fn member_report_ignores_a_floor_far_after_now() {
-        use crate::health_file::AHEAD_LIMIT_MS;
+        use p2pass_core::AHEAD_LIMIT_MS;
 
         let m = MemberHealth {
             peer: PeerId([1; 32]),
@@ -1207,11 +1228,11 @@ mod tests {
         // The node's clock stepped back after the floor was saved.
         let ahead = NOW + AHEAD_LIMIT_MS + 1;
         assert_eq!(
-            member_report(&m, Some(ahead), &own, NOW).received_all_at,
+            member_report(&m, fl(Some(ahead)), &own, NOW).received_all_at,
             Some(100)
         );
         assert_eq!(
-            member_report(&m, Some(NOW + AHEAD_LIMIT_MS), &own, NOW).received_all_at,
+            member_report(&m, fl(Some(NOW + AHEAD_LIMIT_MS)), &own, NOW).received_all_at,
             Some(NOW + AHEAD_LIMIT_MS)
         );
     }

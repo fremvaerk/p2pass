@@ -50,6 +50,7 @@ pub use invite::Invite;
 pub use join::JoinSession;
 pub use node::{InviteApi, InviteTicket, Node, NodeOptions, OwnVector};
 pub use settings::SettingsApi;
+pub use sync::floors::{AHEAD_LIMIT_MS, Floor, HealthFloors, not_ahead};
 pub use sync::health::{MemberHealth, PeerVector, VaultHealth, covers};
 pub use transport::{
     AddrHint, PathKind, PathPolicy, Stream, TResult, Transport, TransportError, TransportEvent,

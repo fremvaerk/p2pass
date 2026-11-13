@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 use crate::client;
-use crate::health_file::not_ahead;
 use crate::paths::Paths;
 use crate::proto::{Reply, Request, StatusReport};
+use p2pass_core::not_ahead;
 
 const HOUR_MS: u64 = 3_600_000;
 
