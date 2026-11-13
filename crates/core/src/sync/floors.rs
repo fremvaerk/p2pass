@@ -89,19 +89,23 @@ impl HealthFloors {
         let file: FileFormat = serde_json::from_slice(bytes)
             .map_err(|e| Error::Schema(format!("health file: {e}")))?;
         let mut floors: BTreeMap<(VaultId, PeerId), Floor> = BTreeMap::new();
+        let mut dropped = false;
         for f in file.floors {
             let vault = VaultId::from_hex(&f.vault)
                 .map_err(|_| Error::Schema(format!("not a vault id: {:?}", f.vault)))?;
             let peer = PeerId::from_hex(&f.peer)
                 .map_err(|_| Error::Schema(format!("not a device id: {:?}", f.peer)))?;
             let floor = floors.entry((vault, peer)).or_default();
+            dropped |= f.received_all_at.is_some_and(|at| !not_ahead(at, now));
+            dropped |= f.peer_had_all_at.is_some_and(|at| !not_ahead(at, now));
             raise(&mut floor.received_all_at, f.received_all_at, now);
             raise(&mut floor.peer_had_all_at, f.peer_had_all_at, now);
         }
         floors.retain(|_, f| *f != Floor::default());
+        // A dropped time is still in the file: the next save writes the drop (design §6).
         Ok(HealthFloors {
             floors,
-            unsaved: false,
+            unsaved: dropped,
         })
     }
 
@@ -275,6 +279,24 @@ mod tests {
         assert_eq!(loaded, f);
         assert_eq!(loaded.get(w, A).received_all_at, Some(7));
         assert_eq!(loaded.get(w, B).received_all_at, Some(8));
+    }
+
+    #[test]
+    fn a_load_that_drops_a_time_ahead_marks_the_floors_unsaved() {
+        let ahead = NOW + 60 * MIN;
+        let json = |at: u64| {
+            format!(
+                r#"{{"floors":[{{"vault":"{}","peer":"{}","received_all_at":{}}}]}}"#,
+                V.to_hex(),
+                A.to_hex(),
+                at
+            )
+        };
+        let f = HealthFloors::from_json(json(ahead).as_bytes(), NOW).unwrap();
+        assert_eq!(f.get(V, A), Floor::default());
+        assert!(f.is_unsaved(), "the file still holds the dropped time");
+        let f = HealthFloors::from_json(json(NOW).as_bytes(), NOW).unwrap();
+        assert!(!f.is_unsaved(), "a clean load is saved");
     }
 
     #[test]
