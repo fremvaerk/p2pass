@@ -74,6 +74,11 @@ select {
   color: inherit;
 }
 
+/* The state container takes the focus only when no control can (`main.ts`). */
+#state:focus {
+  outline: none;
+}
+
 /* The header. */
 .bar {
   display: flex;

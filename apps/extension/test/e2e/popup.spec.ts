@@ -111,6 +111,30 @@ async function refresh(page: Page): Promise<void> {
   await page.evaluate(() => (window as any).__deliver({ type: "Refresh" }));
 }
 
+/** The background's `Refresh`, then the wait until the new view replaced every node of the
+ * old one. */
+async function refreshed(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    for (const node of document.querySelectorAll("#state *")) {
+      node.setAttribute("data-old", "");
+    }
+    (window as any).__deliver({ type: "Refresh" });
+  });
+  await expect(page.locator("#state [data-old]")).toHaveCount(0);
+}
+
+/** `value` with new refs (`a…` → `b…`), as each state answer gives new refs for the same
+ * accounts. */
+function renumbered<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value).replaceAll('"ref":"a', '"ref":"b'));
+}
+
+/** Presses Enter and gives the page time to send what it would send. */
+async function pressEnter(page: Page): Promise<void> {
+  await page.keyboard.press("Enter");
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
+}
+
 /** The number of held answers so far (given or not). */
 async function held(page: Page): Promise<number> {
   return page.evaluate(() => (window as any).__held.length);
@@ -248,10 +272,17 @@ test("ready_state_lists_site_accounts", async ({ page, pageErrors: _ }) => {
 });
 
 test("failed_fill_asks_state_again", async ({ page, pageErrors: _ }) => {
-  await open(page, { state: READY, done: { PopupFill: { ok: false } } });
-  await page.locator(".account").nth(0).click();
+  await open(page, { state: READY, done: { PopupFill: { ok: false } }, hold: ["PopupFill"] });
+  const rows = page.locator(".site .account");
+  await rows.nth(1).click();
+  await expect.poll(() => held(page)).toBe(1);
+  // The view is inert while the call runs: Chrome takes the focus away from it.
+  await expect(rows.nth(1)).not.toBeFocused();
+  await release(page, 0);
   await expect.poll(async () => ofType(await sent(page), "PopupState").length).toBe(2);
   expect(ofType(await sent(page), "close")).toEqual([]);
+  // The focus goes back to the same account.
+  await expect(rows.nth(1)).toBeFocused();
 });
 
 test("keyboard_fill", async ({ page, pageErrors: _ }) => {
@@ -491,9 +522,10 @@ test("changed_pending_shows_update_prompt", async ({ page, pageErrors: _ }) => {
   const messages = await sent(page);
   expect(ofType(messages, "PopupNotNow")).toEqual([{ type: "PopupNotNow", id: "p1" }]);
   expect(ofType(messages, "close")).toEqual([]);
-  // The prompt is gone; the focus is on the first account again.
+  // The prompt is gone, and with it the focused button: the focus goes to the search field,
+  // never to an account that the user did not choose.
   await expect(page.locator(".prompt")).toHaveCount(0);
-  await expect(page.locator(".site .account").nth(0)).toBeFocused();
+  await expect(page.getByRole("searchbox")).toBeFocused();
 });
 
 test("changed_pending_with_several_candidates_needs_a_choice", async ({ page, pageErrors: _ }) => {
@@ -605,4 +637,132 @@ test("second_action_during_a_call_sends_nothing", async ({ page, pageErrors: _ }
   messages = await sent(page);
   expect(ofType(messages, "PopupSave").length).toBe(1);
   expect(ofType(messages, "PopupFill")).toEqual([]);
+});
+
+test("refresh_keeps_focus_on_the_focused_account", async ({ page, pageErrors: _ }) => {
+  await open(page, { state: READY });
+  const rows = page.locator(".site .account");
+  await expect(rows.nth(0)).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(rows.nth(1)).toBeFocused();
+  await setAnswers(page, { state: renumbered(READY) });
+  await refreshed(page);
+  await expect(rows.nth(1)).toBeFocused();
+  await pressEnter(page);
+  await expect.poll(async () => ofType(await sent(page), "close").length).toBe(1);
+  expect(ofType(await sent(page), "PopupFill")).toEqual([{ type: "PopupFill", ref: "b2" }]);
+});
+
+test("refresh_keeps_focus_on_a_prompt_button", async ({ page, pageErrors: _ }) => {
+  const candidates = [
+    { ref: "a30", title: "Alpha", username: "alice@example.com", vaultName: "Personal" },
+  ];
+  const state = { ...READY, pending: pending({ kind: "changed", candidates }) };
+  await open(page, { state });
+  const prompt = page.locator(".prompt");
+  const notNow = prompt.getByRole("button", { name: "Not now", exact: true });
+  const update = prompt.getByRole("button", { name: "Update", exact: true });
+  await notNow.focus();
+  await setAnswers(page, { state: renumbered(state) });
+  await refreshed(page);
+  await expect(notNow).toBeFocused();
+  await update.focus();
+  await refreshed(page);
+  await expect(update).toBeFocused();
+  await pressEnter(page);
+  await expect.poll(async () => ofType(await sent(page), "close").length).toBe(1);
+  const messages = await sent(page);
+  expect(ofType(messages, "PopupUpdate")).toEqual([{ type: "PopupUpdate", id: "p1", ref: "b30" }]);
+  expect(ofType(messages, "PopupFill")).toEqual([]);
+  expect(ofType(messages, "PopupNotNow")).toEqual([]);
+});
+
+test("refresh_moves_focus_from_a_result_to_the_search_field", async ({ page, pageErrors: _ }) => {
+  const found = { results: [{ ...BETA, fillable: true, secure: true }], truncated: false };
+  await open(page, { state: READY, search: { b: [found] } });
+  await page.getByRole("searchbox").fill("b");
+  const result = page.locator(".result");
+  await expect(result).toHaveCount(1);
+  await result.focus();
+  // The results of the old state go away with its refs.
+  await setAnswers(page, { state: renumbered(READY) });
+  await refreshed(page);
+  await expect(page.getByRole("searchbox")).toBeFocused();
+  await pressEnter(page);
+  const messages = await sent(page);
+  expect(ofType(messages, "PopupFill")).toEqual([]);
+  expect(ofType(messages, "close")).toEqual([]);
+});
+
+test("refresh_keeps_the_chosen_entry", async ({ page, pageErrors: _ }) => {
+  const candidates = [
+    { ref: "a40", title: "Alpha", username: "alice@example.com", vaultName: "Personal" },
+    { ref: "a41", title: "Alpha", username: "alice@example.com", vaultName: "Work" },
+  ];
+  const state = { ...READY, pending: pending({ kind: "changed", candidates }) };
+  await open(page, { state });
+  const prompt = page.locator(".prompt");
+  const choices = prompt.getByRole("radio");
+  await choices.nth(1).check();
+  await expect(choices.nth(1)).toBeFocused();
+  await setAnswers(page, { state: renumbered(state) });
+  await refreshed(page);
+  await expect(choices.nth(1)).toBeChecked();
+  await expect(choices.nth(0)).not.toBeChecked();
+  await expect(choices.nth(1)).toBeFocused();
+  await pressEnter(page);
+  expect(ofType(await sent(page), "PopupFill")).toEqual([]);
+  await prompt.getByRole("button", { name: "Update", exact: true }).click();
+  await expect.poll(async () => ofType(await sent(page), "close").length).toBe(1);
+  expect(ofType(await sent(page), "PopupUpdate")).toEqual([
+    { type: "PopupUpdate", id: "p1", ref: "b41" },
+  ]);
+});
+
+test("later_view_never_focuses_a_fill_control", async ({ page, pageErrors: _ }) => {
+  await open(page, { state: { kind: "locked", sites: [] } });
+  await expect(page.getByText("p2pass is locked", { exact: true })).toBeVisible();
+  // p2pass is unlocked while the popup is open.
+  await setAnswers(page, { state: READY });
+  await refreshed(page);
+  await expect(page.locator(".site .account")).toHaveCount(2);
+  await expect(page.getByRole("searchbox")).toBeFocused();
+  await pressEnter(page);
+  expect(ofType(await sent(page), "PopupFill")).toEqual([]);
+});
+
+test("differing_usernames_show_no_heading_until_a_choice", async ({ page, pageErrors: _ }) => {
+  // An empty captured username with a current password: the candidates' usernames differ.
+  const candidates = [
+    { ref: "a50", title: "Alpha", username: "alice@example.com", vaultName: "Personal" },
+    { ref: "a51", title: "Bob", username: "bob@example.com", vaultName: "Work" },
+  ];
+  await open(page, {
+    state: { ...READY, pending: pending({ kind: "changed", username: "", candidates }) },
+  });
+  const prompt = page.locator(".prompt");
+  await expect(prompt.getByRole("radio")).toHaveCount(2);
+  await expect(prompt.getByText(/Update password for/)).toHaveCount(0);
+  await expect(prompt.getByText("a.example", { exact: true })).toBeVisible();
+  await prompt.getByRole("radio").nth(1).check();
+  await expect(
+    prompt.getByText("Update password for bob@example.com?", { exact: true }),
+  ).toBeVisible();
+});
+
+test("entry_without_username_is_named_by_its_title", async ({ page, pageErrors: _ }) => {
+  const router = { ref: "a60", title: "Router", username: "", vaultName: "Personal" };
+  const modem = { ref: "a61", title: "Modem", username: "", vaultName: "Work" };
+  const one = pending({ kind: "changed", username: "", candidates: [router] });
+  await open(page, { state: { ...READY, pending: one } });
+  const prompt = page.locator(".prompt");
+  await expect(prompt.getByText("Update password for Router?", { exact: true })).toBeVisible();
+
+  const two = pending({ id: "p2", kind: "changed", username: "", candidates: [router, modem] });
+  await setAnswers(page, { state: { ...READY, pending: two } });
+  await refreshed(page);
+  await expect(prompt.getByRole("radio")).toHaveCount(2);
+  await expect(prompt.getByText(/Update password for/)).toHaveCount(0);
+  await prompt.getByRole("radio").nth(1).check();
+  await expect(prompt.getByText("Update password for Modem?", { exact: true })).toBeVisible();
 });

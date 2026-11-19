@@ -44,6 +44,11 @@ let stateCall = 0;
 let epoch = 0;
 /** An action runs: the popup takes no other until its answer. */
 let acting = false;
+/** The focus identity (`data-focus`) of the control that had the focus when the running action
+ * started: the view is `inert` while it runs, which takes the focus away. */
+let actionFocus: string | undefined;
+/** A view was shown: only the first one gets the default focus. */
+let shownOnce = false;
 /** A search is wanted for the current query; `searching` while one runs (at most one at a time:
  * a connection takes at most 8 open requests, design §4.2). */
 let searchWanted = false;
@@ -64,7 +69,7 @@ function show(state: StateView | undefined): void {
   const kept = readKept(stateRoot);
   const active = document.activeElement;
   const focusKey =
-    active instanceof HTMLElement && stateRoot.contains(active) ? active.dataset.keep : undefined;
+    (active instanceof HTMLElement ? active.dataset.focus : undefined) ?? actionFocus;
   stateRoot.replaceChildren(renderState(state, actions, kept));
   // The results hold refs of the older state.
   results.replaceChildren();
@@ -79,28 +84,45 @@ function show(state: StateView | undefined): void {
   placeFocus(focusKey);
 }
 
-/** Focus goes back to the kept field that had it. If the focus is lost: the first account of a
- * site, else the search field. */
+/**
+ * The focus after a new view. The first view: the first account of a site, else the search
+ * field. Later views never put the focus on a fill control that the user did not focus: a
+ * control that keeps the focus (the search field) keeps it; else the control with the same
+ * identity (`data-focus`: the same account, prompt button, choice or field) gets it back; else
+ * the search field, else the state container.
+ */
 function placeFocus(focusKey: string | undefined): void {
-  if (focusKey !== undefined) {
-    for (const field of stateRoot.querySelectorAll<HTMLElement>("[data-keep]")) {
-      if (field.dataset.keep === focusKey) {
-        field.focus();
-        if (field instanceof HTMLInputElement) {
-          field.setSelectionRange(field.value.length, field.value.length);
-        }
-        return;
-      }
+  if (!shownOnce) {
+    shownOnce = true;
+    const first = stateRoot.querySelector<HTMLElement>(".site .account");
+    if (first !== null) {
+      first.focus();
+    } else if (!searchBox.hidden) {
+      query.focus();
     }
-  }
-  if (document.activeElement !== null && document.activeElement !== document.body) {
     return;
   }
-  const first = stateRoot.querySelector<HTMLElement>(".site .account");
-  if (first !== null) {
-    first.focus();
+  const active = document.activeElement;
+  if (
+    active instanceof HTMLElement &&
+    active !== document.body &&
+    active !== stateRoot &&
+    active.closest("[hidden]") === null
+  ) {
+    return;
+  }
+  const same = [...stateRoot.querySelectorAll<HTMLElement>("[data-focus]")].find(
+    (node) => node.dataset.focus === focusKey,
+  );
+  if (focusKey !== undefined && same !== undefined) {
+    same.focus();
+    if (same instanceof HTMLInputElement && same.type === "text") {
+      same.setSelectionRange(same.value.length, same.value.length);
+    }
   } else if (!searchBox.hidden) {
     query.focus();
+  } else {
+    stateRoot.focus();
   }
 }
 
@@ -143,6 +165,8 @@ async function act(message: PopupMessage, close: boolean): Promise<void> {
     return;
   }
   acting = true;
+  const active = document.activeElement;
+  actionFocus = active instanceof HTMLElement ? active.dataset.focus : undefined;
   stateRoot.inert = true;
   searchBox.inert = true;
   try {
@@ -158,6 +182,7 @@ async function act(message: PopupMessage, close: boolean): Promise<void> {
   }
   // Not inert any more: the new view can take the focus.
   await loadState();
+  actionFocus = undefined;
 }
 
 const actions: Actions = {

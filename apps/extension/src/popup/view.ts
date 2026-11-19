@@ -50,12 +50,12 @@ export type Actions = {
   notNow(id: string): void;
 };
 
-/** What the user typed into a view, for the next view of the same state: the name of the
- * pairing form, the username and the vault of the prompt of one pending save. A choice among
- * entries is not kept: each state answer has new refs. */
+/** What the user typed or chose in a view, for the next view of the same state: the name of the
+ * pairing form; for the prompt of one pending save, the username, the vault and the chosen
+ * entry (by its place and its shown values: each state answer has new refs). */
 export type Kept = {
   label?: string;
-  prompt?: { id: string; username: string; vaultId: string };
+  prompt?: { id: string; username?: string; vaultId?: string; choice?: string };
 };
 
 /** The longest label that the desktop takes, in UTF-8 bytes (design §4.3). */
@@ -76,6 +76,14 @@ function el<K extends keyof HTMLElementTagNameMap>(
     }
   }
   node.append(...children);
+  return node;
+}
+
+/** Gives `node` an identity that stays the same over the views of one state (`data-focus`):
+ * after a new view, the focus goes back to the control with the same identity. An account's
+ * identity is its site, its place in the site and its shown values. */
+function keyed<T extends HTMLElement>(node: T, ...parts: (string | number)[]): T {
+  node.dataset.focus = JSON.stringify(parts);
   return node;
 }
 
@@ -111,7 +119,7 @@ export function renderState(
     case "no-vaults":
       return notice([
         el("p", { text: TEXT.noVaults }),
-        button(TEXT.openApp, "primary", () => actions.showApp()),
+        keyed(button(TEXT.openApp, "primary", () => actions.showApp()), "open-app"),
       ]);
     case "ready":
       return ready(state, actions, kept);
@@ -128,13 +136,14 @@ export function readKept(root: HTMLElement): Kept {
     kept.label = label.value;
   }
   const prompt = root.querySelector<HTMLElement>(".prompt[data-id]");
-  const username =
-    prompt === null ? null : prompt.querySelector<HTMLInputElement>('input[data-keep="username"]');
-  if (prompt !== null && username !== null) {
+  if (prompt !== null) {
+    const username = prompt.querySelector<HTMLInputElement>('input[data-keep="username"]');
+    const choice = prompt.querySelector<HTMLInputElement>('input[type="radio"]:checked');
     kept.prompt = {
       id: prompt.dataset.id ?? "",
-      username: username.value,
-      vaultId: prompt.dataset.vault ?? "",
+      username: username?.value,
+      vaultId: prompt.dataset.vault,
+      choice: choice?.dataset.choice,
     };
   }
   return kept;
@@ -164,7 +173,11 @@ function pairForm(actions: Actions, label: string | undefined): HTMLElement {
   });
   name.value = label ?? TEXT.defaultName;
   name.dataset.keep = "label";
-  const connect = el("button", { type: "submit", class: "primary", text: TEXT.connect });
+  keyed(name, "label");
+  const connect = keyed(
+    el("button", { type: "submit", class: "primary", text: TEXT.connect }),
+    "connect",
+  );
   const valid = () => {
     const bytes = encoder.encode(name.value.trim()).length;
     return bytes > 0 && bytes <= LABEL_LIMIT;
@@ -191,7 +204,7 @@ function locked(pending: PendingView | undefined, actions: Actions): HTMLElement
   if (pending !== undefined) {
     children.push(el("p", { text: TEXT.waiting(pending.site) }));
   }
-  children.push(button(TEXT.unlock, "primary", () => actions.showApp()));
+  children.push(keyed(button(TEXT.unlock, "primary", () => actions.showApp()), "unlock"));
   return notice(children);
 }
 
@@ -214,9 +227,11 @@ function siteGroup(site: Site, actions: Actions): HTMLElement {
     head.append(el("span", { class: "insecure", text: TEXT.notSecure }));
   }
   const group = el("section", { class: "site" }, head);
-  for (const account of site.accounts) {
-    group.append(accountButton(account, () => actions.fill(account.ref)));
-  }
+  site.accounts.forEach((account, index) => {
+    const row = accountButton(account, () => actions.fill(account.ref));
+    const { title, username, vaultName } = account;
+    group.append(keyed(row, "account", site.origin, index, title, username, vaultName));
+  });
   return group;
 }
 
@@ -268,21 +283,28 @@ function resultRow(result: SearchResult, actions: Actions): HTMLElement {
 function prompt(pending: PendingView, actions: Actions, kept: Kept): HTMLElement {
   const section = el("section", { class: "prompt" });
   section.dataset.id = pending.id;
-  const notNow = button(TEXT.notNow, "secondary", () => actions.notNow(pending.id));
+  const id = pending.id;
+  const notNow = keyed(
+    button(TEXT.notNow, "secondary", () => actions.notNow(id)),
+    "prompt",
+    id,
+    "not-now",
+  );
   if (pending.kind === "waiting") {
     // A ready state does not carry it (it comes with `locked`); shown the same way.
     section.append(
       el("p", { text: TEXT.waiting(pending.site) }),
-      button(TEXT.unlock, "primary", () => actions.showApp()),
+      keyed(button(TEXT.unlock, "primary", () => actions.showApp()), "prompt", id, "unlock"),
     );
     return section;
   }
+  const own = kept.prompt?.id === id ? kept.prompt : undefined;
   const heading = el("h2", { class: "prompt-title" });
   if (pending.kind === "changed") {
-    section.append(heading, ...updatePart(pending, pending.candidates, heading, notNow, actions));
+    const part = updatePart(pending, pending.candidates, heading, notNow, actions, own?.choice);
+    section.append(heading, ...part);
     return section;
   }
-  const own = kept.prompt?.id === pending.id ? kept.prompt : undefined;
   const username = el("input", {
     type: "text",
     "aria-label": TEXT.username,
@@ -291,7 +313,8 @@ function prompt(pending: PendingView, actions: Actions, kept: Kept): HTMLElement
   });
   username.value = own?.username ?? pending.username;
   username.dataset.keep = "username";
-  const vault = el("select", { "aria-label": TEXT.vault });
+  keyed(username, "prompt", id, "username");
+  const vault = keyed(el("select", { "aria-label": TEXT.vault }), "prompt", id, "vault");
   for (const row of pending.vaults) {
     vault.append(el("option", { value: row.id, text: row.name }));
   }
@@ -305,14 +328,19 @@ function prompt(pending: PendingView, actions: Actions, kept: Kept): HTMLElement
   vault.addEventListener("change", () => {
     section.dataset.vault = vault.value;
   });
-  const save = button(TEXT.save, "primary", () =>
-    actions.save(pending.id, vault.value, username.value),
+  const save = keyed(
+    button(TEXT.save, "primary", () => actions.save(id, vault.value, username.value)),
+    "prompt",
+    id,
+    "save",
   );
   save.disabled = pending.vaults.length === 0;
   const body = el("div", { class: "prompt-body" });
   // A username that exactly equals that of accounts of the site: the update prompt for them, so
   // that Save does not write a second entry for one account.
   let shown: string | null = null;
+  // The kept choice is for the entries of the first view only.
+  let keptChoice = own?.choice;
   const show = () => {
     const matches = pending.siteAccounts.filter((account) => account.username === username.value);
     const key = matches.map((account) => account.ref).join(" ");
@@ -321,11 +349,13 @@ function prompt(pending: PendingView, actions: Actions, kept: Kept): HTMLElement
     }
     shown = key;
     if (matches.length === 0) {
+      heading.hidden = false;
       heading.textContent = TEXT.saveTitle(pending.site);
       body.replaceChildren(vault, el("div", { class: "buttons" }, save, notNow));
     } else {
-      body.replaceChildren(...updatePart(pending, matches, heading, notNow, actions));
+      body.replaceChildren(...updatePart(pending, matches, heading, notNow, actions, keptChoice));
     }
+    keptChoice = undefined;
   };
   username.addEventListener("input", show);
   show();
@@ -333,29 +363,49 @@ function prompt(pending: PendingView, actions: Actions, kept: Kept): HTMLElement
   return section;
 }
 
-/** The update part of a prompt for `entries`: the site and the entries with their vault and
- * stored username. With more than one, Update waits for the user's choice. The heading names
- * the stored username of the chosen entry (or the one that all entries have). */
+/** The name of an entry in the update heading: its stored username, or its title when the
+ * stored username is empty (ruling R17). */
+function entryName(entry: Account): string {
+  return entry.username !== "" ? entry.username : entry.title;
+}
+
+/**
+ * The update part of a prompt for `entries`: the site and the entries with their vault and
+ * stored username. With more than one, Update waits for the user's choice; `keptChoice` is the
+ * choice of the view before (`Kept`). The heading names the chosen entry (`entryName`). Before
+ * a choice, it names the entries only when they all have one username and one name; else there
+ * is no heading (ruling R17).
+ */
 function updatePart(
   pending: PendingView,
   entries: Account[],
   heading: HTMLElement,
   notNow: HTMLElement,
   actions: Actions,
+  keptChoice: string | undefined,
 ): Node[] {
   let chosen: Account | null = entries.length === 1 ? entries[0] : null;
-  const update = button(TEXT.update, "primary", () => {
-    if (chosen !== null) {
-      actions.update(pending.id, chosen.ref);
-    }
-  });
-  const first = entries[0]?.username;
-  const shared =
-    first !== undefined && entries.every((entry) => entry.username === first)
-      ? first
-      : pending.username;
+  const update = keyed(
+    button(TEXT.update, "primary", () => {
+      if (chosen !== null) {
+        actions.update(pending.id, chosen.ref);
+      }
+    }),
+    "prompt",
+    pending.id,
+    "update",
+  );
+  const usernames = new Set(entries.map((entry) => entry.username));
+  const names = new Set(entries.map(entryName));
   const refresh = () => {
-    heading.textContent = TEXT.updateTitle(chosen?.username ?? shared);
+    const name =
+      chosen !== null
+        ? entryName(chosen)
+        : usernames.size === 1 && names.size === 1
+          ? entryName(entries[0])
+          : null;
+    heading.hidden = name === null;
+    heading.textContent = name === null ? "" : TEXT.updateTitle(name);
     update.disabled = chosen === null;
   };
   let list: HTMLElement;
@@ -363,14 +413,21 @@ function updatePart(
     list = el("div", { class: "entry" }, ...accountParts(entries[0]));
   } else {
     list = el("div", { class: "choices" });
-    for (const entry of entries) {
+    entries.forEach((entry, index) => {
+      const choice = JSON.stringify([index, entry.title, entry.username, entry.vaultName]);
       const radio = el("input", { type: "radio", name: "entry" });
+      keyed(radio, "choice", pending.id, choice);
+      radio.dataset.choice = choice;
+      if (choice === keptChoice) {
+        radio.checked = true;
+        chosen = entry;
+      }
       radio.addEventListener("change", () => {
         chosen = entry;
         refresh();
       });
       list.append(el("label", { class: "entry choice" }, radio, ...accountParts(entry)));
-    }
+    });
   }
   refresh();
   return [
