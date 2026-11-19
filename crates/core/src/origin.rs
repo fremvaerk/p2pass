@@ -50,20 +50,29 @@ pub struct Origin {
 impl Origin {
     /// Parse what Chrome puts in `sender.origin`: `scheme://host[:port]`, nothing else.
     ///
-    /// It refuses `"null"`, other schemes, a path, user info, a query, a fragment and a bad host.
+    /// The input must be the canonical form (lower case, no path, no user info, no query, no
+    /// fragment, no white space). It refuses `"null"`, other schemes and a bad host.
     pub fn parse(s: &str) -> Option<Origin> {
-        let url = Url::parse(s).ok()?;
-        let scheme = Scheme::from_name(url.scheme())?;
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !matches!(url.path(), "" | "/")
+        let rest = s
+            .strip_prefix("https://")
+            .or_else(|| s.strip_prefix("http://"))?;
+        if rest.is_empty()
+            || rest.chars().any(|c| {
+                matches!(c, '/' | '\\' | '@' | '?' | '#') || c.is_whitespace() || c.is_control()
+            })
         {
             return None;
         }
+        let url = Url::parse(s).ok()?;
+        let scheme = Scheme::from_name(url.scheme())?;
         let host = host_text(&url)?;
         let port = url.port_or_known_default()?;
+        // The input must equal the canonical form: this refuses upper case, empty user info and
+        // every other spelling that `Url::parse` would quietly normalize. Chrome sends this form.
+        let plain = format!("{}://{host}", scheme.name());
+        if s != plain && s != format!("{plain}:{port}") {
+            return None;
+        }
         Some(Origin { scheme, host, port })
     }
 
@@ -232,14 +241,25 @@ mod tests {
             "https://example.com/path",
             "https://user@example.com",
             "https://",
+            "https://example.com/",
+            "https://example.com/a/..",
+            "https://@example.com",
+            "https://u:p@example.com",
+            "https://example.com?x",
+            "https://example.com#f",
+            "https:example.com",
+            "https:\\\\example.com",
+            " https://example.com",
+            "https://example.com ",
+            "https://EXAMPLE.com:8443",
         ] {
             assert!(Origin::parse(s).is_none(), "{s:?} must be refused");
         }
     }
 
     #[test]
-    fn parse_keeps_port_and_lowercases() {
-        let o = Origin::parse("https://EXAMPLE.com:8443").unwrap();
+    fn parse_keeps_port() {
+        let o = Origin::parse("https://example.com:8443").unwrap();
         assert_eq!(o.host(), "example.com");
         assert_eq!(o.port(), 8443);
         assert_eq!(o.scheme(), Scheme::Https);
