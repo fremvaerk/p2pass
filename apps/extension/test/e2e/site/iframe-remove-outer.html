@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Shop</title>
+<!-- A page without a login form; the login form is in a frame of another site (b.example). When
+     the frame says that the login worked, this page removes the frame, as a sign-in widget does. -->
+<p id="outer">Welcome to the shop.</p>
+<iframe id="frame" title="Sign in" width="400" height="300"></iframe>
+<script>
+  const frame = document.getElementById("frame");
+  const inner = `https://b.example:${location.port}`;
+  frame.src = `${inner}/iframe-remove-inner.html`;
+  window.addEventListener("message", (event) => {
+    if (event.origin === inner && event.data === "signed-in") {
+      frame.remove();
+      document.getElementById("outer").textContent = "You are signed in.";
+    }
+  });
+</script>
+</html>

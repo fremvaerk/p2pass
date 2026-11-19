@@ -86,3 +86,15 @@ grep -v 'R45: the one entry().list call of the desktop' <<<"$desktop_list_calls"
 # The browser extension (design 2026-11-19 §9): a clean install from the lock file without install
 # scripts, then the type check, the unit tests and the build.
 (cd apps/extension && npm ci --ignore-scripts && npm run typecheck && npm test && npm run build)
+# Its end-to-end tests (design §10.5) need the browsers of the pinned Playwright: the full Chromium
+# build (the tests with the loaded extension) and its headless shell (the content script and popup
+# tests). `install --dry-run` prints where each one goes; Playwright marks a complete install there.
+(cd apps/extension && npx playwright --version >/dev/null)
+playwright_dirs=$(cd apps/extension && npx playwright install --dry-run chromium | sed -n 's/^ *Install location: *//p')
+[[ -n "$playwright_dirs" ]] \
+    || { echo "check: cannot read where Playwright keeps its browsers" >&2; exit 1; }
+while IFS= read -r playwright_dir; do
+    [[ -f "$playwright_dir/INSTALLATION_COMPLETE" ]] \
+        || { echo "check: the Playwright Chromium build is missing; run: (cd apps/extension && npx playwright install chromium)" >&2; exit 1; }
+done <<<"$playwright_dirs"
+(cd apps/extension && npm run e2e)

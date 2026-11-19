@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Shop</title>
+<!-- A login form of this site (a.example) and, in a frame of another site (b.example), the login
+     form of iframe-inner.html. -->
+<form id="form" method="post" action="success.html">
+  <p><label>Email <input id="user" name="user" type="email" autocomplete="username"></label></p>
+  <p><label>Password <input id="pass" name="pass" type="password" autocomplete="current-password"></label></p>
+  <p><button id="submit" type="submit">Sign in</button></p>
+</form>
+<iframe id="frame" title="Sign in" width="400" height="300"></iframe>
+<script>
+  document.getElementById("frame").src = `https://b.example:${location.port}/iframe-inner.html`;
+</script>
+</html>
