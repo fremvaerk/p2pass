@@ -30,6 +30,9 @@ export struct FieldItem {
     is-code: bool,
     // A long value without spaces (a key, a revealed secret) breaks anywhere, not at words.
     wrap-anywhere: bool,
+    // A second line under the value: "Changed <time>" of the previous password (design §8);
+    // empty for every other row.
+    note: string,
 }
 
 export global DetailState {
@@ -166,6 +169,14 @@ component FieldRowView inherits Rectangle {
                 font-family: root.mono ? TypeScale.mono : "";
                 font-size: TypeScale.value;
                 letter-spacing: root.item.concealed ? TypeScale.password-tracking : 0px;
+            }
+
+            // The previous password's "Changed <time>" (design §8), as a caption.
+            if root.item.note != "": ClippedText {
+                min-width: 24px;
+                text: root.item.note;
+                text-color: Theme.secondary;
+                font-size: TypeScale.caption;
             }
         }
 

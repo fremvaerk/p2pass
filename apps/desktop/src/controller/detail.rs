@@ -9,6 +9,13 @@
 //! each copy reads it again too. The detail keeps the one-time code secret while the item shows:
 //! the code changes every second.
 //!
+//! The previous password (browser extension design G7, §8). The detail read of a Login also
+//! reads `entry().previous_password` in the same blocking call; the old password is wiped there,
+//! and only the line "Changed <time>" comes back: a "Previous password" row under the password,
+//! masked, with Show and Copy. Show and Copy of that row read `previous_password` again, with the
+//! rules of every other row (R53, the clipboard clear). No row when there is no previous password
+//! or it is empty.
+//!
 //! `get` errors (R11). `NotFound` for an item that the list still shows (no usable record):
 //! "This item could not be read on this device." and the list reloads; for an item that the list
 //! no longer shows (deleted elsewhere): the selection goes. `Schema`, `Storage` and the other
@@ -22,19 +29,28 @@ use zeroize::Zeroizing;
 use super::entries::{DELETE_REFUSED, unix_now};
 use super::forms::can_edit;
 use super::secret;
+use super::sync_details::sync_time_text;
 use super::{AppController, Followup};
-use crate::core_api::{Entry, EntryBody, EntryId, Error, Kind, Result, Transport, VaultId, code};
+use crate::core_api::{
+    Core, Entry, EntryBody, EntryId, Error, Kind, Result, Transport, VaultId, code,
+};
+use crate::platform::local_offset_secs;
 use crate::runtime::RtHandle;
 
 /// A concealed value in the detail: always six dots, so the length does not show.
 pub(super) const MASK: &str = "••••••";
 const UNREADABLE: &str = "This item could not be read on this device.";
+/// The row of a Login's previous password (design G7, §8). Its value is not in the item: Show
+/// and Copy read it with `entry().previous_password`.
+pub(super) const PREVIOUS_PASSWORD: &str = "previous_password";
+const PREVIOUS_LABEL: &str = "Previous password";
 const LOST_VERSION: &str = "Another version of this item was saved on another device at the same \
                             time. It is stored but not shown.";
 
 /// One row of the detail. `field` names it for reveal and copy; `value` is what shows: "••••••"
 /// for a concealed value. `file`: a Secret's bytes value, with "Save to file" (its `value` is the
-/// size, R65). The `Debug` output leaves the value out.
+/// size, R65). `note`: a second line under the value (the "Previous password" row's
+/// "Changed <time>"); none for every other row. The `Debug` output leaves the value out.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FieldRow {
     pub field: String,
@@ -44,6 +60,7 @@ pub struct FieldRow {
     pub copyable: bool,
     pub multiline: bool,
     pub file: bool,
+    pub note: Option<String>,
 }
 
 impl FieldRow {
@@ -105,6 +122,14 @@ pub struct DetailVm {
     pub confirm_on_use: Option<String>,
     pub can_move: bool,
     pub moving: bool,
+}
+
+/// One read of the detail on the blocking pool (`load_detail`): the item and, for a Login with a
+/// previous password, the line of its row ("Changed <time>"). The old password is not in it. No
+/// `Debug`: the item holds secrets.
+pub struct DetailRead {
+    entry: Entry,
+    previous: Option<String>,
 }
 
 /// The item of the detail pane: what its last read gave, without the concealed values. No
@@ -177,6 +202,71 @@ impl EntryDetail {
             delete_refused: false,
         }
     }
+
+    /// The "Previous password" row with its line `line` (none: no row), where the password row
+    /// is, right after it: after the username and the password, the first rows of a Login.
+    fn with_previous(mut self, line: Option<String>) -> EntryDetail {
+        if let (Some(line), Some(view)) = (line, self.view.as_mut()) {
+            let at = view
+                .rows
+                .iter()
+                .take_while(|r| r.field == "username" || r.field == "password")
+                .count();
+            view.rows.insert(
+                at,
+                FieldRow {
+                    field: PREVIOUS_PASSWORD.into(),
+                    label: PREVIOUS_LABEL.into(),
+                    value: MASK.into(),
+                    concealed: true,
+                    copyable: true,
+                    multiline: false,
+                    file: false,
+                    note: Some(line),
+                },
+            );
+        }
+        self
+    }
+}
+
+/// The detail read of `entry` (design §8: the previous password is read with the item, off the
+/// UI thread).
+fn read_detail(core: &Core, vault: VaultId, entry: EntryId) -> Result<DetailRead> {
+    let read = core.entry().get(vault, entry)?;
+    let previous = match read.body {
+        EntryBody::Login(_) => previous_line(core, vault, entry),
+        _ => None,
+    };
+    Ok(DetailRead {
+        entry: read,
+        previous,
+    })
+}
+
+/// The line of the "Previous password" row: "Changed " and the time text of the sync details
+/// (`sync_time_text`, with the core clock and the local offset, as `read_sheet` has them). None
+/// when the Login has no previous password, or an empty one (a row with no value is left out, as
+/// in `rows_of`). A failed read leaves the row out; the item itself was read, so it shows.
+fn previous_line(core: &Core, vault: VaultId, entry: EntryId) -> Option<String> {
+    let previous = match core.entry().previous_password(vault, entry) {
+        Ok(previous) => previous?,
+        // A lock raced the read: the session's result is dropped anyway.
+        Err(Error::Locked) => return None,
+        Err(e) => {
+            eprintln!("p2pass-desktop: could not read the previous password of an item: {e}");
+            return None;
+        }
+    };
+    if previous.password.is_empty() {
+        return None;
+    }
+    let time = sync_time_text(
+        Some(previous.changed_at_ms),
+        core.now_ms(),
+        local_offset_secs,
+    );
+    Some(format!("Changed {time}"))
 }
 
 /// What a row of a kind is: its field, label and how it shows.
@@ -303,6 +393,7 @@ fn rows_of(body: &EntryBody) -> Vec<FieldRow> {
                 copyable,
                 multiline: s.multiline,
                 file: false,
+                note: None,
             })
         })
         .collect()
@@ -479,23 +570,62 @@ impl<T: Transport> AppController<T> {
     }
 
     /// Reads the item of the detail again (`Followup::LoadDetail`, and `ReloadRows` of its
-    /// vault). The newest read wins: an older one that ends later is dropped.
+    /// vault), with the previous password of a Login (`read_detail`), on the blocking pool (R23).
+    /// The newest read wins: an older one that ends later is dropped.
     pub(super) fn load_detail(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
-        let (vault, entry, token) = {
+        let (core, vault, entry, token) = {
             let mut c = Self::guard(this);
             let Some(d) = c.ui.detail.as_ref() else {
                 return;
             };
             let (vault, entry) = (d.vault, d.entry);
             c.detail_token += 1;
-            (vault, entry, c.detail_token)
+            (c.node.core().clone(), vault, entry, c.detail_token)
         };
-        Self::read_entry(this, rt, vault, entry, move |c, result| {
-            if c.detail_token != token {
-                return Vec::new();
-            }
-            c.apply_detail(vault, entry, result)
-        });
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || read_detail(&core, vault, entry),
+            |c| {
+                c.entry_gets += 1;
+                Vec::new()
+            },
+            move |c, result| {
+                if c.detail_token != token {
+                    return Vec::new();
+                }
+                c.apply_detail(vault, entry, result)
+            },
+        );
+    }
+
+    /// `entry().previous_password(vault, entry)` on the blocking pool (R23), for Show and Copy of
+    /// the "Previous password" row: `apply` gets the password (none: the item has none now, or an
+    /// empty one) in the same session only (R13). It counts as a read of the item
+    /// (`EntryStats::gets`).
+    pub(super) fn read_previous(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        vault: VaultId,
+        entry: EntryId,
+        apply: impl FnOnce(&mut Self, Result<Option<Zeroizing<String>>>) -> Vec<Followup>
+        + Send
+        + 'static,
+    ) {
+        let core = Self::guard(this).node.core().clone();
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || {
+                let previous = core.entry().previous_password(vault, entry)?;
+                Ok(previous.map(|p| p.password).filter(|p| !p.is_empty()))
+            },
+            |c| {
+                c.entry_gets += 1;
+                Vec::new()
+            },
+            apply,
+        );
     }
 
     /// `entry().get(vault, entry)` on the blocking pool (R23); `apply` runs in the same session
@@ -526,7 +656,7 @@ impl<T: Transport> AppController<T> {
         &mut self,
         vault: VaultId,
         entry: EntryId,
-        result: Result<Entry>,
+        result: Result<DetailRead>,
     ) -> Vec<Followup> {
         if !self.is_current(vault, entry) {
             return Vec::new();
@@ -542,8 +672,8 @@ impl<T: Transport> AppController<T> {
                 let changed = detail
                     .view
                     .as_ref()
-                    .is_some_and(|v| v.updated_at != read.updated_at);
-                *detail = EntryDetail::of(vault, &read);
+                    .is_some_and(|v| v.updated_at != read.entry.updated_at);
+                *detail = EntryDetail::of(vault, &read.entry).with_previous(read.previous);
                 // The item changed (an edit here or elsewhere): the revealed value is old.
                 if changed {
                     self.ui.revealed = None;
@@ -598,7 +728,8 @@ impl<T: Transport> AppController<T> {
     }
 
     /// "Show" on a concealed row (§8): the item is read again and the value goes to
-    /// `UiState.revealed`, the one revealed value (it replaces another).
+    /// `UiState.revealed`, the one revealed value (it replaces another). The previous password
+    /// is read again with `read_previous`.
     pub fn reveal(this: &Arc<Mutex<Self>>, rt: &RtHandle, field: &str) {
         let (target, generation) = {
             let c = Self::guard(this);
@@ -607,6 +738,12 @@ impl<T: Transport> AppController<T> {
         let Some((vault, entry)) = target else {
             return;
         };
+        if field == PREVIOUS_PASSWORD {
+            Self::read_previous(this, rt, vault, entry, move |c, value| {
+                c.apply_revealed(generation, vault, entry, PREVIOUS_PASSWORD, value)
+            });
+            return;
+        }
         let field = field.to_owned();
         Self::read_entry(this, rt, vault, entry, move |c, result| {
             c.apply_reveal(generation, vault, entry, &field, result)
@@ -623,18 +760,42 @@ impl<T: Transport> AppController<T> {
         field: &str,
         result: Result<Entry>,
     ) -> Vec<Followup> {
-        if generation != self.ui.action_generation || !self.is_current(vault, entry) {
+        let value = result.map(|read| field_value(&read.body, field, unix_now()));
+        self.apply_revealed(generation, vault, entry, field, value)
+    }
+
+    /// The value that a Show of row `field` read (none: the item has no such value now): it goes
+    /// to `UiState.revealed` only for a current result (R53, R13).
+    fn apply_revealed(
+        &mut self,
+        generation: u64,
+        vault: VaultId,
+        entry: EntryId,
+        field: &str,
+        value: Result<Option<Zeroizing<String>>>,
+    ) -> Vec<Followup> {
+        if !self.action_is_current(generation, vault, entry) {
             return Vec::new();
         }
-        match result {
-            Ok(read) => {
-                if let Some(value) = field_value(&read.body, field, unix_now()) {
-                    self.ui.revealed = Some((entry, field.to_owned(), value));
-                }
+        match value {
+            Ok(Some(value)) => {
+                self.ui.revealed = Some((entry, field.to_owned(), value));
                 Vec::new()
             }
+            Ok(None) => Vec::new(),
             Err(e) => self.read_failed(e),
         }
+    }
+
+    /// A Show or a Copy started with action generation `generation` for `entry` of `vault` may
+    /// still apply: no Hide and no new selection came since (R53), and the item still shows.
+    pub(super) fn action_is_current(
+        &self,
+        generation: u64,
+        vault: VaultId,
+        entry: EntryId,
+    ) -> bool {
+        generation == self.ui.action_generation && self.is_current(vault, entry)
     }
 
     /// "Hide": the revealed value goes (wiped on drop).

@@ -481,6 +481,11 @@ fn main() {
         show_main(app, &two_vaults_vm());
         bridge::render_settings(app, Some(&connected_apps_vm()));
     });
+    // Browser extension Task 11 (design G7, §8): the Login detail with the previous password
+    // under the password, masked, with Show, Copy and the line of its change.
+    snapshot("detail_previous_password", |app| {
+        show_main(app, &with_detail(4, previous_password_detail()))
+    });
 
     check("comparison_self_test", comparison_self_test);
     check(
@@ -1652,6 +1657,7 @@ fn field(name: &str, label: &str, value: &str) -> FieldRow {
         copyable: true,
         multiline: false,
         file: false,
+        note: None,
     }
 }
 
@@ -1702,6 +1708,25 @@ fn login_detail() -> DetailVm {
         can_move: false,
         moving: false,
     }
+}
+
+/// `login_detail` with the "Previous password" row under the password (browser extension
+/// Task 11).
+fn previous_password_detail() -> DetailVm {
+    let mut detail = login_detail();
+    let at = detail
+        .rows
+        .iter()
+        .position(|r| r.field == "password")
+        .expect("the password row");
+    detail.rows.insert(
+        at + 1,
+        FieldRow {
+            note: Some("Changed 12 Nov 10:40".into()),
+            ..concealed("previous_password", "Previous password")
+        },
+    );
+    detail
 }
 
 /// `login_detail` with "Move to vault…" shown (R72): all three header buttons.

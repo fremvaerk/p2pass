@@ -295,6 +295,7 @@ pub(super) fn rows(s: &Secret) -> Vec<FieldRow> {
                 copyable: text,
                 multiline: text,
                 file: !text,
+                note: None,
             }
         })
         .collect();
@@ -307,6 +308,7 @@ pub(super) fn rows(s: &Secret) -> Vec<FieldRow> {
             copyable: true,
             multiline: true,
             file: false,
+            note: None,
         });
     }
     rows

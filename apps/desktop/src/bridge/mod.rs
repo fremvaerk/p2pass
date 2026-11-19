@@ -1597,6 +1597,7 @@ fn field_item(row: &FieldRow) -> FieldItem {
         file: row.file,
         is_code: row.is_code(),
         wrap_anywhere: row.wraps_anywhere(),
+        note: row.note.as_deref().unwrap_or_default().into(),
     }
 }
 

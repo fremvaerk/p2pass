@@ -11,7 +11,9 @@ use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::detail::field_value;
+use zeroize::Zeroizing;
+
+use super::detail::{PREVIOUS_PASSWORD, field_value};
 use super::entries::unix_now;
 use super::{AppController, Followup};
 use crate::core_api::{Entry, EntryId, Result, Transport, VaultId};
@@ -28,7 +30,8 @@ impl<T: Transport> AppController<T> {
     }
 
     /// "Copy" on a row: the item is read again; in the completion the value goes to the
-    /// clipboard, and its clear timer starts (SQ15, R17).
+    /// clipboard, and its clear timer starts (SQ15, R17). The previous password is read again
+    /// with `read_previous`.
     pub fn copy(this: &Arc<Mutex<Self>>, rt: &RtHandle, field: &str) {
         let (target, generation) = {
             let c = Self::guard(this);
@@ -37,6 +40,12 @@ impl<T: Transport> AppController<T> {
         let Some((vault, entry)) = target else {
             return;
         };
+        if field == PREVIOUS_PASSWORD {
+            Self::read_previous(this, rt, vault, entry, move |c, value| {
+                c.apply_copied(generation, vault, entry, value)
+            });
+            return;
+        }
         let field = field.to_owned();
         Self::read_entry(this, rt, vault, entry, move |c, result| {
             c.apply_copy(generation, vault, entry, &field, result)
@@ -54,14 +63,25 @@ impl<T: Transport> AppController<T> {
         field: &str,
         result: Result<Entry>,
     ) -> Vec<Followup> {
-        if generation != self.ui.action_generation || !self.is_current(vault, entry) {
+        let value = result.map(|read| field_value(&read.body, field, unix_now()));
+        self.apply_copied(generation, vault, entry, value)
+    }
+
+    /// The value that a Copy read (none: the item has no such value now): the clipboard write
+    /// only for a current result (R53, R13).
+    fn apply_copied(
+        &mut self,
+        generation: u64,
+        vault: VaultId,
+        entry: EntryId,
+        value: Result<Option<Zeroizing<String>>>,
+    ) -> Vec<Followup> {
+        if !self.action_is_current(generation, vault, entry) {
             return Vec::new();
         }
-        match result {
-            Ok(read) => match field_value(&read.body, field, unix_now()) {
-                Some(value) => self.write_clipboard(&value),
-                None => Vec::new(),
-            },
+        match value {
+            Ok(Some(value)) => self.write_clipboard(&value),
+            Ok(None) => Vec::new(),
             Err(e) => self.read_failed(e),
         }
     }

@@ -13006,3 +13006,223 @@ fn a_click_behind_a_newer_read_keeps_the_earlier_change() {
         assert!(settled, "case {n}: the section shows what core has");
     }
 }
+
+// --------------------------------------- browser extension Task 11: the previous password
+
+/// The field of the "Previous password" row (design G7, §8).
+const PREVIOUS: &str = "previous_password";
+
+/// Saves Login `entry` of `vault` on device `d` again with `password`: an edit of its password.
+fn change_password_of(rig: &TestRig, d: usize, vault: VaultId, entry: EntryId, password: &str) {
+    let mut changed = rig.core(d).entry().get(vault, entry).expect("get");
+    match &mut changed.body {
+        EntryBody::Login(l) => l.password = password.into(),
+        _ => panic!("not a login"),
+    }
+    rig.core(d).entry().save(vault, &changed).expect("save");
+}
+
+/// The fields of the detail rows, in order.
+fn row_fields(d: &DetailVm) -> Vec<String> {
+    d.rows.iter().map(|r| r.field.clone()).collect()
+}
+
+/// Design §8: after a change of the password, the Login detail has a "Previous password" row
+/// right under the password: masked, with Show and Copy, and the line "Changed <time>" in the
+/// time text of the sync details (the core clock, the local offset). The view model holds no
+/// old password. With no current password, the row takes the place of the password row.
+#[test]
+fn previous_password_row_after_change() {
+    const DAY: u64 = 86_400_000;
+    let mut rig = TestRig::new();
+    let created = now_ms() - 10 * DAY;
+    let (clock, wall) = Clock::manual(created);
+    let d = rig.add_unlocked_at("Mac A", clock);
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    let changed_at = created + 60_000;
+    wall.store(changed_at, Ordering::SeqCst);
+    change_password_of(&rig, d, work, bank.entry_id, "hunter3");
+    // Three days later: the line has the date form, so the core clock made it.
+    let now = changed_at + 3 * DAY;
+    wall.store(now, Ordering::SeqCst);
+
+    open_entry(&rig, d, work, bank.entry_id);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(row_fields(&shown), ["username", "password", PREVIOUS]);
+    let row = field_row(&shown, PREVIOUS);
+    assert_eq!(
+        (
+            row.label.as_str(),
+            row.value.as_str(),
+            row.concealed,
+            row.copyable,
+            row.multiline,
+            row.file
+        ),
+        ("Previous password", MASK, true, true, false, false)
+    );
+    let expected = format!(
+        "Changed {}",
+        sync_time_text(Some(changed_at), now, local_offset_secs)
+    );
+    assert_eq!(row.note.as_deref(), Some(expected.as_str()));
+    assert!(
+        !expected.contains("today") && !expected.contains("yesterday"),
+        "{expected}: a date"
+    );
+    assert!(
+        shown
+            .rows
+            .iter()
+            .filter(|r| r.field != PREVIOUS)
+            .all(|r| r.note.is_none()),
+        "only the previous password has a second line"
+    );
+    assert!(
+        shown.rows.iter().all(|r| !r.value.contains("hunter2")
+            && !r.note.as_deref().unwrap_or("").contains("hunter2")),
+        "the old password is not in the view model"
+    );
+    assert!(revealed(&rig.guard(d)).is_none());
+
+    // No current password: no password row, and the previous password follows the username.
+    let emptied = now + 60_000;
+    wall.store(emptied, Ordering::SeqCst);
+    change_password_of(&rig, d, work, bank.entry_id, "");
+    let note = |c: &Ctl| {
+        detail(c)
+            .and_then(|d| d.rows.into_iter().find(|r| r.field == PREVIOUS))
+            .and_then(|r| r.note)
+    };
+    let expected = format!(
+        "Changed {}",
+        sync_time_text(Some(emptied), emptied, local_offset_secs)
+    );
+    // The entries event of the save reads the detail again.
+    rig.settle(|c| note(c).as_deref() == Some(expected.as_str()), WAIT);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(row_fields(&shown), ["username", PREVIOUS]);
+}
+
+/// Design §4.3: no row while no older version has another password: a new Login, and a Login
+/// whose edits kept its password.
+#[test]
+fn no_previous_password_row_for_new_login() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    open_entry(&rig, d, work, bank.entry_id);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(row_fields(&shown), ["username", "password"]);
+
+    // A new title, the same password.
+    let mut renamed = rig.core(d).entry().get(work, bank.entry_id).expect("get");
+    set_login_title(&mut renamed, "Bank 2");
+    rig.core(d).entry().save(work, &renamed).expect("save");
+    rig.settle(|c| detail_title(c).as_deref() == Some("Bank 2"), WAIT);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(row_fields(&shown), ["username", "password"]);
+}
+
+/// The detail leaves out a row with no value: an empty old password gives no row either.
+#[test]
+fn no_previous_password_row_for_an_empty_old_password() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let bank = login_with("Bank", "me", "");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    change_password_of(&rig, d, work, bank.entry_id, "hunter2");
+    open_entry(&rig, d, work, bank.entry_id);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(row_fields(&shown), ["username", "password"]);
+}
+
+/// Design §8: Show and Copy of the previous password, with the rules of the password row: each
+/// reads the value again, Show keeps it only in `UiState.revealed`, Copy clears the clipboard
+/// after `Timing::clipboard_clear_after` (90 s; 300 ms here), a result that a Hide or another
+/// selection made old does nothing (R53), and another selection hides the value.
+#[test]
+fn reveal_and_copy_previous_password() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    rig.guard(d).set_timing(Timing {
+        clipboard_clear_after: Duration::from_millis(300),
+        ..Timing::DEFAULT
+    });
+    let bank = login_with("Bank", "me", "hunter2");
+    let visa = card("Visa");
+    for e in [&bank, &visa] {
+        rig.core(d).entry().save(work, e).expect("save");
+    }
+    change_password_of(&rig, d, work, bank.entry_id, "hunter3");
+    let clip = rig.clipboard(d).clone();
+    open_entry(&rig, d, work, bank.entry_id);
+
+    // Show, then Hide.
+    AppController::reveal(rig.ctl(d), &rig.handle(), PREVIOUS);
+    rig.settle(|c| c.ui.revealed.is_some(), WAIT);
+    assert_eq!(
+        revealed(&rig.guard(d)),
+        Some((bank.entry_id, PREVIOUS.into(), "hunter2".into()))
+    );
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(
+        field_row(&shown, PREVIOUS).value,
+        MASK,
+        "the value is not in the view model"
+    );
+    rig.guard(d).hide();
+    assert!(revealed(&rig.guard(d)).is_none(), "hide drops it");
+
+    // Copy, and the clear timer.
+    AppController::copy(rig.ctl(d), &rig.handle(), PREVIOUS);
+    rig.settle(|c| copies(c) == 1, WAIT);
+    assert_eq!(clip.text().as_deref(), Some("hunter2"));
+    rig.settle(|_| clip.text().is_none(), WAIT);
+
+    // R53: a Show and a Copy whose read a Hide made old do nothing.
+    let gets = rig.guard(d).entry_stats().gets;
+    AppController::reveal(rig.ctl(d), &rig.handle(), PREVIOUS);
+    AppController::copy(rig.ctl(d), &rig.handle(), PREVIOUS);
+    rig.guard(d).hide();
+    rig.settle(|c| c.entry_stats().gets == gets + 2, WAIT);
+    assert!(revealed(&rig.guard(d)).is_none(), "a late Show after Hide");
+    assert_eq!(
+        (clip.text(), copies(&rig.guard(d))),
+        (None, 1),
+        "a late Copy after Hide"
+    );
+
+    // Another selection hides it.
+    AppController::reveal(rig.ctl(d), &rig.handle(), PREVIOUS);
+    rig.settle(|c| c.ui.revealed.is_some(), WAIT);
+    AppController::select_entry(rig.ctl(d), &rig.handle(), work, visa.entry_id);
+    assert!(
+        revealed(&rig.guard(d)).is_none(),
+        "a new selection drops it"
+    );
+    rig.settle(|c| detail_title(c).as_deref() == Some("Visa"), WAIT);
+    assert!(revealed(&rig.guard(d)).is_none());
+}
+
+/// G7 is for a Login only: a Card whose concealed number changed has no such row.
+#[test]
+fn previous_password_not_for_card() {
+    let mut rig = TestRig::new();
+    let (d, work) = add_with_vault(&mut rig);
+    let visa = card("Visa");
+    rig.core(d).entry().save(work, &visa).expect("save");
+    let mut changed = rig.core(d).entry().get(work, visa.entry_id).expect("get");
+    match &mut changed.body {
+        EntryBody::Card(c) => c.number = "5555555555554444".into(),
+        _ => panic!("not a card"),
+    }
+    rig.core(d).entry().save(work, &changed).expect("save");
+    open_entry(&rig, d, work, visa.entry_id);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    assert_eq!(row_fields(&shown), ["holder", "number", "expiry", "cvv"]);
+}

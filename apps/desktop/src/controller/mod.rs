@@ -68,7 +68,7 @@ mod vaults;
 mod window;
 
 pub use connected::{ClientRowVm, ConnectedAppsState, ConnectedAppsVm, PairingVm};
-pub use detail::{DetailVm, EntryDetail, FieldRow, TotpVm};
+pub use detail::{DetailRead, DetailVm, EntryDetail, FieldRow, TotpVm};
 pub use devices::{DeviceRowVm, VaultMembers};
 pub use entries::{ConfirmVm, EntryStats};
 pub(crate) use entries::{unix_now, unix_now_ms};
