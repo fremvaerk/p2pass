@@ -1,8 +1,9 @@
 # p2pass browser extension, phase 2a (pairing, popup autofill, save-on-submit, popup search) — design
 
-Date: 2026-11-19 · Status: draft, revised after a Claude builder check, a Codex review and a Codex
-re-review (both "not ready", §15) and with the user's answers of 2026-11-19 (§13); waits for the
-user's approval ·
+Date: 2026-11-19 · Status: approved by the user on 2026-11-19 ("just review it one more time with
+codex and we are good to go"), after a Claude builder check, Codex reviews and scoped checks (the
+last verdict "approve with changes", fixed in 240e26a; §15) and with the user's answers of
+2026-11-19 (§13) ·
 Builds on: the p2pass design (`docs/superpowers/specs/2026-08-23-p2pass-design.md` §9, the "spec"),
 ADR 0013 (thin client over Native Messaging, origin binding) and ADR 0014 (pair once, vault ACL per
 browser).
