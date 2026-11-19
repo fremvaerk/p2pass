@@ -1,1 +1,435 @@
-/* The popup (Task 15). */
+/* The popup: "quiet native" (design canvas, Extension · Popup and Extension · Locked), with the
+ * colours of the desktop theme (apps/desktop/ui/theme.slint). Light and dark follow
+ * `prefers-color-scheme`. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --text: #1d1d1f;
+  --secondary: #636366;
+  --label: #3a3a3c;
+  --border: #e3e3e8;
+  --divider: #ececf0;
+  --control-border: #d9d9de;
+  --field-bg: #ffffff;
+  --button-bg: #ffffff;
+  --fill-subtle: #f5f5f7;
+  --row-hover: #ededf0;
+  --accent: #0e7c66;
+  --accent-soft: #e3f3ee;
+  --on-accent: #ffffff;
+  --warning-bg: #fdf0d5;
+  --warning-text: #92400e;
+  --focus-halo: #0e7c6638;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c1e;
+    --text: #f5f5f7;
+    --secondary: #a1a1a6;
+    --label: #d1d1d6;
+    --border: #3a3a3d;
+    --divider: #303033;
+    --control-border: #48484c;
+    --field-bg: #1c1c1e;
+    --button-bg: #2c2c2f;
+    --fill-subtle: #2c2c2f;
+    --row-hover: #2a2a2d;
+    --accent: #3ccba8;
+    --accent-soft: #173a33;
+    --on-accent: #062a22;
+    --warning-bg: #3a2a10;
+    --warning-text: #f5c26b;
+    --focus-halo: #3ccba838;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+body {
+  width: 360px;
+  font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+  color: var(--text);
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+/* The header. */
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px 10px;
+}
+
+.logo rect {
+  fill: var(--accent);
+}
+
+.logo circle {
+  fill: none;
+  stroke: var(--on-accent);
+  stroke-width: 2;
+}
+
+.brand {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* Buttons and fields. */
+.primary,
+.secondary {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.primary {
+  border: 0;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.secondary {
+  border: 1px solid var(--control-border);
+  background: var(--button-bg);
+  font-weight: 500;
+}
+
+.small {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--button-bg);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.primary:focus-visible,
+.secondary:focus-visible,
+.small:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input[type="text"],
+select {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--field-bg);
+}
+
+input[type="text"]:focus,
+select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+/* A state with a text and a button (not running, pairing, locked, no vaults). */
+.notice {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px 22px;
+  text-align: center;
+}
+
+.notice h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.notice p {
+  margin: 0;
+  color: var(--secondary);
+  line-height: 1.5;
+}
+
+.notice input[type="text"] {
+  text-align: left;
+}
+
+/* The prompt of a pending save. */
+.prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 12px 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+
+.prompt p {
+  margin: 0;
+}
+
+.prompt-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.prompt-body,
+.choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.prompt-site {
+  font-size: 12px;
+  color: var(--label);
+  overflow-wrap: anywhere;
+}
+
+.buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.buttons > button {
+  flex: 1;
+}
+
+.entry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.choice {
+  cursor: pointer;
+}
+
+.choice:has(input:checked) {
+  border-color: var(--accent);
+}
+
+.choice input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* The accounts of a site, and the search results. */
+.site {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 8px 8px;
+}
+
+.site-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 6px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+.insecure {
+  align-self: flex-start;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.account {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  text-align: left;
+}
+
+button.account {
+  cursor: pointer;
+}
+
+button.account:hover {
+  background: var(--row-hover);
+}
+
+button.account:focus {
+  outline: none;
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+
+.tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--fill-subtle);
+  color: var(--label);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.names {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.title,
+.username,
+.vault {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.vault {
+  flex-shrink: 0;
+  max-width: 45%;
+  font-size: 11px;
+  color: var(--secondary);
+}
+
+.username {
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.names .insecure {
+  margin-top: 3px;
+}
+
+.other {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.note {
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+/* The search. */
+#search {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--divider);
+}
+
+.search-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--field-bg);
+  color: var(--secondary);
+}
+
+.search-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+.search-box svg {
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.search-box input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+}
+
+#results {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* The rows line up with the accounts of a site (8 px from the edge). */
+#results:not(:empty) {
+  margin: 6px -4px 0;
+}

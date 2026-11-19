@@ -2,10 +2,38 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
     <title>p2pass</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
+    <header class="bar">
+      <svg class="logo" width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
+        <rect width="24" height="24" rx="6"></rect>
+        <circle cx="9.5" cy="12" r="4"></circle>
+        <circle cx="14.5" cy="12" r="4"></circle>
+      </svg>
+      <span class="brand">p2pass</span>
+    </header>
+    <main id="state"></main>
+    <section id="search" hidden>
+      <label class="search-box">
+        <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"></circle>
+          <path d="m20 20-3.5-3.5"></path>
+        </svg>
+        <input
+          id="query"
+          type="search"
+          aria-label="Search"
+          placeholder="Search"
+          autocomplete="off"
+          spellcheck="false"
+          data-nav
+        />
+      </label>
+      <div id="results"></div>
+    </section>
     <script type="module" src="popup.js"></script>
   </body>
 </html>
