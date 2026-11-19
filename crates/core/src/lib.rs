@@ -21,6 +21,7 @@ pub mod lww;
 pub mod members;
 pub mod model;
 mod node;
+pub mod origin;
 mod password;
 pub mod record;
 pub mod schema;

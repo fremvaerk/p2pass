@@ -25,6 +25,7 @@ futures = "0.3"
 hex = "0.4.3"
 hkdf = "0.12"
 hmac = "0.12"
+psl = "=2.1.258"
 rand = "0.8"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -34,6 +35,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["sync", "rt", "macros", "time", "io-util"] }
+url = "2.5.8"
 zeroize = { version = "1.9.1", features = ["derive"] }
 
 [dev-dependencies]
