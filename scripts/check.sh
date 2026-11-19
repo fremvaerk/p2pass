@@ -82,3 +82,7 @@ desktop_list_calls=$({
 })
 grep -v 'R45: the one entry().list call of the desktop' <<<"$desktop_list_calls" | grep . \
     && { echo "check: call entry().list only through list_entries in apps/desktop/src/controller/vaults.rs" >&2; exit 1; } || true
+
+# The browser extension (design 2026-11-19 §9): a clean install from the lock file without install
+# scripts, then the type check, the unit tests and the build.
+(cd apps/extension && npm ci --ignore-scripts && npm run typecheck && npm test && npm run build)
