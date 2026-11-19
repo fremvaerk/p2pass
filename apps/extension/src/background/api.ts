@@ -69,8 +69,14 @@ export class PopupApi {
   #registry: FrameRegistry;
   #deliver: ApiDeps["deliver"];
   #notify: () => void;
-  /** The refs of the latest state and search; cleared at each state and on an epoch change. */
-  #refs = new Map<string, Target>();
+  /** Each state call takes the next number. A push that changes the access takes one too, so
+   * every state call before it is older. */
+  #seq = 0;
+  /** The newest state call: its number, its tab and its answer. */
+  #latest: { seq: number; tabId: number; answer: Promise<StateView> } | null = null;
+  /** The refs that the popup may use: those of the newest state call once it completed (all for
+   * its tab) and of the searches made with it. `null` while that call runs and after a push. */
+  #view: { tabId: number; refs: Map<string, Target> } | null = null;
   #nextRef = 1;
   /** A `Pair` is sent and its answer has not come yet. */
   #pairing = false;
@@ -84,15 +90,49 @@ export class PopupApi {
     this.#notify = deps.notify;
     this.#port.onPush((push) => {
       if (push.type !== "Unlocked") {
-        this.#refs.clear();
+        // The refs, and those of a state call that runs now, are of the old access state.
+        this.#seq += 1;
+        this.#view = null;
       }
       void this.#afterPush(push.type === "Unpaired");
     });
   }
 
-  /** The state of the popup for the tab `tabId`. */
-  async state(tabId: number): Promise<StateView> {
-    this.#refs.clear();
+  /**
+   * The state of the popup for the tab `tabId`. Only the refs of the newest call are usable: a
+   * late answer of an older call adds none. An older call of the same tab (a `Refresh` while a
+   * state runs) gives the newest call's answer, so the popup never shows accounts that do not
+   * fill.
+   */
+  state(tabId: number): Promise<StateView> {
+    const seq = ++this.#seq;
+    this.#view = null;
+    const refs = new Map<string, Target>();
+    const answer = this.#load(tabId, refs).then((own) => this.#settle(seq, tabId, refs, own));
+    this.#latest = { seq, tabId, answer };
+    return answer;
+  }
+
+  #settle(
+    seq: number,
+    tabId: number,
+    refs: Map<string, Target>,
+    own: StateView,
+  ): StateView | Promise<StateView> {
+    if (seq === this.#seq) {
+      this.#view = { tabId, refs };
+      return own;
+    }
+    const latest = this.#latest;
+    if (latest !== null && latest.seq > seq && latest.tabId === tabId) {
+      return latest.answer;
+    }
+    // Overtaken by a push, or by a state call of another tab: its refs are never usable.
+    return own;
+  }
+
+  /** The state of `tabId`; the refs of its accounts go into `refs`. */
+  async #load(tabId: number, refs: Map<string, Target>): Promise<StateView> {
     if (this.#pairing) {
       return view("pairing");
     }
@@ -121,7 +161,7 @@ export class PopupApi {
       }
       const accounts =
         typeof answer !== "string" && answer.type === "Matches"
-          ? answer.items.map((item) => this.#account(item, frame))
+          ? answer.items.map((item) => this.#account(refs, item, frame))
           : [];
       sites.push({
         origin: frame.origin,
@@ -135,16 +175,17 @@ export class PopupApi {
 
   /** Fills the account of `ref` into the frame of its site. */
   async fill(ref: string): Promise<Done> {
-    const target = this.#refs.get(ref);
+    const token = await getToken();
+    if (token === null) {
+      return { ok: false };
+    }
+    // No await from this read to the send of GetCredential.
+    const target = this.#view?.refs.get(ref);
     if (target === undefined || target.frame === null) {
       return { ok: false };
     }
     // The snapshot of the target, at the click (design §6.1).
     const { tabId, frameId, documentId, origin } = target.frame;
-    const token = await getToken();
-    if (token === null) {
-      return { ok: false };
-    }
     const answer = await this.#ask({
       type: "GetCredential",
       token,
@@ -173,7 +214,8 @@ export class PopupApi {
   async search(query: string): Promise<SearchView> {
     const none: SearchView = { results: [], truncated: false };
     const token = await getToken();
-    if (token === null) {
+    const view = this.#view;
+    if (token === null || view === null) {
       return none;
     }
     const answer = await this.#ask({ type: "PopupSearch", token, query });
@@ -181,15 +223,19 @@ export class PopupApi {
       this.#refreshOnUnpaired(answer);
       return none;
     }
+    if (this.#view !== view) {
+      // A state call or a push came during the search: the popup asks again with the new state.
+      return none;
+    }
     const results = answer.items.map((item): SearchResult => {
       const vaultId = item.vault_id;
       const entryId = item.entry_id;
-      for (const [ref, target] of this.#refs) {
+      for (const [ref, target] of view.refs) {
         if (target.frame !== null && target.vaultId === vaultId && target.entryId === entryId) {
           return { ...this.#shown(ref, item), fillable: true, secure: target.secure };
         }
       }
-      const ref = this.#newRef({ vaultId, entryId, frame: null, secure: false });
+      const ref = this.#newRef(view.refs, { vaultId, entryId, frame: null, secure: false });
       return { ...this.#shown(ref, item), fillable: false };
     });
     return { results, truncated: answer.truncated };
@@ -219,12 +265,12 @@ export class PopupApi {
 
   /** Shows the entry of `ref` in p2pass. */
   async openEntry(ref: string): Promise<Done> {
-    const target = this.#refs.get(ref);
-    if (target === undefined) {
-      return { ok: false };
-    }
     const token = await getToken();
     if (token === null) {
+      return { ok: false };
+    }
+    const target = this.#view?.refs.get(ref);
+    if (target === undefined) {
       return { ok: false };
     }
     const answer = await this.#ask({
@@ -335,14 +381,14 @@ export class PopupApi {
     }
   }
 
-  #newRef(target: Target): string {
+  #newRef(refs: Map<string, Target>, target: Target): string {
     const ref = `a${this.#nextRef++}`;
-    this.#refs.set(ref, target);
+    refs.set(ref, target);
     return ref;
   }
 
-  #account(item: Item & { secure: boolean }, frame: FrameRef): Account {
-    const ref = this.#newRef({
+  #account(refs: Map<string, Target>, item: Item & { secure: boolean }, frame: FrameRef): Account {
+    const ref = this.#newRef(refs, {
       vaultId: item.vault_id,
       entryId: item.entry_id,
       frame,

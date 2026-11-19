@@ -18,6 +18,7 @@ const entryH = "22".repeat(16);
 const entryX = "23".repeat(16);
 const password = "s3cret Pa55 é";
 const TAB = 7;
+const OTHER_TAB = 8;
 
 function item(vault: string, vaultName: string, entry: string, title: string, username: string) {
   return { vault_id: vault, vault_name: vaultName, entry_id: entry, title, username };
@@ -51,8 +52,8 @@ function desktop(changes: Record<string, Reply> = {}): Reply {
   return (m) => handlers[m.type]?.(m);
 }
 
-function frame(frameId: number, documentId: string, origin: string): any {
-  return { id: ownId, tab: { id: TAB }, frameId, documentId, origin, url: `${origin}/login` };
+function frame(frameId: number, documentId: string, origin: string, tabId = TAB): any {
+  return { id: ownId, tab: { id: tabId }, frameId, documentId, origin, url: `${origin}/login` };
 }
 
 /** The frames of the target tab: an http iframe registers first, then the top frame, then a
@@ -63,7 +64,15 @@ const FRAMES = [
   frame(5, "D5", "https://a.example"),
 ];
 
-function setup(options: { token?: string | null; reply?: Reply; frames?: any[]; probeFails?: boolean } = {}) {
+function setup(
+  options: {
+    token?: string | null;
+    reply?: Reply;
+    frames?: any[];
+    framesOf?: (tabId: number) => any[];
+    probeFails?: boolean;
+  } = {},
+) {
   const storage = installStorage(options.token === null ? {} : { token: options.token ?? token, client_id: client });
   const reply = options.reply ?? desktop();
   const { ports, connect } = fakeConnect((port, message) => {
@@ -82,11 +91,11 @@ function setup(options: { token?: string | null; reply?: Reply; frames?: any[]; 
     }, 0);
   });
   const port = new HostPort(connect);
-  const registry: FrameRegistry = new FrameRegistry(async () => {
+  const registry: FrameRegistry = new FrameRegistry(async (tabId) => {
     if (options.probeFails) {
       throw new Error("Could not establish connection. Receiving end does not exist.");
     }
-    for (const one of options.frames ?? FRAMES) {
+    for (const one of options.framesOf?.(tabId) ?? options.frames ?? FRAMES) {
       registry.register(one);
     }
   }, 5);
@@ -460,4 +469,122 @@ test("no token is read or written when setAccessLevel fails", async () => {
   await assert.rejects(clearToken());
   assert.deepEqual(storage.log, []);
   assert.equal(storage.items.token, token);
+});
+
+/** The standard desktop, but it holds the first `ListMatching` for `origin`: the test answers it
+ * later with `release`. */
+function holding(origin: string) {
+  const base = desktop();
+  let held: any = null;
+  const reply: Reply = (m) => {
+    if (held === null && m.type === "ListMatching" && m.origin === origin) {
+      held = m;
+      return undefined;
+    }
+    return base(m);
+  };
+  const release = (port: any) => {
+    assert.ok(held !== null, "the ListMatching was sent");
+    port.receive({ type: "Matches", request_id: held.request_id, items: MATCHES[origin] });
+  };
+  return { reply, release, isHeld: () => held !== null };
+}
+
+test("a late answer of an older state call adds no usable ref", async () => {
+  const hold = holding("https://a.example");
+  const { api, ports, delivered } = setup({
+    reply: hold.reply,
+    framesOf: (tabId) =>
+      tabId === TAB
+        ? [frame(0, "D0", "https://a.example")]
+        : [frame(0, "E0", "https://b.example", OTHER_TAB)],
+  });
+  const a = api.state(TAB);
+  await settle();
+  assert.ok(hold.isHeld());
+  const b = await api.state(OTHER_TAB);
+  assert.equal(b.kind, "ready");
+  // Tab A's ListMatching answer arrives after tab B's state completed.
+  hold.release(ports[0]);
+  const late = await a;
+  const lateRef = late.sites[0].accounts[0].ref;
+  const before = sent(ports).length;
+  assert.deepEqual(await api.fill(lateRef), { ok: false });
+  assert.deepEqual(await api.openEntry(lateRef), { ok: false });
+  assert.equal(sent(ports).length, before, "nothing sent");
+  // A search from tab B's popup: tab A's account is not fillable there.
+  const search = await api.search("site");
+  const resultA = search.results.find((result: any) => result.title === "A site");
+  assert.equal(resultA.fillable, false);
+  assert.equal(resultA.secure, undefined);
+  await api.fill(resultA.ref);
+  assert.equal(sent(ports).filter((m) => m.type === "GetCredential").length, 0);
+  assert.deepEqual(delivered, []);
+});
+
+test("a Refresh during a state call gives both calls the newer view", async () => {
+  const hold = holding("https://a.example");
+  const { api, ports, counts, delivered } = setup({ reply: hold.reply });
+  const first = api.state(TAB);
+  await settle();
+  assert.ok(hold.isHeld());
+  // p2pass unlocks: the open popup is asked to refresh, and it asks for the state again.
+  const notified = counts.notified;
+  ports[0].receive({ type: "Unlocked" });
+  await settle(1);
+  assert.equal(counts.notified, notified + 1);
+  const second = api.state(TAB);
+  // The older call's answer arrives late.
+  hold.release(ports[0]);
+  const [one, two] = await Promise.all([first, second]);
+  assert.equal(two.kind, "ready");
+  assert.equal(two.sites.length, 2, "the newer call found the frames");
+  assert.deepEqual(one, two);
+  assert.deepEqual(await api.fill(two.sites[0].accounts[0].ref), { ok: true });
+  assert.deepEqual(delivered[0].opts, { frameId: 0, documentId: "D0" });
+});
+
+test("two state calls of one tab at once: the newer has the frames, and both give its view", async () => {
+  const { api, delivered } = setup();
+  const [one, two] = await Promise.all([api.state(TAB), api.state(TAB)]);
+  assert.equal(two.sites.length, 2);
+  assert.equal(two.sites[0].accounts.length, 1);
+  assert.deepEqual(one, two);
+  assert.deepEqual(await api.fill(two.sites[0].accounts[0].ref), { ok: true });
+  assert.equal(delivered.length, 1);
+});
+
+test("the refs of a state call that an AclChanged push overtook are not usable", async () => {
+  const hold = holding("http://h.example");
+  const { api, ports } = setup({ reply: hold.reply });
+  const call = api.state(TAB);
+  await settle();
+  assert.ok(hold.isHeld(), "the a.example accounts are in, h.example waits");
+  ports[0].receive({ type: "AclChanged" });
+  hold.release(ports[0]);
+  const view = await call;
+  const before = sent(ports).length;
+  assert.deepEqual(await api.fill(view.sites[0].accounts[0].ref), { ok: false });
+  assert.equal(sent(ports).length, before);
+});
+
+test("a search answer that arrives after a new state call started gives no result", async () => {
+  const base = desktop();
+  let held: any = null;
+  const reply: Reply = (m) => {
+    if (m.type === "PopupSearch") {
+      held = m;
+      return undefined;
+    }
+    return base(m);
+  };
+  const { api, ports } = setup({ reply });
+  await api.state(TAB);
+  const search = api.search("site");
+  await settle(1);
+  assert.ok(held !== null);
+  const next = api.state(TAB);
+  ports[0].receive({ type: "SearchResults", request_id: held.request_id, items: [itemA], truncated: false });
+  assert.deepEqual(await search, { results: [], truncated: false });
+  await next;
 });
