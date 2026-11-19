@@ -5219,6 +5219,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "p2pass-native-host"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "libc",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "p2pass-net-iroh"
 version = "0.1.0"
 dependencies = [
