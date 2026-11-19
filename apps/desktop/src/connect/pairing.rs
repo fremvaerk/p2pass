@@ -209,7 +209,8 @@ async fn finish(
         None => false,
     };
     if written {
-        // This connection now speaks for the new client: its pushes come here.
+        // A connection without a client now speaks for the new one: its pushes come here. A
+        // connection that has a client keeps it; the new token works on a new connection.
         shared.bind(&conn, client, set, seen);
         return;
     }

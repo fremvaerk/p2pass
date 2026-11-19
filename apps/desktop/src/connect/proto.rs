@@ -458,10 +458,20 @@ pub enum Push {
     Unpaired,
 }
 
-/// The request in `frame`; `None` for a frame that is not one (malformed JSON, an unknown type
-/// or field, a bad id or token, a secret with a JSON escape). The frame is never copied into a
-/// `serde_json::Value`, and the error, which can quote the frame, is dropped.
+/// The request in `frame`; `None` for a frame that is not one (not a JSON object, an unknown
+/// type or field, a bad id or token, a secret with a JSON escape). The frame is never copied
+/// into a `serde_json::Value`, and the error, which can quote the frame, is dropped.
+///
+/// A message is a JSON object (design §5). Serde would also take an array with the tag first
+/// (`["ShowApp",1,null]`) for an internally tagged enum, so the first byte after JSON white
+/// space must be `{`.
 pub fn decode(frame: &[u8]) -> Option<Request> {
+    let first = frame
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    if first != Some(&b'{') {
+        return None;
+    }
     serde_json::from_slice(frame).ok()
 }
 
@@ -654,11 +664,19 @@ mod tests {
             json!({"type": "SaveCredential", "request_id": 1, "token": t, "origin": "o",
                 "vault_id": vault().to_hex(), "username": "me", "password": 7}),
             json!([]),
+            // Serde would take an array with the tag first for an internally tagged enum, but a
+            // message is a JSON object (design §5).
+            json!(["ShowApp", 1, null]),
+            json!(["Cancel", 1, 2]),
+            json!(["Status", 1, t]),
             json!("Status"),
         ] {
             assert!(parse(&msg).is_none(), "{msg}");
         }
         assert!(decode(b"").is_none());
+        assert!(decode(br#" ["ShowApp",1,null]"#).is_none());
+        // White space before the object is JSON and parses.
+        assert!(decode(b" \n{\"type\":\"ShowApp\",\"request_id\":1}").is_some());
         assert!(decode(b"\xff").is_none());
         assert!(decode(br#"{"type":"ShowApp","request_id":1"#).is_none());
     }

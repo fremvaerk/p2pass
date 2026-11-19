@@ -605,6 +605,9 @@ async fn malformed_oversize_unknown_field_and_unknown_type_close() {
         br#"{"type":"Status","#.to_vec(),
         b"\xff\xfe".to_vec(),
         b"[]".to_vec(),
+        // An array with the tag first: not an object (design §5).
+        br#"["ShowApp",1,null]"#.to_vec(),
+        br#"["Cancel",1,2]"#.to_vec(),
         b"".to_vec(),
         // An unknown field, an unknown type, no type, no request_id.
         serde_json::to_vec(&json!({"type": "ShowApp", "request_id": 1, "extra": true})).unwrap(),
@@ -884,6 +887,67 @@ async fn pushes_locked_unlocked_aclchanged_unpaired() {
         c.send(show_app(2)).await;
         assert_eq!(c.next().await, Some(answer("Done", 2)));
     }
+}
+
+/// A connection keeps its first client: a valid token of another client on it is a protocol
+/// error, and the connection closes. The other client is not touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_client_token_on_bound_connection_closes() {
+    let rig = Rig::new();
+    let (_, token_a) = rig.browser(&[rig.a]);
+    let (b, token_b) = rig.browser(&[rig.b]);
+    let mut c = rig.client().await;
+    c.send(status(1, &token_a)).await;
+    assert_eq!(c.answer(1).await["type"], "Status");
+    // An unknown token still gets Unpaired and keeps the connection.
+    c.send(status(2, &unknown_token())).await;
+    assert_eq!(c.answer(2).await, answer("Unpaired", 2));
+    c.send(json!({"type": "ShowApp", "request_id": 3, "token": token_b}))
+        .await;
+    assert_eq!(c.next().await, Some(answer("ProtocolError", 3)));
+    c.eof().await;
+    let clients = rig.core.clients().list().unwrap();
+    assert!(clients.iter().any(|info| info.id == b));
+    // B's token works on a connection of its own.
+    let mut other = rig.client().await;
+    other.send(status(1, &token_b)).await;
+    assert_eq!(other.answer(1).await["type"], "Status");
+}
+
+/// Removing client A sends `Unpaired` to A's connections only, never to a connection of B, also
+/// after B's connection was offered A's token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_client_unpairs_only_its_connections() {
+    let rig = Rig::new();
+    let (a, token_a) = rig.browser(&[rig.a]);
+    let (_, token_b) = rig.browser(&[rig.a]);
+    let mut a1 = rig.client().await;
+    let mut a2 = rig.client().await;
+    let mut b1 = rig.client().await;
+    for (c, token) in [
+        (&mut a1, &token_a),
+        (&mut a2, &token_a),
+        (&mut b1, &token_b),
+    ] {
+        c.send(status(1, token)).await;
+        assert_eq!(c.answer(1).await["type"], "Status");
+    }
+    // A second connection of B tries A's token: it closes, and stays B's to the end.
+    let mut b2 = rig.client().await;
+    b2.send(status(1, &token_b)).await;
+    assert_eq!(b2.answer(1).await["type"], "Status");
+    b2.send(status(2, &token_a)).await;
+    assert_eq!(b2.next().await, Some(answer("ProtocolError", 2)));
+    b2.eof().await;
+    rig.core.clients().remove(a).unwrap();
+    for c in [&mut a1, &mut a2] {
+        assert_eq!(c.push().await, json!({"type": "Unpaired"}));
+        c.eof().await;
+    }
+    b1.send(show_app(2)).await;
+    assert_eq!(b1.next().await, Some(answer("Done", 2)));
+    b1.send(status(3, &token_b)).await;
+    assert_eq!(b1.answer(3).await["type"], "Status");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

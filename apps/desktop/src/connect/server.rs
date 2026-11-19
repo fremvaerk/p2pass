@@ -116,21 +116,27 @@ impl Shared {
         self.clients_seen.load(Ordering::SeqCst)
     }
 
-    /// Remembers `client` with its vault set `vaults` as the client of `conn`; a connection that
-    /// has it already keeps the set the pushes last saw. `seen` is [`Shared::clients_seen`]
-    /// from before the read of `vaults`: if the push task checked the clients since then, it
-    /// may have passed over this connection, so the connection is checked again.
+    /// Makes `client`, with its vault set `vaults`, the client of `conn`. A connection keeps
+    /// its first client for its whole life: if it has `client` already, it keeps the set the
+    /// pushes last saw; if it has another client, nothing changes and the result is false.
+    /// Thus the result of a client check always applies to the client it was read for.
+    ///
+    /// `seen` is [`Shared::clients_seen`] from before the read of `vaults`: if the push task
+    /// checked the clients since then, it may have passed over this connection, so the
+    /// connection is checked again.
     pub(super) fn bind(
         self: &Arc<Self>,
         conn: &Arc<Conn>,
         client: ClientId,
         vaults: BTreeSet<VaultId>,
         seen: u64,
-    ) {
+    ) -> bool {
         {
             let mut state = conn.state();
-            if !matches!(&state.client, Some((id, _)) if *id == client) {
-                state.client = Some((client, vaults));
+            match &state.client {
+                Some((id, _)) if *id == client => {}
+                Some(_) => return false,
+                None => state.client = Some((client, vaults)),
             }
         }
         if self.clients_seen() != seen {
@@ -138,6 +144,7 @@ impl Shared {
             let conn = Arc::clone(conn);
             tokio::spawn(async move { check_clients(&shared, vec![conn], false).await });
         }
+        true
     }
 }
 
@@ -184,7 +191,7 @@ struct ConnState {
     requests: HashMap<u64, OpenRequest>,
     last_serial: u64,
     /// The client of this connection (the first good token, or a pairing on it) and its
-    /// vault set as the pushes last saw it.
+    /// vault set as the pushes last saw it. Once set, the client never changes.
     client: Option<Binding>,
     /// The connection task, which the server's drop aborts.
     task: Option<AbortHandle>,
@@ -361,7 +368,7 @@ impl Conn {
         self.state().client.clone()
     }
 
-    /// Replaces the vault set the pushes saw, if the connection still has `client`.
+    /// Replaces the vault set the pushes saw, if `client` is the connection's client.
     fn saw_vaults(&self, client: ClientId, vaults: BTreeSet<VaultId>) {
         if let Some((id, set)) = &mut self.state().client
             && *id == client
@@ -668,9 +675,10 @@ async fn handle(shared: Arc<Shared>, conn: Arc<Conn>, req: Request, ticket: Tick
     conn.answer(ticket, answer);
 }
 
-/// The client of `token`. An unknown token gets `Unpaired`, a token of kind `Cli`
-/// `ProtocolError` and the close, a failed lookup `NotFound`; then the result is `None`. A
-/// `Browser` client becomes the client of the connection ([`Shared::bind`]).
+/// The client of `token`. An unknown token gets `Unpaired`, a token of kind `Cli` or of another
+/// client than the connection's first one `ProtocolError` and the close, a failed lookup
+/// `NotFound`; then the result is `None`. A `Browser` client becomes the client of a connection
+/// that has none ([`Shared::bind`]).
 async fn authorize(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
@@ -683,8 +691,12 @@ async fn authorize(
     match found {
         Some(Ok(Some(info))) => match info.kind {
             ClientKind::Browser => {
-                shared.bind(conn, info.id, info.vaults.clone(), seen);
-                Some(info)
+                if shared.bind(conn, info.id, info.vaults.clone(), seen) {
+                    Some(info)
+                } else {
+                    conn.protocol_error(Some(request_id));
+                    None
+                }
             }
             ClientKind::Cli => {
                 conn.protocol_error(Some(request_id));
