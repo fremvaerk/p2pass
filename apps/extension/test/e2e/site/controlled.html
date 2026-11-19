@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sign in</title>
+<!-- A login form of a page framework with controlled inputs, as React makes them. The page keeps
+     its own state and changes it only from `input` events. Like React, each input has an own
+     `value` property that records each value set through it; an `input` event whose value equals
+     the recorded one is not a change. So `input.value = x` would not reach the page state; a value
+     set through the HTMLInputElement.prototype setter, then an `input` event, does.
+     The form does not leave the page on submit. -->
+<form id="form">
+  <p><label>Email <input id="user" name="user" type="email" autocomplete="username"></label></p>
+  <p><label>Password <input id="pass" name="pass" type="password" autocomplete="current-password"></label></p>
+  <p><button id="submit" type="submit">Sign in</button></p>
+</form>
+<p>Signed in: <output id="submits">0</output></p>
+<script>
+  const native = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  window.pageState = { user: "", pass: "" };
+  for (const input of document.querySelectorAll("#form input")) {
+    let recorded = "";
+    Object.defineProperty(input, "value", {
+      configurable: true,
+      get() {
+        return native.get.call(this);
+      },
+      set(value) {
+        recorded = String(value);
+        native.set.call(this, value);
+      },
+    });
+    input.addEventListener("input", () => {
+      const now = native.get.call(input);
+      if (now !== recorded) {
+        recorded = now;
+        window.pageState[input.id] = now;
+      }
+    });
+  }
+  document.getElementById("form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const out = document.getElementById("submits");
+    out.value = String(Number(out.value) + 1);
+  });
+</script>
+</html>

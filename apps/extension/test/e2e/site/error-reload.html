@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sign in</title>
+<!-- A failed login: the form posts to this page again, which shows an error and the same form. -->
+<p id="error" hidden>Wrong username or password.</p>
+<form id="form" method="post" action="error-reload.html?error">
+  <p><label>Email <input id="user" name="user" type="email" autocomplete="username"></label></p>
+  <p><label>Password <input id="pass" name="pass" type="password" autocomplete="current-password"></label></p>
+  <p><button id="submit" type="submit">Sign in</button></p>
+</form>
+<script>
+  document.getElementById("error").hidden = !new URLSearchParams(location.search).has("error");
+</script>
+</html>

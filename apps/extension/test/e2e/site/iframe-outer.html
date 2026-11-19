@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Shop</title>
+<!-- A page without a login form; the login form is in a frame of another site (b.example). -->
+<p id="outer">Welcome to the shop.</p>
+<iframe id="frame" title="Sign in" width="400" height="300"></iframe>
+<script>
+  document.getElementById("frame").src = `https://b.example:${location.port}/iframe-inner.html`;
+</script>
+</html>

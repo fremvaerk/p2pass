@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sign in</title>
+<!-- A single-page app: a submit hides the login form and shows the signed-in view in the same
+     document; "Sign out" shows the form again. A narrow window (under 500 px) also hides the form,
+     a change of the layout without a change of the DOM. -->
+<style>
+  @media (max-width: 499px) {
+    #form { display: none; }
+  }
+</style>
+<form id="form">
+  <p><label>Email <input id="user" name="user" type="email" autocomplete="username"></label></p>
+  <p><label>Password <input id="pass" name="pass" type="password" autocomplete="current-password"></label></p>
+  <p><button id="submit" type="submit">Sign in</button></p>
+</form>
+<div id="signed-in" hidden>
+  <p>You are signed in.</p>
+  <p><button id="sign-out" type="button">Sign out</button></p>
+</div>
+<script>
+  const form = document.getElementById("form");
+  const signedIn = document.getElementById("signed-in");
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    form.hidden = true;
+    signedIn.hidden = false;
+  });
+  document.getElementById("sign-out").addEventListener("click", () => {
+    form.reset();
+    signedIn.hidden = true;
+    form.hidden = false;
+  });
+</script>
+</html>
