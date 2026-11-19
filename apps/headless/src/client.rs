@@ -10,9 +10,10 @@ use tokio::time::timeout;
 
 use crate::paths::Paths;
 use crate::prompt::Prompt;
-use crate::proto::{ErrorKind, HexSecret, Reply, Request, recv, send};
+use crate::proto::{ErrorKind, Reply, Request, recv, send};
 use crate::session::SESSION_LIMIT;
 use crate::status::{one_line, rfc3339};
+use p2pass_core::ipc::HexSecret;
 
 /// How long a client waits for the socket to accept and for an answer (design §4.4 `status`).
 pub const ANSWER_WAIT: Duration = Duration::from_secs(10);

@@ -19,8 +19,9 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::proto::{ErrorKind, HexSecret, Reply};
+use crate::proto::{ErrorKind, Reply};
 use crate::session::CancelReason;
+use p2pass_core::ipc::HexSecret;
 
 /// The reasons of `NotSyncedYet` (copy texts of the plan).
 pub const NOT_CONFIRMED: &str =

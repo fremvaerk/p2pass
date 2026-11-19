@@ -1,7 +1,6 @@
 //! `p2pass-headless`: a backup node for p2pass on a Linux server (design 2026-11-10).
 
 mod client;
-mod frame;
 mod health_file;
 mod init;
 mod ops;

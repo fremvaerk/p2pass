@@ -16,11 +16,12 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::frame::{MAX_FRAME, read_frame, write_frame};
 use crate::paths::{core_config, lock_node, save_device_name};
 use crate::prompt::Prompt;
-use crate::proto::{ErrorKind, HexSecret, Reply, Request, VaultReport};
+use crate::proto::{ErrorKind, Reply, Request, VaultReport};
 use crate::{client, status};
+use p2pass_core::ipc::HexSecret;
+use p2pass_core::ipc::{MAX_FRAME, read_frame, write_frame};
 
 const WAIT: Duration = Duration::from_secs(30);
 /// Longer: an unlock with `KdfParams::DESKTOP` in a debug build.

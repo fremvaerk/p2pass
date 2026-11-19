@@ -14,6 +14,7 @@ mod ids;
 mod index;
 mod ingest;
 mod invite;
+pub mod ipc;
 mod join;
 pub mod keystore;
 pub mod lww;
