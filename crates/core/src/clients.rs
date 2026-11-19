@@ -150,7 +150,6 @@ impl ClientApi<'_> {
         self.write_readable(&set, |tx| {
             Store::insert_client(tx, id, kind, label, &hash, now, &set)
         })?;
-        self.core.broadcast(CoreEvent::ClientsChanged);
         Ok((id, token))
     }
 
@@ -173,14 +172,13 @@ impl ClientApi<'_> {
     /// unknown client or a vault this session cannot read. Sends `ClientsChanged`.
     pub fn set_vaults(&self, client: ClientId, vaults: &[VaultId]) -> Result<()> {
         let set: BTreeSet<VaultId> = vaults.iter().copied().collect();
-        self.write_readable(&set, |tx| Store::replace_client_vaults(tx, client, &set))?;
-        self.core.broadcast(CoreEvent::ClientsChanged);
-        Ok(())
+        self.write_readable(&set, |tx| Store::replace_client_vaults(tx, client, &set))
     }
 
     /// Deletes `client`; its token stops working. `Error::NotFound` for an unknown client.
     /// Sends `ClientsChanged`.
     pub fn remove(&self, client: ClientId) -> Result<()> {
+        // No unlocked state is needed, so no epoch check can hide the commit.
         self.core
             .store()
             .tx(|tx| Store::delete_client(tx, client))?;
@@ -190,13 +188,19 @@ impl ClientApi<'_> {
 
     /// Runs `f` in one store transaction after it checked that this session reads every vault
     /// of `vaults`. The store mutex is held, as in `Core::commit_writes`.
+    ///
+    /// After the commit it sends `ClientsChanged` (the store mutex is free by then). A lock
+    /// that comes after the commit does not turn the result into `Locked`: the change is
+    /// stored, so the call returns `Ok` and the event is sent exactly once. `Locked` means
+    /// nothing was written.
     fn write_readable(
         &self,
         vaults: &BTreeSet<VaultId>,
         f: impl FnOnce(&rusqlite::Transaction) -> Result<()>,
     ) -> Result<()> {
         let core = self.core;
-        core.with_unlocked(|u| {
+        let mut committed = false;
+        let out = core.with_unlocked(|u| {
             let mut store = core.store();
             if !core.is_live(u) {
                 return Err(Error::Locked);
@@ -207,8 +211,14 @@ impl ClientApi<'_> {
                     return Err(Error::NotFound);
                 }
             }
-            store.tx(f)
-        })
+            store.tx(f)?;
+            committed = true;
+            drop(store);
+            core.test_hook("clients_after_commit");
+            core.broadcast(CoreEvent::ClientsChanged);
+            Ok(())
+        });
+        if committed { Ok(()) } else { out }
     }
 }
 
@@ -402,5 +412,27 @@ mod tests {
         let id = ClientId([0xab; 16]);
         assert_eq!(format!("{id:?}"), "ClientId(abababab)");
         assert_eq!(ClientId::from_hex(&id.to_hex()), Some(id));
+    }
+
+    #[test]
+    fn lock_after_commit_still_returns_ok_and_sends_one_event() {
+        let (_d, c, v) = setup();
+        let mut rx = c.events();
+        c.set_test_hook("clients_after_commit", Core::lock);
+        let (id, token) = c
+            .clients()
+            .create(ClientKind::Browser, "Chrome", &[v])
+            .unwrap();
+        assert!((c.lock_state() == crate::LockState::Locked));
+        assert_eq!(c.clients().find(&token).unwrap().unwrap().id, id);
+        assert_eq!(drain(&mut rx), 1);
+
+        c.unlock(PW).unwrap();
+        let mut rx = c.events();
+        c.set_test_hook("clients_after_commit", Core::lock);
+        c.clients().set_vaults(id, &[]).unwrap();
+        assert!((c.lock_state() == crate::LockState::Locked));
+        assert!(c.clients().get(id).unwrap().unwrap().vaults.is_empty());
+        assert_eq!(drain(&mut rx), 1);
     }
 }
