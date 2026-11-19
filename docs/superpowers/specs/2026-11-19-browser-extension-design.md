@@ -48,7 +48,8 @@ Goals (the user's choices of 2026-11-19 unless marked):
   different, and the login worked (G6), the popup offers an update of that entry (user: "yes, offer
   an update").
 - G6. **Only after a working login** (user, answer B of §13): p2pass offers a save or an update only
-  after a sign that the site accepted the login (§7.4 step 2). The sign is a guess from the page: a
+  after a sign that the site accepted the login (§7.4 step 2), at the earliest 15 s after the
+  submit. The sign is a guess from the page: a
   failed login that shows the form again gives no question, but a site that answers a failed login
   with a page without a password field can still give one (§7.4 names this risk; G7 is the way
   back).
@@ -213,6 +214,12 @@ created if it is missing.
   entry or another kind, `Refused` for no match, `Changed` for another username). Today's
   `EntryApi::get` and `EntryApi::save` are two calls (`crates/core/src/entry.rs:388,434`), so a
   read and a save from the server could overwrite a change between them.
+- **Writes check the client in the same transaction** (final review finding 1): `SaveCredential`
+  and the password patch take the client id. Inside the same store transaction as the write, under
+  the store lock that serializes every write (`commit_writes`, `crates/core/src/vault.rs:168`),
+  core checks that the client still exists, has kind `Browser` and has the vault in its set.
+  Removing a client and changing its vault set take the same lock. Thus a write that waits behind
+  a removal or a revocation fails with `Unpaired` or `NotFound` and writes nothing.
 - **The previous password** (G7): a core read for a Login, from the entry's versions in the record
   log (`Store::records_for_entry`, `crates/core/src/store/mod.rs:571`): the password of the newest
   older version whose password differs from the current one, and the time of the version that
@@ -377,11 +384,16 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
 
 ### 7.4 Save and update on submit
 
-1. **Capture** (Codex finding 5). When the user submits a form with a non-empty password field, the
-   content script reads the values at that moment and sends `Captured` to the background. Submit
-   means a form `submit` event, a click on the form's submit button, or Enter in a password field,
-   and only from an event with `isTrusted = true`, so a page script cannot make a capture. At most
-   one capture per frame per second (designer's call).
+1. **Capture** (Codex finding 5, final review finding 2). A capture needs a user action on the login
+   form: a trusted (`isTrusted = true`) `click` on a submit button of a form that has a non-empty
+   password field, or a trusted `keydown` of Enter in a field of such a form. The content script
+   reads the values at that moment and sends `Captured` to the background. A `submit` event alone
+   makes no capture, also a trusted one: `form.requestSubmit()` from a page script makes a trusted
+   `submit` event without a user. A `button.click()` from a page script makes an untrusted `click`
+   and no capture. A click that does not submit (the page's own validation refuses) gives no success
+   sign (step 2), so nothing follows from it. For a login form without a `<form>` element, "form" is
+   the group of fields that the builder's detection finds. At most one capture per frame per second
+   (designer's call).
    - One password field: that is `password`, and `current_password` is null.
    - Two or three password fields (a change form): `password` is the value of the last field; if
      the first field's value differs from it, that value is `current_password`.
@@ -390,26 +402,36 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
      whitespace.
    - The content script never gets an answer about the capture (no check result reaches the page's
      process).
-2. **Pending save and the success sign** (user, answer B). The background keeps at most one pending
-   save per tab (the latest wins): `{id, origin and document from the sender, username, password,
-   current_password, time}`, in `chrome.storage.session` (memory only, not readable by content
-   scripts, kept over a service worker restart; the builder verifies both points). It waits for a
-   **success sign** (designer's calls for the times): within 15 s after the capture, one of these
-   two must be true, and stay true for 3 s without a break (the settle time):
-   - the frame that captured has no visible password field (its `PageState` reports), or
-   - the tab's top frame has a new document, and every content script of that tab that reports
-     (`PageState`) has no visible password field.
-   A visible password field in the capture's origin in that tab, at any time until 15 s after the
-   capture, cancels the sign, also after the settle time: the background then drops the pending save
-   and removes the badge. Thus a page that hides its form while it waits for the server, then shows
-   it again with an error within 15 s, gives no question, and a failed login that shows the form
-   again gives no sign. With no sign, the pending
-   save is dropped. A remaining risk: a site that answers a failed login with a page that has no
-   password field gives a sign. The user still decides with "Update", and the previous password
-   (G7) is the way back. A pending save is also dropped after 10 minutes (designer's call), when
-   the tab closes, after Save, Update or Not now, when the desktop sends `Locked`, and when the
-   native port closes (the app quit).
-3. **Check.** After the success sign: if the port is open and the desktop unlocked, the background
+2. **Pending save and the success sign** (user, answer B; final review findings 3 and 5). The
+   background keeps at most one pending save per tab (the latest wins): `{id, origin and document
+   from the sender, username, password, current_password, capture time, sign state, time the
+   state started}`, in `chrome.storage.session` (memory only, not readable by content scripts, kept
+   over a service worker restart; the builder verifies both points). The background records the
+   **success sign** as a state, from the `PageState` reports of that tab (designer's calls for the
+   times):
+   - `Watching`: from the capture. The form is visible at the capture, so a report of a visible
+     password field changes nothing in this state.
+   - `Gone`: no visible password field of the capture's origin in that tab: the capturing frame
+     reports none, or the tab's top frame has a new document and no frame of the capture's origin
+     in it reports one. The background records when `Gone` started.
+   - `Back`: after `Gone`, a frame of the capture's origin in that tab reports a visible password
+     field. `Back` is final: the pending save is dropped.
+   - **The decision**, 15 s after the capture: the sign holds only if the state is `Gone` and `Gone`
+     started at least 3 s before (the settle time). Else the pending save is dropped.
+   - Before the decision, the pending save is not visible: no badge, no prompt, no Save and no
+     Update. Thus a form that comes back within 15 s can never lead to a write. A failed login that
+     shows the form again (on the same page or after a reload) never reaches `Gone` and gives no
+     sign. A remaining risk: a site that answers a failed login with a page without a password
+     field, or that shows the form again later than 15 s, gives a sign. The user still decides with
+     "Update", and the previous password (G7) is the way back.
+   - **Times without a running worker:** the decision runs from a timer, and also from the stored
+     times when the worker starts again, when the popup opens and before every action on a pending
+     save, so a stopped worker cannot skip it. The 10-minute expiry of a pending save (designer's
+     call) uses a `chrome.alarms` alarm and the same checks, so an expired password does not stay
+     in storage.
+   - A pending save is also dropped when the tab closes, after Save, Update or Not now, when the
+     desktop sends `Locked`, and when the native port closes (the app quit).
+3. **Check.** After the decision: if the port is open and the desktop unlocked, the background
    sends `CheckLogin`. If the port is not open, the background does not open it for a capture
    (designer's call: a login in Chrome does not start p2pass); the check waits until the popup opens
    the port. If the desktop is locked, the check waits for `Unlocked`. The desktop compares against
@@ -427,15 +449,18 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
    - `Known`: the background drops the pending save. No badge.
    For `Changed`, `New`, and a capture whose check waits, the background sets a badge on the
    toolbar icon for that tab.
-4. **Prompt.** The popup on that tab shows at the top:
+4. **Prompt.** When the popup opens on a tab with a pending save after its decision, the background
+   also sends `ListMatching` for the pending save's origin (final review finding 4), not only for
+   the frames that have a login form now: after a working login the form is usually gone. It gives
+   the popup those accounts without passwords. The popup on that tab shows at the top:
    - `New`: "Save login for *site*?" with the username (editable), the vault list (the vaults of
      this browser; the last vault used in this browser is selected, designer's call), "Save" and
      "Not now". The password is not shown. Save sends `SaveCredential`; the desktop writes a Login
      with title = the origin's host, the username, the password, `urls = [origin]`, no TOTP and no
      notes, in that vault, with `folder = None` (spec §9.1). If the user types a username that
-     exactly equals the username of one of the site's matches (the popup knows them from
-     `ListMatching`), the prompt changes to the `Changed` prompt for that entry (designer's call, so
-     that Save does not write a second entry for one account).
+     exactly equals the username of one or more of the pending origin's matches, the prompt changes
+     to the `Changed` prompt for those entries, and with more than one the user selects the entry
+     (designer's call, so that Save does not write a second entry for one account).
    - `Changed`: "Update password for *username*?" with the site, the vault name and the exact stored
      username of the entry (Codex finding 9), "Update" and "Not now". With more than one candidate,
      the user selects the entry first. Update sends `UpdatePassword` with that username; the
@@ -506,7 +531,8 @@ section and the previous-password row in light and dark.
   a broken URL, a deleted entry); the migration of a version-1 fixture database with data to
   version 2, data intact; the client API; the ACL rows deleted when a vault is left; the password
   patch (each failed check writes nothing; a concurrent edit or delete between the check and the
-  patch gives the right result; only the password changes); the previous password (none, one
+  patch gives the right result; only the password changes); a save or a patch after the client was
+  removed or its vault taken away, between the request's admission and the commit, writes nothing; the previous password (none, one
   change, several changes, an edit of another field only, a version that does not decrypt).
 - **10.2 Desktop server** (no window; a fake for dialogs): each message's answer and its locked
   answer (§5 table); a credential listed for `a.example` refused for `b.example` (spec §12);
@@ -527,14 +553,19 @@ section and the previous-password row in light and dark.
   refused); the data given to the popup has no password; the epochs (an answer after `Locked`,
   `AclChanged` or a port close is dropped; an old `LoginCheck` does not change a newer pending
   save); the pending-save rules (success sign, no sign, expiry, tab close, `Locked`, port close,
-  one per tab); the success sign (the form gone for 3 s; a form hidden while it waits, then shown
-  again with an error, gives no sign; a form shown again 5 s after the capture removes the badge; a new document with a password field gives no sign; no sign
+  one per tab); the success sign (the states `Watching`, `Gone`, `Back`; the form gone for 3 s at
+  the decision; a form hidden while it waits, then shown again with an error, gives no sign; no
+  badge, prompt, Save or Update before the decision, so an Update cannot run before a late error
+  form; a worker stopped during the 15 s window or the 10 minutes still decides and expires from the
+  stored times; a new document with a password field gives no sign; no sign
   within 15 s).
 - **10.5 Extension end-to-end** (Playwright, Chromium with the unpacked extension and a mock native
   host that speaks §5): fill in the top frame; fill in a cross-origin iframe reaches only that
   frame; a navigation while `GetCredential` waits drops the fill; a service worker stopped before
   the popup opens still fills; a content script cannot read the token; a page script that
-  dispatches a synthetic submit makes no capture; save after a submit and a success sign (badge,
+  dispatches a synthetic submit, calls `form.requestSubmit()` or calls `button.click()` makes no
+  capture; after a working login that leaves the form, a typed existing username switches the save
+  prompt to the update prompt; save after a submit and a success sign (badge,
   Save, the mock gets `SaveCredential`); a failed login (the form shows again) gives no badge;
   update after a changed password, on a login form and on a change-password form without a username
   field; `Known` sets no badge; an `http:` fixture site fills and shows "Not secure (http)"; the
@@ -589,8 +620,9 @@ section and the previous-password row in light and dark.
     match only themselves; "Not secure (http)" (§6.2).
 14. Default label "Chrome"; 2-minute pairing timeout (§7.1).
 15. Shortcut `Command+Shift+L` (§7.2).
-16. Capture rules, one capture per frame per second, the success sign (15 s window, 3 s settle
-    time), the 10-minute pending save, exact usernames, the `Known`/`Changed`/`New` rules, the
+16. Capture rules (a trusted click or Enter on the form, not a `submit` event alone), one capture
+    per frame per second, the success sign (the decision 15 s after the capture, a 3 s settle time,
+    nothing visible before the decision), the 10-minute pending save with an alarm, exact usernames, the `Known`/`Changed`/`New` rules, the
     switch from Save to Update for a typed existing username, the last used vault (§7.4).
 17. The port opens only for a popup; a login in Chrome does not start p2pass (§7.4, §7.5).
 18. No vault ticked by default in the pairing dialog (§8).
@@ -664,3 +696,16 @@ four new findings:
 Codex scoped check of `ed3bff0` (2026-11-19, verdict "approve with changes"): all fixed except new
 1, partly: a form shown again after the settle time → it cancels until 15 s after the capture
 (§7.4 step 2); G6 now says that the sign is a guess, with the named risk.
+
+Codex final full review (2026-11-19, at the user's request; verdict "not ready"), five findings:
+
+1. Major: a queued save or update can commit after the client is removed or its vault taken away →
+   §4.3 "Writes check the client in the same transaction".
+2. Major: `isTrusted` on `submit` does not prove a user action (`form.requestSubmit()`) → §7.4
+   step 1 (a trusted click or Enter on the form).
+3. Major: an Update could run before a late error form cancels the sign → §7.4 step 2 (the states,
+   the decision at 15 s, nothing visible before it).
+4. Major: the save prompt has no matches after the form is gone → §7.4 step 4 (`ListMatching` for
+   the pending save's origin).
+5. Minor: the 10-minute expiry needs a mechanism without a running worker → §7.4 step 2
+   (`chrome.alarms` and checks from the stored times).
