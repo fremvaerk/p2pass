@@ -70,5 +70,9 @@ function registerOnce(): void {
 
 guard(() => chrome.runtime.onMessage.addListener(onMessage));
 guard(registerOnce);
-guard(() => installPageState((state) => send({ type: "PageState", has_password_field: state.has_password_field })));
+guard(() =>
+  installPageState((state) =>
+    send({ type: "PageState", has_password_field: state.has_password_field }),
+  ),
+);
 guard(() => installCapture(send, () => performance.now()));

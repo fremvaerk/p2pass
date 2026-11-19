@@ -34,9 +34,10 @@ function clickedLogin(target: EventTarget | null): LoginForm | null {
   if (control === null) {
     return null;
   }
-  if ((control instanceof HTMLButtonElement || control instanceof HTMLInputElement) && control.form !== null) {
-    const submits = control.type === "submit" || (control instanceof HTMLInputElement && control.type === "image");
-    return submits ? loginFormOf(document, control.form) : null;
+  const owned = control instanceof HTMLButtonElement || control instanceof HTMLInputElement;
+  if (owned && control.form !== null) {
+    const image = control instanceof HTMLInputElement && control.type === "image";
+    return control.type === "submit" || image ? loginFormOf(document, control.form) : null;
   }
   return isFormlessControl(control) ? formlessLoginAround(control) : null;
 }

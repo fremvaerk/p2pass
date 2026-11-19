@@ -41,7 +41,9 @@ function isVisible(field: HTMLElement): boolean {
     return false;
   }
   const style = getComputedStyle(field);
-  return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse";
+  return (
+    style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse"
+  );
 }
 
 /** A password field: `type="password"` now (recorded), or at an earlier check. */
@@ -64,12 +66,18 @@ function hasUsernameToken(field: HTMLInputElement): boolean {
 
 /** A visible field of type text, email or tel marked `autocomplete="username"`. */
 function isMarkedUsername(field: HTMLInputElement): boolean {
-  return MARKED_TYPES.has(field.type) && !isPasswordField(field) && hasUsernameToken(field) && isVisible(field);
+  return (
+    MARKED_TYPES.has(field.type) &&
+    !isPasswordField(field) &&
+    hasUsernameToken(field) &&
+    isVisible(field)
+  );
 }
 
 /** The input fields of `form`, or of no form when `form` is null, in document order. */
 function inputsOf(doc: Document, form: HTMLFormElement | null): HTMLInputElement[] {
-  const fields: Iterable<Element> = form === null ? doc.getElementsByTagName("input") : form.elements;
+  const fields: Iterable<Element> =
+    form === null ? doc.getElementsByTagName("input") : form.elements;
   const inputs: HTMLInputElement[] = [];
   for (const field of fields) {
     if (field instanceof HTMLInputElement && field.form === form) {
@@ -120,7 +128,11 @@ function formlessContainer(doc: Document, fields: HTMLInputElement[]): Element {
 }
 
 /** The inputs of a login form's group: of its `<form>`, or, without one, inside its container. */
-function groupInputs(doc: Document, form: HTMLFormElement | null, container: Element): HTMLInputElement[] {
+function groupInputs(
+  doc: Document,
+  form: HTMLFormElement | null,
+  container: Element,
+): HTMLInputElement[] {
   const inputs = inputsOf(doc, form);
   return form === null ? inputs.filter((field) => container.contains(field)) : inputs;
 }
@@ -142,12 +154,15 @@ export function loginFormOf(doc: Document, form: HTMLFormElement | null): LoginF
       ? null
       : { username: marked, passwords, container: form ?? formlessContainer(doc, [marked]) };
   }
-  const container = form ?? formlessContainer(doc, marked === undefined ? passwords : [marked, ...passwords]);
+  const groupFields = marked === undefined ? passwords : [marked, ...passwords];
+  const container = form ?? formlessContainer(doc, groupFields);
   let username = marked;
   if (username === undefined) {
     const group = groupInputs(doc, form, container);
     const before = group.slice(0, group.indexOf(passwords[0]));
-    username = before.findLast((f) => NEAREST_TYPES.has(f.type) && !isPasswordField(f) && isVisible(f));
+    username = before.findLast(
+      (f) => NEAREST_TYPES.has(f.type) && !isPasswordField(f) && isVisible(f),
+    );
   }
   return username === undefined ? { passwords, container } : { username, passwords, container };
 }
@@ -158,7 +173,8 @@ export function loginFormOf(doc: Document, form: HTMLFormElement | null): LoginF
  */
 export function findLoginForm(root: Document): LoginForm | null {
   const inputs = Array.from(root.getElementsByTagName("input"));
-  const field = inputs.filter(isPasswordField).find((f) => isVisible(f)) ?? inputs.find(isMarkedUsername);
+  const field =
+    inputs.filter(isPasswordField).find((f) => isVisible(f)) ?? inputs.find(isMarkedUsername);
   return field === undefined ? null : loginFormOf(root, field.form);
 }
 
@@ -178,7 +194,11 @@ export function capturedUsername(doc: Document, login: LoginForm): string {
     return "";
   }
   const hidden = groupInputs(doc, first.form, login.container).find(
-    (f) => HIDDEN_USERNAME_TYPES.has(f.type) && !isPasswordField(f) && hasUsernameToken(f) && f.value.trim() !== "",
+    (f) =>
+      HIDDEN_USERNAME_TYPES.has(f.type) &&
+      !isPasswordField(f) &&
+      hasUsernameToken(f) &&
+      f.value.trim() !== "",
   );
   return hidden?.value.trim() ?? "";
 }
@@ -186,5 +206,6 @@ export function capturedUsername(doc: Document, login: LoginForm): string {
 /** Whether `root` shows a visible password field (design §7.4 step 2). Each password field is
  * recorded, so that a shown password still counts. */
 export function hasVisiblePasswordField(root: Document): boolean {
-  return Array.from(root.getElementsByTagName("input")).filter(isPasswordField).some((f) => isVisible(f));
+  const inputs = Array.from(root.getElementsByTagName("input"));
+  return inputs.filter(isPasswordField).some((f) => isVisible(f));
 }

@@ -30,7 +30,12 @@ export function watchPage(check: () => void): () => void {
   };
   const observer = new MutationObserver(schedule);
   // `characterData`: a change of the text of a `<style>` can hide or show a field.
-  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  observer.observe(document, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    characterData: true,
+  });
   document.addEventListener("visibilitychange", schedule);
   window.addEventListener("resize", schedule);
   return () => {
