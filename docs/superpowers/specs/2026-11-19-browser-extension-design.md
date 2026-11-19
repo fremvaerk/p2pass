@@ -1,6 +1,7 @@
 # p2pass browser extension, phase 2a (pairing, popup autofill, save-on-submit, popup search) — design
 
-Date: 2026-11-19 · Status: draft, waits for the builder check, a Codex review and the user's approval ·
+Date: 2026-11-19 · Status: draft, revised after a Claude builder check and a Codex review ("not
+ready", §15) and with the user's answers of 2026-11-19 (§13); waits for the user's approval ·
 Builds on: the p2pass design (`docs/superpowers/specs/2026-08-23-p2pass-design.md` §9, the "spec"),
 ADR 0013 (thin client over Native Messaging, origin binding) and ADR 0014 (pair once, vault ACL per
 browser).
@@ -22,7 +23,7 @@ directly under the field, but we can start with the click on the toolbar icon".
 
 Success for the user: on a login page, a click on the p2pass toolbar icon (or a keyboard shortcut)
 and a click on the account fill the username and the password. A new or changed password is saved
-from the popup, without a switch to the desktop app.
+from the popup, without a switch to the desktop app, and a wrong update can be undone.
 
 ## 2. Goals, non-goals, anti-goals
 
@@ -33,20 +34,27 @@ Goals (the user's choices of 2026-11-19 unless marked):
   browsers, change their vaults and remove a browser.
 - G2. **Popup autofill.** The popup shows the Login entries that match the site of the current tab.
   A click on one fills the username and the password in the page. p2pass never fills when a page
-  opens. The match uses the URLs in the entry (user, 2026-11-19: "Use URLs, specified in the
-  entry"), with the rule of §6.2.
+  opens. The match uses the URLs in the entry (user: "Use URLs, specified in the entry"), with the
+  rule of §6.2. `http:` sites are included (user: "Let's allow http as well", §13).
 - G3. **Popup search.** A search field searches the Login entries of the browser's vaults. A result
   that matches the site can fill. A result for another site shows "Not for this site" and an "Open
   in p2pass" button (designer's call), which opens the entry in the desktop app so that the user can
   add the URL.
 - G4. **Save-on-submit.** After the user submits a login form with a password that p2pass does not
-  know, the toolbar icon gets a badge. The popup shows the save question at the top (user: "in the
-  popup, with a badge on the toolbar icon").
+  know, and the login worked (G6), the toolbar icon gets a badge. The popup shows the save question
+  at the top (user: "in the popup, with a badge on the toolbar icon").
 - G5. **Update-on-submit.** When the site and the username match an entry but the password is
-  different, the popup offers an update of that entry (user: "yes, offer an update").
-- G6. **Locked and not running.** If the desktop is locked, the popup says so and has an "Unlock
+  different, and the login worked (G6), the popup offers an update of that entry (user: "yes, offer
+  an update").
+- G6. **Only after a working login** (user, answer B of §13): p2pass offers a save or an update only
+  after a sign that the site accepted the login (§7.4 step 2). A failed login with a typo gives no
+  question.
+- G7. **The previous password** (user, answer A of §13): the Login detail in the desktop app shows
+  the previous password of the entry, hidden, with reveal and copy (§8). It is the way back after a
+  wrong update, and after any edit of the password.
+- G8. **Locked and not running.** If the desktop is locked, the popup says so and has an "Unlock
   p2pass" button that brings the desktop app to the front. If the desktop app does not run, the
-  native host starts it.
+  native host starts it when the popup opens.
 
 Non-goals (later parts of phase 2, or later):
 
@@ -55,22 +63,25 @@ Non-goals (later parts of phase 2, or later):
 - Copy of a password, a username or a `Secret` field from the popup (designer's call; the user did
   not ask for copy). `Secret` entries are not in the popup search results (designer's call: with no
   copy they have no use there, and their field names stay out of the browser).
+- A history screen. G7 shows one previous password, not a list of versions, and has no "Restore"
+  button (the user copies it).
 - Other browsers (Brave, Edge, Arc, Firefox) and the Chrome Web Store. The user loads the extension
   as an unpacked extension.
 - A per-entry `match: Exact` rule (spec §9.2) and `confirm_on_use` for a Login. Both need a new
   `Login` field (§2.1).
-- A memory of the username across the steps of a multi-step login (a username page, then a
-  password page). Each step is its own popup fill; a save from the password page has an empty
-  username field that the user types (designer's call).
-- HTTP Basic authentication dialogs, `<input>` fields outside a page (browser UI), PDF forms.
+- A memory of the username across the steps of a multi-step login (a username page, then a password
+  page). Each step is its own popup fill (designer's call).
+- HTTP Basic authentication dialogs, fields in browser UI, PDF forms.
 
 Anti-goals (a failure even if it works):
 
-- A fill on a site that none of the entry's URLs covers (§6.2), or into a frame of another origin
-  than the one the entry matched.
-- A password on disk in the extension, or a password that passes through the popup page.
+- A fill on a site that none of the entry's URLs covers (§6.2), or into a frame of another origin or
+  another document than the one the entry matched.
+- A password on disk in the extension. A password in the data that the popup page receives (the
+  popup gets only redacted data, §6.1).
 - A check of the ACL, the origin or the token in JavaScript only. The desktop decides (ADR 0014).
-- A page script that can read a filled value before the fill, or make p2pass fill.
+- A page or another extension that can make p2pass fill, read the result of a check, or read the
+  token (§6.1).
 - A broken page: the content script must not throw into the page or change a page without a login
   form.
 - A change to the sync protocol or to a synced record format.
@@ -80,11 +91,11 @@ Anti-goals (a failure even if it works):
 In the chat, the playback said: "If an entry has 'confirm on use', the desktop asks you before each
 fill." This is wrong for this part: a `Login` has no `confirm_on_use` field (only `SshKey` and
 `Secret` have one, spec §4.3), and autofill fills only Logins. The `Login` struct is
-`#[serde(deny_unknown_fields)]` (`crates/core/src/model.rs`), so a new field in a synced record
-would put the records in quarantine on every device with an older build, the backup node included.
-Thus this part adds no `Login` field. A holder of the browser token can get the password of any
-Login in the browser's vaults for the matching origin, with no dialog. The vault ACL is the only
-limit (spec §9.1 "Local threat model"). The hand-over to the user states this correction.
+`#[serde(deny_unknown_fields)]` (`crates/core/src/model.rs:70-79`), so a new field in a synced
+record would put the records in quarantine on every device with an older build, the backup node
+included. Thus this part adds no `Login` field. A holder of the browser token can get the password
+of any Login in the browser's vaults for the matching origin, with no dialog. The vault ACL is the
+only limit (spec §9.1 "Local threat model"). The chat of 2026-11-19 told the user this correction.
 
 ## 3. Prerequisites and delivery
 
@@ -98,40 +109,43 @@ limit (spec §9.1 "Local threat model"). The hand-over to the user states this c
   The backup node's H6 restore check has no result yet, so this copy is the only proven backup.
 - P3. The backup node needs no update for this part. A later node build migrates the node's own
   database the same way; its `.prev` binary then refuses that database.
-- P4. Delivery order: core and desktop server, native host in the bundle, extension. The user loads
-  `apps/extension/dist` as an unpacked extension in `chrome://extensions` (developer mode).
+- P4. Delivery order: core, desktop server and UI, native host in the bundle, extension. The user
+  loads `apps/extension/dist` as an unpacked extension in `chrome://extensions` (developer mode).
+  The user's Chrome is 157 (2026-11-19).
 
 ## 4. Architecture
 
 ```
 page frame ── content script ──► background service worker ──► native host ──► desktop app ──► core
-   (fill, form detect,             (observed origin,              (verbatim       (socket server,   (match rule,
-    submit capture)                 port, pending saves,           frames)         dialogs, ACL)     clients table)
-                                    badge)
+   (form detect, fill,             (observed origin, frame         (verbatim       (socket server,   (match rule,
+    capture, success sign)          registry, port, pending        frames)         dialogs, ACL)     clients table,
+                                    saves, badge, epochs)                                            password patch)
 popup page ──────────────────────► background
-   (UI only; never gets a password)
+   (UI only; receives no password)
 ```
 
 The roles and the trust boundary are those of spec §9.1 and ADR 0013. The desktop app holds all
-keys; the extension stores only its pairing token (`chrome.storage.local`).
+keys; the extension stores only its pairing token (`chrome.storage.local`, trusted contexts only,
+§9).
 
 ### 4.1 Native host (`apps/native-host`)
 
 - A Rust binary `p2pass-native-host` in `p2pass.app/Contents/MacOS/`, signed by
-  `apps/desktop/bundle/make-app.sh` with the app's identity. No new runtime dependency beyond what
-  the workspace has.
+  `apps/desktop/bundle/make-app.sh` with the app's identity.
 - Chrome starts it with the caller origin as its first argument. The host exits with an error if
-  the argument is not `chrome-extension://<fixed id>/` (§9.1). Chrome's `allowed_origins` already
+  the argument is not `chrome-extension://<fixed id>/` (§9). Chrome's `allowed_origins` already
   limits it; this check is a second guard.
 - It connects to `$HOME/Library/Application Support/p2pass/ext.sock`. Before it connects, it checks
   that the directory is owned by the user with mode 0700 (designer's call: the cheap part of the
   spec's server check). It does not do the spec's code-signature check of the server (designer's
   call): the browser token lives in Chrome's profile on disk, which every same-user process can
   read, so a check in the host would not protect the token.
-- If the connect fails, it starts the app one time with LaunchServices in the background, without
-  focus (`open -g -b dk.fremvaerk.p2pass.desktop` or the equivalent API), and tries the connect
-  again for up to 10 s. If it still fails, it exits. The extension reads a port that closes with no
-  frame as "p2pass is not running".
+- If the connect fails, it starts the app one time with LaunchServices without activation
+  (`open -g -b dk.fremvaerk.p2pass.desktop` or the equivalent API) and tries the connect again for
+  up to 10 s. If it still fails, it exits. The extension reads a port that closes with no frame as
+  "p2pass is not running". The app starts as it does today, with its window and the lock screen
+  (designer's call: no new start mode; the user must unlock anyway). The plan verifies on the
+  user's Mac that `-g` keeps Chrome in front.
 - After the connect, it forwards frames verbatim in both directions. Both hops use Chrome's native
   messaging framing (spec §9.1: `u32` native-endian length, UTF-8 JSON, ≤ 1 MiB). A frame over the
   limit closes both sides. It exits when either side closes.
@@ -147,24 +161,31 @@ created if it is missing.
 
 ### 4.2 Desktop socket server (`apps/desktop`)
 
-- It starts at app start, after the single-instance lock (`app.lock`) and before the window: it
-  removes a stale `ext.sock`, binds it, and sets mode 0600 (the data directory is already 0700). It
-  runs on the app's tokio runtime and serves while the app is locked (token checks need no key,
-  §4.3).
-- It never blocks the UI thread. Core calls run off the UI thread; dialogs and window actions go to
-  the UI through the event loop, as the join-confirm dialog does.
+- It starts after the runtime (`Rt::start`, which needs the Slint backend, so after
+  `AppWindow::new()`, `apps/desktop/src/main.rs:85-90`) and before the event loop: it removes a
+  stale `ext.sock` (the single-instance lock is already held), binds it, sets mode 0600 (the data
+  directory is already 0700) and serves on the runtime. It serves while the app is locked (token
+  checks need no key, §4.3).
+- It never blocks the UI thread. Synchronous core calls run on the runtime's blocking pool
+  (`spawn_blocking`); dialogs and window actions go to the UI through the event loop, as the
+  join-confirm dialog does.
 - It validates every frame against the message schema of §5 (unknown fields refused). A malformed,
   oversize or unknown message closes that connection.
 - Limits (designer's call, from spec §9.7 where it has them): at most 16 connections, at most 8
   open requests per connection, one pairing dialog at a time (another `Pair` gets `Busy`).
-- On a core lock event it sends `Locked` to every connection, on unlock `Unlocked`. When a client's
-  vault set changes (Settings, a vault left), it sends `AclChanged` to that client's connections.
-  When a client is removed, it sends `Unpaired` to its connections and closes them.
+- **Pushes.** On a core lock event it sends `Locked` to every connection, on unlock `Unlocked`. When
+  a client's vault set changes (Settings, a vault left), it sends `AclChanged` to that client's
+  connections. When a client is removed, it sends `Unpaired` to its connections and closes them.
+- **Answers check again.** Just before it sends an answer that holds entry data (`Matches`,
+  `Credential`, `SearchResults`, `LoginCheck`), the server checks again that the token is valid,
+  that each vault is still in the client's set and that the core is unlocked. If not, it sends
+  `Unpaired`, `NotFound` or `Locked` instead. A push and an answer on one connection go out in the
+  order they were made.
 - The server's logic (token, kind, ACL, lock, origin match, the message handlers) has no Slint
   dependency, so tests run it against a temp SQLite with a fake for the dialogs and the window
   (designer's call; the module or crate layout is the builder's).
 
-### 4.3 The `clients` table and the first migration (core)
+### 4.3 Core: the `clients` table, the first migration, the password patch, the previous password
 
 - New tables, schema version 2 (the content of spec §4.5 "clients"; the exact shape is the
   builder's):
@@ -172,100 +193,147 @@ created if it is missing.
     `label` (≤ 64 UTF-8 bytes, designer's call), `token_hash` (BLAKE3 of the 32-byte token,
     unique), `created_at`;
   - its vaults: `(client_id, vault_id)` rows, deleted with the client.
-- Plaintext, like spec §4.5 says: no secret is in it, and a token check works while locked.
+- Plaintext, as spec §4.5 says: no secret is in it, and a token check works while locked.
 - Leaving a vault deletes that vault's rows for every client (ADR 0014). Rejoining starts with none.
 - `Store::open` today accepts only version 0 or the current version
-  (`crates/core/src/store/mod.rs`). Version 2 adds: 0 → full schema, 1 → the new tables only, 2 →
-  nothing, newer → the existing error. The migration is one transaction.
-- The core API for the desktop: create a client (returns the token one time), find a client by
-  token, list clients with their vaults, set a client's vaults, remove a client. The token is
-  compared by its hash only and never stored or logged.
+  (`crates/core/src/store/mod.rs:87-97`). Version 2 adds: 0 → full schema, 1 → the new tables only,
+  2 → nothing, newer → the existing error. The migration is one transaction.
+- The client API: create a client (returns the token one time), find a client by token, list
+  clients with their vaults, set a client's vaults, remove a client. The token is compared by its
+  hash only and never stored or logged.
+- **The password patch** (Codex finding 4): one core operation for `UpdatePassword`. Inside the same
+  write section as other entry writes, it loads the current version of the entry and checks: the
+  vault is open, the entry is a non-deleted Login, it matches the origin (§6.2), and its username
+  equals the confirmed username (§7.4). Then it writes a new version with only the password changed.
+  A failed check writes nothing and gives a distinct result (`NotFound` for a deleted or missing
+  entry or another kind, `Refused` for no match, `Changed` for another username). Today's
+  `EntryApi::get` and `EntryApi::save` are two calls (`crates/core/src/entry.rs:388,434`), so a
+  read and a save from the server could overwrite a change between them.
+- **The previous password** (G7): a core read for a Login, from the entry's versions in the record
+  log (`Store::records_for_entry`, `crates/core/src/store/mod.rs:571`): the password of the newest
+  older version whose password differs from the current one, and the time of the version that
+  changed it. `None` if no version differs. Versions that do not decrypt or parse are skipped. The
+  value is zeroized like other secrets. A later log compaction (spec §10) must keep this value
+  (a note in the spec).
 
 ## 5. Messages
 
-The framing is that of spec §9.1. Each message is a JSON object with a `"type"` tag. Every request
-carries a client-chosen `request_id`, unique among the open requests on its connection; the answer
-echoes it (spec §9.3). Every request except `Pair` carries `token` (hex). Ids are lower-case hex.
+The framing is that of spec §9.1. Each message is a JSON object with a `"type"` tag and no unknown
+fields. Every request carries a client-chosen `request_id`, unique among the open requests on its
+connection; the answer echoes it (spec §9.3). Ids and tokens are lower-case hex.
 
 **Secret values on the wire** (designer's call, from the backup node's finding F3): a password is a
 hex string of its UTF-8 bytes, never a JSON string. serde would unescape a JSON string with escapes
 into a buffer that is not zeroized; a hex string has no escapes. The extension encodes and decodes
 the hex.
 
-Requests (extension → desktop, client kind `Browser`):
+Requests (extension → desktop, client kind `Browser`). "Token" says whether the request carries
+`token`; "Locked" says the answer while the desktop is locked:
 
-| Request | Answer | Notes |
-|---|---|---|
-| `Pair{kind: "Browser", label}` | `Paired{client_id, token}` · `Denied` · `Busy` · `Locked` | §7.1. Deviation: `Locked` while locked (spec §9.1 lets the dialog show while locked; vault names are encrypted, so the dialog cannot list vaults then). |
-| `Status{token}` | `Status{locked, vaults: [{vault_id, name}]}` | `vaults` is the client's vault set, empty while locked. New; replaces a vault list message. |
-| `ListMatching{token, origin}` | `Matches{items}` | Spec §9.3. Logins only. |
-| `GetCredential{token, vault_id, entry_id, origin}` | `Credential{username, password}` · `Refused` · `NotFound` | Spec §9.3; re-runs the match (§6.2). `vault_id` added: core addresses an entry by vault and entry. |
-| `PopupSearch{token, query}` | `SearchResults{items, truncated}` | Spec §9.3, but Logins only (§2). At most 50 items, fewer if the frame would pass 1 MiB. |
-| `CheckLogin{token, origin, username, password}` | `LoginCheck{status, items}` | New, §7.4. `status` is `Known`, `New` or `Changed`; `items` are the candidates for `Changed`. |
-| `SaveCredential{token, origin, vault_id, username, password}` | `Saved{entry_id}` · `Refused` | Spec §9.3. |
-| `UpdatePassword{token, vault_id, entry_id, origin, password}` | `Updated` · `Refused` · `NotFound` | New, §7.4. Re-runs the match. |
-| `OpenEntry{token, vault_id, entry_id}` | `Done` · `NotFound` | New, §8. |
-| `ShowApp{token}` | `Done` | New, §8. |
-| `Cancel{target_request_id}` | none | Spec §9.3. |
+| Request | Token | Answer | Locked | Notes |
+|---|---|---|---|---|
+| `Pair{kind: "Browser", label}` | no | `Paired{client_id, token}` · `Denied` · `Busy` | `Locked` | §7.1. Deviation: spec §9.1 lets the dialog show while locked; vault names are encrypted, so the dialog cannot list vaults then. |
+| `Status` | yes | `Status{locked, vaults: [{vault_id, name}]}` | `Status{locked: true, vaults: []}` | New. The popup's first request. |
+| `ListMatching{origin}` | yes | `Matches{items}` | `Locked` | Spec §9.3. Logins only. |
+| `GetCredential{vault_id, entry_id, origin}` | yes | `Credential{username, password}` · `Refused` · `NotFound` | `Locked` | Spec §9.3; re-runs the match (§6.2). `vault_id` added: core addresses an entry by vault and entry. |
+| `PopupSearch{query}` | yes | `SearchResults{items, truncated}` | `Locked` | Spec §9.3, Logins only (§2). At most 50 items, fewer if the frame would pass 1 MiB. |
+| `CheckLogin{origin, username, password, current_password}` | yes | `LoginCheck{status, items}` | `Locked` | New, §7.4. `current_password` may be null. `status` is `Known`, `New` or `Changed`; `items` (item shape below) are the candidates for `Changed`, else empty. |
+| `SaveCredential{origin, vault_id, username, password}` | yes | `Saved{entry_id}` · `NotFound` | `Locked` | Spec §9.3. |
+| `UpdatePassword{vault_id, entry_id, origin, username, password}` | yes | `Updated` · `Refused` · `NotFound` · `Changed` | `Locked` | New, §7.4, the password patch of §4.3. |
+| `OpenEntry{vault_id, entry_id}` | yes | `Done` · `NotFound` | `Locked` | New, §8. |
+| `ShowApp` | yes | `Done` | `Done` | New, §8. Works while locked (it shows the lock screen). |
+| `Cancel{target_request_id}` | no | none | — | Spec §9.3. Connection-local: it can cancel only a request of its own connection; an unknown or finished target is ignored. |
 
-An item of `Matches` and `SearchResults` is `{vault_id, vault_name, entry_id, title, username}`;
-never a password or a URL list. Every request with a token can also get `Unpaired` (unknown or
-removed token), `Locked` (except `Pair` and `ShowApp`), or `ProtocolError` (then the connection
-closes). A request outside the token's vault set gets `NotFound`, the same answer as an entry that
-does not exist (no leak of other vaults).
+An item of `Matches`, `SearchResults` and `LoginCheck` is `{vault_id, vault_name, entry_id, title,
+username, secure}`, where `secure` is false for an entry that matched through an `http:` URL (§6.2);
+never a password or a URL list. A request with a token can also get `Unpaired` (unknown or removed
+token). Any request can get `ProtocolError`, and then the connection closes. A request for a vault
+outside the token's vault set gets `NotFound`, the same answer as an entry that does not exist (no
+leak of other vaults).
 
 Pushes (desktop → extension, no `request_id`): `Locked`, `Unlocked`, `AclChanged`, `Unpaired`.
 
-`PopupSearch` is for the popup page only: the background accepts it only from the popup, never
-from a content script (spec §9.3). The desktop cannot tell the two apart; the token is a bearer
-token for every message.
+## 6. Origin binding, the extension's own trust rules and the match rule
 
-## 6. Origin binding and the match rule
+### 6.1 Contexts, the observed origin and the fill target
 
-### 6.1 The observed origin of a popup fill
+**Which context may ask for what** (Codex finding 1). The background service worker is the only
+part that talks to the native host. It accepts internal messages by sender:
 
-Spec §9.2 takes the origin from the `chrome.runtime` sender of a content-script message. A popup
-fill has no such message, because the user clicks in the popup. Thus:
+- From a **content script** (a sender with `sender.tab`, an `http:` or `https:` `sender.origin`, a
+  `sender.documentId`, and `sender.id` = this extension): only `RegisterFrame` (no data),
+  `PageState{has_password_field}` (for the success sign, §7.4) and `Captured{username, password,
+  current_password}`. Every other message from a content script is refused and logged without its
+  content.
+- From the **popup page** (a sender whose `sender.url` is this extension's popup page and
+  `sender.id` = this extension): the popup actions of §7 (state, fill, search, pair, save, update,
+  not now, open entry, show app). A popup message never carries an origin, a password or a frame's
+  metadata. It names an account or a pending save by an id that the background gave it.
+- **Nothing from outside**: no `externally_connectable` in the manifest, no `onMessageExternal` or
+  `onConnectExternal` listener. The content script takes no command from the page: it has no
+  `window.postMessage` or DOM-event channel for commands, and the page cannot call it.
+- Missing or unusual metadata fails closed: a message without `sender.documentId`, with an opaque
+  origin (`"null"`), or from a frame whose scheme is not `http:` or `https:` is refused (Codex
+  finding 7). The manifest's `minimum_chrome_version` is the first version that has every API the
+  extension uses, at least 106 (the `documentId` fields).
 
-- Each content script whose frame has a login form (a visible password field, or a username field
-  that the builder's detection accepts) registers its frame with the background, with a message
-  that carries no data. The background stores `{tab_id, frame_id, document_id, origin}` from the
-  sender (`sender.tab.id`, `sender.frameId`, `sender.documentId`, `sender.origin`). A frame
-  registers again when a form appears later (a single-page app), and the background forgets the
-  frames of a document that is gone (navigation, tab close).
+**The popup receives no password.** The data that the background gives the popup (accounts, search
+results, pending saves) has no password field. A pending save's password stays in the background's
+storage (§7.4); the popup refers to it by its id. (`chrome.storage.session` is readable by every
+trusted extension page, the popup included; the rule is that the popup code never reads it, and a
+test checks the data it receives, Codex finding 8.)
+
+**The observed origin of a popup fill.** Spec §9.2 takes the origin from the `chrome.runtime` sender
+of a content-script message. A popup fill has no such message, because the user clicks in the
+popup. Thus:
+
 - When the popup opens, it asks the background for the state of its target tab: the active tab of
-  the popup's window. The popup never sends an origin. (Tests open the popup as a page, where the
-  active tab is the popup itself; the builder gives tests a way to name the target tab that a web
-  page cannot use. The popup page is not a web-accessible resource.)
+  the popup's window. Tests open the popup as a page, where the active tab is the popup itself; the
+  builder gives tests a way to name the target tab that a web page cannot use (the popup page is
+  not a web-accessible resource).
+- The background then asks every frame of that tab to register (a `Probe` with
+  `chrome.tabs.sendMessage` to the tab). Each content script whose frame has a login form (a visible
+  password field, or a username field that the builder's detection accepts) answers with
+  `RegisterFrame`. The background takes `{tab_id, frame_id, document_id, origin}` from that
+  message's sender. The registry is built again at each popup open, so a service worker that
+  stopped in between loses nothing (Codex finding 6).
 - The background sends `ListMatching` for each distinct origin of the registered frames, the top
-  frame first. A cross-origin iframe is its own origin (spec §9.2): its accounts show under its
-  own site name, and its fill goes only to that frame.
-- A fill: the popup tells the background which account and which frame. The background sends
-  `GetCredential` with that frame's origin. It delivers the answer with
-  `chrome.tabs.sendMessage(tab_id, message, {frameId, documentId})`, so that Chrome drops it when
-  the frame has a new document (navigation invalidation, spec §9.2). The password goes from the
-  background to the frame and never to the popup. The builder verifies the `documentId` option in
-  the Chrome version the user runs.
-- Origins other than `https:` (and `http:` on localhost, §6.2) are refused in the background and
-  again in the desktop.
+  frame first. A cross-origin iframe is its own origin (spec §9.2): its accounts show under its own
+  site name, and its fill goes only to that frame.
+- **A fill** (Codex finding 7): the background takes a snapshot of the target
+  `{tab_id, frame_id, document_id, origin}` when the user clicks. It sends `GetCredential` with that
+  origin. It delivers the answer only with
+  `chrome.tabs.sendMessage(tab_id, message, {frameId, documentId})` from that snapshot, so that
+  Chrome drops it when the frame has a new document (navigation invalidation, spec §9.2). There is
+  no fallback to a delivery by frame or tab alone. The password goes from the background to the
+  frame and never to the popup.
+
+**Stale answers** (Codex finding 3). The background keeps an epoch number that it increases on
+`Locked`, `AclChanged`, `Unpaired` and a closed port. A request remembers the epoch at the send; an
+answer that arrives in a later epoch is dropped (a `Credential` is then never delivered). Each
+pending save has its own id; a `LoginCheck` answer changes only the pending save with that id, if
+it still exists, so an old `Known` cannot remove a newer capture.
 
 ### 6.2 The match rule (core)
 
 Spec §9.2, made exact (designer's calls where the spec is silent):
 
-- The origin must be `https://host[:port]`, or `http://` with the host `localhost`, `127.0.0.1` or
-  `[::1]`. Every other scheme is refused. (Open question Q1, §13: http sites on the LAN.)
+- The origin must be `https://host[:port]` or `http://host[:port]` (user, §13: `http:` is allowed
+  for every host). Every other scheme, and an opaque origin, is refused.
 - An entry URL is parsed with a URL parser. A URL without a scheme (`github.com`) is read as
-  `https://github.com`. A URL that does not parse never matches. Hosts compare in their ASCII
-  (IDNA) form, lower case.
-- The schemes must be equal.
+  `https://github.com`; an `http:` site needs an entry URL that starts with `http://` (save-on-submit
+  stores it so). A URL that does not parse never matches. Hosts compare in their ASCII (IDNA) form,
+  lower case.
+- The schemes must be equal. An `https:` entry never fills on an `http:` page, and an `http:` entry
+  never fills on an `https:` page (no downgrade).
 - Ports: a URL with an explicit port matches only that port; a URL without a port matches only the
   default port of its scheme.
 - Hosts: equal, or both have the same registrable domain (eTLD+1) from the public suffix list,
   private section included (so `alice.github.io` does not match `bob.github.io`). An IP address or
-  `localhost` matches only itself.
-- An entry matches if any of its URLs matches. Only non-deleted Login entries in the client's
-  vaults take part.
+  a single-label host (`localhost`, `router`) matches only itself.
+- An entry matches if any of its URLs matches. Only non-deleted Login entries in the client's vaults
+  take part. An entry that matches only through `http:` URLs is marked `secure: false`; the popup
+  shows "Not secure (http)" on it (designer's call).
 - The public suffix list comes compiled in (a pinned crate), updated with the dependency updates.
 
 ## 7. Flows
@@ -277,9 +345,10 @@ Spec §9.2, made exact (designer's calls where the spec is silent):
 2. The background sends `Pair{kind: "Browser", label}`. If the desktop is locked, the answer is
    `Locked`, and the popup shows the locked state (§7.5).
 3. The desktop shows the pairing dialog (§8). Allow → it creates the client with the ticked vaults
-   and answers `Paired{client_id, token}`; the extension stores both in `chrome.storage.local`.
-   Don't Allow, a closed connection or 2 minutes with no answer (designer's call) → `Denied` and no
-   client. A late Allow after the connection closed adds no client.
+   and answers `Paired{client_id, token}`; the extension stores both in `chrome.storage.local`,
+   whose access level it set to trusted contexts first (§9). Don't Allow, a closed connection or
+   2 minutes with no answer (designer's call) → `Denied` and no client. A late Allow after the
+   connection closed adds no client.
 4. With no vaults ticked, the popup shows "This browser has no vaults. Choose vaults in p2pass,
    Settings, Connected apps." and a button that sends `ShowApp`.
 
@@ -290,82 +359,105 @@ Spec §9.2, made exact (designer's calls where the spec is silent):
 2. The popup shows, for the target tab, the accounts of each registered frame's origin (§6.1). With
    no registered frame, it shows only the search.
 3. A click on an account (or the arrow keys and Enter) fills the username field and the password
-   field of the form in that frame, whichever of the two exist (a multi-step login fills one
-   step). The content script sets the values the way a typed value arrives (input and change
-   events), so that page frameworks see them. The popup closes after the fill.
+   field of the form in that frame, whichever of the two exist (a multi-step login fills one step).
+   The content script sets the values the way a typed value arrives (input and change events), so
+   that page frameworks see them. The popup closes after the fill.
 
 ### 7.3 Popup search
 
-The query goes to `PopupSearch`. A result whose entry is also in the target tab's matches has a
-fill action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEntry`).
+The query goes to `PopupSearch`. A result whose entry is also in the target tab's matches has a fill
+action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEntry`).
 
 ### 7.4 Save and update on submit
 
-1. **Capture.** When the user submits a form with a non-empty password field, the content script
-   reads the username and the password at that moment and sends them to the background. Submit
-   means a form `submit` event, a click on the form's submit button, or Enter in the password
-   field. The builder may add other submit signals of single-page apps, with fixtures.
-   - One password field: that is the password.
-   - Two or three password fields (a change form): the new password is the value of the last field;
-     the current password is not used.
-   - The username is the field the form marks with `autocomplete="username"`, else the nearest text
-     or email field before the first password field, else empty.
-2. **Pending save.** The background keeps at most one pending save per tab (the latest wins):
-   `{origin from the sender, username, password, time}`, in `chrome.storage.session` (memory
-   only, not readable by content scripts, and kept over a service worker restart; the builder
-   verifies both points). It is dropped after 10 minutes (designer's call), when the tab closes,
-   after Save, Update or Not now, when the desktop sends `Locked`, and when the native port closes
-   (the app quit). A capture while the desktop is locked waits for `Unlocked`, then goes to step 3.
-3. **Check.** If the desktop is unlocked, the background sends `CheckLogin`. The desktop compares
-   against the matching Logins (§6.2), usernames compared case-insensitively after trimming
-   whitespace (designer's call):
-   - `Known`: a matching entry has the same username and the same password. The background drops
-     the pending save. No badge.
-   - `Changed`: no `Known`, and one or more matching entries have the same username. `items` lists
-     them.
-   - `New`: everything else. With an empty username, only `Known` or `New` (designer's call).
-   For `Changed`, `New`, and a capture that waits for unlock, the background sets a badge on the
+1. **Capture** (Codex finding 5). When the user submits a form with a non-empty password field, the
+   content script reads the values at that moment and sends `Captured` to the background. Submit
+   means a form `submit` event, a click on the form's submit button, or Enter in a password field,
+   and only from an event with `isTrusted = true`, so a page script cannot make a capture. At most
+   one capture per frame per second (designer's call).
+   - One password field: that is `password`, and `current_password` is null.
+   - Two or three password fields (a change form): `password` is the value of the last field; if
+     the first field's value differs from it, that value is `current_password`.
+   - The username is the field marked `autocomplete="username"`, else the nearest text or email
+     field before the first password field, else empty. It is trimmed of leading and trailing
+     whitespace.
+   - The content script never gets an answer about the capture (no check result reaches the page's
+     process).
+2. **Pending save and the success sign** (user, answer B). The background keeps at most one pending
+   save per tab (the latest wins): `{id, origin and document from the sender, username, password,
+   current_password, time}`, in `chrome.storage.session` (memory only, not readable by content
+   scripts, kept over a service worker restart; the builder verifies both points). It waits for a
+   **success sign** for up to 10 s (designer's call): the frame that captured reports that it has
+   no visible password field any more (`PageState`), or the tab's top frame has a new document
+   whose content script reports no visible password field. A failed login that shows the form
+   again gives no sign, and the pending save is dropped. A pending save is also dropped after 10
+   minutes (designer's call), when the tab closes, after Save, Update or Not now, when the desktop
+   sends `Locked`, and when the native port closes (the app quit).
+3. **Check.** After the success sign: if the port is open and the desktop unlocked, the background
+   sends `CheckLogin`. If the port is not open, the background does not open it for a capture
+   (designer's call: a login in Chrome does not start p2pass); the check waits until the popup opens
+   the port. If the desktop is locked, the check waits for `Unlocked`. The desktop compares against
+   the candidates, the matching Logins of §6.2, with usernames equal only when they are exactly
+   equal (Codex finding 9):
+   - `Known`: a candidate has the same password, and the captured username is empty or equals the
+     candidate's username. The background drops the pending save. No badge.
+   - `Changed`: not `Known`, and the list below is not empty: with a captured username, the
+     candidates with that username; with an empty username and a `current_password`, the
+     candidates whose password equals `current_password` (a change-password page without a username
+     field).
+   - `New`: everything else.
+   For `Changed`, `New`, and a capture whose check waits, the background sets a badge on the
    toolbar icon for that tab.
 4. **Prompt.** The popup on that tab shows at the top:
    - `New`: "Save login for *site*?" with the username (editable), the vault list (the vaults of
      this browser; the last vault used in this browser is selected, designer's call), "Save" and
      "Not now". The password is not shown. Save sends `SaveCredential`; the desktop writes a Login
      with title = the origin's host, the username, the password, `urls = [origin]`, no TOTP and no
-     notes, in that vault, with `folder = None` (spec §9.1).
-   - `Changed`: "Update password for *username*?" with "Update" and "Not now". With more than one
-     candidate, the user selects the entry first. Update sends `UpdatePassword`; the desktop
-     re-runs the match for that entry and the origin, then writes only the new password. The
-     record log keeps the old version.
-   - Waits for unlock: "Unlock p2pass to save the login for *site*." and "Unlock p2pass".
+     notes, in that vault, with `folder = None` (spec §9.1). If the user types a username that
+     exactly equals the username of one of the site's matches (the popup knows them from
+     `ListMatching`), the prompt changes to the `Changed` prompt for that entry (designer's call, so
+     that Save does not write a second entry for one account).
+   - `Changed`: "Update password for *username*?" with the site, the vault name and the exact stored
+     username of the entry (Codex finding 9), "Update" and "Not now". With more than one candidate,
+     the user selects the entry first. Update sends `UpdatePassword` with that username; the
+     desktop applies the password patch (§4.3). After an update, the previous password shows in the
+     entry's detail in the desktop app (G7).
+   - A check that waits: "Unlock p2pass to save the login for *site*." and "Unlock p2pass".
 
 ### 7.5 Locked, not running, removed
 
-- Locked: the popup shows "p2pass is locked" and "Unlock p2pass" (`ShowApp`). On `Unlocked`, an open
-  popup refreshes.
-- Not running: the native host starts the app (§4.1). If the port closes with no frame, the popup
-  shows "p2pass is not running. Start p2pass, then open this popup again."
+- Locked: the popup shows "p2pass is locked" and "Unlock p2pass" (`ShowApp`). On `Unlocked`, an
+  open popup refreshes.
+- Not running: when the popup opens the port, the native host starts the app (§4.1). If the port
+  closes with no frame, the popup shows "p2pass is not running. Start p2pass, then open this popup
+  again."
 - Removed: on `Unpaired`, the extension deletes its token and the popup shows the pairing state.
-- The background opens the native port on demand (a popup opens, a capture) and keeps it open;
-  after it closes, it opens it again only at the next demand (designer's call: a Chrome start does
-  not start p2pass).
+- The background opens the native port only when a popup opens and keeps it open; after it closes,
+  it opens it again only at the next popup open (designer's call: a Chrome start or a login does not
+  start p2pass). An open port keeps the service worker alive; without one, the worker can stop, and
+  nothing that the design needs is lost (§6.1, §7.4).
 
 ## 8. Desktop UI
 
 - **Pairing dialog** (a modal sheet in the main window, brought forward like the join-confirm
-  dialog; the window shows and the app activates): title "Connect Chrome?", text "Chrome
-  (*label*) wants to connect to p2pass.", the vault checkboxes "Vaults this browser can use" (none
-  ticked, designer's call), "Allow" and "Don't Allow". It closes when its request is cancelled,
-  its connection closes, or after 2 minutes.
+  dialog; the window shows and the app activates): title "Connect Chrome?", text "Chrome (*label*)
+  wants to connect to p2pass.", the vault checkboxes "Vaults this browser can use" (none ticked,
+  designer's call), "Allow" and "Don't Allow". It closes when its request is cancelled, its
+  connection closes, or after 2 minutes.
 - **Settings, Connected apps** (spec §8): a section in the Settings sheet with one row per browser:
   the label, the vault checkboxes, and "Remove…" with a confirmation ("Remove Chrome (*label*)? It
   must connect again before it can fill."). Locked: the Settings sheet is not reachable (as today).
+- **Previous password** (G7): in a Login's detail, under the password, a row "Previous password"
+  with the value hidden, a reveal button and a copy button, as the password row has, and the date
+  of the change ("changed 19 Nov 10:40"). No row when the core read gives `None`. It is read when
+  the detail opens, off the UI thread.
 - **Open in p2pass** (`OpenEntry`): the main window shows, the app activates, and the entry is
   selected in its vault, as a click in the list does.
 - **Show app** (`ShowApp`): the main window shows and the app activates, as "Open main window" in
   the menu bar menu does (with the same display and Space rules).
 
-New UI texts follow the desktop's existing text style; snapshot tests cover the dialog and the
-Settings section in light and dark.
+New UI texts follow the desktop's existing text style; snapshot tests cover the dialog, the Settings
+section and the previous-password row in light and dark.
 
 ## 9. Extension
 
@@ -377,7 +469,13 @@ Settings section in light and dark.
 - The manifest has a `key`, so the extension id is fixed and the host manifest can name it. The
   public key is committed; the private key is not needed for an unpacked extension.
 - Permissions: `nativeMessaging`, `storage`; content scripts for `http://*/*` and `https://*/*` in
-  all frames. The builder adds a permission only with a reason in the plan.
+  all frames. No `externally_connectable`. The builder adds a permission only with a reason in the
+  plan.
+- **The token's storage** (Codex finding 2): at each service worker start, before any read or write
+  of the token, the background sets the access level of `chrome.storage.local` to trusted contexts
+  only (`setAccessLevel`), so that content scripts cannot read it. The builder verifies the API for
+  the `local` area; if Chrome does not support it there, the plan says so and chooses another place
+  that content scripts cannot read.
 - The look follows the design canvas ("quiet native", teal accent; the "Extension · Popup" and
   "Extension · Locked" artboards), adapted to the states of §7.
 - The popup's state is cleared when it closes and on `Locked` (spec §9.4).
@@ -385,32 +483,47 @@ Settings section in light and dark.
 ## 10. Testing
 
 - **10.1 Core:** the match rule (each line of §6.2, with tables: subdomain, other domain, private
-  suffix, IP, localhost, ports, schemes, IDNA, URL without a scheme, a broken URL, a deleted
-  entry); the migration of a version-1 fixture database with data to version 2, data intact; the
-  client API; the ACL rows deleted when a vault is left.
-- **10.2 Desktop server** (no window; a fake for dialogs): each message's answer; a credential
-  listed for `a.example` refused for `b.example` (spec §12); token, kind, ACL and lock refusals;
-  `NotFound` for an entry of another vault; malformed, oversize and unknown-field frames close the
-  connection; a second `Pair` gets `Busy`; a closed connection closes its dialog, and a late Allow
-  adds no client; the pushes; every `CheckLogin` case of §7.4; `SaveCredential` writes the Login of
-  §7.4; `UpdatePassword` refuses an entry that does not match the origin.
+  suffix, IP, single-label host, ports, `http:` and `https:` both ways, IDNA, URL without a scheme,
+  a broken URL, a deleted entry); the migration of a version-1 fixture database with data to
+  version 2, data intact; the client API; the ACL rows deleted when a vault is left; the password
+  patch (each failed check writes nothing; a concurrent edit or delete between the check and the
+  patch gives the right result; only the password changes); the previous password (none, one
+  change, several changes, an edit of another field only, a version that does not decrypt).
+- **10.2 Desktop server** (no window; a fake for dialogs): each message's answer and its locked
+  answer (§5 table); a credential listed for `a.example` refused for `b.example` (spec §12);
+  token, kind, ACL and lock refusals; `NotFound` for an entry of another vault; malformed,
+  oversize and unknown-field frames close the connection; a second `Pair` gets `Busy`; a closed
+  connection closes its dialog, and a late Allow adds no client; the pushes; an answer whose vault
+  left the ACL, or whose core locked, while the request ran gives `NotFound` or `Locked`; every
+  `CheckLogin` case of §7.4 step 3 (exact and case-different usernames, empty username with and
+  without `current_password`); `SaveCredential` writes the Login of §7.4; `UpdatePassword` refuses
+  an entry that does not match the origin or has another username.
 - **10.3 Native host:** verbatim forwarding both ways; a wrong origin argument exits; an oversize
   frame closes; the app start path (with a seam); the directory mode check.
-- **10.4 Extension unit tests:** form detection and the capture rules of §7.4 on fixtures;
-  `PopupSearch` refused from a content script; the pending-save rules (expiry, tab close, `Locked`,
-  port close, one per tab).
+- **10.4 Extension unit tests:** form detection and the capture rules of §7.4 on fixtures; a capture
+  from an untrusted event is ignored; the context rules of §6.1 (every popup-only and privileged
+  message refused from a content script; a message without `documentId` or with an opaque origin
+  refused); the data given to the popup has no password; the epochs (an answer after `Locked`,
+  `AclChanged` or a port close is dropped; an old `LoginCheck` does not change a newer pending
+  save); the pending-save rules (success sign, no sign, expiry, tab close, `Locked`, port close,
+  one per tab).
 - **10.5 Extension end-to-end** (Playwright, Chromium with the unpacked extension and a mock native
   host that speaks §5): fill in the top frame; fill in a cross-origin iframe reaches only that
-  frame; a navigation between the list and the fill drops the fill; save after a submit (badge,
-  Save, the mock gets `SaveCredential`); update after a changed password; `Known` sets no badge; the
+  frame; a navigation while `GetCredential` waits drops the fill; a service worker stopped before
+  the popup opens still fills; a content script cannot read the token; a page script that
+  dispatches a synthetic submit makes no capture; save after a submit and a success sign (badge,
+  Save, the mock gets `SaveCredential`); a failed login (the form shows again) gives no badge;
+  update after a changed password, on a login form and on a change-password form without a username
+  field; `Known` sets no badge; an `http:` fixture site fills and shows "Not secure (http)"; the
   locked, not-paired, not-running and removed states. Hints for the builder, to verify: Chromium
   reads `NativeMessagingHosts` inside a custom `--user-data-dir`, so tests need not write to the
   user's real Chrome directory; `--host-resolver-rules` and a test certificate give `https`
   origins such as `a.example`.
 - **10.6 Manual** (`docs/testing/extension-manual.md`, new; with the signed app and the user's
   Chrome): the host manifest is written; load unpacked; pairing with vaults; fill on real sites,
-  one with a login in an iframe; save; update; locked; p2pass quit, then the host starts it;
-  remove the browser.
+  one with a login in an iframe, one on `http:` in the LAN; save; update, then the previous password
+  in the desktop detail; a failed login gives no question; locked; p2pass quit, then the popup
+  starts it (and Chrome stays in front); remove the browser.
 - `scripts/check.sh` runs the new Rust tests and the extension's type check, unit and end-to-end
   tests. If the Playwright browser is missing, it fails with the install command.
 - Done when: the automated tests are green, `scripts/check.sh` passes, and the manual run of 10.6
@@ -420,45 +533,94 @@ Settings section in light and dark.
 
 - Spec §9.1: `Pair` while locked answers `Locked`; the pairing dialog has the vault checkboxes; the
   native host checks only the directory mode (§4.1).
-- Spec §9.2: the popup fill and the frame registration (§6.1); the exact match rule (§6.2).
+- Spec §9.2: `http:` origins allowed with equal schemes (user, 2026-11-19); the popup fill, the
+  frame registration and the fill snapshot (§6.1); the extension's context rules; the exact match
+  rule (§6.2).
 - Spec §9.3: `Status`, `CheckLogin`, `UpdatePassword`, `OpenEntry`, `ShowApp`; `vault_id` in
-  `GetCredential`; Logins only in `PopupSearch` for now; passwords as hex on the wire.
+  `GetCredential`; Logins only in `PopupSearch` for now; passwords as hex on the wire; the
+  token and locked behavior per message.
 - Spec §9.4: no React; esbuild instead of Vite (§11 layout).
+- Spec §8: the previous-password row in the Login detail; spec §10: a log compaction keeps the
+  previous password.
 - Spec §13: phase 2 splits into 2a (this design) and 2b (the in-page list, TOTP, passkeys, popup
   copy, the generator in the popup, the CLI).
-- ADR 0013 and ADR 0014: dated notes for the popup-first fill and the pairing dialog's checkboxes.
-  ADR 0019: a dated note for the split.
+- ADR 0013 and ADR 0014: dated notes for the popup-first fill, `http:` and the pairing dialog's
+  checkboxes. ADR 0019: a dated note for the split and for the previous password (one value, not
+  the history UI that stays a non-goal).
 
 ## 12. Designer's calls
 
 1. "Open in p2pass" for a search result of another site (§2 G3).
 2. No copy from the popup; no `Secret` entries in popup search (§2).
 3. No new `Login` field; no `match: Exact`; no `confirm_on_use` for Logins (§2.1).
-4. A multi-step login: one fill per step; an empty username in a save from a password page (§2).
+4. A multi-step login: one fill per step, no username memory (§2).
 5. The native host checks the directory mode, not the server's code signature (§4.1).
 6. The host manifest is written only from an `.app` bundle (§4.1).
-7. Limits: 16 connections, 8 open requests, one pairing dialog (§4.2).
-8. A server module without Slint, tested with a fake (§4.2).
-9. Label ≤ 64 bytes (§4.3).
-10. Passwords as hex on the wire (§5).
-11. `Pair` while locked answers `Locked` (§5).
-12. Ports, URLs without a scheme, IDNA, the private suffix section (§6.2).
-13. Default label "Chrome"; 2-minute pairing timeout (§7.1).
-14. Shortcut `Command+Shift+L` (§7.2).
-15. Capture rules, 10-minute pending save, case-insensitive usernames, `Known`/`New` only for an
-    empty username, the last used vault (§7.4).
-16. The port opens on demand; a Chrome start does not start p2pass (§7.5).
-17. No vault ticked by default in the pairing dialog (§8).
-18. TypeScript without a UI framework; esbuild (§9).
+7. The host starts the app as today (window with the lock screen), without activation (§4.1).
+8. Limits: 16 connections, 8 open requests, one pairing dialog (§4.2).
+9. A server module without Slint, tested with a fake (§4.2).
+10. Label ≤ 64 bytes (§4.3).
+11. Passwords as hex on the wire (§5).
+12. `Pair` while locked answers `Locked`; `ShowApp` works while locked (§5).
+13. URLs without a scheme are `https:`; ports; IDNA; the private suffix section; single-label hosts
+    match only themselves; "Not secure (http)" (§6.2).
+14. Default label "Chrome"; 2-minute pairing timeout (§7.1).
+15. Shortcut `Command+Shift+L` (§7.2).
+16. Capture rules, one capture per frame per second, the 10 s success-sign window, the 10-minute
+    pending save, exact usernames, the `Known`/`Changed`/`New` rules, the switch from Save to Update
+    for a typed existing username, the last used vault (§7.4).
+17. The port opens only for a popup; a login in Chrome does not start p2pass (§7.4, §7.5).
+18. No vault ticked by default in the pairing dialog (§8).
+19. The previous password: the newest older version with a different password, with its date, no
+    "Restore" button (§4.3, §8).
+20. TypeScript without a UI framework; esbuild (§9).
 
-## 13. Open questions for the user
+## 13. The user's answers (2026-11-19)
 
-- Q1. **HTTP sites.** The spec fills only `https:` sites (and `http:` on localhost), because a
-  network attacker can read or change an `http:` page. Do you have logins on `http:` sites, for
-  example a router or a home server on the LAN, that p2pass must fill?
+- **A way back after an update.** The question: a capture happens before the site accepts the
+  password, so a typo can lead to a wrong update, and the app has no history screen. The user chose
+  "A and B": A, the previous password in the desktop's Login detail (G7, §4.3, §8); B, a question
+  only after a sign that the login worked (G6, §7.4 step 2).
+- **HTTP sites.** The question: do you have logins on `http:` sites that p2pass must fill? The
+  user: "Let's allow http as well." The design reads this as every `http:` site, not only local
+  network addresses (the recommendation in the question). The equal-scheme rule keeps an `https:`
+  entry from filling on an `http:` page (§6.2). If the user meant only the local network, §6.2
+  changes in one line.
 
 ## 14. Left to the builder
 
-The form detection heuristics, the frame registry's data structure, the popup layout inside the
-canvas style, the module and crate layout of the server, the Rust crates for URL parsing and the
-public suffix list, the Playwright setup, the badge text, and the exact table shapes of §4.3.
+The form detection heuristics, the success-sign detection inside the rule of §7.4, the popup layout
+inside the canvas style, the module and crate layout of the server, the Rust crates for URL parsing
+and the public suffix list, the Playwright setup, the badge text, and the exact table shapes of
+§4.3.
+
+## 15. Review log
+
+Claude builder check (2026-11-19), three questions:
+
+1. `CheckLogin` with no username field (a password page of a multi-step login, a change-password
+   page, a typed existing username in the Save prompt) → the rules of §7.4 step 3, `current_password`
+   in `CheckLogin`, and the switch to Update in step 4.
+2. A way back after an update → asked the user (§13): previous password and the success sign.
+3. Does the main window show when the host starts p2pass → designer's call 7 (as today, without
+   activation), and a capture does not start the app (call 17).
+
+Codex review (2026-11-19, verdict "not ready"), eleven findings:
+
+1. Blocker, the context rules for extension messages → §6.1 "Which context may ask for what".
+2. The token readable by content scripts → §9 "The token's storage".
+3. No ordering for stale answers after lock or ACL changes → §4.2 "Answers check again", §6.1
+   "Stale answers".
+4. `UpdatePassword` not atomic → §4.3 "The password patch".
+5. `CheckLogin` as a page-controlled oracle → §7.4 step 1 (trusted events, a rate limit, no answer
+   to the content script).
+6. The frame registry lost when the service worker stops → §6.1 (a probe at each popup open).
+7. The fill target and missing metadata → §6.1 (the snapshot, no fallback, fail closed,
+   `minimum_chrome_version`).
+8. `chrome.storage.session` readable by the popup → §6.1 "The popup receives no password" (the
+   rule is about the popup's data, with a test).
+9. Case-insensitive usernames → exact usernames, and the update prompt shows site, vault and
+   username (§7.4).
+10. The server's start order against the runtime → §4.2 (after `Rt::start`, `spawn_blocking`).
+11. Contradictions in §5 → the per-message table (token, locked answer), `Cancel` connection-local,
+    the item shape of `LoginCheck`.
