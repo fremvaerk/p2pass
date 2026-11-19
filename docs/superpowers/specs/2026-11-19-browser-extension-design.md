@@ -48,8 +48,10 @@ Goals (the user's choices of 2026-11-19 unless marked):
   different, and the login worked (G6), the popup offers an update of that entry (user: "yes, offer
   an update").
 - G6. **Only after a working login** (user, answer B of §13): p2pass offers a save or an update only
-  after a sign that the site accepted the login (§7.4 step 2). A failed login with a typo gives no
-  question.
+  after a sign that the site accepted the login (§7.4 step 2). The sign is a guess from the page: a
+  failed login that shows the form again gives no question, but a site that answers a failed login
+  with a page without a password field can still give one (§7.4 names this risk; G7 is the way
+  back).
 - G7. **The previous password** (user, answer A of §13): the Login detail in the desktop app shows
   the previous password of the entry, hidden, with reveal and copy (§8). It is the way back after a
   wrong update, and after any edit of the password.
@@ -397,9 +399,11 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
    - the frame that captured has no visible password field (its `PageState` reports), or
    - the tab's top frame has a new document, and every content script of that tab that reports
      (`PageState`) has no visible password field.
-   A visible password field in the capture's origin during the settle time cancels the sign. Thus a
-   page that hides its form while it waits for the server, then shows it again with an error, gives
-   no sign, and a failed login that shows the form again gives no sign. With no sign, the pending
+   A visible password field in the capture's origin in that tab, at any time until 15 s after the
+   capture, cancels the sign, also after the settle time: the background then drops the pending save
+   and removes the badge. Thus a page that hides its form while it waits for the server, then shows
+   it again with an error within 15 s, gives no question, and a failed login that shows the form
+   again gives no sign. With no sign, the pending
    save is dropped. A remaining risk: a site that answers a failed login with a page that has no
    password field gives a sign. The user still decides with "Update", and the previous password
    (G7) is the way back. A pending save is also dropped after 10 minutes (designer's call), when
@@ -524,7 +528,7 @@ section and the previous-password row in light and dark.
   `AclChanged` or a port close is dropped; an old `LoginCheck` does not change a newer pending
   save); the pending-save rules (success sign, no sign, expiry, tab close, `Locked`, port close,
   one per tab); the success sign (the form gone for 3 s; a form hidden while it waits, then shown
-  again with an error, gives no sign; a new document with a password field gives no sign; no sign
+  again with an error, gives no sign; a form shown again 5 s after the capture removes the badge; a new document with a password field gives no sign; no sign
   within 15 s).
 - **10.5 Extension end-to-end** (Playwright, Chromium with the unpacked extension and a mock native
   host that speaks §5): fill in the top frame; fill in a cross-origin iframe reaches only that
@@ -656,3 +660,7 @@ four new findings:
   `ShowApp` without a token (§5, §7.1).
 - New 4, minor: `secure` has no meaning in search results → only in `Matches` and `LoginCheck`
   items (§5, §6.2).
+
+Codex scoped check of `ed3bff0` (2026-11-19, verdict "approve with changes"): all fixed except new
+1, partly: a form shown again after the settle time → it cancels until 15 s after the capture
+(§7.4 step 2); G6 now says that the sign is a guess, with the named risk.
