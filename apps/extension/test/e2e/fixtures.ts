@@ -281,7 +281,12 @@ export class Extension {
    * tab fails ("p2pass: the pending saves could not be stored"): the session storage goes away
    * with the browser. */
   readonly shutdownErrors: string[] = [];
+  /** The same from a forced worker stop until the worker runs again; not checked. A write of the
+   * worker that the stop cuts off fails with that same error (Chrome itself stops only an idle
+   * worker). */
+  readonly stopErrors: string[] = [];
   #closing = false;
+  #stopping = false;
   context!: BrowserContext;
   #stopped = new WeakSet<Worker>();
   #heard = new WeakSet<Worker>();
@@ -346,7 +351,7 @@ export class Extension {
   }
 
   #note(error: string): void {
-    (this.#closing ? this.shutdownErrors : this.errors).push(error);
+    (this.#closing ? this.shutdownErrors : this.#stopping ? this.stopErrors : this.errors).push(error);
   }
 
   /** The running service worker of the extension (it waits for one). */
@@ -392,10 +397,14 @@ export class Extension {
         check();
       });
     await cdp.send("ServiceWorker.enable");
+    this.#stopping = true;
     await cdp.send("ServiceWorker.stopAllWorkers");
     await reach("stopped");
     this.#stopped.add(old);
-    const restarted = reach("running").finally(() => cdp.detach().catch(() => {}));
+    const restarted = reach("running").finally(() => {
+      this.#stopping = false;
+      cdp.detach().catch(() => {});
+    });
     return { restarted };
   }
 

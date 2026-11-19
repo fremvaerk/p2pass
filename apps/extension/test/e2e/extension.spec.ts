@@ -193,8 +193,6 @@ test("worker_stopped_before_popup_still_fills", async ({ ext }) => {
   await ext.mock.set({ logins: [alpha()] });
   const { page, tabId } = await ext.newTab(site("login.html"));
   await ext.registered(tabId);
-  // The worker stored the page's report: no write of it runs at the stop (Chrome stops only an
-  // idle worker; a forced stop during a write makes the write fail).
   await expect.poll(() => ext.frameTable(tabId)).toEqual({ "0": true });
   const { restarted } = await ext.stopWorker();
   const popup = await ext.openPopup(tabId);
@@ -589,6 +587,29 @@ test("action_popup_finds_active_tab_and_closes_after_fill", async ({ ext }) => {
   await popup.closed;
   await expect.poll(() => page.inputValue("#pass")).toBe("alice-pw-1");
   expect(await page.inputValue("#user")).toBe("alice@example.com");
+});
+
+test("action_popup_closes_after_open_in_p2pass", async ({ ext }) => {
+  await ext.pair();
+  // The account is not for the tab's site: the search offers to open it in p2pass.
+  await ext.mock.set({ logins: [alpha()] });
+  const { page, tabId } = await ext.newTab(site("login.html", "b.example"));
+  await ext.registered(tabId);
+  await page.bringToFront();
+  const popup = await ext.openActionPopup();
+  await expect
+    .poll(() => popup.evaluate<boolean>("!document.getElementById('search').hidden"))
+    .toBe(true);
+  await popup.evaluate(
+    "(() => { const q = document.getElementById('query'); q.value = 'alpha'; q.dispatchEvent(new Event('input')); return true; })()",
+  );
+  const open = "[...document.querySelectorAll('#results button')].find((b) => b.textContent === 'Open in p2pass')";
+  await expect.poll(() => popup.evaluate<boolean>(`${open} !== undefined`)).toBe(true);
+  await popup.evaluate(`${open}.click(), true`);
+  await popup.closed;
+  expect((await ext.mock.requests("OpenEntry")).map(body)).toEqual([
+    { type: "OpenEntry", vault_id: PERSONAL, entry_id: alpha().entry_id },
+  ]);
 });
 
 test("removed_iframe_login_reaches_save_prompt", async ({ ext }) => {
