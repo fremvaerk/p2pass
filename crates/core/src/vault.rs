@@ -299,6 +299,7 @@ impl Core {
         // A stale item is harmless (see above).
         let _ = self.keystore().delete(&topic_key_account(vault));
         self.broadcast(CoreEvent::VaultsChanged);
+        self.broadcast(CoreEvent::ClientsChanged);
         Ok(())
     }
 

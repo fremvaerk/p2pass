@@ -1,6 +1,7 @@
 //! p2pass core: vault, crypto, storage and sync logic. No UI and no iroh dependency.
 
 mod biometric;
+mod clients;
 pub mod codec;
 mod core;
 pub mod crypto;
@@ -41,6 +42,7 @@ pub use crate::core::{
     Core, CoreConfig, CoreEvent, Diagnostics, JoinRequestId, LockState, Sas, SyncStatus,
 };
 pub use biometric::{BiometricApi, BiometricStatus};
+pub use clients::{ClientApi, ClientId, ClientInfo, ClientKind, ClientToken, LABEL_LIMIT};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
 pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
 pub use fingerprint::Fingerprint;

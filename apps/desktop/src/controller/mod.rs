@@ -768,6 +768,8 @@ impl<T: Transport> AppController<T> {
     pub fn handle_event(&mut self, ev: CoreEvent) -> Vec<Followup> {
         let main = self.ui.page == Page::Main;
         match ev {
+            // Task 10 refreshes the Settings list of connected apps here.
+            CoreEvent::ClientsChanged => Vec::new(),
             CoreEvent::Locked => {
                 // Selection, query, revealed value, edit form, list models, every modal (core
                 // closes its join dialogs on lock and burns every invite), busy and any unlock

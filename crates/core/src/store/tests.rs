@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{InsertOutcome, PeerRow, Store};
+use rusqlite::{Connection, params};
+
+use super::{InsertOutcome, PeerRow, SCHEMA_V1, Store};
 use crate::hlc::Hlc;
 use crate::identity::DeviceIdentity;
 use crate::model::{Entry, EntryBody, Secret};
 use crate::record::{HeaderFields, Record, seal};
 use crate::testutil::{identity_n, test_entry_id, test_identity, test_vault_id, test_vault_key};
-use crate::{EntryId, Error, PeerId, VaultId};
+use crate::{ClientId, ClientKind, EntryId, Error, PeerId, VaultId};
 
 fn open() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -797,6 +799,17 @@ fn seed_vault(s: &mut Store, vault: VaultId) {
         Store::upsert_peer_seen(tx, vault, b.peer_id(), Some("b"), None, 1)?;
         Store::set_allow_relay(tx, vault, true)?;
         Store::dismiss_lost(tx, vault, entry_id, &[(a.peer_id(), 5)])?;
+        // A connected app that may use the vault (one client per vault, so ids differ).
+        let client = ClientId([vault.0[0]; 16]);
+        Store::insert_client(
+            tx,
+            client,
+            ClientKind::Browser,
+            "Chrome",
+            &[vault.0[0]; 32],
+            1,
+            &BTreeSet::from([vault]),
+        )?;
         Ok(())
     })
     .unwrap();
@@ -809,11 +822,12 @@ fn delete_vault_clears_every_table_of_that_vault_only() {
     seed_vault(&mut s, x);
     seed_vault(&mut s, y);
     s.tx(|tx| Store::set_setting(tx, "keep", "me")).unwrap();
-    // The seed fills each of the nine tables, and no other table has a `vault_id` column.
+    // The seed fills each of the ten tables, and no other table has a `vault_id` column.
     let before = s.vault_row_counts(y).unwrap();
     assert_eq!(
         before.keys().map(String::as_str).collect::<Vec<_>>(),
         [
+            "client_vaults",
             "dismissed_lost",
             "entry_index",
             "members",
@@ -930,7 +944,7 @@ fn open_sets_pragmas_and_version() {
             .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
             .unwrap()
     };
-    assert_eq!(pragma("user_version"), 1);
+    assert_eq!(pragma("user_version"), 2);
     assert_eq!(pragma("foreign_keys"), 1);
     assert_eq!(pragma("secure_delete"), 1);
     let mode: String = s
@@ -949,7 +963,7 @@ fn reopen_keeps_data_and_newer_database_is_refused() {
     drop(s);
     let s = Store::open(&path).unwrap();
     assert_eq!(s.contiguous_mark(test_vault_id(), author()).unwrap(), 1);
-    s.conn.pragma_update(None, "user_version", 2).unwrap();
+    s.conn.pragma_update(None, "user_version", 3).unwrap();
     drop(s);
     match Store::open(&path) {
         Err(Error::Storage(m)) => assert_eq!(m, "database is newer than this app"),
@@ -1346,4 +1360,54 @@ fn different_malformed_cells_give_different_identities() {
         .execute_batch("UPDATE records SET wire = seq;")
         .unwrap();
     assert_eq!(fp(&s).records, 2);
+}
+
+fn table_exists(s: &Store, name: &str) -> bool {
+    s.conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        == 1
+}
+
+fn count(s: &Store, table: &str) -> i64 {
+    s.conn
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn version_1_database_migrates_to_2_with_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("p2pass.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO vaults (vault_id, genesis) VALUES (?1, ?2)",
+            params![test_vault_id().0.to_vec(), author().0.to_vec()],
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    let version: i64 = s
+        .conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    assert_eq!(count(&s, "vaults"), 1);
+    assert_eq!(s.vault_genesis(test_vault_id()).unwrap(), Some(author()));
+    assert_eq!(count(&s, "clients"), 0);
+    assert_eq!(count(&s, "client_vaults"), 0);
+}
+
+#[test]
+fn fresh_database_has_client_tables() {
+    let (_d, s) = open();
+    assert!(table_exists(&s, "clients"));
+    assert!(table_exists(&s, "client_vaults"));
 }

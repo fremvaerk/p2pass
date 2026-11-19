@@ -73,6 +73,9 @@ pub enum CoreEvent {
     /// setting changed, or a device became a member of it (a join admitted here, or a member
     /// record from another device).
     VaultsChanged,
+    /// A connected app was created or removed, or its vault set changed, also by a vault
+    /// leave. Read `ClientApi::list` again.
+    ClientsChanged,
     /// Entries of this vault changed: saved or deleted on this device, or arrived from another
     /// device while unlocked.
     EntriesChanged {
@@ -1235,6 +1238,7 @@ mod tests {
             CoreEvent::Locked => LockState::Locked,
             CoreEvent::Unlocked => LockState::Unlocked,
             CoreEvent::VaultsChanged
+            | CoreEvent::ClientsChanged
             | CoreEvent::EntriesChanged { .. }
             | CoreEvent::QuarantineChanged { .. }
             | CoreEvent::ForkDetected { .. }

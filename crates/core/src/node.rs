@@ -1873,8 +1873,9 @@ mod tests {
 
     // --- leave ---
 
-    /// The nine tables that hold rows of a vault.
-    const VAULT_TABLES: [&str; 9] = [
+    /// The ten tables that hold rows of a vault.
+    const VAULT_TABLES: [&str; 10] = [
+        "client_vaults",
         "dismissed_lost",
         "entry_index",
         "members",
@@ -1938,6 +1939,9 @@ mod tests {
             })
             .unwrap();
         core.vault().set_allow_relay(vault, true).unwrap();
+        core.clients()
+            .create(crate::ClientKind::Browser, "Chrome", &[vault])
+            .unwrap();
     }
 
     #[tokio::test]

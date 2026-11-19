@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::hlc::Hlc;
 use crate::members::MemberRecord;
 use crate::record::Record;
-use crate::{EntryId, Error, KdfParams, PeerId, Result, VaultId};
+use crate::{ClientId, ClientInfo, ClientKind, EntryId, Error, KdfParams, PeerId, Result, VaultId};
 
 #[cfg(test)]
 mod tests;
@@ -18,12 +18,15 @@ mod tests;
 /// Migration 1.
 const SCHEMA_V1: &str = include_str!("schema.sql");
 
+/// Migration 2: the connected apps (`clients`, `client_vaults`).
+const SCHEMA_V2: &str = include_str!("schema_v2.sql");
+
 /// The schema version this build writes.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// The tables that hold rows of a vault, keyed by `vault_id`, in the order `delete_vault` clears
 /// them (`vaults` last). `devices` and `settings` are the only other tables and are device-wide.
-const VAULT_TABLES: [&str; 9] = [
+const VAULT_TABLES: [&str; 10] = [
     "wrapped_keys",
     "records",
     "quarantine",
@@ -32,6 +35,7 @@ const VAULT_TABLES: [&str; 9] = [
     "peers",
     "vault_settings",
     "dismissed_lost",
+    "client_vaults",
     "vaults",
 ];
 
@@ -56,6 +60,34 @@ fn peer_id(b: Vec<u8>) -> Result<PeerId> {
 
 fn vault_id(b: Vec<u8>) -> Result<VaultId> {
     Ok(VaultId(b.try_into().map_err(|_| corrupt())?))
+}
+
+type ClientRowRaw = (Vec<u8>, String, String, i64);
+
+fn client_row(r: &rusqlite::Row) -> rusqlite::Result<ClientRowRaw> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+fn client_vaults_on(conn: &Connection, client: ClientId) -> Result<Option<BTreeSet<VaultId>>> {
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM clients WHERE client_id = ?1",
+            params![client.0],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if !exists {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare("SELECT vault_id FROM client_vaults WHERE client_id = ?1")?;
+    let ids = stmt
+        .query_map(params![client.0], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ids.into_iter()
+        .map(vault_id)
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 /// The local database.
@@ -85,15 +117,20 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.pragma_update(None, "secure_delete", true)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        match version {
-            0 => {
-                let tx = conn.transaction()?;
+        if !(0..=SCHEMA_VERSION).contains(&version) {
+            return Err(Error::Storage("database is newer than this app".into()));
+        }
+        if version < SCHEMA_VERSION {
+            // All missing migrations run in one transaction: a failure keeps the old version.
+            let tx = conn.transaction()?;
+            if version < 1 {
                 tx.execute_batch(SCHEMA_V1)?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-                tx.commit()?;
             }
-            SCHEMA_VERSION => {}
-            _ => return Err(Error::Storage("database is newer than this app".into())),
+            if version < 2 {
+                tx.execute_batch(SCHEMA_V2)?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
         }
         Ok(Store { conn })
     }
@@ -131,6 +168,129 @@ impl Store {
             tx.execute_batch("ROLLBACK TO item; RELEASE item")?;
         }
         Ok(out)
+    }
+
+    // --- connected apps ---
+
+    /// Adds a client and its vault set. `token_hash` is BLAKE3 of the token.
+    pub(crate) fn insert_client(
+        tx: &Transaction,
+        client: ClientId,
+        kind: ClientKind,
+        label: &str,
+        token_hash: &[u8; 32],
+        created_at: u64,
+        vaults: &BTreeSet<VaultId>,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO clients (client_id, kind, label, token_hash, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                client.0,
+                kind.as_str(),
+                label,
+                token_hash,
+                to_i64(created_at)?
+            ],
+        )?;
+        for v in vaults {
+            tx.execute(
+                "INSERT INTO client_vaults (client_id, vault_id) VALUES (?1, ?2)",
+                params![client.0, v.0],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the vault set of `client`. `NotFound` for an unknown client.
+    pub(crate) fn replace_client_vaults(
+        tx: &Transaction,
+        client: ClientId,
+        vaults: &BTreeSet<VaultId>,
+    ) -> Result<()> {
+        if Store::client_vaults_tx(tx, client)?.is_none() {
+            return Err(Error::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM client_vaults WHERE client_id = ?1",
+            params![client.0],
+        )?;
+        for v in vaults {
+            tx.execute(
+                "INSERT INTO client_vaults (client_id, vault_id) VALUES (?1, ?2)",
+                params![client.0, v.0],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a client (its vault rows go with it). `NotFound` for an unknown client.
+    pub(crate) fn delete_client(tx: &Transaction, client: ClientId) -> Result<()> {
+        let n = tx.execute(
+            "DELETE FROM clients WHERE client_id = ?1",
+            params![client.0],
+        )?;
+        if n == 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(())
+    }
+
+    /// The vault set of `client`, or `None` if there is no such client. Task 4 calls this inside
+    /// its write transaction.
+    pub(crate) fn client_vaults_tx(
+        tx: &Transaction,
+        client: ClientId,
+    ) -> Result<Option<BTreeSet<VaultId>>> {
+        client_vaults_on(tx, client)
+    }
+
+    /// The client with this token hash.
+    pub(crate) fn client_by_hash(&self, hash: &[u8; 32]) -> Result<Option<ClientInfo>> {
+        self.client_where("c.token_hash = ?1", hash.as_slice())
+    }
+
+    /// The client with this id.
+    pub(crate) fn client_by_id(&self, client: ClientId) -> Result<Option<ClientInfo>> {
+        self.client_where("c.client_id = ?1", client.0.as_slice())
+    }
+
+    fn client_where(&self, cond: &str, key: &[u8]) -> Result<Option<ClientInfo>> {
+        let row = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT c.client_id, c.kind, c.label, c.created_at FROM clients c WHERE {cond}"
+                ),
+                params![key],
+                client_row,
+            )
+            .optional()?;
+        row.map(|r| self.finish_client(r)).transpose()
+    }
+
+    /// Every client, sorted by `created_at`, then id.
+    pub(crate) fn list_clients(&self) -> Result<Vec<ClientInfo>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT client_id, kind, label, created_at FROM clients \
+             ORDER BY created_at, client_id",
+        )?;
+        let rows = stmt
+            .query_map([], client_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter().map(|r| self.finish_client(r)).collect()
+    }
+
+    fn finish_client(&self, (id, kind, label, created_at): ClientRowRaw) -> Result<ClientInfo> {
+        let id = ClientId(id.try_into().map_err(|_| corrupt())?);
+        let vaults = client_vaults_on(&self.conn, id)?.unwrap_or_default();
+        Ok(ClientInfo {
+            id,
+            kind: ClientKind::parse(&kind).ok_or_else(corrupt)?,
+            label,
+            vaults,
+            created_at: u64::try_from(created_at).map_err(|_| corrupt())?,
+        })
     }
 
     // --- vaults and members ---
