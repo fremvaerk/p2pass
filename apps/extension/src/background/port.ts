@@ -16,10 +16,15 @@ export type Outgoing = WithoutId<Exclude<Request, { type: "Cancel" }>>;
 
 type WithoutId<R> = R extends unknown ? Omit<R, "request_id"> : never;
 
-export type PortErrorReason = "Disconnected" | "Stale";
+export type PortErrorReason = "Disconnected" | "Stale" | "TooLarge";
 
-/** Why a request has no answer: the port closed before the answer (`Disconnected`), or the answer
- * came in a later epoch (`Stale`). */
+/** The longest frame that the desktop takes, in bytes of UTF-8 JSON (design §4.2, §5). */
+export const MAX_FRAME = 1_048_576;
+const encoder = new TextEncoder();
+
+/** Why a request has no answer: the port closed before the answer (`Disconnected`), the answer
+ * came in a later epoch (`Stale`), or the request was not sent because its frame would pass
+ * `MAX_FRAME` (`TooLarge`; the desktop would close the connection). */
 export class PortError extends Error {
   readonly reason: PortErrorReason;
 
@@ -45,6 +50,7 @@ export class HostPort {
   #epoch = 0;
   #locked: boolean | null = null;
   #pushFns: ((push: Push) => void)[] = [];
+  #closeFns: (() => void)[] = [];
 
   constructor(connect: () => chrome.runtime.Port) {
     this.#connect = connect;
@@ -71,9 +77,21 @@ export class HostPort {
     this.#pushFns.push(fn);
   }
 
+  /** `fn` runs at each close, whatever closed the port: the other end, a frame that did not
+   * parse, a `ProtocolError`, a failed send or `close()`. */
+  onClose(fn: () => void): void {
+    this.#closeFns.push(fn);
+  }
+
   /** Sends `message` (the port opens if it is closed) and waits for its answer. Rejects with a
-   * `PortError` when the port closes first, or when the answer is stale. */
+   * `PortError` when the port closes first, when the answer is stale, or at once when the frame
+   * would be too large (then nothing is sent and the port does not open). */
   request(message: Outgoing): Promise<Answer> {
+    const request_id = this.#nextId;
+    const frame = { ...message, request_id };
+    if (encoder.encode(JSON.stringify(frame)).length > MAX_FRAME) {
+      return Promise.reject(new PortError("TooLarge"));
+    }
     let port = this.#port;
     if (port === null) {
       try {
@@ -82,13 +100,13 @@ export class HostPort {
         return Promise.reject(new PortError("Disconnected"));
       }
     }
-    const request_id = this.#nextId++;
+    this.#nextId += 1;
     const epoch = message.type === "Pair" ? null : this.#epoch;
     const answer = new Promise<Answer>((resolve, reject) => {
       this.#waiting.set(request_id, { resolve, reject, epoch });
     });
     try {
-      port.postMessage({ ...message, request_id });
+      port.postMessage(frame);
     } catch {
       // The port is gone, and its onDisconnect has not come yet.
       this.close();
@@ -111,6 +129,9 @@ export class HostPort {
     this.#waiting.clear();
     for (const request of waiting) {
       request.reject(new PortError("Disconnected"));
+    }
+    for (const fn of this.#closeFns) {
+      fn();
     }
   }
 

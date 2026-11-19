@@ -234,3 +234,53 @@ test("a stale Status answer does not change locked", async () => {
   await assert.rejects(status, isReason("Stale"));
   assert.equal(port.locked, true);
 });
+
+test("a request whose frame would pass 1 MiB is refused without a send, and the port stays open", async () => {
+  // The JSON of a request with request id 1 and an empty query, then a query that fills it to the
+  // limit exactly.
+  const empty = JSON.stringify({ type: "PopupSearch", token, query: "", request_id: 1 }).length;
+  const fits = "q".repeat(1_048_576 - empty);
+  const atLimit = fakeConnect();
+  new HostPort(atLimit.connect).request({ type: "PopupSearch", token, query: fits }).catch(() => {});
+  assert.equal(atLimit.ports[0].sent.length, 1, "a frame of 1,048,576 bytes is sent");
+
+  // One byte more: refused before the port opens.
+  const over = fakeConnect();
+  const port = new HostPort(over.connect);
+  const first = port.request({ type: "PopupSearch", token, query: `${fits}q` });
+  first.catch(() => {});
+  assert.equal(over.ports.length, 0, "no port opened");
+  await assert.rejects(first, isReason("TooLarge"));
+  // On an open port: refused, nothing sent, the port and its other requests stay.
+  const status = port.request({ type: "Status", token });
+  const wide = port.request({ type: "PopupSearch", token, query: "é".repeat(600_000) });
+  wide.catch(() => {});
+  assert.equal(over.ports[0].sent.length, 1);
+  await assert.rejects(wide, isReason("TooLarge"));
+  assert.equal(port.isOpen, true);
+  over.ports[0].receive({ type: "Status", request_id: over.ports[0].sent[0].request_id, locked: false, vaults: [] });
+  assert.equal((await status).type, "Status");
+});
+
+test("every close tells the close listeners once", () => {
+  for (const close of ["local", "other end", "frame that does not parse", "ProtocolError"]) {
+    const { ports, connect } = fakeConnect();
+    const port = new HostPort(connect);
+    let closes = 0;
+    port.onClose(() => {
+      closes += 1;
+    });
+    port.request({ type: "Status", token }).catch(() => {});
+    if (close === "local") {
+      port.close();
+    } else if (close === "other end") {
+      ports[0].drop();
+    } else if (close === "frame that does not parse") {
+      ports[0].receive({ type: "NotAMessage" });
+    } else {
+      ports[0].receive({ type: "ProtocolError" });
+    }
+    port.close();
+    assert.equal(closes, 1, close);
+  }
+});

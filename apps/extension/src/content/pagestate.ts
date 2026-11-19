@@ -47,16 +47,42 @@ export function watchPage(check: () => void): () => void {
   };
 }
 
-/** Sends the answer now, and then each time it changes. */
-export function installPageState(send: (state: { has_password_field: boolean }) => void): void {
+/**
+ * Sends the answer now, and then each time it changes. The function that it gives sends the
+ * answer again also when it did not change: the background asks every frame of a tab after a new
+ * top document (ruling R15). At `pagehide` the frame reports no field: its document goes away (a
+ * removed frame, a navigation) or into the back/forward cache, so that a frame that is gone does
+ * not keep a field in the background's table. At a `pageshow` from that cache it reports again.
+ */
+export function installPageState(
+  send: (state: { has_password_field: boolean }) => void,
+): () => void {
   let last: boolean | undefined;
-  const check = () => {
+  const report = (always: boolean) => {
     const now = hasVisiblePasswordField(document);
-    if (now !== last) {
+    if (always || now !== last) {
       last = now;
       send({ has_password_field: now });
     }
   };
-  check();
-  watchPage(check);
+  report(false);
+  watchPage(() => report(false));
+  window.addEventListener("pagehide", () => {
+    try {
+      last = false;
+      send({ has_password_field: false });
+    } catch {
+      // Nothing of a report reaches the page.
+    }
+  });
+  window.addEventListener("pageshow", (event) => {
+    try {
+      if (event.persisted) {
+        report(true);
+      }
+    } catch {
+      // Nothing of a report reaches the page.
+    }
+  });
+  return () => report(true);
 }

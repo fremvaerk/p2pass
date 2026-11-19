@@ -561,7 +561,8 @@ export class PopupApi {
       current_password: current === null ? null : toHex(current),
     });
     if (typeof answer === "string") {
-      // `Stale` or `Disconnected`: the check waits for the next popup open.
+      // `Stale`, `Disconnected` or `TooLarge` (not sent): the check waits for the next popup
+      // open.
       return false;
     }
     if (answer.type === "LoginCheck") {

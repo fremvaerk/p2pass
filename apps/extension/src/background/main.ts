@@ -3,7 +3,7 @@
 // message gets no answer, and its content is never logged; no log line holds a password, a token
 // or a frame of the desktop. It also keeps the pending saves (design §7.4, `pending.ts`).
 
-import type { PopupMessage } from "../shared/internal.ts";
+import type { PopupMessage, ReportPageState } from "../shared/internal.ts";
 import { HOST_NAME } from "../shared/protocol.ts";
 import { type PendingAccess, PopupApi } from "./api.ts";
 import { allowed, classifySender } from "./contexts.ts";
@@ -11,6 +11,7 @@ import {
   type PendingState,
   advance,
   badgeTabs,
+  emptyState,
   nextDecision,
   onCapture,
   onLocked,
@@ -32,6 +33,11 @@ const PENDING_KEY = "pending";
 /** The alarm that runs the expiry of the pending saves while there are some. */
 const EXPIRY_ALARM = "pending-expiry";
 const BADGE_COLOR = "#0E7C66";
+/** The longest captured username, password or current password, in UTF-8 bytes. A longer value
+ * is refused, not cut: with it, a check could pass the desktop's frame limit, and the pending
+ * saves could fill `chrome.storage.session`. */
+const CAPTURED_LIMIT = 4096;
+const encoder = new TextEncoder();
 
 // Before any read or write of the token (each token function also waits for it).
 initTokenStorage().catch(() => {
@@ -46,8 +52,12 @@ let decisionTimer: ReturnType<typeof setTimeout> | undefined;
 /** Whether the expiry alarm is set; `null` at the worker's start. */
 let alarmOn: boolean | null = null;
 
-function isPendingState(value: unknown): value is PendingState {
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPendingState(value: unknown): value is PendingState {
+  return isRecord(value) && isRecord(value.pending) && isRecord(value.frames);
 }
 
 /** Each use first runs the decision and the expiry from the stored times, so that a stopped
@@ -57,7 +67,7 @@ const pending: PendingAccess = {
     const run = pendingQueue.then(async () => {
       if (pendingState === null) {
         const stored = (await chrome.storage.session.get(PENDING_KEY))[PENDING_KEY];
-        pendingState = isPendingState(stored) ? stored : {};
+        pendingState = isPendingState(stored) ? stored : emptyState();
       }
       const before = pendingState;
       const now = Date.now();
@@ -70,6 +80,8 @@ const pending: PendingAccess = {
           await chrome.storage.session.set({ [PENDING_KEY]: after });
         } catch {
           console.error("p2pass: the pending saves could not be stored");
+          // No older copy may stay: after a restart it would come back.
+          await chrome.storage.session.remove(PENDING_KEY).catch(() => {});
         }
       }
       return after;
@@ -141,16 +153,14 @@ function keepExpiryAlarm(needed: boolean): void {
 
 const port = new HostPort(() => {
   const native = chrome.runtime.connectNative(HOST_NAME);
-  native.onDisconnect.addListener(() => {
-    // Reads the error of a host that did not start or exited, so that Chrome does not report it
-    // as unchecked. The port closes either way.
-    void chrome.runtime.lastError;
-    // The other end closed (the app quit): every pending save is dropped (design §7.4 step 2).
-    // Chrome does not fire this for a close by the background itself.
-    updatePending(onPortClosed);
-  });
+  // Reads the error of a host that did not start or exited, so that Chrome does not report it as
+  // unchecked. The port closes either way.
+  native.onDisconnect.addListener(() => void chrome.runtime.lastError);
   return native;
 });
+// Each close (the app quit, a frame that did not parse, a `ProtocolError`, a close by the
+// background): every pending save is dropped (design §7.4 step 2).
+port.onClose(() => updatePending(onPortClosed));
 const registry = new FrameRegistry((tabId, message) => chrome.tabs.sendMessage(tabId, message));
 const api = new PopupApi({
   port,
@@ -165,6 +175,11 @@ const api = new PopupApi({
 
 function isText(value: unknown): value is string {
   return typeof value === "string";
+}
+
+/** A captured value: a text of at most `CAPTURED_LIMIT` UTF-8 bytes. */
+function isCapturedText(value: unknown): value is string {
+  return isText(value) && encoder.encode(value).length <= CAPTURED_LIMIT;
 }
 
 port.onPush((push) => {
@@ -229,22 +244,45 @@ function onContent(
   if (type === "PageState") {
     const visible = fields.has_password_field;
     if (typeof visible === "boolean") {
-      const frame = { documentId, top: frameId === 0 };
-      updatePending((state, now) => onPageState(state, tabId, frame, visible, now));
+      onPageStateReport(tabId, { documentId, frameId }, visible);
     }
   } else if (type === "Captured") {
     const { username, password, current_password } = fields;
     if (
-      isText(username) &&
-      isText(password) &&
+      isCapturedText(username) &&
+      isCapturedText(password) &&
       password !== "" &&
-      (current_password === null || isText(current_password))
+      (current_password === null || isCapturedText(current_password))
     ) {
       const values = { username, password, current_password };
       const frame = { origin, documentId, frameId };
       updatePending((state, now) => onCapture(state, tabId, values, frame, now));
     }
   }
+}
+
+/** A frame's page state report. After a new top document, every frame of the tab is asked to
+ * report again (all frames: no frame id), so that a frame of the new page that reported before
+ * the top frame counts again (ruling R15). */
+function onPageStateReport(
+  tabId: number,
+  frame: { documentId: string; frameId: number },
+  visible: boolean,
+): void {
+  let askFrames = false;
+  pending
+    .update((state, now) => {
+      const result = onPageState(state, tabId, frame, visible, now);
+      askFrames = result.askFrames;
+      return result.state;
+    })
+    .then(() => {
+      if (askFrames) {
+        const ask: ReportPageState = { type: "ReportPageState" };
+        return chrome.tabs.sendMessage(tabId, ask);
+      }
+    })
+    .catch(() => {});
 }
 
 // Registered at the top level, so that a message that starts the worker finds it.

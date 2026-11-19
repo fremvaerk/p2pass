@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { PopupApi } from "../../src/background/api.ts";
 import { HostPort } from "../../src/background/port.ts";
-import { advance, onCapture, onPageState } from "../../src/background/pending.ts";
+import { advance, emptyState, onCapture, onPageState } from "../../src/background/pending.ts";
 import { FrameRegistry } from "../../src/background/registry.ts";
 import { toHex } from "../../src/shared/hex.ts";
 import { fakeConnect, installStorage, settle } from "./fakes.ts";
@@ -72,7 +72,7 @@ const FRAMES = [
 
 /** The pending saves in memory, as main.ts keeps them in `chrome.storage.session`: each update
  * first runs the decision and the expiry at `box.now`. */
-function memoryPending(state: any = {}) {
+function memoryPending(state: any = emptyState()) {
   const box = { state, now: T0 + 20_000 };
   const access = {
     async update(change = (s: any, _now: number) => s) {
@@ -90,8 +90,8 @@ function decidedPending(
   tabId = TAB,
 ) {
   const top = { origin: "https://a.example", documentId: "D0", frameId: 0 };
-  let state = onCapture({}, tabId, values, top, T0);
-  state = onPageState(state, tabId, { documentId: "D0", top: true }, false, T0 + 1000);
+  let state = onCapture(emptyState(), tabId, values, top, T0);
+  state = onPageState(state, tabId, { frameId: 0, documentId: "D0" }, false, T0 + 1000).state;
   return advance(state, T0 + 15_000).state;
 }
 
@@ -459,7 +459,7 @@ test("the pending views and actions never give the popup a password", async () =
   const results: unknown[] = [];
   for (const reply of [desktop(), changed]) {
     const { api, box, storage } = setup({ reply, pending: decidedPending(values) });
-    const id = box.state[TAB].id;
+    const id = box.state.pending[TAB].id;
     const state: any = await api.state(TAB);
     assert.ok(state.pending !== undefined);
     results.push(state, await api.search("site"));
@@ -674,7 +674,7 @@ test("a search answer that arrives after a new state call started gives no resul
 
 test("state shows a new pending save after its check, with the accounts of its site", async () => {
   const { api, ports, box } = setup({ pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   const state: any = await api.state(TAB);
   const checks = sent(ports).filter((m) => m.type === "CheckLogin");
   assert.deepEqual(checks, [
@@ -702,7 +702,7 @@ test("state shows a new pending save after its check, with the accounts of its s
   });
   // Its own ref: not the fill ref of the site's account.
   assert.notEqual(account.ref, state.sites[0].accounts[0].ref);
-  assert.equal(box.state[TAB].check, "new");
+  assert.equal(box.state.pending[TAB].check, "new");
   // The check ran once: the next popup open sends none.
   await api.state(TAB);
   assert.equal(sent(ports).filter((m) => m.type === "CheckLogin").length, 1);
@@ -739,17 +739,17 @@ test("the last vault is selected when the browser still has it", async () => {
 
 test("a pending save before its decision is not in the state and takes no action", async () => {
   const top = { origin: "https://a.example", documentId: "D0", frameId: 0 };
-  let early = onCapture({}, TAB, { username: "alice", password: newPassword, current_password: null }, top, T0);
-  early = onPageState(early, TAB, { documentId: "D0", top: true }, false, T0 + 1000);
+  let early = onCapture(emptyState(), TAB, { username: "alice", password: newPassword, current_password: null }, top, T0);
+  early = onPageState(early, TAB, { frameId: 0, documentId: "D0" }, false, T0 + 1000).state;
   const { api, ports, box } = setup({ pending: early });
   box.now = T0 + 14_000;
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   const state = await api.state(TAB);
   assert.equal(state.pending, undefined);
   assert.deepEqual(await api.save(id, work, "alice"), { ok: false });
   assert.deepEqual(await api.notNow(id), { ok: false });
   assert.equal(sent(ports).filter((m) => m.type === "CheckLogin" || m.type === "SaveCredential").length, 0);
-  assert.equal(box.state[TAB].id, id, "kept until its decision");
+  assert.equal(box.state.pending[TAB].id, id, "kept until its decision");
 });
 
 test("a Known check drops the pending save", async () => {
@@ -757,14 +757,14 @@ test("a Known check drops the pending save", async () => {
   const { api, box } = setup({ reply, pending: decidedPending() });
   const state = await api.state(TAB);
   assert.equal(state.pending, undefined);
-  assert.deepEqual(box.state, {});
+  assert.deepEqual(box.state.pending, {});
 });
 
 test("a Refused check drops the pending save", async () => {
   const reply = desktop({ CheckLogin: (m) => [{ type: "Refused", request_id: m.request_id }] });
   const { api, box } = setup({ reply, pending: decidedPending() });
   assert.equal((await api.state(TAB)).pending, undefined);
-  assert.deepEqual(box.state, {});
+  assert.deepEqual(box.state.pending, {});
 });
 
 test("a check without a result leaves the pending waiting and out of a ready state", async () => {
@@ -774,14 +774,14 @@ test("a check without a result leaves the pending waiting and out of a ready sta
     const state = await api.state(TAB);
     assert.equal(state.kind, "ready", answer);
     assert.equal(state.pending, undefined, answer);
-    assert.equal(box.state[TAB].check, "waiting", answer);
+    assert.equal(box.state.pending[TAB].check, "waiting", answer);
   }
 });
 
 test("a locked p2pass shows the pending save as waiting and sends no check", async () => {
   const reply = desktop({ Status: (m) => [{ type: "Status", request_id: m.request_id, locked: true, vaults: [] }] });
   const { api, ports, box } = setup({ reply, pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   const state = await api.state(TAB);
   assert.deepEqual(state, {
     kind: "locked",
@@ -791,14 +791,14 @@ test("a locked p2pass shows the pending save as waiting and sends no check", asy
   assert.equal(sent(ports).filter((m) => m.type === "CheckLogin").length, 0);
   // No action on a waiting pending.
   assert.deepEqual(await api.save(id, work, "alice"), { ok: false });
-  assert.equal(box.state[TAB].id, id);
+  assert.equal(box.state.pending[TAB].id, id);
 });
 
 test("the check never opens the port", async () => {
   const { api, ports, box } = setup({ pending: decidedPending() });
   await api.checkPending();
   assert.equal(ports.length, 0);
-  assert.equal(box.state[TAB].check, "waiting");
+  assert.equal(box.state.pending[TAB].check, "waiting");
 });
 
 test("a port that closes while a check starts is not opened again", async () => {
@@ -811,7 +811,7 @@ test("a port that closes while a check starts is not opened again", async () => 
   await check;
   assert.equal(ports.length, 1, "no second start of the host");
   assert.equal(sent(ports).filter((m) => m.type === "CheckLogin").length, 0);
-  assert.equal(box.state[TAB].check, "waiting");
+  assert.equal(box.state.pending[TAB].check, "waiting");
 });
 
 test("the check waits for Unlocked, then runs on its own", async () => {
@@ -828,7 +828,7 @@ test("the check waits for Unlocked, then runs on its own", async () => {
   ports[0].receive({ type: "Unlocked" });
   await settle();
   assert.equal(sent(ports).filter((m) => m.type === "CheckLogin").length, 1);
-  assert.equal(box.state[TAB].check, "new");
+  assert.equal(box.state.pending[TAB].check, "new");
   assert.ok(counts.notified > notified + 1, "the popup is asked again after the check");
 });
 
@@ -841,12 +841,12 @@ test("a check answer made stale by a push is not applied", async () => {
   box.state = decidedPending();
   await api.checkPending();
   assert.equal(sent(ports).filter((m) => m.type === "CheckLogin").length, 1);
-  assert.equal(box.state[TAB].check, "waiting", "the stale Known removed nothing");
+  assert.equal(box.state.pending[TAB].check, "waiting", "the stale Known removed nothing");
 });
 
 test("save sends the stored password with the typed username, once", async () => {
   const { api, ports, box, storage } = setup({ pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   await api.state(TAB);
   assert.deepEqual(await api.save(id, work, "alice@example.com"), { ok: true });
   const saves = sent(ports).filter((m) => m.type === "SaveCredential");
@@ -862,27 +862,27 @@ test("save sends the stored password with the typed username, once", async () =>
     },
   ]);
   assert.equal(storage.items.lastVault, work);
-  assert.deepEqual(box.state, {});
+  assert.deepEqual(box.state.pending, {});
   assert.deepEqual(await api.save(id, work, "alice@example.com"), { ok: false });
   assert.equal(sent(ports).filter((m) => m.type === "SaveCredential").length, 1);
 });
 
 test("save refuses a vault id that is not one, and a pending save that is not new", async () => {
   const { api, ports, box } = setup({ pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   await api.state(TAB);
   for (const vault of ["", "Work", work.toUpperCase(), `${work}00`]) {
     assert.deepEqual(await api.save(id, vault, "alice"), { ok: false }, vault);
   }
   assert.deepEqual(await api.save("unknown", work, "alice"), { ok: false });
   assert.equal(sent(ports).filter((m) => m.type === "SaveCredential").length, 0);
-  assert.equal(box.state[TAB].id, id, "kept");
+  assert.equal(box.state.pending[TAB].id, id, "kept");
   const changed = desktop({
     CheckLogin: (m) => [{ type: "LoginCheck", request_id: m.request_id, status: "Changed", items: [{ ...itemA, secure: true }] }],
   });
   const other = setup({ reply: changed, pending: decidedPending() });
   await other.api.state(TAB);
-  assert.deepEqual(await other.api.save(other.box.state[TAB].id, work, "alice"), { ok: false });
+  assert.deepEqual(await other.api.save(other.box.state.pending[TAB].id, work, "alice"), { ok: false });
   assert.equal(sent(other.ports).filter((m) => m.type === "SaveCredential").length, 0);
 });
 
@@ -893,7 +893,7 @@ test("a changed pending lists its candidates, and update sends the entry's store
     ],
   });
   const { api, ports, box } = setup({ reply, pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   const state: any = await api.state(TAB);
   assert.equal(state.pending.kind, "changed");
   const [candidate] = state.pending.candidates;
@@ -912,14 +912,14 @@ test("a changed pending lists its candidates, and update sends the entry's store
       request_id: updates[0].request_id,
     },
   ]);
-  assert.deepEqual(box.state, {});
+  assert.deepEqual(box.state.pending, {});
   assert.deepEqual(await api.update(id, candidate.ref), { ok: false });
   assert.equal(sent(ports).filter((m) => m.type === "UpdatePassword").length, 1);
 });
 
 test("update takes a site account of a new pending (a typed username that exists)", async () => {
   const { api, ports, box } = setup({ pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   const state: any = await api.state(TAB);
   assert.deepEqual(await api.update(id, state.pending.siteAccounts[0].ref), { ok: true });
   const [update] = sent(ports).filter((m) => m.type === "UpdatePassword");
@@ -929,7 +929,7 @@ test("update takes a site account of a new pending (a typed username that exists
 
 test("update refuses a ref that is not one of the pending save's accounts", async () => {
   const { api, ports, box } = setup({ pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   const state: any = await api.state(TAB);
   const search = await api.search("site");
   for (const ref of [state.sites[0].accounts[0].ref, search.results[0].ref, "not-a-ref"]) {
@@ -937,7 +937,7 @@ test("update refuses a ref that is not one of the pending save's accounts", asyn
   }
   assert.deepEqual(await api.update("unknown", state.pending.siteAccounts[0].ref), { ok: false });
   assert.equal(sent(ports).filter((m) => m.type === "UpdatePassword").length, 0);
-  assert.equal(box.state[TAB].id, id, "kept");
+  assert.equal(box.state.pending[TAB].id, id, "kept");
 });
 
 test("an Updated or Saved answer is the only ok, and a failed write is not offered again", async () => {
@@ -948,10 +948,10 @@ test("an Updated or Saved answer is the only ok, and a failed write is not offer
   ];
   for (const [name, answer] of cases) {
     const { api, ports, box } = setup({ reply: desktop({ UpdatePassword: answer }), pending: decidedPending() });
-    const id = box.state[TAB].id;
+    const id = box.state.pending[TAB].id;
     const state: any = await api.state(TAB);
     assert.deepEqual(await api.update(id, state.pending.siteAccounts[0].ref), { ok: false }, name);
-    assert.deepEqual(box.state, {}, name);
+    assert.deepEqual(box.state.pending, {}, name);
     assert.equal(sent(ports).filter((m) => m.type === "UpdatePassword").length, 1, name);
   }
 });
@@ -964,35 +964,35 @@ test("a lost save or update answer is never sent again", async () => {
   ];
   for (const [name, answer] of lost) {
     const saving = setup({ reply: desktop({ SaveCredential: answer }), pending: decidedPending() });
-    const id = saving.box.state[TAB].id;
+    const id = saving.box.state.pending[TAB].id;
     await saving.api.state(TAB);
     assert.deepEqual(await saving.api.save(id, work, "alice"), { ok: false }, name);
-    assert.deepEqual(saving.box.state, {}, name);
+    assert.deepEqual(saving.box.state.pending, {}, name);
     assert.equal(saving.storage.items.lastVault, undefined, name);
     assert.deepEqual(await saving.api.save(id, work, "alice"), { ok: false }, name);
     assert.equal(sent(saving.ports).filter((m) => m.type === "SaveCredential").length, 1, name);
 
     const updating = setup({ reply: desktop({ UpdatePassword: answer }), pending: decidedPending() });
-    const updateId = updating.box.state[TAB].id;
+    const updateId = updating.box.state.pending[TAB].id;
     const state: any = await updating.api.state(TAB);
     const ref = state.pending.siteAccounts[0].ref;
     assert.deepEqual(await updating.api.update(updateId, ref), { ok: false }, name);
     assert.deepEqual(await updating.api.update(updateId, ref), { ok: false }, name);
     assert.equal(sent(updating.ports).filter((m) => m.type === "UpdatePassword").length, 1, name);
-    assert.deepEqual(updating.box.state, {}, name);
+    assert.deepEqual(updating.box.state.pending, {}, name);
   }
 });
 
 test("two clicks at once send one write", async () => {
   const saving = setup({ pending: decidedPending() });
-  const id = saving.box.state[TAB].id;
+  const id = saving.box.state.pending[TAB].id;
   await saving.api.state(TAB);
   const both = await Promise.all([saving.api.save(id, work, "alice"), saving.api.save(id, work, "alice")]);
   assert.deepEqual(both.map((done) => done.ok).sort(), [false, true]);
   assert.equal(sent(saving.ports).filter((m) => m.type === "SaveCredential").length, 1);
 
   const mixed = setup({ pending: decidedPending() });
-  const mixedId = mixed.box.state[TAB].id;
+  const mixedId = mixed.box.state.pending[TAB].id;
   const state: any = await mixed.api.state(TAB);
   const results = await Promise.all([
     mixed.api.save(mixedId, work, "alice"),
@@ -1004,7 +1004,7 @@ test("two clicks at once send one write", async () => {
 
   // Not now at the same time as a save: one of them takes the pending save, the other gets none.
   const dropped = setup({ pending: decidedPending() });
-  const droppedId = dropped.box.state[TAB].id;
+  const droppedId = dropped.box.state.pending[TAB].id;
   await dropped.api.state(TAB);
   const pair = await Promise.all([dropped.api.save(droppedId, work, "alice"), dropped.api.notNow(droppedId)]);
   assert.equal(pair.filter((done) => done.ok).length, 1);
@@ -1013,21 +1013,21 @@ test("two clicks at once send one write", async () => {
 
 test("the decision runs at a popup open in every state", async () => {
   const top = { origin: "https://a.example", documentId: "D0", frameId: 0 };
-  let watching = onCapture({}, TAB, { username: "alice", password: newPassword, current_password: null }, top, T0);
-  watching = onPageState(watching, TAB, { documentId: "D0", top: true }, true, T0 + 1000);
+  let watching = onCapture(emptyState(), TAB, { username: "alice", password: newPassword, current_password: null }, top, T0);
+  watching = onPageState(watching, TAB, { frameId: 0, documentId: "D0" }, true, T0 + 1000).state;
   // Not paired: the state returns before any request, and the failed sign is still dropped.
   const { api, box } = setup({ token: null, pending: watching });
   assert.equal((await api.state(TAB)).kind, "not-paired");
-  assert.deepEqual(box.state, {});
+  assert.deepEqual(box.state.pending, {});
 });
 
 test("notNow drops the pending save and sends nothing", async () => {
   const { api, ports, box } = setup({ pending: decidedPending() });
-  const id = box.state[TAB].id;
+  const id = box.state.pending[TAB].id;
   await api.state(TAB);
   const before = sent(ports).length;
   assert.deepEqual(await api.notNow(id), { ok: true });
-  assert.deepEqual(box.state, {});
+  assert.deepEqual(box.state.pending, {});
   assert.deepEqual(await api.notNow(id), { ok: false });
   assert.equal(sent(ports).length, before);
 });
@@ -1038,6 +1038,6 @@ test("a pending save of another tab is not in this tab's state, and its check ru
   await settle();
   // Its check waited for the port that this popup opened.
   assert.equal(sent(ports).filter((m) => m.type === "CheckLogin").length, 1);
-  assert.equal(box.state[OTHER_TAB].check, "new");
+  assert.equal(box.state.pending[OTHER_TAB].check, "new");
   assert.equal(counts.notified, 0, "this popup is not asked to refresh for another tab");
 });

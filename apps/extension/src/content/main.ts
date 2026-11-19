@@ -27,12 +27,16 @@ function guard(fn: () => void): void {
   }
 }
 
+/** Sends `PageState` now, also when it did not change (set by `installPageState`). */
+let reportPageState: () => void = () => {};
+
 function hasLoginForm(): boolean {
   return findLoginForm(document) !== null;
 }
 
 /** `Probe`: register when this frame has a login form (the background collects the frames again
- * at each probe). `Fill`: find the form again, then fill it. */
+ * at each probe). `Fill`: find the form again, then fill it. `ReportPageState`: send the page
+ * state now. */
 function onMessage(message: unknown, sender: chrome.runtime.MessageSender): void {
   guard(() => {
     if (sender.id !== chrome.runtime.id || typeof message !== "object" || message === null) {
@@ -49,6 +53,8 @@ function onMessage(message: unknown, sender: chrome.runtime.MessageSender): void
       if (form !== null && typeof username === "string" && typeof password === "string") {
         fillForm(form, username, password);
       }
+    } else if (fields.type === "ReportPageState") {
+      reportPageState();
     }
   });
 }
@@ -70,9 +76,9 @@ function registerOnce(): void {
 
 guard(() => chrome.runtime.onMessage.addListener(onMessage));
 guard(registerOnce);
-guard(() =>
-  installPageState((state) =>
+guard(() => {
+  reportPageState = installPageState((state) =>
     send({ type: "PageState", has_password_field: state.has_password_field }),
-  ),
-);
+  );
+});
 guard(() => installCapture(send, () => performance.now()));

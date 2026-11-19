@@ -26,7 +26,10 @@ export type ContentMessage = RegisterFrame | PageState | Captured;
 export type Probe = { type: "Probe" };
 /** Background → one frame and document: fill the login form. */
 export type Fill = { type: "Fill"; username: string; password: string };
-export type ToContent = Probe | Fill;
+/** Background → each frame of a tab, after a new top document: send `PageState` now, also when
+ * the answer did not change (design §7.4 step 2, ruling R15). */
+export type ReportPageState = { type: "ReportPageState" };
+export type ToContent = Probe | Fill | ReportPageState;
 
 /** Popup → background. The answer comes through `sendResponse`; it is `undefined` when the
  * background failed. */

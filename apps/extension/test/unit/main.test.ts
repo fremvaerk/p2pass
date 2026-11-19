@@ -1,0 +1,192 @@
+// The service worker's wiring (`src/background/main.ts`) with a fake `chrome`. Each test installs
+// a new fake and imports a new instance of the module (a query string), as at a worker start.
+// Each test ends with no pending save, so that no decision timer of an old instance stays.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const MAIN = new URL("../../src/background/main.ts", import.meta.url).href;
+const OWN = "ipogbahaohkgnnafjleojnlmaedbnlbe";
+const TOKEN = "ab".repeat(32);
+const TAB = 7;
+
+/** A fake of the `chrome` parts that main.ts uses. `calls` lists the calls of interest. */
+function installChrome(options: { failSessionSet?: boolean } = {}) {
+  const calls: any[] = [];
+  const listeners: Record<string, any[]> = { message: [], removed: [], alarm: [] };
+  const session: Record<string, unknown> = {};
+  const local: Record<string, unknown> = { token: TOKEN, client_id: "33".repeat(16) };
+  const alarms = new Map<string, any>();
+  const natives: any[] = [];
+  (globalThis as any).chrome = {
+    runtime: {
+      id: OWN,
+      lastError: undefined,
+      getURL: (path: string) => `chrome-extension://${OWN}/${path}`,
+      onMessage: { addListener: (fn: any) => listeners.message.push(fn) },
+      sendMessage: async () => {
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      },
+      connectNative: () => {
+        const port: any = {
+          sent: [] as any[],
+          messageFns: [] as any[],
+          disconnectFns: [] as any[],
+          disconnected: false,
+          onMessage: { addListener: (fn: any) => port.messageFns.push(fn) },
+          onDisconnect: { addListener: (fn: any) => port.disconnectFns.push(fn) },
+          postMessage: (message: any) => port.sent.push(JSON.parse(JSON.stringify(message))),
+          disconnect: () => {
+            port.disconnected = true;
+          },
+          receive: (message: any) => {
+            for (const fn of port.messageFns) {
+              fn(message, port);
+            }
+          },
+        };
+        natives.push(port);
+        return port;
+      },
+    },
+    storage: {
+      local: {
+        setAccessLevel: async () => {},
+        get: async (key: string) => (key in local ? { [key]: local[key] } : {}),
+        set: async (values: any) => void Object.assign(local, values),
+        remove: async () => {},
+      },
+      session: {
+        get: async (key: string) => (key in session ? { [key]: structuredClone(session[key]) } : {}),
+        set: async (values: any) => {
+          if (options.failSessionSet) {
+            throw new Error("QUOTA_BYTES quota exceeded");
+          }
+          Object.assign(session, structuredClone(values));
+        },
+        remove: async (key: string) => {
+          calls.push(["session.remove", key]);
+          delete session[key];
+        },
+      },
+    },
+    tabs: {
+      onRemoved: { addListener: (fn: any) => listeners.removed.push(fn) },
+      sendMessage: async (...args: any[]) => {
+        calls.push(["tabs.sendMessage", ...args]);
+        throw new Error("Could not establish connection. Receiving end does not exist.");
+      },
+    },
+    alarms: {
+      onAlarm: { addListener: (fn: any) => listeners.alarm.push(fn) },
+      get: async (name: string) => alarms.get(name),
+      create: async (name: string, info: any) => void alarms.set(name, { name, ...info }),
+      clear: async (name: string) => alarms.delete(name),
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+    },
+  };
+  return { calls, listeners, session, natives };
+}
+
+let instance = 0;
+
+/** A new worker with a new fake `chrome`. */
+async function startWorker(options?: { failSessionSet?: boolean }) {
+  const fake = installChrome(options);
+  await import(`${MAIN}?worker=${++instance}`);
+  const content = (documentId: string, frameId = 0, tabId = TAB) => ({
+    id: OWN,
+    tab: { id: tabId },
+    frameId,
+    documentId,
+    origin: "https://a.example",
+    url: "https://a.example/login",
+  });
+  const send = (message: any, sender: any) =>
+    new Promise((resolve) => {
+      if (fake.listeners.message[0](message, sender, resolve) !== true) {
+        resolve(undefined);
+      }
+    });
+  const popup = { id: OWN, url: `chrome-extension://${OWN}/popup.html` };
+  return { ...fake, content, send, popup };
+}
+
+/** Waits until `check` is true (at most 2 s). */
+async function until(check: () => boolean) {
+  for (let i = 0; i < 400 && !check(); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(check(), "the condition did not come");
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+const stored = (session: Record<string, unknown>) => JSON.stringify(session);
+
+test("a close of the port by the background itself drops the pending saves", async () => {
+  const worker = await startWorker();
+  const password = "pw-local-close";
+  worker.send({ type: "Captured", username: "alice", password, current_password: null }, worker.content("D0"));
+  await until(() => stored(worker.session).includes(password));
+  // The popup opens the port; the desktop answers with a frame that does not parse: the
+  // background closes the port itself (Chrome fires no onDisconnect then).
+  const state = worker.send({ type: "PopupState", tab: TAB }, worker.popup);
+  await until(() => worker.natives[0]?.sent.length > 0);
+  worker.natives[0].receive({ type: "NotAMessage" });
+  await state;
+  assert.equal(worker.natives[0].disconnected, true);
+  await until(() => !stored(worker.session).includes(password));
+});
+
+test("a Captured value over 4096 UTF-8 bytes is refused, and one of 4096 bytes is kept", async () => {
+  const worker = await startWorker();
+  const long = "a".repeat(4097);
+  // 2049 characters, 4098 bytes: the limit counts bytes.
+  const wide = "é".repeat(2049);
+  const values = [
+    { username: long, password: "pw-a", current_password: null },
+    { username: "alice", password: wide, current_password: null },
+    { username: "alice", password: "pw-b", current_password: long },
+  ];
+  for (const value of values) {
+    worker.send({ type: "Captured", ...value }, worker.content("D0"));
+  }
+  await settle();
+  for (const text of [long, wide, "pw-a", "pw-b"]) {
+    assert.ok(!stored(worker.session).includes(text), "refused");
+  }
+  const edge = "é".repeat(2048);
+  worker.send({ type: "Captured", username: "alice", password: edge, current_password: null }, worker.content("D0"));
+  await until(() => stored(worker.session).includes(edge));
+  worker.listeners.removed[0](TAB);
+  await until(() => !stored(worker.session).includes(edge));
+});
+
+test("a new top document makes every frame of the tab report again", async () => {
+  const worker = await startWorker();
+  const asked = () =>
+    worker.calls.filter((call) => call[0] === "tabs.sendMessage" && call[2]?.type === "ReportPageState");
+  worker.send({ type: "PageState", has_password_field: false }, worker.content("T1"));
+  await until(() => asked().length === 1);
+  // The same top document again, and an iframe: nobody is asked.
+  worker.send({ type: "PageState", has_password_field: true }, worker.content("T1"));
+  worker.send({ type: "PageState", has_password_field: true }, worker.content("F1", 3));
+  await settle();
+  assert.equal(asked().length, 1);
+  // The top frame has a new document: every frame of the tab, no frame named.
+  worker.send({ type: "PageState", has_password_field: false }, worker.content("T2"));
+  await until(() => asked().length === 2);
+  assert.deepEqual(asked()[1], ["tabs.sendMessage", TAB, { type: "ReportPageState" }]);
+  worker.listeners.removed[0](TAB);
+  await settle();
+});
+
+test("a failed write of the pending saves removes the stored copy", async () => {
+  const worker = await startWorker({ failSessionSet: true });
+  worker.send({ type: "Captured", username: "alice", password: "pw-quota", current_password: null }, worker.content("D0"));
+  await until(() => worker.calls.some((call) => call[0] === "session.remove" && call[1] === "pending"));
+  worker.listeners.removed[0](TAB);
+  await settle();
+});

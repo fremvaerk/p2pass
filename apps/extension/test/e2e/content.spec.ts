@@ -1,7 +1,8 @@
 // The content script (`dist/content.js`) in the fixture pages, without the extension: each frame
 // gets a stand-in for `chrome.runtime` that records each message in this process, and the script
-// runs after DOMContentLoaded, as with `"run_at": "document_idle"`. A test sends `Probe` and
-// `Fill` through the stand-in, as the background does with `chrome.tabs.sendMessage`.
+// runs after DOMContentLoaded, as with `"run_at": "document_idle"`. A test sends `Probe`, `Fill`
+// and `ReportPageState` through the stand-in, as the background does with
+// `chrome.tabs.sendMessage`.
 //
 // No value of a field goes to the test output: a failed check names the fields, not their values.
 import { existsSync, readFileSync } from "node:fs";
@@ -649,4 +650,36 @@ test("page_state_sees_style_text_changes", async ({ page, sent }) => {
   await expect.poll(states).toEqual([true, false]);
   await page.evaluate(() => ((document.querySelector("style")!.firstChild as Text).data = (window as any).originalStyle));
   await expect.poll(states).toEqual([true, false, true]);
+});
+
+test("report_page_state_answers_unchanged", async ({ page, sent }) => {
+  const states = () => ofType(sent, "PageState").map((s) => s.message.has_password_field);
+  await page.goto(site("login.html"));
+  await expect.poll(states).toEqual([true]);
+  // The background asks after a new top document: the frame answers with its value, also when
+  // it did not change.
+  await deliver(page, { type: "ReportPageState" });
+  await settle(page);
+  expect(states()).toEqual([true, true]);
+  // Not from another extension.
+  await deliver(page, { type: "ReportPageState" }, "another-extension");
+  await settle(page);
+  expect(states()).toEqual([true, true]);
+  await page.evaluate(() => (document.getElementById("form")!.hidden = true));
+  await expect.poll(states).toEqual([true, true, false]);
+  await deliver(page, { type: "ReportPageState" });
+  await settle(page);
+  expect(states()).toEqual([true, true, false, false]);
+});
+
+test("pagehide_reports_no_field", async ({ page, sent }) => {
+  const inner = site("iframe-inner.html", "b.example");
+  const frameStates = () =>
+    ofType(sent, "PageState").filter((s) => s.frameUrl === inner).map((s) => s.message.has_password_field);
+  await page.goto(site("iframe-outer.html"));
+  await expect.poll(frameStates).toEqual([true]);
+  // The page removes the login frame (a login that worked): its document goes away with no
+  // field.
+  await page.evaluate(() => document.getElementById("frame")!.remove());
+  await expect.poll(frameStates).toEqual([true, false]);
 });

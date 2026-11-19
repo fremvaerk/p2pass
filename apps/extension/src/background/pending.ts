@@ -3,6 +3,10 @@
 // pure: they take the time as `now` and give a new state; `main.ts` keeps the state in
 // `chrome.storage.session` and runs them. The state holds the captured password (a secret): it
 // never goes to `chrome.storage.local`, to a log line or to the popup.
+//
+// The success sign reads a table of the page state reports of each tab's frames, kept also when
+// the tab has no pending save (ruling R15): a frame reports only at its load and at a change, so
+// a frame that showed a password field before the capture must still count after it.
 
 import type { Captured } from "../shared/internal.ts";
 import type { Item, LoginStatus } from "../shared/protocol.ts";
@@ -36,8 +40,6 @@ export type Pending = {
   sign: SignState;
   /** When `Gone` started. */
   goneSince: number | null;
-  /** The latest report of each document of the tab (any origin), by document id. */
-  frames: Record<string, { top: boolean; visible: boolean }>;
   /** The decision was made and the sign held. Before it, nothing of the pending save shows. */
   decided: boolean;
   check: CheckState;
@@ -45,36 +47,76 @@ export type Pending = {
   items: Item[];
 };
 
-/** The pending saves by tab id. JSON-safe, so that it can be stored as it is. */
-export type PendingState = Record<string, Pending>;
+/** The latest report of a frame: its document, and whether it shows a visible password field. */
+export type FrameReport = { documentId: string; top: boolean; visible: boolean };
+
+/**
+ * The state that `main.ts` stores. JSON-safe, so that it can be stored as it is.
+ * - `pending`: the pending save of each tab, by tab id.
+ * - `frames`: by tab id, then by frame id (Chrome's, from the sender), the latest report of the
+ *   top frame and of each other frame whose latest report shows a field. A frame that shows none
+ *   cannot stop `Gone`, so only the top frame keeps such an entry (its document tells a new top
+ *   document).
+ */
+export type PendingState = {
+  pending: Record<string, Pending>;
+  frames: Record<string, Record<string, FrameReport>>;
+};
 
 /** The frame of a `Captured` message, from its sender. */
 export type CaptureSender = { origin: string; documentId: string; frameId: number };
 
+/** The frame of a `PageState` message, from its sender. */
+export type ReportSender = { documentId: string; frameId: number };
+
 /** The answer of a `LoginCheck`. */
 export type CheckAnswer = { status: LoginStatus; items: Item[] };
+
+export function emptyState(): PendingState {
+  return { pending: {}, frames: {} };
+}
 
 function newId(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function without(state: PendingState, key: string): PendingState {
-  if (!Object.hasOwn(state, key)) {
-    return state;
+function without<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!Object.hasOwn(record, key)) {
+    return record;
   }
-  const next = { ...state };
+  const next = { ...record };
   delete next[key];
   return next;
 }
 
-/** The pending save with `id`, if there is one. */
-function find(state: PendingState, id: string): Pending | undefined {
-  return Object.values(state).find((pending) => pending.id === id);
+function withPending(state: PendingState, pending: Record<string, Pending>): PendingState {
+  return pending === state.pending ? state : { ...state, pending };
 }
 
-/** A capture on tab `tabId` replaces the tab's pending save. An empty `current_password` (the
- * first of the change form's fields was empty) is no current password. */
+/** The pending save with `id`, if there is one. */
+function find(state: PendingState, id: string): Pending | undefined {
+  return Object.values(state.pending).find((pending) => pending.id === id);
+}
+
+/** Records `report` as the latest of frame `frameId` (a new document of a frame replaces its old
+ * one). A frame other than the top one that shows no field has no entry. */
+function record(
+  frames: Record<string, FrameReport>,
+  frameId: number,
+  report: FrameReport,
+): Record<string, FrameReport> {
+  const key = String(frameId);
+  if (!report.top && !report.visible) {
+    return without(frames, key);
+  }
+  return { ...frames, [key]: report };
+}
+
+/** A capture on tab `tabId` replaces the tab's pending save. The capturing frame counts as one
+ * that shows the form (design §7.4 step 2: the form is visible at the capture) until it reports
+ * again. An empty `current_password` (the first of the change form's fields was empty) is no
+ * current password. */
 export function onCapture(
   state: PendingState,
   tabId: number,
@@ -82,6 +124,7 @@ export function onCapture(
   sender: CaptureSender,
   now: number,
 ): PendingState {
+  const key = String(tabId);
   const pending: Pending = {
     id: newId(),
     tabId,
@@ -93,44 +136,51 @@ export function onCapture(
     capturedAt: now,
     sign: "Watching",
     goneSince: null,
-    frames: { [sender.documentId]: { top: sender.frameId === 0, visible: true } },
     decided: false,
     check: "waiting",
     items: [],
   };
-  return { ...state, [String(tabId)]: pending };
+  const report = { documentId: sender.documentId, top: sender.frameId === 0, visible: true };
+  return {
+    pending: { ...state.pending, [key]: pending },
+    frames: { ...state.frames, [key]: record(state.frames[key] ?? {}, sender.frameId, report) },
+  };
 }
 
 /**
- * A frame of tab `tabId` reports whether it shows a visible password field. Only an undecided
- * pending save watches: after the decision, the sign no longer changes. A top frame with a new
- * document removes the entries of the tab's earlier documents (they are gone with the old page).
+ * A frame of tab `tabId` reports whether it shows a visible password field. The report goes into
+ * the tab's table, also without a pending save. A top frame with a new document removes the
+ * entries of the other frames (they are gone with the old page), and `askFrames` is then true:
+ * every frame of the tab must report again, because a frame of the new page that reported before
+ * the top frame did would else be lost.
+ *
+ * Only an undecided pending save watches; after the decision the sign no longer changes. `Gone`
+ * + a report of a visible field: `Back`, the pending save is dropped at once. `Watching` → `Gone`
+ * when no entry of the table shows a field.
  */
 export function onPageState(
   state: PendingState,
   tabId: number,
-  frame: { documentId: string; top: boolean },
+  frame: ReportSender,
   hasPasswordField: boolean,
   now: number,
-): PendingState {
+): { state: PendingState; askFrames: boolean } {
   const key = String(tabId);
-  const pending = state[key];
-  if (pending === undefined || pending.decided) {
-    return state;
+  const top = frame.frameId === 0;
+  const before = state.frames[key] ?? {};
+  const askFrames = top && before["0"]?.documentId !== frame.documentId;
+  const report = { documentId: frame.documentId, top, visible: hasPasswordField };
+  const frames = record(askFrames ? {} : before, frame.frameId, report);
+  let pending = state.pending;
+  const current = pending[key];
+  if (current !== undefined && !current.decided) {
+    if (current.sign === "Gone" && hasPasswordField) {
+      pending = without(pending, key);
+    } else if (current.sign === "Watching" && Object.values(frames).every((f) => !f.visible)) {
+      pending = { ...pending, [key]: { ...current, sign: "Gone", goneSince: now } };
+    }
   }
-  if (pending.sign === "Gone" && hasPasswordField) {
-    // Back: final.
-    return without(state, key);
-  }
-  const frames =
-    frame.top && !Object.hasOwn(pending.frames, frame.documentId) ? {} : { ...pending.frames };
-  frames[frame.documentId] = { top: frame.top, visible: hasPasswordField };
-  let { sign, goneSince } = pending;
-  if (sign === "Watching" && Object.values(frames).every((entry) => !entry.visible)) {
-    sign = "Gone";
-    goneSince = now;
-  }
-  return { ...state, [key]: { ...pending, frames, sign, goneSince } };
+  return { state: { pending, frames: { ...state.frames, [key]: frames } }, askFrames };
 }
 
 /**
@@ -145,13 +195,13 @@ export function decide(
 ): { state: PendingState; ready: Pending[]; dropped: string[] } {
   const ready: Pending[] = [];
   const dropped: string[] = [];
-  let next = state;
-  for (const [key, pending] of Object.entries(state)) {
+  let next = state.pending;
+  for (const [key, pending] of Object.entries(state.pending)) {
     const at = pending.capturedAt + DECISION_MS;
     if (pending.decided || now < at) {
       continue;
     }
-    next = next === state ? { ...state } : next;
+    next = next === state.pending ? { ...state.pending } : next;
     const settled = pending.goneSince !== null && pending.goneSince <= at - SETTLE_MS;
     if (pending.sign === "Gone" && settled) {
       const decided: Pending = { ...pending, decided: true, check: "waiting" };
@@ -162,7 +212,7 @@ export function decide(
       dropped.push(pending.id);
     }
   }
-  return { state: next, ready, dropped };
+  return { state: withPending(state, next), ready, dropped };
 }
 
 /** Drops each pending save that is `EXPIRY_MS` old. */
@@ -171,14 +221,14 @@ export function expire(
   now: number,
 ): { state: PendingState; dropped: string[] } {
   const dropped: string[] = [];
-  let next = state;
-  for (const [key, pending] of Object.entries(state)) {
+  let next = state.pending;
+  for (const [key, pending] of Object.entries(state.pending)) {
     if (now - pending.capturedAt >= EXPIRY_MS) {
       next = without(next, key);
       dropped.push(pending.id);
     }
   }
-  return { state: next, dropped };
+  return { state: withPending(state, next), dropped };
 }
 
 /** `decide`, then `expire`: the first step of every use of the state. */
@@ -198,7 +248,7 @@ export function advance(
 /** The earliest decision time of an undecided pending save; `null` when there is none. */
 export function nextDecision(state: PendingState): number | null {
   let next: number | null = null;
-  for (const pending of Object.values(state)) {
+  for (const pending of Object.values(state.pending)) {
     if (!pending.decided) {
       const at = pending.capturedAt + DECISION_MS;
       next = next === null || at < next ? at : next;
@@ -207,18 +257,22 @@ export function nextDecision(state: PendingState): number | null {
   return next;
 }
 
+/** The tab closed: its pending save and its frames are gone. */
 export function onTabClosed(state: PendingState, tabId: number): PendingState {
-  return without(state, String(tabId));
+  const key = String(tabId);
+  const pending = without(state.pending, key);
+  const frames = without(state.frames, key);
+  return pending === state.pending && frames === state.frames ? state : { pending, frames };
 }
 
-/** The desktop sent `Locked`: every pending save is dropped. */
-export function onLocked(_state: PendingState): PendingState {
-  return {};
+/** The desktop sent `Locked`: every pending save is dropped (the frames stay). */
+export function onLocked(state: PendingState): PendingState {
+  return withPending(state, {});
 }
 
-/** The native port closed (the app quit): every pending save is dropped. */
-export function onPortClosed(_state: PendingState): PendingState {
-  return {};
+/** The native port closed: every pending save is dropped (the frames stay). */
+export function onPortClosed(state: PendingState): PendingState {
+  return withPending(state, {});
 }
 
 /** The answer to the check of the pending save `id`. It changes only that pending save, and only
@@ -231,11 +285,15 @@ export function applyCheck(state: PendingState, id: string, answer: CheckAnswer)
   const key = String(pending.tabId);
   switch (answer.status) {
     case "Known":
-      return without(state, key);
-    case "New":
-      return { ...state, [key]: { ...pending, check: "new", items: [] } };
-    case "Changed":
-      return { ...state, [key]: { ...pending, check: "changed", items: answer.items } };
+      return withPending(state, without(state.pending, key));
+    case "New": {
+      const fresh: Pending = { ...pending, check: "new", items: [] };
+      return withPending(state, { ...state.pending, [key]: fresh });
+    }
+    case "Changed": {
+      const changed: Pending = { ...pending, check: "changed", items: answer.items };
+      return withPending(state, { ...state.pending, [key]: changed });
+    }
   }
 }
 
@@ -250,24 +308,24 @@ export function take(
   if (pending === undefined || !pending.decided || !checks.includes(pending.check)) {
     return { state, pending: null };
   }
-  return { state: without(state, String(pending.tabId)), pending };
+  return { state: withPending(state, without(state.pending, String(pending.tabId))), pending };
 }
 
 /** The pending save of `tabId` that the popup may show: only after its decision. */
 export function shown(state: PendingState, tabId: number): Pending | undefined {
-  const pending = state[String(tabId)];
+  const pending = state.pending[String(tabId)];
   return pending?.decided ? pending : undefined;
 }
 
 /** The decided pending saves whose check waits. */
 export function waitingChecks(state: PendingState): Pending[] {
-  return Object.values(state).filter((pending) => pending.decided && pending.check === "waiting");
+  return Object.values(state.pending).filter((p) => p.decided && p.check === "waiting");
 }
 
 /** The tabs whose toolbar icon shows the badge: a decided pending save that is new, changed or
  * whose check waits. */
 export function badgeTabs(state: PendingState): number[] {
-  return Object.values(state)
+  return Object.values(state.pending)
     .filter((pending) => pending.decided && pending.check !== "known")
     .map((pending) => pending.tabId);
 }
