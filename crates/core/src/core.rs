@@ -1093,7 +1093,7 @@ impl Core {
     /// `lock_before_broadcast`, `write_before_store`, `password_after_derive`,
     /// `search_before_mark_lost`, `session_settled`, `session_ingested`, `own_snapshot`,
     /// `diagnostics_after_ids`, `biometric_after_match`, `clients_after_commit`,
-    /// `connected_after_commit`).
+    /// `connected_after_commit`, `check_login_after_select`).
     #[cfg(test)]
     pub(crate) fn set_test_hook(
         &self,

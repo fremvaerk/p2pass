@@ -1,9 +1,10 @@
 //! What a connected app may do (design 2026-11-19 §4.3, §5, §7.4): list and fill the Logins of
 //! a page, search Logins, check a captured login, save a new Login and patch a password.
 //!
-//! Every call takes the client id and uses only the vaults in the client's set that this
-//! session reads. Only live Logins take part. A write checks the client inside its own store
-//! transaction, so a write that waits behind a removal or a revocation writes nothing.
+//! Every call takes the client id. Only a client of kind `Browser` may call; any other kind is
+//! `Unpaired`. A call uses only the vaults in the client's set that this session reads, and
+//! only live Logins take part. A write checks the client inside its own store transaction, so
+//! a write that waits behind a removal or a revocation writes nothing.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -17,7 +18,7 @@ use crate::index::IndexRow;
 use crate::model::{Entry, EntryBody, Kind, Login};
 use crate::origin::{Origin, entry_matches, url_matches};
 use crate::store::Store;
-use crate::{ClientId, EntryId, Error, Result, VaultId};
+use crate::{ClientId, ClientKind, EntryId, Error, Result, VaultId};
 
 /// One Login as a connected app sees it: names only, never a password or a URL.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,7 +77,7 @@ pub struct LoginCheck {
 pub enum ConnectedError {
     #[error("the vault store is locked")]
     Locked,
-    /// No client has this id (never paired, or removed).
+    /// No `Browser` client has this id (never paired, removed, or a client of another kind).
     #[error("the connected app is not paired")]
     Unpaired,
     /// No such live Login in the client's vaults. A vault outside the set gives this too.
@@ -173,26 +174,29 @@ fn refuse<T>(e: ConnectedError) -> Result<(ConnectedResult<T>, Vec<IndexRow>)> {
     Ok((Err(e), Vec::new()))
 }
 
-/// The check of a write inside its transaction: the client exists (`Unpaired`) and has
-/// `vault` in its set (`NotFound`). Client changes take the same store mutex, so the answer
-/// holds until the commit.
+/// The check of a write inside its transaction: the client exists and has kind `Browser`
+/// (`Unpaired`), and it has `vault` in its set (`NotFound`). Client changes take the same
+/// store mutex, so the answer holds until the commit.
 fn client_may_write(
     tx: &Transaction,
     client: ClientId,
     vault: VaultId,
 ) -> Result<ConnectedResult<()>> {
-    Ok(match Store::client_vaults_tx(tx, client)? {
-        None => Err(ConnectedError::Unpaired),
-        Some(set) if !set.contains(&vault) => Err(ConnectedError::NotFound),
-        Some(_) => Ok(()),
+    Ok(match Store::client_access_tx(tx, client)? {
+        Some((ClientKind::Browser, set)) if set.contains(&vault) => Ok(()),
+        Some((ClientKind::Browser, _)) => Err(ConnectedError::NotFound),
+        _ => Err(ConnectedError::Unpaired),
     })
 }
 
 impl ConnectedApi<'_> {
-    /// The vault set of `client`. Works while locked; `Unpaired` for an unknown client.
+    /// The vault set of `client`. Works while locked; `Unpaired` for an unknown client and for
+    /// a client that is not of kind `Browser`.
     fn client_set(&self, client: ClientId) -> ConnectedResult<BTreeSet<VaultId>> {
-        let info = self.core.store().client_by_id(client)?;
-        info.map(|i| i.vaults).ok_or(ConnectedError::Unpaired)
+        match self.core.store().client_by_id(client)? {
+            Some(info) if info.kind == ClientKind::Browser => Ok(info.vaults),
+            _ => Err(ConnectedError::Unpaired),
+        }
     }
 
     /// Runs `f` on the unlocked state with the vaults of `client` that this session reads.
@@ -283,9 +287,10 @@ impl ConnectedApi<'_> {
         })
     }
 
-    /// The username and the password of `entry` for a fill. The match runs again on the
-    /// current record. `NotFound` outside the client's vaults or for an entry that is not a
-    /// live Login, `Refused` when it does not match `origin`.
+    /// The username and the password of `entry` for a fill. It does not use the index: the
+    /// match runs on the URLs of the decrypted current record, the record whose secret it
+    /// returns. `NotFound` outside the client's vaults or for an entry that is not a live
+    /// Login, `Refused` when it does not match `origin`.
     pub fn credential(
         &self,
         client: ClientId,
@@ -346,6 +351,10 @@ impl ConnectedApi<'_> {
     /// Compares a captured login with the Logins that match `origin` (§7.4 step 3). The
     /// captured username is trimmed; stored usernames are compared as they are, exactly.
     ///
+    /// The index selects the candidates; then each current record is decrypted, and only a
+    /// live Login whose decrypted URLs still match `origin` stays a candidate (an edit or a
+    /// sync can come between the two steps). The items show the decrypted title and username.
+    ///
     /// - A username: the set is the candidates with it. `Known` if one has `password`, else
     ///   `Changed` with the set, else `New`.
     /// - No username and a `current_password`: the set is the candidates whose password is
@@ -365,19 +374,25 @@ impl ConnectedApi<'_> {
             let listed = Self::items(u, &readable, |r| {
                 r.urls.iter().any(|url| url_matches(url, origin))
             });
+            self.core.test_hook("check_login_after_select");
             // The current records, decrypted as `EntryApi::get` does: the store, then the keys.
             let store = self.core.store();
             let keys = u.vault_keys();
             let mut candidates: Vec<(LoginItem, Entry)> = Vec::with_capacity(listed.len());
-            for item in listed {
+            for mut item in listed {
                 let Some(vk) = keys.get(&item.vault) else {
                     continue;
                 };
                 let history = store.records_for_entry(item.vault, item.entry)?;
-                let current = open_current(&history, vk).map(|(_, e)| e);
-                if let Some(e) = current.filter(|e| live_login(e).is_some()) {
-                    candidates.push((item, e));
-                }
+                let Some((_, e)) = open_current(&history, vk) else {
+                    continue;
+                };
+                let Some(login) = live_login(&e).filter(|l| entry_matches(&l.urls, origin)) else {
+                    continue;
+                };
+                item.title = login.title.clone();
+                item.username = login.username.clone();
+                candidates.push((item, e));
             }
             drop(keys);
             drop(store);
@@ -419,10 +434,9 @@ impl ConnectedApi<'_> {
             } else {
                 (CheckStatus::New, Vec::new())
             };
-            Ok(LoginCheck {
-                status,
-                items: set.into_iter().map(|(item, _)| item.clone()).collect(),
-            })
+            let mut items: Vec<LoginItem> = set.into_iter().map(|(item, _)| item.clone()).collect();
+            sort_items(&mut items);
+            Ok(LoginCheck { status, items })
         })
     }
 
@@ -1207,5 +1221,83 @@ mod tests {
         assert_eq!(r.status, CheckStatus::New);
         let (items, _) = f.c.connected().search(f.client, "a.example", 50).unwrap();
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn cli_client_is_unpaired() {
+        let f = fixture();
+        let id = add_login(&f, f.a, "Site", "alice", "pw");
+        let (cli, _) =
+            f.c.clients()
+                .create(ClientKind::Cli, "tool", &[f.a])
+                .unwrap();
+        let count = records(&f, f.a);
+        let before = clock(&f);
+        for (i, r) in every_call(&f, cli, id).into_iter().enumerate() {
+            assert!(
+                matches!(r, Err(ConnectedError::Unpaired)),
+                "call {i}: {r:?}"
+            );
+        }
+        assert_eq!(records(&f, f.a), count);
+        assert_eq!(clock(&f), before);
+        assert_eq!(the_login(&f, f.a, id).password, "pw");
+    }
+
+    /// Sets a hook that edits the Login `id` of `vault` between the index selection and the
+    /// decryption of `check_login`.
+    fn edit_after_select(f: &Fixture, vault: VaultId, id: EntryId, edit: fn(&mut Login)) {
+        f.c.set_test_hook("check_login_after_select", move |c| {
+            let mut e = c.entry().get(vault, id).unwrap();
+            let EntryBody::Login(l) = &mut e.body else {
+                panic!("not a login");
+            };
+            edit(l);
+            c.entry().save(vault, &e).unwrap();
+        });
+    }
+
+    #[test]
+    fn check_login_uses_the_decrypted_current_urls() {
+        let f = fixture();
+        let x = add_login(&f, f.a, "X", "alice", "old");
+        let a = origin("https://a.example");
+        // The index selects X; then an edit moves X to another site with a new password.
+        edit_after_select(&f, f.a, x, |l| {
+            l.urls = vec!["https://other.example".into()];
+            l.password = "new-pw".into();
+        });
+        let r =
+            f.c.connected()
+                .check_login(f.client, &a, "alice", "new-pw", None)
+                .unwrap();
+        assert_eq!((r.status, r.items), (CheckStatus::New, vec![]));
+        // The hook ran.
+        assert_eq!(the_login(&f, f.a, x).urls, ["https://other.example"]);
+        // `credential` matches the decrypted current record too.
+        assert!(matches!(
+            f.c.connected().credential(f.client, f.a, x, &a),
+            Err(ConnectedError::Refused)
+        ));
+    }
+
+    #[test]
+    fn check_login_items_show_the_decrypted_names() {
+        let f = fixture();
+        let x = add_login(&f, f.a, "X", "alice", "old");
+        edit_after_select(&f, f.a, x, |l| l.title = "Renamed".into());
+        let r =
+            f.c.connected()
+                .check_login(
+                    f.client,
+                    &origin("https://a.example"),
+                    "alice",
+                    "other",
+                    None,
+                )
+                .unwrap();
+        assert_eq!(r.status, CheckStatus::Changed);
+        assert_eq!(titles(&r.items), ["Renamed"]);
+        assert_eq!(r.items[0].username, "alice");
     }
 }

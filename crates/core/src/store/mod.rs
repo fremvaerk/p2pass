@@ -236,13 +236,34 @@ impl Store {
         Ok(())
     }
 
-    /// The vault set of `client`, or `None` if there is no such client. Task 4 calls this inside
-    /// its write transaction.
+    /// The vault set of `client`, or `None` if there is no such client.
     pub(crate) fn client_vaults_tx(
         tx: &Transaction,
         client: ClientId,
     ) -> Result<Option<BTreeSet<VaultId>>> {
         client_vaults_on(tx, client)
+    }
+
+    /// The kind and the vault set of `client`, or `None` if there is no such client. A write of
+    /// a connected app (`ConnectedApi`) reads both inside its write transaction.
+    pub(crate) fn client_access_tx(
+        tx: &Transaction,
+        client: ClientId,
+    ) -> Result<Option<(ClientKind, BTreeSet<VaultId>)>> {
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM clients WHERE client_id = ?1",
+                params![client.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(kind) = kind else {
+            return Ok(None);
+        };
+        let kind = ClientKind::parse(&kind).ok_or_else(corrupt)?;
+        // The row exists in this transaction, so the vault set is there too.
+        let vaults = client_vaults_on(tx, client)?.unwrap_or_default();
+        Ok(Some((kind, vaults)))
     }
 
     /// The client with this token hash.
