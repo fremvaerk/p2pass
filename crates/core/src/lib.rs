@@ -3,6 +3,7 @@
 mod biometric;
 mod clients;
 pub mod codec;
+mod connected;
 mod core;
 pub mod crypto;
 mod entry;
@@ -43,8 +44,11 @@ pub use crate::core::{
 };
 pub use biometric::{BiometricApi, BiometricStatus};
 pub use clients::{ClientApi, ClientId, ClientInfo, ClientKind, ClientToken, LABEL_LIMIT};
+pub use connected::{
+    CheckStatus, ConnectedApi, ConnectedError, ConnectedResult, Credential, LoginCheck, LoginItem,
+};
 pub use crypto::{KdfParams, LocalKey, TopicKey, VaultKey};
-pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary};
+pub use entry::{EntryApi, EntrySummary, FolderFilter, FolderSummary, PreviousPassword};
 pub use fingerprint::Fingerprint;
 pub use hlc::{Clock, Hlc};
 pub use identity::DeviceIdentity;

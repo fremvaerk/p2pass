@@ -7,6 +7,8 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
+use zeroize::Zeroizing;
+
 use crate::core::{Core, CoreEvent, Unlocked};
 use crate::crypto::VaultKey;
 use crate::failpoint;
@@ -98,6 +100,22 @@ impl EntrySummary {
             field_names: plain(&row.field_names),
             lost_version: false,
         }
+    }
+}
+
+/// The password a Login had before its current one, and when it changed (design 2026-11-19
+/// G7). The password is wiped on drop and never shown in `Debug`.
+pub struct PreviousPassword {
+    pub password: Zeroizing<String>,
+    /// `updated_at` of the version that set the current password, in ms since the Unix epoch.
+    pub changed_at_ms: u64,
+}
+
+impl std::fmt::Debug for PreviousPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviousPassword")
+            .field("changed_at_ms", &self.changed_at_ms)
+            .finish_non_exhaustive()
     }
 }
 
@@ -221,16 +239,55 @@ pub(crate) fn open_current<'a>(
     history: &'a [Record],
     vk: &VaultKey,
 ) -> Option<(&'a Record, Entry)> {
+    opened_newest_first(history, vk).next()
+}
+
+/// The usable records of `history` and their entries, newest first: the `lww::current` order
+/// (`version`, then `seq`) with the usability rule of `open_current`.
+fn opened_newest_first<'a>(
+    history: &'a [Record],
+    vk: &VaultKey,
+) -> impl Iterator<Item = (&'a Record, Entry)> {
     let mut order: Vec<&Record> = history.iter().collect();
     order.sort_by_key(|r| Reverse((r.version(), r.header.seq)));
     order
         .into_iter()
-        .find_map(|r| crate::ingest::usable(r, vk).ok().map(|e| (r, e)))
+        .filter_map(move |r| crate::ingest::usable(r, vk).ok().map(|e| (r, e)))
+}
+
+/// The rule of `EntryApi::previous_password` over the records of one entry.
+fn previous_password_of(history: &[Record], vk: &VaultKey) -> Option<PreviousPassword> {
+    let mut opened = opened_newest_first(history, vk).map(|(_, e)| e);
+    let current = opened.next()?;
+    let EntryBody::Login(now) = &current.body else {
+        return None;
+    };
+    if current.deleted {
+        return None;
+    }
+    // `updated_at` of the version just newer than the one under test.
+    let mut newer_at = current.updated_at;
+    for e in opened {
+        let EntryBody::Login(old) = &e.body else {
+            continue;
+        };
+        if e.deleted {
+            continue;
+        }
+        if old.password != now.password {
+            return Some(PreviousPassword {
+                password: Zeroizing::new(old.password.clone()),
+                changed_at_ms: newer_at,
+            });
+        }
+        newer_at = e.updated_at;
+    }
+    None
 }
 
 /// `entry` as the next record carries it: `updated_at` is now, and so is `created_at` for an
 /// entry without a record.
-fn stamped(core: &Core, entry: &Entry, has_record: bool) -> Entry {
+pub(crate) fn stamped(core: &Core, entry: &Entry, has_record: bool) -> Entry {
     let mut out = entry.clone();
     out.updated_at = core.now_ms();
     if !has_record {
@@ -520,6 +577,30 @@ impl EntryApi<'_> {
             core.broadcast(CoreEvent::EntriesChanged { vault: from });
             core.broadcast(CoreEvent::EntriesChanged { vault: to });
             Ok(new_id)
+        })
+    }
+
+    /// The password of a Login before its current one (design 2026-11-19 G7), from the
+    /// entry's versions in the record log, newest first (the `open_current` order). Versions
+    /// that do not open are skipped, and so are versions that are not live Logins (a
+    /// tombstone). The first older version whose password differs from the current one gives
+    /// the password, and the next newer version gives the time of the change.
+    ///
+    /// `None` when no version differs, and when the current version is not a live Login (a
+    /// missing or deleted entry, another kind): a deleted entry shows no old password.
+    /// `Error::NotFound` for a vault this session cannot read.
+    pub fn previous_password(
+        &self,
+        vault: VaultId,
+        entry: EntryId,
+    ) -> Result<Option<PreviousPassword>> {
+        let core = self.core;
+        core.with_unlocked(|u| {
+            // The store comes first (lock order); the key read follows.
+            let history = core.store().records_for_entry(vault, entry)?;
+            let keys = u.vault_keys();
+            let vk = keys.get(&vault).ok_or(Error::NotFound)?;
+            Ok(previous_password_of(&history, vk))
         })
     }
 
@@ -1928,6 +2009,119 @@ mod tests {
         }
         assert_eq!(c.entry().list(b, FolderFilter::All).unwrap().len(), 1);
         assert!(listed(&f).is_empty());
+    }
+
+    fn set_password(f: &Fixture, id: EntryId, pw: &str) {
+        let mut e = f.c.entry().get(f.v, id).unwrap();
+        let EntryBody::Login(l) = &mut e.body else {
+            panic!("not a login");
+        };
+        l.password = pw.into();
+        f.c.entry().save(f.v, &e).unwrap();
+    }
+
+    fn rename(f: &Fixture, id: EntryId, title: &str) {
+        let mut e = f.c.entry().get(f.v, id).unwrap();
+        set_title(&mut e, title);
+        f.c.entry().save(f.v, &e).unwrap();
+    }
+
+    fn previous(f: &Fixture, id: EntryId) -> Option<(String, u64)> {
+        f.c.entry()
+            .previous_password(f.v, id)
+            .unwrap()
+            .map(|p| (p.password.to_string(), p.changed_at_ms))
+    }
+
+    #[test]
+    fn previous_password_cases() {
+        let f = fixture();
+        let at = |s: u64| {
+            f.now.store(TEST_NOW_MS + s * 1_000, Ordering::SeqCst);
+            TEST_NOW_MS + s * 1_000
+        };
+        // One version (password "pw").
+        let id = f.c.entry().save(f.v, &login("Site")).unwrap();
+        assert_eq!(previous(&f, id), None);
+        // A new title only: no version has another password.
+        at(1);
+        rename(&f, id, "Site 2");
+        assert_eq!(previous(&f, id), None);
+        // The password changed once: the old one and the time of the change.
+        let t2 = at(2);
+        set_password(&f, id, "p2");
+        assert_eq!(previous(&f, id), Some(("pw".into(), t2)));
+        // Changed twice: the second newest.
+        let t3 = at(3);
+        set_password(&f, id, "p3");
+        assert_eq!(previous(&f, id), Some(("p2".into(), t3)));
+        // Only the title changed after the password change: still the password before it.
+        at(4);
+        rename(&f, id, "Site 3");
+        assert_eq!(previous(&f, id), Some(("p2".into(), t3)));
+        let shown = f.c.entry().previous_password(f.v, id).unwrap().unwrap();
+        let text = format!("{shown:?}");
+        assert!(!text.contains("p2"), "{text}");
+        // A Card has no password.
+        let card =
+            f.c.entry()
+                .save(
+                    f.v,
+                    &Entry::new(EntryBody::Card(Card {
+                        title: "Visa".into(),
+                        holder: "A".into(),
+                        number: "4111".into(),
+                        expiry: "12/30".into(),
+                        cvv: "123".into(),
+                        notes: String::new(),
+                    })),
+                )
+                .unwrap();
+        at(5);
+        let mut e = f.c.entry().get(f.v, card).unwrap();
+        let EntryBody::Card(c) = &mut e.body else {
+            panic!("not a card");
+        };
+        c.cvv = "456".into();
+        f.c.entry().save(f.v, &e).unwrap();
+        assert_eq!(previous(&f, card), None);
+        // A missing entry gives none; a vault this session cannot read is not found.
+        assert_eq!(previous(&f, EntryId([5; 16])), None);
+        assert!(matches!(
+            f.c.entry().previous_password(VaultId([9; 32]), id),
+            Err(Error::NotFound)
+        ));
+        // A deleted entry shows no old password.
+        at(6);
+        f.c.entry().delete(f.v, id).unwrap();
+        assert_eq!(previous(&f, id), None);
+    }
+
+    #[test]
+    fn previous_password_skips_records_that_do_not_open() {
+        let f = fixture();
+        let id = f.c.entry().save(f.v, &login("Site")).unwrap();
+        f.now.store(TEST_NOW_MS + 2_000, Ordering::SeqCst);
+        set_password(&f, id, "new");
+        // Two records of the entry under another key: one between the two versions, one above
+        // both. Stored directly, so no processing moves them to quarantine.
+        let other = crate::testutil::identity_n(9);
+        let wrong = VaultKey::from_bytes([9; 32]);
+        let mut e = f.c.entry().get(f.v, id).unwrap();
+        let EntryBody::Login(l) = &mut e.body else {
+            panic!("not a login");
+        };
+        l.password = "unreadable".into();
+        for (seq, wall_ms) in [(1, TEST_NOW_MS + 1_000), (2, TEST_NOW_MS + 5_000)] {
+            let hlc = Hlc {
+                wall_ms,
+                counter: 0,
+            };
+            let r = crate::testutil::foreign_record(&other, f.v, &e, hlc, seq, None, &wrong);
+            f.c.store().tx(|tx| Store::insert_record(tx, &r)).unwrap();
+        }
+        assert_eq!(store_at(&f).records_for_entry(f.v, id).unwrap().len(), 4);
+        assert_eq!(previous(&f, id), Some(("pw".into(), TEST_NOW_MS + 2_000)));
     }
 
     #[test]
