@@ -1,7 +1,8 @@
 // The popup (`dist/popup.html`) as a file page, without the extension: a stand-in for `chrome`
 // answers each popup message from a fixed table that a test can change, records each message,
 // and gives the listeners of `chrome.runtime.onMessage` a message as the background does
-// (`Refresh`). `window.close` only records the call, so that the page stays for the checks.
+// (`Refresh`). `window.close` only records the call, so that the page stays for the checks. A
+// test can hold the answers of some message types and give them later, in any order.
 //
 // Chromium refuses a module script of a file page (CORS) unless file pages may read files.
 import { existsSync } from "node:fs";
@@ -20,6 +21,8 @@ type Answers = {
   search?: Record<string, unknown[]>;
   /** The answers to the actions by message type; `{ ok: true }` when not named. */
   done?: Record<string, unknown>;
+  /** The message types whose answers wait for `release` (each answer is taken at the send). */
+  hold?: string[];
 };
 
 /** The stand-in for the popup's `chrome`, in the page before its script runs. */
@@ -27,6 +30,7 @@ function shim(answers: Answers) {
   const w = window as any;
   w.__sent = [];
   w.__answers = answers;
+  w.__held = [];
   const listeners: ((message: unknown, sender: unknown, respond: () => void) => unknown)[] = [];
   const answer = (message: { type: string; query?: string }) => {
     const table: Answers = w.__answers;
@@ -46,7 +50,11 @@ function shim(answers: Answers) {
     id: "p2pass-test",
     sendMessage(message: { type: string }) {
       w.__sent.push(JSON.parse(JSON.stringify(message)));
-      return Promise.resolve(structuredClone(answer(message)));
+      const value = structuredClone(answer(message));
+      if ((w.__answers as Answers).hold?.includes(message.type)) {
+        return new Promise((resolve) => w.__held.push(() => resolve(value)));
+      }
+      return Promise.resolve(value);
     },
     onMessage: { addListener: (fn: (typeof listeners)[number]) => listeners.push(fn) },
   };
@@ -101,6 +109,18 @@ async function setAnswers(page: Page, answers: Partial<Answers>): Promise<void> 
 /** The background's `Refresh`. */
 async function refresh(page: Page): Promise<void> {
   await page.evaluate(() => (window as any).__deliver({ type: "Refresh" }));
+}
+
+/** The number of held answers so far (given or not). */
+async function held(page: Page): Promise<number> {
+  return page.evaluate(() => (window as any).__held.length);
+}
+
+/** Gives the held answer `index` (in the order of the sends), then lets the page run its
+ * handlers. */
+async function release(page: Page, index: number): Promise<void> {
+  await page.evaluate((i) => (window as any).__held[i](), index);
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 50)));
 }
 
 const PERSONAL = "1".repeat(64);
@@ -527,4 +547,62 @@ test("ignores_other_messages", async ({ page, pageErrors: _ }) => {
   const messages = await sent(page);
   expect(ofType(messages, "PopupState").length).toBe(1);
   expect(ofType(messages, "responded")).toEqual([]);
+});
+
+test("older_state_answer_is_not_shown", async ({ page, pageErrors: _ }) => {
+  await open(page, { state: READY, hold: ["PopupState"] });
+  await expect.poll(() => held(page)).toBe(1);
+  await setAnswers(page, { state: { kind: "locked", sites: [] } });
+  await refresh(page);
+  await expect.poll(() => held(page)).toBe(2);
+  await release(page, 1);
+  await expect(page.getByText("p2pass is locked", { exact: true })).toBeVisible();
+  // The answer of the first call comes last: its accounts are of an older state.
+  await release(page, 0);
+  await expect(page.locator(".account")).toHaveCount(0);
+  await expect(page.getByText("p2pass is locked", { exact: true })).toBeVisible();
+});
+
+test("older_search_answer_is_not_shown", async ({ page, pageErrors: _ }) => {
+  const forA = { results: [{ ...ALPHA, fillable: true, secure: true }], truncated: false };
+  const forAb = { results: [{ ...BETA, fillable: true, secure: true }], truncated: false };
+  await open(page, { state: READY, search: { a: [forA], ab: [forAb] } });
+  await expect(page.locator(".account")).toHaveCount(2);
+  await setAnswers(page, { hold: ["PopupSearch"] });
+  const box = page.getByRole("searchbox");
+  await box.fill("a");
+  await expect.poll(() => held(page)).toBe(1);
+  await box.fill("ab");
+  // One search at a time: "ab" waits for the answer to "a".
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  expect(ofType(await sent(page), "PopupSearch")).toEqual([{ type: "PopupSearch", query: "a" }]);
+  await release(page, 0);
+  await expect.poll(() => held(page)).toBe(2);
+  // The answer to "a" came after "ab" was typed: it is not shown.
+  await expect(page.locator(".result")).toHaveCount(0);
+  await release(page, 1);
+  await expect(page.locator(".result")).toHaveCount(1);
+  await expect(page.locator(".result").getByText("Beta", { exact: true })).toBeVisible();
+});
+
+test("second_action_during_a_call_sends_nothing", async ({ page, pageErrors: _ }) => {
+  await open(page, {
+    state: { ...READY, pending: pending({ lastVault: WORK }) },
+    hold: ["PopupSave"],
+  });
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  await expect.poll(() => held(page)).toBe(1);
+  // The view is inert while the call runs; a click from a script reaches a button anyway.
+  await expect(page.locator("#state")).toHaveJSProperty("inert", true);
+  await save.evaluate((node: HTMLElement) => node.click());
+  await page.locator(".account").first().evaluate((node: HTMLElement) => node.click());
+  let messages = await sent(page);
+  expect(ofType(messages, "PopupSave").length).toBe(1);
+  expect(ofType(messages, "PopupFill")).toEqual([]);
+  await release(page, 0);
+  await expect.poll(async () => ofType(await sent(page), "close").length).toBe(1);
+  messages = await sent(page);
+  expect(ofType(messages, "PopupSave").length).toBe(1);
+  expect(ofType(messages, "PopupFill")).toEqual([]);
 });
