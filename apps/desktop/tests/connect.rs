@@ -1,5 +1,5 @@
-//! Tests of the connected-app socket server (`connect`; design 2026-11-19 §4.2, §5, §7.1) over a
-//! real unix socket, with a fake UI.
+//! Tests of the connected-app socket server (`connect`; design 2026-11-19 §4.2, §5, §7.1, §7.3,
+//! §7.4) over a real unix socket, with a fake UI.
 //!
 //! Each test has its own core (`KeyStore::Memory`, `KdfParams::TEST`, a temp dir, `Clock::System`,
 //! as `tests/controller.rs` builds one), set up and unlocked with the vaults "Work" (A) and "Home"
@@ -20,11 +20,12 @@ use std::time::Duration;
 use p2pass_core::keystore::MemoryKeyStore;
 use p2pass_desktop::connect::{
     self, ConnectServer, ConnectUi, MAX_CONNECTIONS, MAX_OPEN_REQUESTS, PAIRING_TIMEOUT, PairingId,
-    PairingReply,
+    PairingReply, SEARCH_LIMIT,
 };
 use p2pass_desktop::core_api::{
-    ClientId, ClientKind, ClientToken, Clock, Core, CoreConfig, EntryId, KdfParams, KeyStore,
-    LABEL_LIMIT, MAX_FRAME, VaultId, read_frame, write_frame,
+    ClientId, ClientKind, ClientToken, Clock, Core, CoreConfig, Entry, EntryBody, EntryId,
+    KdfParams, KeyStore, LABEL_LIMIT, Login, MAX_FRAME, NAME_LIMIT, VaultId, read_frame,
+    write_frame,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -189,6 +190,39 @@ impl Rig {
             panic!("unexpected UI call {call:?}");
         }
     }
+
+    /// Saves a Login with `urls` in `vault`, through core.
+    fn save(
+        &self,
+        vault: VaultId,
+        title: &str,
+        username: &str,
+        password: &str,
+        urls: &[&str],
+    ) -> EntryId {
+        let entry = Entry::new(EntryBody::Login(Login {
+            title: title.into(),
+            username: username.into(),
+            password: password.into(),
+            urls: urls.iter().map(|u| (*u).to_owned()).collect(),
+            totp_secret: None,
+            notes: String::new(),
+        }));
+        self.core.entry().save(vault, &entry).expect("save a Login")
+    }
+
+    /// The stored Login `entry` of `vault`.
+    fn login(&self, vault: VaultId, entry: EntryId) -> Login {
+        match self.core.entry().get(vault, entry).expect("the entry").body {
+            EntryBody::Login(login) => login,
+            _ => panic!("not a Login"),
+        }
+    }
+
+    /// `connect::testing::after_core_call` on this rig's server.
+    fn after_core_call(&self, hook: impl FnOnce(&Core) + Send + 'static) {
+        connect::testing::after_core_call(self.server.as_ref().expect("started"), hook);
+    }
 }
 
 /// A client of the socket. It keeps the frames that a wait passed over: `answer` waits for one
@@ -307,6 +341,111 @@ fn answer(kind: &str, request_id: u64) -> Value {
 /// A token that no client has.
 fn unknown_token() -> String {
     ClientToken::random().to_hex().to_string()
+}
+
+/// The lower-case hex of the UTF-8 bytes of `text`: a password on the wire.
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The text of a password on the wire; it must be lower-case hex of UTF-8 bytes.
+fn unhex(wire: &Value) -> String {
+    let text = wire.as_str().expect("a password is a string");
+    assert!(
+        text.len().is_multiple_of(2)
+            && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "not lower-case hex: {text}"
+    );
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect();
+    String::from_utf8(bytes).expect("UTF-8")
+}
+
+fn list_matching(request_id: u64, token: &str, origin: &str) -> Value {
+    json!({"type": "ListMatching", "request_id": request_id, "token": token, "origin": origin})
+}
+
+fn get_credential(
+    request_id: u64,
+    token: &str,
+    vault: VaultId,
+    entry: EntryId,
+    origin: &str,
+) -> Value {
+    json!({"type": "GetCredential", "request_id": request_id, "token": token,
+        "vault_id": vault.to_hex(), "entry_id": entry.to_hex(), "origin": origin})
+}
+
+fn popup_search(request_id: u64, token: &str, query: &str) -> Value {
+    json!({"type": "PopupSearch", "request_id": request_id, "token": token, "query": query})
+}
+
+/// `password` and `current_password` in plain text; they go out as hex.
+fn check_login(
+    request_id: u64,
+    token: &str,
+    origin: &str,
+    username: &str,
+    password: &str,
+    current_password: Option<&str>,
+) -> Value {
+    json!({"type": "CheckLogin", "request_id": request_id, "token": token, "origin": origin,
+        "username": username, "password": hex(password),
+        "current_password": current_password.map(hex)})
+}
+
+fn save_credential(
+    request_id: u64,
+    token: &str,
+    origin: &str,
+    vault: VaultId,
+    username: &str,
+    password: &str,
+) -> Value {
+    json!({"type": "SaveCredential", "request_id": request_id, "token": token, "origin": origin,
+        "vault_id": vault.to_hex(), "username": username, "password": hex(password)})
+}
+
+fn update_password(
+    request_id: u64,
+    token: &str,
+    (vault, entry): (VaultId, EntryId),
+    origin: &str,
+    username: &str,
+    password: &str,
+) -> Value {
+    json!({"type": "UpdatePassword", "request_id": request_id, "token": token,
+        "vault_id": vault.to_hex(), "entry_id": entry.to_hex(), "origin": origin,
+        "username": username, "password": hex(password)})
+}
+
+fn open_entry(request_id: u64, token: &str, vault: VaultId, entry: EntryId) -> Value {
+    json!({"type": "OpenEntry", "request_id": request_id, "token": token,
+        "vault_id": vault.to_hex(), "entry_id": entry.to_hex()})
+}
+
+/// `request` with another `request_id`.
+fn with_id(mut request: Value, request_id: u64) -> Value {
+    request["request_id"] = json!(request_id);
+    request
+}
+
+/// One item of `Matches`, `SearchResults` or `LoginCheck`; `secure: None` leaves the key out.
+fn item(
+    (vault, vault_name): (VaultId, &str),
+    entry: EntryId,
+    title: &str,
+    username: &str,
+    secure: Option<bool>,
+) -> Value {
+    let mut item = json!({"vault_id": vault.to_hex(), "vault_name": vault_name,
+        "entry_id": entry.to_hex(), "title": title, "username": username});
+    if let Some(secure) = secure {
+        item["secure"] = json!(secure);
+    }
+    item
 }
 
 /// Sets `connect::testing::delay_handlers` and resets it on drop. The setting is for the whole
@@ -976,4 +1115,563 @@ async fn show_app_without_token_works() {
         assert!(matches!(rig.next_ui().await, UiCall::ShowApp));
     }
     rig.no_ui_call();
+}
+
+// --- Entry messages ---
+
+/// A password with a quote, a backslash, an accent and an emoji: none may reach the wire as a
+/// JSON escape.
+const TRICKY: &str = "q\"uo\\te é 🔑";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_matching_answers_items_with_secure() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let secure = rig.save(
+        rig.a,
+        "Secure",
+        "alice",
+        "pw-1",
+        &["https://example.com/login"],
+    );
+    let plain = rig.save(rig.a, "Plain", "bob", "pw-2", &["http://example.com"]);
+    // B is not in the client's set.
+    rig.save(rig.b, "Other", "carol", "pw-3", &["https://example.com"]);
+    let mut c = rig.client().await;
+    c.send(list_matching(1, &token, "https://example.com"))
+        .await;
+    assert_eq!(
+        c.answer(1).await,
+        json!({"type": "Matches", "request_id": 1, "items": [
+            item((rig.a, "Work"), secure, "Secure", "alice", Some(true)),
+        ]})
+    );
+    c.send(list_matching(2, &token, "http://example.com")).await;
+    assert_eq!(
+        c.answer(2).await,
+        json!({"type": "Matches", "request_id": 2, "items": [
+            item((rig.a, "Work"), plain, "Plain", "bob", Some(false)),
+        ]})
+    );
+    // An origin that does not parse is refused; the connection stays open.
+    let bad = [
+        "ftp://example.com",
+        "example.com",
+        "https://example.com/",
+        "HTTPS://example.com",
+        "null",
+    ];
+    for (id, origin) in (3..).zip(bad) {
+        c.send(list_matching(id, &token, origin)).await;
+        assert_eq!(c.answer(id).await, answer("Refused", id), "{origin}");
+    }
+    c.send(show_app(9)).await;
+    assert_eq!(c.answer(9).await, answer("Done", 9));
+}
+
+/// Base spec §12: a credential listed for `a.example` is refused for `b.example`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_listed_for_a_refused_for_b() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "A site", "alice", "secret-a", &["https://a.example"]);
+    let mut c = rig.client().await;
+    c.send(list_matching(1, &token, "https://a.example")).await;
+    assert_eq!(
+        c.answer(1).await,
+        json!({"type": "Matches", "request_id": 1, "items": [
+            item((rig.a, "Work"), e, "A site", "alice", Some(true)),
+        ]})
+    );
+    c.send(list_matching(2, &token, "https://b.example")).await;
+    assert_eq!(
+        c.answer(2).await,
+        json!({"type": "Matches", "request_id": 2, "items": []})
+    );
+    c.send(get_credential(3, &token, rig.a, e, "https://a.example"))
+        .await;
+    assert_eq!(
+        c.answer(3).await,
+        json!({"type": "Credential", "request_id": 3, "username": "alice",
+            "password": hex("secret-a")})
+    );
+    c.send(get_credential(4, &token, rig.a, e, "https://b.example"))
+        .await;
+    assert_eq!(c.answer(4).await, answer("Refused", 4));
+    // An origin that does not parse is refused too.
+    c.send(get_credential(5, &token, rig.a, e, "a.example"))
+        .await;
+    assert_eq!(c.answer(5).await, answer("Refused", 5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_hex_roundtrip() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Tricky", "ünï \"user\"", TRICKY, &[ORIGIN]);
+    let mut c = rig.client().await;
+    c.send(get_credential(1, &token, rig.a, e, ORIGIN)).await;
+    let got = c.answer(1).await;
+    assert_eq!(got["type"], "Credential", "{got}");
+    assert_eq!(got["username"], "ünï \"user\"");
+    assert_eq!(unhex(&got["password"]), TRICKY);
+    // The other way: the hex of a SaveCredential is stored as the password itself.
+    c.send(save_credential(2, &token, ORIGIN, rig.a, "me", TRICKY))
+        .await;
+    let saved = c.answer(2).await;
+    assert_eq!(saved["type"], "Saved", "{saved}");
+    let saved = EntryId::from_hex(saved["entry_id"].as_str().unwrap()).unwrap();
+    assert_eq!(rig.login(rig.a, saved).password, TRICKY);
+    c.send(get_credential(3, &token, rig.a, saved, ORIGIN))
+        .await;
+    assert_eq!(unhex(&c.answer(3).await["password"]), TRICKY);
+}
+
+/// A request for a vault outside the client's set gets `NotFound`, the answer for an entry that
+/// does not exist (design §5). The same requests in vault A are the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entry_of_other_vault_is_not_found() {
+    let mut rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let mine = rig.save(rig.a, "Mine", "alice", "pw-a", &[ORIGIN]);
+    let theirs = rig.save(rig.b, "Theirs", "alice", "pw-b", &[ORIGIN]);
+    let mut c = rig.client().await;
+    c.send(get_credential(1, &token, rig.a, mine, ORIGIN)).await;
+    assert_eq!(c.answer(1).await["type"], "Credential");
+    c.send(open_entry(2, &token, rig.a, mine)).await;
+    assert_eq!(c.answer(2).await, answer("Done", 2));
+    match rig.next_ui().await {
+        UiCall::OpenEntry(v, e) => assert_eq!((v, e), (rig.a, mine)),
+        other => panic!("expected OpenEntry, got {other:?}"),
+    }
+    c.send(update_password(
+        3,
+        &token,
+        (rig.a, mine),
+        ORIGIN,
+        "alice",
+        "new-a",
+    ))
+    .await;
+    assert_eq!(c.answer(3).await, answer("Updated", 3));
+    // Vault B.
+    c.send(get_credential(4, &token, rig.b, theirs, ORIGIN))
+        .await;
+    assert_eq!(c.answer(4).await, answer("NotFound", 4));
+    c.send(open_entry(5, &token, rig.b, theirs)).await;
+    assert_eq!(c.answer(5).await, answer("NotFound", 5));
+    c.send(update_password(
+        6,
+        &token,
+        (rig.b, theirs),
+        ORIGIN,
+        "alice",
+        "new-b",
+    ))
+    .await;
+    assert_eq!(c.answer(6).await, answer("NotFound", 6));
+    assert_eq!(rig.login(rig.b, theirs).password, "pw-b");
+    // B's entry asked in vault A, and an entry that does not exist.
+    let missing = EntryId([9; 16]);
+    c.send(get_credential(7, &token, rig.a, theirs, ORIGIN))
+        .await;
+    assert_eq!(c.answer(7).await, answer("NotFound", 7));
+    c.send(get_credential(8, &token, rig.a, missing, ORIGIN))
+        .await;
+    assert_eq!(c.answer(8).await, answer("NotFound", 8));
+    c.send(open_entry(9, &token, rig.a, missing)).await;
+    assert_eq!(c.answer(9).await, answer("NotFound", 9));
+    rig.no_ui_call();
+}
+
+/// `PopupSearch` sends at most `SEARCH_LIMIT` items and drops items from the end while the frame
+/// would pass 1 MiB. Titles are at most `NAME_LIMIT` bytes, so long usernames (ruling R2) push
+/// the frame over the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn search_truncates_at_one_mib() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    // 50 that fit: 512-byte titles and 512-byte usernames.
+    let name = "u".repeat(NAME_LIMIT);
+    for i in 0..SEARCH_LIMIT {
+        let mut title = format!("fit {i:02} ");
+        title.push_str(&"x".repeat(NAME_LIMIT - title.len()));
+        rig.save(rig.a, &title, &name, "pw", &[ORIGIN]);
+    }
+    // 50 that do not: 40,000-byte usernames, about 2 MB together.
+    let long = "v".repeat(40_000);
+    for i in 0..SEARCH_LIMIT {
+        rig.save(rig.a, &format!("big {i:02}"), &long, "pw", &[ORIGIN]);
+    }
+    let mut c = rig.client().await;
+    c.send(popup_search(1, &token, "fit")).await;
+    let fit = c.answer(1).await;
+    assert_eq!(fit["type"], "SearchResults", "{}", fit["type"]);
+    assert_eq!(fit["truncated"], false);
+    let items = fit["items"].as_array().unwrap();
+    assert_eq!(items.len(), SEARCH_LIMIT);
+    // Search results have no origin, so no `secure`.
+    assert!(items.iter().all(|i| i.get("secure").is_none()));
+    assert!(
+        items
+            .iter()
+            .all(|i| i["title"].as_str().unwrap().len() == NAME_LIMIT)
+    );
+
+    c.send(popup_search(2, &token, "big")).await;
+    let big = c.answer(2).await;
+    assert_eq!(big["type"], "SearchResults", "{}", big["type"]);
+    assert_eq!(big["truncated"], true);
+    let items = big["items"].as_array().unwrap();
+    let kept = items.len();
+    assert!(kept > 0 && kept < SEARCH_LIMIT, "{kept} items");
+    // The first items of the sorted list.
+    let titles: Vec<&str> = items.iter().map(|i| i["title"].as_str().unwrap()).collect();
+    let expected: Vec<String> = (0..kept).map(|i| format!("big {i:02}")).collect();
+    assert_eq!(titles, expected);
+    // The frame fits, and one more item (they all have one size) would not.
+    let frame = serde_json::to_vec(&big).unwrap().len();
+    let one = serde_json::to_vec(&items[0]).unwrap().len();
+    assert!(frame <= MAX_FRAME, "{frame} bytes");
+    assert!(
+        frame + 1 + one > MAX_FRAME,
+        "{frame} bytes, one more item {one}"
+    );
+}
+
+/// The cases a, b, d and f of `ConnectedApi::check_login` (Task 4) through the socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_login_each_status() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let x = rig.save(rig.a, "X", "alice", "old-x", &[ORIGIN]);
+    rig.save(rig.a, "Y", "bob", "pw-y", &[ORIGIN]);
+    // B is not in the client's set: its Login never counts.
+    rig.save(rig.b, "Z", "alice", "pw-b", &[ORIGIN]);
+    let x_item = item((rig.a, "Work"), x, "X", "alice", Some(true));
+    let mut c = rig.client().await;
+    let cases = [
+        // (a) the username and its password
+        (
+            check_login(1, &token, ORIGIN, "alice", "old-x", None),
+            "Known",
+            json!([]),
+        ),
+        // (b) the username with another password
+        (
+            check_login(2, &token, ORIGIN, "alice", "other", None),
+            "Changed",
+            json!([x_item]),
+        ),
+        // (d) no username; the current password is X's, the new one is already Y's
+        (
+            check_login(3, &token, ORIGIN, "", "pw-y", Some("old-x")),
+            "Changed",
+            json!([x_item]),
+        ),
+        // (f) no username, an unknown password
+        (
+            check_login(4, &token, ORIGIN, "", "unknown", None),
+            "New",
+            json!([]),
+        ),
+    ];
+    for (request, status, items) in cases {
+        let id = request["request_id"].as_u64().unwrap();
+        c.send(request).await;
+        assert_eq!(
+            c.answer(id).await,
+            json!({"type": "LoginCheck", "request_id": id, "status": status, "items": items})
+        );
+    }
+    c.send(check_login(
+        5,
+        &token,
+        "ftp://example.com",
+        "alice",
+        "old-x",
+        None,
+    ))
+    .await;
+    assert_eq!(c.answer(5).await, answer("Refused", 5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn save_then_list() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let mut c = rig.client().await;
+    c.send(save_credential(1, &token, ORIGIN, rig.a, "me", "pw"))
+        .await;
+    let saved = c.answer(1).await;
+    assert_eq!(saved["type"], "Saved", "{saved}");
+    let entry = EntryId::from_hex(saved["entry_id"].as_str().unwrap()).unwrap();
+    c.send(list_matching(2, &token, ORIGIN)).await;
+    assert_eq!(
+        c.answer(2).await,
+        json!({"type": "Matches", "request_id": 2, "items": [
+            item((rig.a, "Work"), entry, "example.com", "me", Some(true)),
+        ]})
+    );
+    assert_eq!(
+        rig.login(rig.a, entry),
+        Login {
+            title: "example.com".into(),
+            username: "me".into(),
+            password: "pw".into(),
+            urls: vec![ORIGIN.into()],
+            totp_secret: None,
+            notes: String::new(),
+        }
+    );
+    // A vault outside the set, an origin that does not parse.
+    c.send(save_credential(3, &token, ORIGIN, rig.b, "me", "pw"))
+        .await;
+    assert_eq!(c.answer(3).await, answer("NotFound", 3));
+    c.send(save_credential(
+        4,
+        &token,
+        "https://example.com/",
+        rig.a,
+        "me",
+        "pw",
+    ))
+    .await;
+    assert_eq!(c.answer(4).await, answer("Refused", 4));
+    // Neither wrote a Login.
+    c.send(popup_search(5, &token, "example")).await;
+    assert_eq!(c.answer(5).await["items"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_then_previous_password() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "old", &[ORIGIN]);
+    let mut c = rig.client().await;
+    c.send(update_password(
+        1,
+        &token,
+        (rig.a, e),
+        ORIGIN,
+        "alice",
+        "new",
+    ))
+    .await;
+    assert_eq!(c.answer(1).await, answer("Updated", 1));
+    c.send(get_credential(2, &token, rig.a, e, ORIGIN)).await;
+    assert_eq!(unhex(&c.answer(2).await["password"]), "new");
+    let previous = rig
+        .core
+        .entry()
+        .previous_password(rig.a, e)
+        .unwrap()
+        .expect("a previous password");
+    assert_eq!(previous.password.as_str(), "old");
+    // The checks of the password patch: another username, another site, a bad origin.
+    c.send(update_password(
+        3,
+        &token,
+        (rig.a, e),
+        ORIGIN,
+        "bob",
+        "newer",
+    ))
+    .await;
+    assert_eq!(c.answer(3).await, answer("Changed", 3));
+    let other = "https://other.example";
+    c.send(update_password(
+        4,
+        &token,
+        (rig.a, e),
+        other,
+        "alice",
+        "newer",
+    ))
+    .await;
+    assert_eq!(c.answer(4).await, answer("Refused", 4));
+    c.send(update_password(
+        5,
+        &token,
+        (rig.a, e),
+        "other",
+        "alice",
+        "newer",
+    ))
+    .await;
+    assert_eq!(c.answer(5).await, answer("Refused", 5));
+    assert_eq!(rig.login(rig.a, e).password, "new");
+    // A deleted entry.
+    rig.core.entry().delete(rig.a, e).unwrap();
+    c.send(update_password(
+        6,
+        &token,
+        (rig.a, e),
+        ORIGIN,
+        "alice",
+        "newer",
+    ))
+    .await;
+    assert_eq!(c.answer(6).await, answer("NotFound", 6));
+}
+
+/// The requests whose answers carry vault data, each with its answer type: a Login of vault A
+/// for each.
+fn data_requests(token: &str, vault: VaultId, entry: EntryId) -> Vec<(&'static str, Value)> {
+    vec![
+        ("Matches", list_matching(0, token, ORIGIN)),
+        ("Credential", get_credential(0, token, vault, entry, ORIGIN)),
+        ("SearchResults", popup_search(0, token, "site")),
+        // `Changed`, so the answer has an item of A.
+        (
+            "LoginCheck",
+            check_login(0, token, ORIGIN, "alice", "other", None),
+        ),
+    ]
+}
+
+/// The answer of `kind` with data: `Credential`, or an answer with a non-empty item list.
+fn has_data(got: &Value, kind: &str) {
+    assert_eq!(got["type"], kind, "{got}");
+    if kind != "Credential" {
+        assert!(!got["items"].as_array().unwrap().is_empty(), "{got}");
+    }
+}
+
+/// Vault A leaves the client's set after the core call and before the final check: the answer
+/// is `NotFound`, not the data of A (design §4.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_after_acl_change_is_not_found() {
+    let rig = Rig::new();
+    let (client, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "pw", &[ORIGIN]);
+    let mut c = rig.client().await;
+    let mut id = 0;
+    for (kind, request) in data_requests(&token, rig.a, e) {
+        // The control: without the hook, the data comes.
+        id += 1;
+        c.send(with_id(request.clone(), id)).await;
+        has_data(&c.answer(id).await, kind);
+        let b = rig.b;
+        rig.after_core_call(move |core| core.clients().set_vaults(client, &[b]).unwrap());
+        id += 1;
+        c.send(with_id(request, id)).await;
+        assert_eq!(c.answer(id).await, answer("NotFound", id), "{kind}");
+        assert_eq!(c.push().await, json!({"type": "AclChanged"}));
+        rig.core.clients().set_vaults(client, &[rig.a]).unwrap();
+        assert_eq!(c.push().await, json!({"type": "AclChanged"}));
+    }
+}
+
+/// The core locks after the core call and before the final check: the answer is `Locked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_after_lock_is_locked() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "pw", &[ORIGIN]);
+    let mut c = rig.client().await;
+    let mut id = 0;
+    for (kind, request) in data_requests(&token, rig.a, e) {
+        id += 1;
+        c.send(with_id(request.clone(), id)).await;
+        has_data(&c.answer(id).await, kind);
+        rig.after_core_call(Core::lock);
+        id += 1;
+        c.send(with_id(request, id)).await;
+        assert_eq!(c.answer(id).await, answer("Locked", id), "{kind}");
+        assert_eq!(c.push().await, json!({"type": "Locked"}));
+        rig.core.unlock(PASSWORD).unwrap();
+        assert_eq!(c.push().await, json!({"type": "Unlocked"}));
+    }
+}
+
+/// A vault leaves the set after the read of `Status`: the answer has only the vaults that are
+/// still in the set (design §4.2 gives `Status` no `NotFound`), and `AclChanged` follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_after_acl_change() {
+    let rig = Rig::new();
+    let (client, token) = rig.browser(&[rig.a, rig.b]);
+    let mut c = rig.client().await;
+    c.send(status(1, &token)).await;
+    assert_eq!(
+        c.answer(1).await,
+        json!({"type": "Status", "request_id": 1, "locked": false, "vaults": [
+            {"vault_id": rig.b.to_hex(), "name": "Home"},
+            {"vault_id": rig.a.to_hex(), "name": "Work"},
+        ]})
+    );
+    let b = rig.b;
+    rig.after_core_call(move |core| core.clients().set_vaults(client, &[b]).unwrap());
+    c.send(status(2, &token)).await;
+    assert_eq!(
+        c.answer(2).await,
+        json!({"type": "Status", "request_id": 2, "locked": false, "vaults": [
+            {"vault_id": rig.b.to_hex(), "name": "Home"},
+        ]})
+    );
+    assert_eq!(c.push().await, json!({"type": "AclChanged"}));
+}
+
+/// The core locks after the read of `Status`: the locked answer, with no vaults.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_after_lock() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let mut c = rig.client().await;
+    rig.after_core_call(Core::lock);
+    c.send(status(1, &token)).await;
+    assert_eq!(
+        c.answer(1).await,
+        json!({"type": "Status", "request_id": 1, "locked": true, "vaults": []})
+    );
+    assert_eq!(c.push().await, json!({"type": "Locked"}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_entry_calls_ui() {
+    let mut rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "pw", &[ORIGIN]);
+    let mut c = rig.client().await;
+    c.send(open_entry(1, &token, rig.a, e)).await;
+    assert_eq!(c.answer(1).await, answer("Done", 1));
+    match rig.next_ui().await {
+        UiCall::OpenEntry(v, opened) => assert_eq!((v, opened), (rig.a, e)),
+        other => panic!("expected OpenEntry, got {other:?}"),
+    }
+    // While locked: no window.
+    rig.core.lock();
+    assert_eq!(c.push().await, json!({"type": "Locked"}));
+    c.send(open_entry(2, &token, rig.a, e)).await;
+    assert_eq!(c.answer(2).await, answer("Locked", 2));
+    rig.no_ui_call();
+}
+
+/// The "Locked" column of design §5: every entry message gets `Locked` while the core is locked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entry_messages_while_locked_are_locked() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "pw", &[ORIGIN]);
+    let mut c = rig.client().await;
+    // An answer first: then the server has the connection, and the lock push reaches it.
+    c.send(show_app(8)).await;
+    assert_eq!(c.answer(8).await, answer("Done", 8));
+    rig.core.lock();
+    assert_eq!(c.push().await, json!({"type": "Locked"}));
+    let requests = [
+        list_matching(1, &token, ORIGIN),
+        get_credential(2, &token, rig.a, e, ORIGIN),
+        popup_search(3, &token, "site"),
+        check_login(4, &token, ORIGIN, "alice", "pw", None),
+        save_credential(5, &token, ORIGIN, rig.a, "me", "pw"),
+        update_password(6, &token, (rig.a, e), ORIGIN, "alice", "new"),
+        open_entry(7, &token, rig.a, e),
+    ];
+    for request in requests {
+        let id = request["request_id"].as_u64().unwrap();
+        let kind = request["type"].clone();
+        c.send(request).await;
+        assert_eq!(c.answer(id).await, answer("Locked", id), "{kind}");
+    }
 }

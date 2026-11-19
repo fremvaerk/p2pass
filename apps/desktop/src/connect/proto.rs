@@ -478,6 +478,13 @@ pub fn decode(frame: &[u8]) -> Option<Request> {
 /// The JSON of `msg` in a zeroizing buffer. The size is counted first, so the buffer never
 /// grows (a reallocation would leave an unzeroized copy of a secret behind).
 pub fn encode<T: Serialize>(msg: &T) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(encoded_len(msg)?));
+    serde_json::to_writer(&mut *buf, msg)?;
+    Ok(buf)
+}
+
+/// The length in bytes of the JSON that [`encode`] makes of `msg`; nothing is kept.
+pub fn encoded_len<T: Serialize>(msg: &T) -> serde_json::Result<usize> {
     struct Count(usize);
     impl io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -490,9 +497,7 @@ pub fn encode<T: Serialize>(msg: &T) -> serde_json::Result<Zeroizing<Vec<u8>>> {
     }
     let mut count = Count(0);
     serde_json::to_writer(&mut count, msg)?;
-    let mut buf = Zeroizing::new(Vec::with_capacity(count.0));
-    serde_json::to_writer(&mut *buf, msg)?;
-    Ok(buf)
+    Ok(count.0)
 }
 
 #[cfg(test)]

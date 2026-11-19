@@ -1,5 +1,6 @@
 //! The socket server (design 2026-11-19 §4.2): the accept loop, the connections, the token
-//! check and the pushes.
+//! check, the dispatch of the requests and the pushes. The answers to the requests with a token
+//! are in `handlers`.
 //!
 //! Tasks. One accept loop and one push task (the core events) per server. Per connection: a
 //! reader task (frames to requests; `read_frame` is not cancel safe, so it never waits in a
@@ -32,12 +33,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use zeroize::Zeroizing;
 
+use super::handlers;
 use super::pairing::{self, Desk};
-use super::proto::{self, Answer, Push, Request, Token, VaultRow};
+use super::proto::{self, Answer, Push, Request, Token};
 use super::{ConnectUi, MAX_CONNECTIONS, MAX_OPEN_REQUESTS};
 use crate::core_api::{
-    ClientId, ClientInfo, ClientKind, ConnectedError, Core, CoreEvent, HexSecret, LABEL_LIMIT,
-    LockState, VaultId, read_frame, write_frame,
+    ClientId, ClientInfo, ClientKind, Core, CoreEvent, HexSecret, LABEL_LIMIT, LockState, VaultId,
+    read_frame, write_frame,
 };
 
 /// The frames that may wait for the writer of one connection. A client with more does not read
@@ -63,6 +65,9 @@ pub(super) struct Shared {
     conns: Mutex<Conns>,
     /// Counts the `ClientsChanged` checks of the push task (see [`Shared::bind`]).
     clients_seen: AtomicU64,
+    /// The hook of [`super::testing::after_core_call`].
+    #[cfg(feature = "test-seams")]
+    after_core_call: Mutex<Option<super::testing::Hook>>,
 }
 
 #[derive(Default)]
@@ -114,6 +119,15 @@ impl Shared {
 
     pub(super) fn clients_seen(&self) -> u64 {
         self.clients_seen.load(Ordering::SeqCst)
+    }
+
+    /// Takes the hook of [`super::testing::after_core_call`].
+    #[cfg(feature = "test-seams")]
+    pub(super) fn take_after_core_call(&self) -> Option<super::testing::Hook> {
+        self.after_core_call
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Makes `client`, with its vault set `vaults`, the client of `conn`. A connection keeps
@@ -407,6 +421,17 @@ impl Drop for ConnectServer {
     }
 }
 
+#[cfg(feature = "test-seams")]
+impl ConnectServer {
+    pub(super) fn set_after_core_call(&self, hook: super::testing::Hook) {
+        *self
+            .shared
+            .after_core_call
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+}
+
 /// Starts the server on `rt`: removes a stale socket file at `socket` (the single-instance lock
 /// is held, so no other app serves it), binds it, sets mode 0600 and accepts. Call it from
 /// any thread, also outside the runtime.
@@ -436,6 +461,8 @@ pub fn start(
         desk: Desk::default(),
         conns: Mutex::default(),
         clients_seen: AtomicU64::new(0),
+        #[cfg(feature = "test-seams")]
+        after_core_call: Mutex::default(),
     });
     let accept = rt.spawn(accept(Arc::clone(&shared), listener));
     let pushes = rt.spawn(push_events(Arc::clone(&shared), events));
@@ -637,49 +664,19 @@ enum Refusal {
 async fn handle(shared: Arc<Shared>, conn: Arc<Conn>, req: Request, ticket: Ticket) {
     #[cfg(feature = "test-seams")]
     super::testing::handler_delay().await;
-    let request_id = ticket.request_id;
-    let answer = match req {
-        Request::Pair { label, .. } => {
-            return pairing::pair(shared, conn, ticket, label).await;
-        }
-        Request::Cancel { .. } => return,
-        Request::ShowApp { token, .. } => {
-            if let Some(token) = token
-                && authorize(&shared, &conn, ticket, token).await.is_none()
-            {
-                return;
-            }
-            shared.ui.show_app();
-            Answer::Done { request_id }
-        }
-        Request::Status { token, .. } => {
-            let Some(client) = authorize(&shared, &conn, ticket, token).await else {
-                return;
-            };
-            status(&shared, request_id, client.id).await
-        }
-        // Task 6 answers these.
-        Request::ListMatching { token, .. }
-        | Request::GetCredential { token, .. }
-        | Request::PopupSearch { token, .. }
-        | Request::CheckLogin { token, .. }
-        | Request::SaveCredential { token, .. }
-        | Request::UpdatePassword { token, .. }
-        | Request::OpenEntry { token, .. } => {
-            if authorize(&shared, &conn, ticket, token).await.is_none() {
-                return;
-            }
-            Answer::NotFound { request_id }
-        }
-    };
-    conn.answer(ticket, answer);
+    if let Request::Pair { label, .. } = req {
+        return pairing::pair(shared, conn, ticket, label).await;
+    }
+    if let Some(answer) = handlers::answer(&shared, &conn, req, ticket).await {
+        conn.answer(ticket, answer);
+    }
 }
 
 /// The client of `token`. An unknown token gets `Unpaired`, a token of kind `Cli` or of another
 /// client than the connection's first one `ProtocolError` and the close, a failed lookup
 /// `NotFound`; then the result is `None`. A `Browser` client becomes the client of a connection
 /// that has none ([`Shared::bind`]).
-async fn authorize(
+pub(super) async fn authorize(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
     ticket: Ticket,
@@ -716,34 +713,6 @@ async fn authorize(
             eprintln!("p2pass-desktop: connected apps: a token check panicked");
             conn.answer(ticket, Answer::NotFound { request_id });
             None
-        }
-    }
-}
-
-/// The `Status` answer of `client`.
-async fn status(shared: &Shared, request_id: u64, client: ClientId) -> Answer {
-    match blocking(&shared.core, move |core| core.connected().vaults(client)).await {
-        Some(Ok(vaults)) => Answer::Status {
-            request_id,
-            locked: false,
-            vaults: vaults
-                .into_iter()
-                .map(|(vault_id, name)| VaultRow { vault_id, name })
-                .collect(),
-        },
-        Some(Err(ConnectedError::Locked)) => Answer::Status {
-            request_id,
-            locked: true,
-            vaults: Vec::new(),
-        },
-        Some(Err(ConnectedError::Unpaired)) => Answer::Unpaired { request_id },
-        Some(Err(e)) => {
-            eprintln!("p2pass-desktop: connected apps: could not read the vaults: {e}");
-            Answer::NotFound { request_id }
-        }
-        None => {
-            eprintln!("p2pass-desktop: connected apps: reading the vaults panicked");
-            Answer::NotFound { request_id }
         }
     }
 }

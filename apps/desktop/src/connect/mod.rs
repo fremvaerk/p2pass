@@ -8,12 +8,14 @@
 //!
 //! - [`proto`]: the messages and their JSON.
 //! - `server`: the accept loop, the connections, the token check, the pushes.
+//! - `handlers`: the answers to `Status` and the entry messages, checked again before they go.
 //! - `pairing`: the pairing dialog, one at a time.
 
 use std::time::Duration;
 
 use crate::core_api::{EntryId, VaultId};
 
+mod handlers;
 mod pairing;
 pub mod proto;
 mod server;
@@ -50,6 +52,9 @@ pub mod testing {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
+    use super::ConnectServer;
+    use crate::core_api::Core;
+
     static HANDLER_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
     /// Every request handler that starts after this call waits `delay` first; zero turns it
@@ -64,5 +69,16 @@ pub mod testing {
         if ms > 0 {
             tokio::time::sleep(Duration::from_millis(ms)).await;
         }
+    }
+
+    /// The hook of [`after_core_call`].
+    pub(super) type Hook = Box<dyn FnOnce(&Core) + Send>;
+
+    /// Runs `hook` once, in the next handler of `server` that answers with vault data
+    /// (`Status`, `Matches`, `Credential`, `SearchResults`, `LoginCheck`): on the blocking pool,
+    /// after its core call and before its final check (design §4.2 "Answers check again").
+    /// Only the handlers of `server` see it, so tests that run at the same time do not.
+    pub fn after_core_call(server: &ConnectServer, hook: impl FnOnce(&Core) + Send + 'static) {
+        server.set_after_core_call(Box::new(hook));
     }
 }
