@@ -9170,14 +9170,30 @@ fn pairing_dialog_reaches_the_controller() -> Result<String, String> {
             return Err("the dialog stays after Allow".into());
         }
 
-        // A third dialog, after the window closed the last one: nothing ticked; Escape is Don't
-        // Allow.
+        // A third dialog, after the window closed the last one: nothing ticked. With the
+        // keyboard (R126, R131): Tab to "Work" (the card, "Personal", "Work"), then Space twice.
+        // Each Space toggles through the controller, and the keyboard stays on the box: the
+        // second Space unticks it again. Escape then reaches the sheet: Don't Allow.
         let (reply, mut answer) = PairingReply::for_test();
         let _ = lock(&ctl).open_pairing(PairingId(3), "Chrome".into(), reply);
         bridge::render(&app, &lock(&ctl));
         settle();
         if ticked("Work")? != (false, false) {
             return Err("the third dialog shows Work ticked".into());
+        }
+        for _ in 0..3 {
+            press(&app, Key::Tab);
+        }
+        for (space, want) in [(1, true), (2, false)] {
+            key(&app, " ");
+            settle();
+            if ticked("Work")? != (want, want) || ticked("Personal")? != (false, false) {
+                return Err(format!(
+                    "after Space {space} on Work: Work {:?}, Personal {:?}, expected Work {want}",
+                    ticked("Work")?,
+                    ticked("Personal")?
+                ));
+            }
         }
         press(&app, Key::Escape);
         if answer.try_recv() != Ok(None) {
@@ -9186,7 +9202,7 @@ fn pairing_dialog_reaches_the_controller() -> Result<String, String> {
         if app.global::<PairingState>().get_open() {
             return Err("the dialog stays after Escape".into());
         }
-        Ok(" (a refused click, ticks that follow the controller, a replaced dialog, Allow, Escape, a long name)".to_owned())
+        Ok(" (a refused click, ticks that follow the controller, a replaced dialog, Allow, Tab and Space twice, Escape, a long name)".to_owned())
     })();
     app.hide().map_err(|e| e.to_string())?;
     result

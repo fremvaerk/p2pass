@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model, VecModel};
 
 use super::{Ctl, Link, changed, render, tray};
 use crate::connect::{ConnectUi, PairingId, PairingReply};
@@ -111,8 +111,8 @@ pub fn install_connect_callbacks<T: Transport + 'static>(
     state.on_deny(move || link.call(|ctl, _| AppController::guard(ctl).answer_pairing(false)));
 }
 
-/// The pairing dialog; `None` closes it. The vault list is set only when it changed. Public for
-/// the snapshot tests.
+/// The pairing dialog; `None` closes it. The vault rows change in place ([`update_vaults`]).
+/// Public for the snapshot tests.
 pub fn render_pairing(app: &AppWindow, vm: Option<&PairingVm>) {
     let state = app.global::<PairingState>();
     state.set_open(vm.is_some());
@@ -128,7 +128,30 @@ pub fn render_pairing(app: &AppWindow, vm: Option<&PairingVm>) {
             })
             .collect()
     });
-    if let Some(rows) = changed(&state.get_vaults(), vaults) {
+    update_vaults(&state, vaults);
+}
+
+/// Makes the vault rows show `vaults`. With the same vaults in the same order (a tick, a new
+/// dialog in place of the open one), only the rows that changed are set, in the same model: Slint
+/// keeps each row, so a check box that has the keyboard keeps it after Space (R126, R131), and
+/// its `checked` follows the new row (`controlled`: its binding stays). Another vault list is a
+/// new model; an unchanged one is not set.
+fn update_vaults(state: &PairingState<'_>, vaults: Vec<PairingVault>) {
+    let current = state.get_vaults();
+    let same_keys = current.row_count() == vaults.len()
+        && vaults
+            .iter()
+            .enumerate()
+            .all(|(i, v)| current.row_data(i).is_some_and(|row| row.key == v.key));
+    if same_keys && let Some(model) = current.as_any().downcast_ref::<VecModel<PairingVault>>() {
+        for (i, vault) in vaults.into_iter().enumerate() {
+            if model.row_data(i).as_ref() != Some(&vault) {
+                model.set_row_data(i, vault);
+            }
+        }
+        return;
+    }
+    if let Some(rows) = changed(&current, vaults) {
         state.set_vaults(rows);
     }
 }
