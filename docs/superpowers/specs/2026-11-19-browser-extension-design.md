@@ -411,11 +411,12 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
    times):
    - `Watching`: from the capture. The form is visible at the capture, so a report of a visible
      password field changes nothing in this state.
-   - `Gone`: no visible password field of the capture's origin in that tab: the capturing frame
-     reports none, or the tab's top frame has a new document and no frame of the capture's origin
-     in it reports one. The background records when `Gone` started.
-   - `Back`: after `Gone`, a frame of the capture's origin in that tab reports a visible password
-     field. `Back` is final: the pending save is dropped.
+   - `Gone`: no frame of that tab, of any origin, reports a visible password field: the capturing
+     frame reports none and no other frame reports one, or the tab's top frame has a new document
+     and none of its frames reports one. The background records when `Gone` started. (A redirect to
+     a login or error form of another site thus never reaches `Gone`, scoped check finding.)
+   - `Back`: after `Gone`, any frame of that tab, of any origin, reports a visible password field.
+     `Back` is final: the pending save is dropped.
    - **The decision**, 15 s after the capture: the sign holds only if the state is `Gone` and `Gone`
      started at least 3 s before (the settle time). Else the pending save is dropped.
    - Before the decision, the pending save is not visible: no badge, no prompt, no Save and no
@@ -554,7 +555,8 @@ section and the previous-password row in light and dark.
   `AclChanged` or a port close is dropped; an old `LoginCheck` does not change a newer pending
   save); the pending-save rules (success sign, no sign, expiry, tab close, `Locked`, port close,
   one per tab); the success sign (the states `Watching`, `Gone`, `Back`; the form gone for 3 s at
-  the decision; a form hidden while it waits, then shown again with an error, gives no sign; no
+  the decision; a form hidden while it waits, then shown again with an error, gives no sign; a
+  redirect to another origin's page with a password field gives no sign; no
   badge, prompt, Save or Update before the decision, so an Update cannot run before a late error
   form; a worker stopped during the 15 s window or the 10 minutes still decides and expires from the
   stored times; a new document with a password field gives no sign; no sign
@@ -709,3 +711,7 @@ Codex final full review (2026-11-19, at the user's request; verdict "not ready")
    the pending save's origin).
 5. Minor: the 10-minute expiry needs a mechanism without a running worker → §7.4 step 2
    (`chrome.alarms` and checks from the stored times).
+
+Codex scoped check of `a6f47e8` (2026-11-19, verdict "approve with changes"): the five findings
+fixed; one new major finding: after a navigation, a password field of another origin did not stop
+the sign → `Gone` and `Back` look at every frame of the tab, of any origin (§7.4 step 2).
