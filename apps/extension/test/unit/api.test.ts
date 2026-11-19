@@ -983,6 +983,44 @@ test("a lost save or update answer is never sent again", async () => {
   }
 });
 
+test("two clicks at once send one write", async () => {
+  const saving = setup({ pending: decidedPending() });
+  const id = saving.box.state[TAB].id;
+  await saving.api.state(TAB);
+  const both = await Promise.all([saving.api.save(id, work, "alice"), saving.api.save(id, work, "alice")]);
+  assert.deepEqual(both.map((done) => done.ok).sort(), [false, true]);
+  assert.equal(sent(saving.ports).filter((m) => m.type === "SaveCredential").length, 1);
+
+  const mixed = setup({ pending: decidedPending() });
+  const mixedId = mixed.box.state[TAB].id;
+  const state: any = await mixed.api.state(TAB);
+  const results = await Promise.all([
+    mixed.api.save(mixedId, work, "alice"),
+    mixed.api.update(mixedId, state.pending.siteAccounts[0].ref),
+  ]);
+  assert.equal(results.filter((done) => done.ok).length, 1);
+  const writes = sent(mixed.ports).filter((m) => m.type === "SaveCredential" || m.type === "UpdatePassword");
+  assert.equal(writes.length, 1);
+
+  // Not now at the same time as a save: one of them takes the pending save, the other gets none.
+  const dropped = setup({ pending: decidedPending() });
+  const droppedId = dropped.box.state[TAB].id;
+  await dropped.api.state(TAB);
+  const pair = await Promise.all([dropped.api.save(droppedId, work, "alice"), dropped.api.notNow(droppedId)]);
+  assert.equal(pair.filter((done) => done.ok).length, 1);
+  assert.ok(sent(dropped.ports).filter((m) => m.type === "SaveCredential").length <= 1);
+});
+
+test("the decision runs at a popup open in every state", async () => {
+  const top = { origin: "https://a.example", documentId: "D0", frameId: 0 };
+  let watching = onCapture({}, TAB, { username: "alice", password: newPassword, current_password: null }, top, T0);
+  watching = onPageState(watching, TAB, { documentId: "D0", top: true }, true, T0 + 1000);
+  // Not paired: the state returns before any request, and the failed sign is still dropped.
+  const { api, box } = setup({ token: null, pending: watching });
+  assert.equal((await api.state(TAB)).kind, "not-paired");
+  assert.deepEqual(box.state, {});
+});
+
 test("notNow drops the pending save and sends nothing", async () => {
   const { api, ports, box } = setup({ pending: decidedPending() });
   const id = box.state[TAB].id;

@@ -194,6 +194,8 @@ export class PopupApi {
 
   /** The state of `tabId`; the refs of its accounts go into `refs`. */
   async #load(tabId: number, refs: Map<string, Target>): Promise<StateView> {
+    // The decisions and expiries that are due, in every state (design §7.4 step 2).
+    await this.#pending.update();
     if (this.#pairing) {
       return view("pairing");
     }
