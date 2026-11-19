@@ -1,32 +1,67 @@
-// The background's answers to the popup (design 2026-11-19 §6.1, §7.1–§7.3, §7.5). The popup
-// gets accounts, search results and states, never a password, a token or an id of p2pass: it
-// names an account by a `ref` of this module. A fill goes only to the frame and document that the
-// background registered for that account's site, with the origin of that frame.
+// The background's answers to the popup (design 2026-11-19 §6.1, §7.1–§7.5). The popup gets
+// accounts, search results, states and pending saves, never a password, a token or an id of
+// p2pass: it names an account by a `ref` and a pending save by an `id` of this module. A fill goes
+// only to the frame and document that the background registered for that account's site, with the
+// origin of that frame. A save or an update sends the password that the background stored at the
+// capture.
 
-import { fromHex } from "../shared/hex.ts";
+import { fromHex, toHex } from "../shared/hex.ts";
 import type {
   Account,
   Done,
   Fill,
+  PendingView,
   SearchResult,
   SearchView,
   Site,
   StateKind,
   StateView,
 } from "../shared/internal.ts";
-import type { Answer, EntryId, Item, VaultId } from "../shared/protocol.ts";
+import type {
+  Answer,
+  EntryId,
+  Item,
+  OriginItem,
+  Token,
+  VaultId,
+  VaultRow,
+} from "../shared/protocol.ts";
+import {
+  type CheckState,
+  type Pending,
+  type PendingState,
+  applyCheck,
+  shown,
+  take,
+  waitingChecks,
+} from "./pending.ts";
 import { type HostPort, type Outgoing, PortError, type PortErrorReason } from "./port.ts";
 import type { FrameRef, FrameRegistry } from "./registry.ts";
 import { clearToken, getToken, setToken } from "./token.ts";
 
 /** The longest label that the desktop takes, in UTF-8 bytes (design §4.3). */
 const LABEL_LIMIT = 64;
+/** A vault id; a request with another value does not parse, and the desktop closes the
+ * connection (design §5). */
+const VAULT_ID = /^[0-9a-f]{64}$/;
+/** The `chrome.storage.local` key of the last vault that a save used (not a secret). */
+const LAST_VAULT = "lastVault";
 const LONE_SURROGATE = /[\ud800-\udfff]/u;
 const encoder = new TextEncoder();
+
+/**
+ * The pending saves (design §7.4), as `main.ts` keeps them. Each `update` first runs the decision
+ * and the expiry at the current time (`advance`), then `change` with that time, stores the result
+ * and gives it. The calls run one at a time.
+ */
+export type PendingAccess = {
+  update(change?: (state: PendingState, now: number) => PendingState): Promise<PendingState>;
+};
 
 export type ApiDeps = {
   port: HostPort;
   registry: FrameRegistry;
+  pending: PendingAccess;
   /** `chrome.tabs.sendMessage` to one frame and document. */
   deliver: (
     tabId: number,
@@ -37,14 +72,32 @@ export type ApiDeps = {
   notify: () => void;
 };
 
-/** What a `ref` stands for: an entry, and for an account of a site, that site's frame. */
-type Target = { vaultId: VaultId; entryId: EntryId; frame: FrameRef | null; secure: boolean };
+/** What a `ref` stands for: an entry with its stored username; for an account of a site, that
+ * site's frame; for an account of a pending save (a candidate or an account of its site), that
+ * pending save's id. */
+type Target = {
+  vaultId: VaultId;
+  entryId: EntryId;
+  frame: FrameRef | null;
+  secure: boolean;
+  username: string;
+  pending: string | null;
+};
 
 /** The answer to a request, or why there is none. */
 type Outcome = Answer | PortErrorReason;
 
 function view(kind: StateKind, sites: Site[] = []): StateView {
   return { kind, sites };
+}
+
+/** The site name of a pending save: the host of its origin (the title that a save gives). */
+function siteName(origin: string): string {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
 }
 
 function isLabel(label: string): boolean {
@@ -67,6 +120,7 @@ function siteFrames(frames: FrameRef[]): FrameRef[] {
 export class PopupApi {
   #port: HostPort;
   #registry: FrameRegistry;
+  #pending: PendingAccess;
   #deliver: ApiDeps["deliver"];
   #notify: () => void;
   /** Each state call takes the next number. A push that changes the access takes one too, so
@@ -82,10 +136,13 @@ export class PopupApi {
   #pairing = false;
   /** The port closed before the answer to the last `Pair`: the next state is `not-running`. */
   #pairClosed = false;
+  /** The check of each pending save that runs now, by the pending save's id. */
+  #checks = new Map<string, Promise<boolean>>();
 
   constructor(deps: ApiDeps) {
     this.#port = deps.port;
     this.#registry = deps.registry;
+    this.#pending = deps.pending;
     this.#deliver = deps.deliver;
     this.#notify = deps.notify;
     this.#port.onPush((push) => {
@@ -95,6 +152,10 @@ export class PopupApi {
         this.#view = null;
       }
       void this.#afterPush(push.type === "Unpaired");
+      if (push.type === "Unlocked") {
+        // A check that waited for the unlock (design §7.4 step 3).
+        this.checkPending().catch(() => {});
+      }
     });
   }
 
@@ -147,11 +208,23 @@ export class PopupApi {
       return view(this.#port.locked === true ? "locked" : "not-paired");
     }
     const probe = this.#registry.probe(tabId);
-    const kind = await this.#status(token);
-    if (kind !== "ready") {
-      return view(kind);
+    const status = await this.#status(token);
+    if (status.kind === "locked") {
+      // A pending save after its decision waits for the unlock (design §7.4 step 4).
+      const pending = shown(await this.#pending.update(), tabId);
+      return pending === undefined
+        ? view("locked")
+        : { ...view("locked"), pending: waitingView(pending) };
     }
+    if (status.kind !== "ready") {
+      return view(status.kind);
+    }
+    // The check of the tab's pending save runs while the probe waits.
+    const pending = await this.#checkedPending(token, tabId);
+    // The checks of other tabs that waited for the port: only their badges change.
+    this.#checkWaiting(token).catch(() => {});
     const sites: Site[] = [];
+    const matches = new Map<string, OriginItem[]>();
     // One request at a time: a connection has at most 8 open requests (design §4.2).
     for (const frame of siteFrames(await probe)) {
       const answer = await this.#ask({ type: "ListMatching", token, origin: frame.origin });
@@ -159,10 +232,11 @@ export class PopupApi {
       if (failed !== null) {
         return view(failed);
       }
-      const accounts =
-        typeof answer !== "string" && answer.type === "Matches"
-          ? answer.items.map((item) => this.#account(refs, item, frame))
-          : [];
+      let accounts: Account[] = [];
+      if (typeof answer !== "string" && answer.type === "Matches") {
+        matches.set(frame.origin, answer.items);
+        accounts = answer.items.map((item) => this.#account(refs, item, frame));
+      }
       sites.push({
         origin: frame.origin,
         frame: `f${this.#nextRef++}`,
@@ -170,7 +244,74 @@ export class PopupApi {
         accounts,
       });
     }
-    return view("ready", sites);
+    if (pending === undefined) {
+      return view("ready", sites);
+    }
+    // The accounts of the pending save's origin, also when no frame of it has a form now: after
+    // a working login the form is usually gone (design §7.4 step 4).
+    let siteItems = matches.get(pending.origin);
+    if (siteItems === undefined) {
+      const answer = await this.#ask({ type: "ListMatching", token, origin: pending.origin });
+      const failed = this.#failure(answer);
+      if (failed !== null) {
+        return view(failed);
+      }
+      if (typeof answer === "string" || answer.type !== "Matches") {
+        // Without them, the popup could not offer Update for a typed username that exists.
+        return view("ready", sites);
+      }
+      siteItems = answer.items;
+    }
+    const prompt = await this.#pendingView(refs, pending, status.vaults, siteItems);
+    return { ...view("ready", sites), pending: prompt };
+  }
+
+  /** The decided pending save of `tabId` with the answer of its check (it runs now if it waits);
+   * `undefined` when there is none, or when its check got no answer. */
+  async #checkedPending(token: Token, tabId: number): Promise<Pending | undefined> {
+    let pending = shown(await this.#pending.update(), tabId);
+    if (pending?.check === "waiting") {
+      await this.#check(token, pending.id);
+      pending = shown(await this.#pending.update(), tabId);
+    }
+    return pending?.check === "new" || pending?.check === "changed" ? pending : undefined;
+  }
+
+  /** The popup's view of a pending save whose check has an answer. Its accounts get refs bound to
+   * the pending save; they do not fill. */
+  async #pendingView(
+    refs: Map<string, Target>,
+    pending: Pending,
+    vaults: VaultRow[],
+    siteItems: OriginItem[],
+  ): Promise<PendingView> {
+    const secure = pending.origin.startsWith("https:");
+    const account = (item: Item) =>
+      this.#shown(
+        this.#newRef(refs, {
+          vaultId: item.vault_id,
+          entryId: item.entry_id,
+          frame: null,
+          secure,
+          username: item.username,
+          pending: pending.id,
+        }),
+        item,
+      );
+    const prompt: PendingView = {
+      id: pending.id,
+      site: siteName(pending.origin),
+      kind: pending.check === "changed" ? "changed" : "new",
+      username: pending.username,
+      vaults: vaults.map((vault) => ({ id: vault.vault_id, name: vault.name })),
+      candidates: pending.items.map(account),
+      siteAccounts: siteItems.map(account),
+    };
+    const lastVault = await readLastVault();
+    if (lastVault !== null && vaults.some((vault) => vault.vault_id === lastVault)) {
+      prompt.lastVault = lastVault;
+    }
+    return prompt;
   }
 
   /** Fills the account of `ref` into the frame of its site. */
@@ -235,7 +376,14 @@ export class PopupApi {
           return { ...this.#shown(ref, item), fillable: true, secure: target.secure };
         }
       }
-      const ref = this.#newRef(view.refs, { vaultId, entryId, frame: null, secure: false });
+      const ref = this.#newRef(view.refs, {
+        vaultId,
+        entryId,
+        frame: null,
+        secure: false,
+        username: item.username,
+        pending: null,
+      });
       return { ...this.#shown(ref, item), fillable: false };
     });
     return { results, truncated: answer.truncated };
@@ -293,24 +441,175 @@ export class PopupApi {
     return { ok: typeof answer !== "string" && answer.type === "Done" };
   }
 
-  /** The kind of state from `Status`: one more try after an answer that says nothing about the
-   * state (a stale answer, `NotFound` for a store error, `Busy`, a `ProtocolError`). */
-  async #status(token: string): Promise<StateKind> {
+  /** Saves the pending save `id` (a `new` one) as a new Login in `vaultId`, with the typed
+   * `username` and the stored password. */
+  async save(id: string, vaultId: VaultId, username: string): Promise<Done> {
+    if (!VAULT_ID.test(vaultId)) {
+      return { ok: false };
+    }
+    const token = await getToken();
+    if (token === null) {
+      return { ok: false };
+    }
+    const pending = await this.#take(id, ["new"]);
+    if (pending === null) {
+      return { ok: false };
+    }
+    const answer = await this.#ask({
+      type: "SaveCredential",
+      token,
+      origin: pending.origin,
+      vault_id: vaultId,
+      username,
+      password: toHex(pending.password),
+    });
+    if (typeof answer === "string" || answer.type !== "Saved") {
+      this.#refreshOnUnpaired(answer);
+      return { ok: false };
+    }
+    await writeLastVault(vaultId);
+    return { ok: true };
+  }
+
+  /** Sets the stored password of the pending save `id` on the entry of `ref` (a candidate or an
+   * account of its site), with that entry's exact stored username (design §7.4 step 4). */
+  async update(id: string, ref: string): Promise<Done> {
+    const token = await getToken();
+    if (token === null) {
+      return { ok: false };
+    }
+    const target = this.#view?.refs.get(ref);
+    if (target === undefined || target.pending !== id) {
+      return { ok: false };
+    }
+    const pending = await this.#take(id, ["new", "changed"]);
+    if (pending === null) {
+      return { ok: false };
+    }
+    const answer = await this.#ask({
+      type: "UpdatePassword",
+      token,
+      vault_id: target.vaultId,
+      entry_id: target.entryId,
+      origin: pending.origin,
+      username: target.username,
+      password: toHex(pending.password),
+    });
+    this.#refreshOnUnpaired(answer);
+    return { ok: typeof answer !== "string" && answer.type === "Updated" };
+  }
+
+  /** Drops the pending save `id`. */
+  async notNow(id: string): Promise<Done> {
+    return { ok: (await this.#take(id)) !== null };
+  }
+
+  /**
+   * Sends `CheckLogin` for each decided pending save whose check waits, when the port is open and
+   * p2pass is unlocked. A capture never opens the port: the check then waits for the popup to
+   * open it, or for `Unlocked` (design §7.4 step 3). An open popup is asked to refresh when a
+   * check has an answer.
+   */
+  async checkPending(): Promise<void> {
+    if (!this.#port.isOpen || this.#port.locked !== false) {
+      return;
+    }
+    const token = await getToken();
+    if (token !== null && (await this.#checkWaiting(token))) {
+      this.#notify();
+    }
+  }
+
+  /** The checks of every pending save whose check waits, one at a time. Gives whether a pending
+   * save changed. */
+  async #checkWaiting(token: Token): Promise<boolean> {
+    let changed = false;
+    for (const pending of waitingChecks(await this.#pending.update())) {
+      changed = (await this.#check(token, pending.id)) || changed;
+    }
+    return changed;
+  }
+
+  /** The check of the pending save `id`; a check that runs already is not sent again. Gives
+   * whether the pending save changed. */
+  #check(token: Token, id: string): Promise<boolean> {
+    let running = this.#checks.get(id);
+    if (running === undefined) {
+      running = this.#runCheck(token, id)
+        .catch(() => false)
+        .finally(() => this.#checks.delete(id));
+      this.#checks.set(id, running);
+    }
+    return running;
+  }
+
+  async #runCheck(token: Token, id: string): Promise<boolean> {
+    const pending = waitingChecks(await this.#pending.update()).find((p) => p.id === id);
+    // No await from this test to the send: the check never opens the port.
+    if (pending === undefined || !this.#port.isOpen || this.#port.locked !== false) {
+      return false;
+    }
+    const current = pending.currentPassword;
+    const answer = await this.#ask({
+      type: "CheckLogin",
+      token,
+      origin: pending.origin,
+      username: pending.username,
+      password: toHex(pending.password),
+      current_password: current === null ? null : toHex(current),
+    });
+    if (typeof answer === "string") {
+      // `Stale` or `Disconnected`: the check waits for the next popup open.
+      return false;
+    }
+    if (answer.type === "LoginCheck") {
+      // Only the pending save with this id, if it is still there (design §6.1).
+      await this.#pending.update((state) => applyCheck(state, id, answer));
+      return true;
+    }
+    if (answer.type === "Refused") {
+      // p2pass cannot use this origin: it would refuse the save too.
+      await this.#pending.update((state) => take(state, id).state);
+      return true;
+    }
+    // `Locked`, `Busy`, `NotFound`, `Unpaired`, `ProtocolError`: the check waits.
+    this.#refreshOnUnpaired(answer);
+    return false;
+  }
+
+  /** Removes the decided pending save `id` when its check is one of `checks`, and gives it. An
+   * action takes it before its request: a write whose answer is lost may have happened, so a
+   * second click must find nothing to send again. */
+  async #take(id: string, checks?: readonly CheckState[]): Promise<Pending | null> {
+    const taken: { pending: Pending | null } = { pending: null };
+    await this.#pending.update((state) => {
+      const result = take(state, id, checks);
+      taken.pending = result.pending;
+      return result.state;
+    });
+    return taken.pending;
+  }
+
+  /** The kind of state and the vaults from `Status`: one more try after an answer that says
+   * nothing about the state (a stale answer, `NotFound` for a store error, `Busy`, a
+   * `ProtocolError`). */
+  async #status(token: string): Promise<{ kind: StateKind; vaults: VaultRow[] }> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const answer = await this.#ask({ type: "Status", token });
       const failed = this.#failure(answer);
       if (failed !== null) {
-        return failed;
+        return { kind: failed, vaults: [] };
       }
       if (typeof answer !== "string" && answer.type === "Status") {
         if (answer.locked) {
-          return "locked";
+          return { kind: "locked", vaults: [] };
         }
-        return answer.vaults.length === 0 ? "no-vaults" : "ready";
+        const kind = answer.vaults.length === 0 ? "no-vaults" : "ready";
+        return { kind, vaults: answer.vaults };
       }
     }
     // p2pass gave no state: the popup asks to open it again (designer's room).
-    return "not-running";
+    return { kind: "not-running", vaults: [] };
   }
 
   /** The state that an answer forces: not running after a close, locked, not paired. */
@@ -387,17 +686,50 @@ export class PopupApi {
     return ref;
   }
 
-  #account(refs: Map<string, Target>, item: Item & { secure: boolean }, frame: FrameRef): Account {
+  #account(refs: Map<string, Target>, item: OriginItem, frame: FrameRef): Account {
     const ref = this.#newRef(refs, {
       vaultId: item.vault_id,
       entryId: item.entry_id,
       frame,
       secure: item.secure,
+      username: item.username,
+      pending: null,
     });
     return this.#shown(ref, item);
   }
 
   #shown(ref: string, item: Item): Account {
     return { ref, title: item.title, username: item.username, vaultName: item.vault_name };
+  }
+}
+
+/** The view of a pending save whose check waits for the unlock: no vault and no account, as
+ * p2pass is locked. */
+function waitingView(pending: Pending): PendingView {
+  return {
+    id: pending.id,
+    site: siteName(pending.origin),
+    kind: "waiting",
+    username: pending.username,
+    vaults: [],
+    candidates: [],
+    siteAccounts: [],
+  };
+}
+
+async function readLastVault(): Promise<VaultId | null> {
+  try {
+    const value = (await chrome.storage.local.get(LAST_VAULT))[LAST_VAULT];
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeLastVault(vaultId: VaultId): Promise<void> {
+  try {
+    await chrome.storage.local.set({ [LAST_VAULT]: vaultId });
+  } catch {
+    // The next prompt selects no vault.
   }
 }

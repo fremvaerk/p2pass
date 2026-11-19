@@ -1,12 +1,23 @@
 // The background service worker: the only part that talks to the native host (design 2026-11-19
 // §6.1). It takes a message only from a context that may send it (`contexts.ts`). A refused
 // message gets no answer, and its content is never logged; no log line holds a password, a token
-// or a frame of the desktop.
+// or a frame of the desktop. It also keeps the pending saves (design §7.4, `pending.ts`).
 
 import type { PopupMessage } from "../shared/internal.ts";
 import { HOST_NAME } from "../shared/protocol.ts";
-import { PopupApi } from "./api.ts";
+import { type PendingAccess, PopupApi } from "./api.ts";
 import { allowed, classifySender } from "./contexts.ts";
+import {
+  type PendingState,
+  advance,
+  badgeTabs,
+  nextDecision,
+  onCapture,
+  onLocked,
+  onPageState,
+  onPortClosed,
+  onTabClosed,
+} from "./pending.ts";
 import { HostPort } from "./port.ts";
 import { FrameRegistry } from "./registry.ts";
 import { initTokenStorage } from "./token.ts";
@@ -14,22 +25,137 @@ import { initTokenStorage } from "./token.ts";
 const ownId = chrome.runtime.id;
 const popupUrl = chrome.runtime.getURL("popup.html");
 
+/** The key of the pending saves in `chrome.storage.session`: memory only, kept over a service
+ * worker restart, and not readable by content scripts (the area's default access level). The
+ * captured passwords are in it; they never go to `chrome.storage.local`. */
+const PENDING_KEY = "pending";
+/** The alarm that runs the expiry of the pending saves while there are some. */
+const EXPIRY_ALARM = "pending-expiry";
+const BADGE_COLOR = "#0E7C66";
+
 // Before any read or write of the token (each token function also waits for it).
 initTokenStorage().catch(() => {
   console.error("p2pass: the token storage is not limited to trusted contexts; no token is used");
 });
 
+/** The pending saves as they are stored; `null` until the first use reads them. */
+let pendingState: PendingState | null = null;
+/** The uses of the pending saves run one at a time, in this order. */
+let pendingQueue: Promise<unknown> = Promise.resolve();
+let decisionTimer: ReturnType<typeof setTimeout> | undefined;
+/** Whether the expiry alarm is set; `null` at the worker's start. */
+let alarmOn: boolean | null = null;
+
+function isPendingState(value: unknown): value is PendingState {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Each use first runs the decision and the expiry from the stored times, so that a stopped
+ * worker cannot skip them (design §7.4 step 2). */
+const pending: PendingAccess = {
+  update(change = (state) => state) {
+    const run = pendingQueue.then(async () => {
+      if (pendingState === null) {
+        const stored = (await chrome.storage.session.get(PENDING_KEY))[PENDING_KEY];
+        pendingState = isPendingState(stored) ? stored : {};
+      }
+      const before = pendingState;
+      const now = Date.now();
+      const advanced = advance(before, now);
+      const after = change(advanced.state, now);
+      pendingState = after;
+      afterPendingChange(before, after, advanced.ready.length > 0);
+      if (after !== before) {
+        try {
+          await chrome.storage.session.set({ [PENDING_KEY]: after });
+        } catch {
+          console.error("p2pass: the pending saves could not be stored");
+        }
+      }
+      return after;
+    });
+    pendingQueue = run.catch(() => {
+      console.error("p2pass: a use of the pending saves failed");
+    });
+    return run;
+  },
+};
+
+/** A use of the pending saves whose result nobody waits for (its error is logged once). */
+function updatePending(change?: (state: PendingState, now: number) => PendingState): void {
+  pending.update(change).catch(() => {});
+}
+
+function afterPendingChange(before: PendingState, after: PendingState, decided: boolean): void {
+  showBadges(before, after);
+  scheduleDecision(after);
+  keepExpiryAlarm(Object.keys(after).length > 0);
+  if (decided) {
+    // It never opens the port: with a closed port, the check waits for the popup.
+    api.checkPending().catch(() => {});
+  }
+}
+
+/** The badge of each tab with a decided pending save (new, changed, or its check waits), set
+ * again at each use, so that a badge that the tab lost comes back; the badge of a tab whose
+ * pending save is gone is cleared. */
+function showBadges(before: PendingState, after: PendingState): void {
+  const tabs = new Set(badgeTabs(after));
+  for (const tabId of tabs) {
+    chrome.action.setBadgeBackgroundColor({ tabId, color: BADGE_COLOR }).catch(() => {});
+    chrome.action.setBadgeText({ tabId, text: "1" }).catch(() => {});
+  }
+  for (const tabId of badgeTabs(before)) {
+    if (!tabs.has(tabId)) {
+      chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
+    }
+  }
+}
+
+/** A timer for the next decision. If the worker stops first, the next use decides. */
+function scheduleDecision(state: PendingState): void {
+  clearTimeout(decisionTimer);
+  decisionTimer = undefined;
+  const at = nextDecision(state);
+  if (at !== null) {
+    decisionTimer = setTimeout(() => updatePending(), Math.max(0, at - Date.now()));
+  }
+}
+
+/** The expiry alarm, every minute while there is a pending save. A second `create` would start
+ * its period again, so it is created only when it is not there. */
+function keepExpiryAlarm(needed: boolean): void {
+  if (needed === alarmOn) {
+    return;
+  }
+  alarmOn = needed;
+  const done = needed
+    ? chrome.alarms.get(EXPIRY_ALARM).then((alarm) =>
+        alarm === undefined
+          ? chrome.alarms.create(EXPIRY_ALARM, { periodInMinutes: 1 })
+          : undefined,
+      )
+    : chrome.alarms.clear(EXPIRY_ALARM);
+  done.catch(() => console.error("p2pass: the expiry alarm could not be changed"));
+}
+
 const port = new HostPort(() => {
   const native = chrome.runtime.connectNative(HOST_NAME);
-  // Reads the error of a host that did not start or exited, so that Chrome does not report it as
-  // unchecked. The port closes either way.
-  native.onDisconnect.addListener(() => void chrome.runtime.lastError);
+  native.onDisconnect.addListener(() => {
+    // Reads the error of a host that did not start or exited, so that Chrome does not report it
+    // as unchecked. The port closes either way.
+    void chrome.runtime.lastError;
+    // The other end closed (the app quit): every pending save is dropped (design §7.4 step 2).
+    // Chrome does not fire this for a close by the background itself.
+    updatePending(onPortClosed);
+  });
   return native;
 });
 const registry = new FrameRegistry((tabId, message) => chrome.tabs.sendMessage(tabId, message));
 const api = new PopupApi({
   port,
   registry,
+  pending,
   deliver: (tabId, message, options) => chrome.tabs.sendMessage(tabId, message, options),
   notify: () => {
     // No popup open: nobody receives it.
@@ -41,8 +167,13 @@ function isText(value: unknown): value is string {
   return typeof value === "string";
 }
 
-/** The api call of a popup message; `null` when its fields are not those of its type, or when
- * this task has no handler for it yet (the pending save: Task 14). */
+port.onPush((push) => {
+  if (push.type === "Locked") {
+    updatePending(onLocked);
+  }
+});
+
+/** The api call of a popup message; `null` when its fields are not those of its type. */
 function popupCall(message: Record<string, unknown>): Promise<unknown> | null {
   const type = message.type as PopupMessage["type"];
   switch (type) {
@@ -60,8 +191,59 @@ function popupCall(message: Record<string, unknown>): Promise<unknown> | null {
       return isText(message.ref) ? api.openEntry(message.ref) : null;
     case "PopupShowApp":
       return api.showApp();
+    case "PopupSave":
+      return isText(message.id) && isText(message.vaultId) && isText(message.username)
+        ? api.save(message.id, message.vaultId, message.username)
+        : null;
+    case "PopupUpdate":
+      return isText(message.id) && isText(message.ref) ? api.update(message.id, message.ref) : null;
+    case "PopupNotNow":
+      return isText(message.id) ? api.notNow(message.id) : null;
     default:
       return null;
+  }
+}
+
+/** A content script's message. The frame (tab, frame, document, origin) comes from the sender
+ * that Chrome set, never from the message (design §6.1). */
+function onContent(
+  type: string,
+  fields: Record<string, unknown>,
+  sender: chrome.runtime.MessageSender,
+): void {
+  if (type === "RegisterFrame") {
+    registry.register(sender);
+    return;
+  }
+  const tabId = sender.tab?.id;
+  const { frameId, documentId, origin } = sender;
+  if (
+    typeof tabId !== "number" ||
+    tabId < 0 ||
+    typeof frameId !== "number" ||
+    typeof documentId !== "string" ||
+    typeof origin !== "string"
+  ) {
+    return;
+  }
+  if (type === "PageState") {
+    const visible = fields.has_password_field;
+    if (typeof visible === "boolean") {
+      const frame = { documentId, top: frameId === 0 };
+      updatePending((state, now) => onPageState(state, tabId, frame, visible, now));
+    }
+  } else if (type === "Captured") {
+    const { username, password, current_password } = fields;
+    if (
+      isText(username) &&
+      isText(password) &&
+      password !== "" &&
+      (current_password === null || isText(current_password))
+    ) {
+      const values = { username, password, current_password };
+      const frame = { origin, documentId, frameId };
+      updatePending((state, now) => onCapture(state, tabId, values, frame, now));
+    }
   }
 }
 
@@ -79,10 +261,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return;
   }
   if (kind === "content") {
-    if (fields.type === "RegisterFrame") {
-      registry.register(sender);
-    }
-    // PageState and Captured: the pending save (Task 14).
+    onContent(fields.type, fields, sender);
     return;
   }
   const call = popupCall(fields);
@@ -96,3 +275,26 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   // The answer comes later through sendResponse.
   return true;
 });
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  updatePending((state) => onTabClosed(state, tabId));
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name !== EXPIRY_ALARM) {
+    return;
+  }
+  pending
+    .update()
+    .then((state) => {
+      if (Object.keys(state).length === 0) {
+        // An alarm that is left from a quick change of `alarmOn`.
+        alarmOn = false;
+        return chrome.alarms.clear(EXPIRY_ALARM);
+      }
+    })
+    .catch(() => {});
+});
+
+// At the worker's start: the decisions and expiries that came while it was stopped.
+updatePending();
