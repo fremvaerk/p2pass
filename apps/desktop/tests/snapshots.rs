@@ -46,20 +46,21 @@ use p2pass_core::transport::mem::MemTransport;
 use p2pass_desktop::bridge;
 use p2pass_desktop::connect::{PairingId, PairingReply};
 use p2pass_desktop::controller::{
-    AppController, AutoLockChoice, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm,
-    DeviceRowVm, EditForm, EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice,
-    FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions, GeneratorState,
-    InviteSheet, InviteState as Invite, InviteVm, JoinConfirmVm, JoinVm, KindForm, LoginForm,
-    MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NoticeVm, OnlineCheck, Page as CtlPage,
-    PairingVm, PasswordProblem, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState,
-    SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow,
-    SyncDetailsRead, SyncDetailsSheet, SyncDetailsVm, SyncDeviceRowVm, SyncShown, TotpVm,
-    VaultMembers, VaultStatusVm, VaultView,
+    AppController, AutoLockChoice, Banner, BannerAction, ClientRowVm, ConfirmVm, ConnectedAppsVm,
+    CreateVaultForm, DetailVm, DeviceRowVm, EditForm, EntryDetail, EntryRow, FieldRow,
+    FieldValueForm, FolderChoice, FolderSheetVm, Followup, GeneralState, GeneralVm,
+    GeneratorOptions, GeneratorState, InviteSheet, InviteState as Invite, InviteVm, JoinConfirmVm,
+    JoinVm, KindForm, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NoticeVm,
+    OnlineCheck, Page as CtlPage, PairingVm, PasswordProblem, PasswordState, RowKey, ScanCamera,
+    ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SettingsVm,
+    SidebarRow, SyncDetailsRead, SyncDetailsSheet, SyncDetailsVm, SyncDeviceRowVm, SyncShown,
+    TotpVm, VaultMembers, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
-    BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
-    EntryId, EntrySummary, Folder, FolderSummary, JoinRequestId, KdfParams, KeyStore, Kind, Login,
-    MemberInfo, Node, PeerId, Sas, Secret, SecretField, SecretValue, VaultId, VaultSummary, code,
+    BiometricStatus, Card, ClientId, ClientKind, Clock, Core, CoreConfig, CoreEvent, Diagnostics,
+    Entry, EntryBody, EntryId, EntrySummary, Folder, FolderSummary, JoinRequestId, KdfParams,
+    KeyStore, Kind, Login, MemberInfo, Node, PeerId, Sas, Secret, SecretField, SecretValue,
+    VaultId, VaultSummary, code,
 };
 use p2pass_desktop::platform::camera::{CameraAccess, StartError};
 use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClipboard};
@@ -474,6 +475,12 @@ fn main() {
         show_main(app, &two_vaults_vm());
         bridge::render_pairing(app, Some(&pairing_vm()));
     });
+    // Browser extension Task 10 (design §8): Settings › Connected apps with two browsers, each
+    // with its vaults.
+    snapshot("settings_connected_apps", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_settings(app, Some(&connected_apps_vm()));
+    });
 
     check("comparison_self_test", comparison_self_test);
     check(
@@ -716,6 +723,14 @@ fn main() {
     check(
         "pairing_dialog_reaches_the_controller",
         pairing_dialog_reaches_the_controller,
+    );
+    check(
+        "connected_apps_reach_the_controller",
+        connected_apps_reach_the_controller,
+    );
+    check(
+        "connected_apps_long_names_stay_in_the_card",
+        connected_apps_long_names_stay_in_the_card,
     );
     finish();
 }
@@ -5782,6 +5797,7 @@ fn settings_vm() -> SettingsVm {
         ],
         message: String::new(),
         general: GeneralVm::default(),
+        apps: ConnectedAppsVm::default(),
     }
 }
 
@@ -5817,6 +5833,7 @@ fn pairing_sheets_clear_on_lock() -> Result<String, String> {
         error: None,
         read: 0,
         general: GeneralState::default(),
+        apps: Default::default(),
     });
     let app = shown_window(Page::Main);
     bridge::render(&app, &c);
@@ -7297,6 +7314,7 @@ fn general_vm(general: GeneralVm) -> SettingsVm {
         rows: Vec::new(),
         message: String::new(),
         general,
+        apps: ConnectedAppsVm::default(),
     }
 }
 
@@ -7503,6 +7521,7 @@ fn change_password_fields_reach_the_callback_and_clear() -> Result<String, Strin
             },
             ..GeneralState::default()
         },
+        apps: Default::default(),
     });
     let app = shown_window(Page::Main);
     bridge::render(&app, &c);
@@ -8850,6 +8869,7 @@ fn touch_id_state_clears_on_lock() -> Result<String, String> {
             touch_id_failed: true,
             ..GeneralState::default()
         },
+        apps: Default::default(),
     });
     let app = shown_window(Page::Main);
     bridge::render(&app, &c);
@@ -9206,4 +9226,213 @@ fn pairing_dialog_reaches_the_controller() -> Result<String, String> {
     })();
     app.hide().map_err(|e| e.to_string())?;
     result
+}
+
+// ------------------------------- browser extension Task 10: Settings › Connected apps
+
+/// Settings › Connected apps with two browsers: "Work laptop" with "Personal", and "Chrome" (the
+/// default name) with "Work".
+fn connected_apps_vm() -> SettingsVm {
+    let row = |n: u8, label: &str, personal: bool, work: bool| ClientRowVm {
+        id: ClientId([n; 16]),
+        label: label.into(),
+        vaults: vec![
+            (vault_id(1), "Personal".into(), personal),
+            (vault_id(2), "Work".into(), work),
+        ],
+    };
+    SettingsVm {
+        sections: vec!["General".into(), "Devices".into(), "Connected apps".into()],
+        section: 2,
+        shown: SettingsSection::ConnectedApps,
+        rows: Vec::new(),
+        message: String::new(),
+        general: GeneralVm::default(),
+        apps: ConnectedAppsVm {
+            rows: vec![
+                row(1, "Work laptop", true, false),
+                row(2, "Chrome", false, true),
+            ],
+            message: String::new(),
+        },
+    }
+}
+
+/// Design 2026-11-19 §8: Settings › Connected apps through the bridge's own handlers
+/// (`bridge::install_connect_callbacks`) on a real controller and core. The browser's row shows
+/// its label and its vaults as core has them (`controlled` check boxes). With the keyboard (R126,
+/// R131, the Task 9 lesson): Tab to the "Work" check box, then Space twice. Each Space changes the
+/// browser's vaults in core, the box follows the controller, and the keyboard stays on the box:
+/// the rows change in place, so the second Space unticks it again. "Remove…" asks with the
+/// browser's label; the confirm removes it in core, and the section says that no browser is
+/// connected. A lock empties the section (R50: no label stays in the global).
+fn connected_apps_reach_the_controller() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, jobs) = mpsc::channel::<Job>();
+    let (c, rt, core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let e = |e: p2pass_desktop::core_api::Error| e.to_string();
+    let personal = core.vault().create("Personal").map_err(e)?;
+    let work = core.vault().create("Work").map_err(e)?;
+    let (client, _) = core
+        .clients()
+        .create(ClientKind::Browser, "Work laptop", &[personal])
+        .map_err(e)?;
+    let ctl = Arc::new(Mutex::new(c));
+    let handle = rt.handle();
+    AppController::run_followups(&ctl, &handle, vec![Followup::ReloadVaults]);
+    if !run_until(&jobs, &ctl, |c| c.ui.vaults.len() == 2) {
+        return Err("the vault list did not load".into());
+    }
+    AppController::open_settings(&ctl, &handle);
+    let followups = lock(&ctl).select_settings_section(2);
+    AppController::run_followups(&ctl, &handle, followups);
+    // The tick of `vault` in the first browser row of the controller.
+    let held = |c: &Ctl, vault: VaultId| -> Option<bool> {
+        let vm = c.settings_vm()?;
+        let row = vm.apps.rows.first()?;
+        row.vaults
+            .iter()
+            .find(|(v, _, _)| *v == vault)
+            .map(|(_, _, ticked)| *ticked)
+    };
+    if !run_until(&jobs, &ctl, |c| held(c, personal) == Some(true)) {
+        return Err("the browser did not load".into());
+    }
+    let app = shown_window(Page::Main);
+    bridge::install_connect_callbacks(&app, &ctl, &handle);
+    bridge::render(&app, &lock(&ctl));
+    settle();
+    let result = (|| {
+        let shown = |label: &str| -> Result<bool, String> {
+            Ok(checkbox(&app, label)?.accessible_checked() == Some(true))
+        };
+        if ElementHandle::find_by_accessible_label(&app, "Work laptop")
+            .next()
+            .is_none()
+        {
+            return Err("the row does not show the browser's label".into());
+        }
+        if !shown("Personal")? || shown("Work")? {
+            return Err("the row does not show the browser's vaults".into());
+        }
+        // The sheet, its card, the section list, "Remove…", "Personal", "Work".
+        for _ in 0..5 {
+            press(&app, Key::Tab);
+        }
+        for (space, want) in [(1, true), (2, false)] {
+            key(&app, " ");
+            settle();
+            if !run_until(&jobs, &ctl, |c| held(c, work) == Some(want)) {
+                return Err(format!(
+                    "Space {space} did not reach the controller: Work {:?}, expected {want}",
+                    held(&lock(&ctl), work)
+                ));
+            }
+            bridge::render(&app, &lock(&ctl));
+            settle();
+            let stored = core
+                .clients()
+                .get(client)
+                .map_err(e)?
+                .ok_or("the browser is gone")?
+                .vaults;
+            if shown("Work")? != want || stored.contains(&work) != want || !shown("Personal")? {
+                return Err(format!(
+                    "after Space {space}: the box {}, core {stored:?}, expected Work {want}",
+                    shown("Work")?
+                ));
+            }
+        }
+
+        click(&app, &one_button(&app, "Remove…")?);
+        let text = lock(&ctl).confirm_vm().map(|c| c.text);
+        if text.as_deref()
+            != Some("Remove Chrome (Work laptop)? It must connect again before it can fill.")
+        {
+            return Err(format!("\"Remove…\" asks {text:?}"));
+        }
+        AppController::confirm_modal(&ctl, &handle);
+        let gone = |c: &Ctl| c.settings_vm().is_some_and(|vm| vm.apps.rows.is_empty());
+        if !run_until(&jobs, &ctl, gone) {
+            return Err("the confirm did not take the row away".into());
+        }
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        if core.clients().get(client).map_err(e)?.is_some() {
+            return Err("the confirm did not remove the browser in core".into());
+        }
+        if ElementHandle::find_by_accessible_label(&app, "No browser is connected.")
+            .next()
+            .is_none()
+        {
+            return Err("the empty section does not say \"No browser is connected.\"".into());
+        }
+
+        // A new browser, then a lock: nothing of it stays in the global.
+        core.clients()
+            .create(ClientKind::Browser, "Lab browser", &[work])
+            .map_err(e)?;
+        let followups = lock(&ctl).handle_event(CoreEvent::ClientsChanged);
+        AppController::run_followups(&ctl, &handle, followups);
+        if !run_until(&jobs, &ctl, |c| held(c, work) == Some(true)) {
+            return Err("the new browser did not load".into());
+        }
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        lock(&ctl).lock();
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        let settings = app.global::<SettingsState>();
+        if settings.get_apps().row_count() != 0
+            || settings.get_apps_message() != ""
+            || ElementHandle::find_by_accessible_label(&app, "Lab browser")
+                .next()
+                .is_some()
+        {
+            return Err("the section keeps the browser after a lock".into());
+        }
+        Ok(" (label and ticks from core, Tab and Space twice in place, Remove… and its confirm, the empty text, a lock)".to_owned())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result
+}
+
+/// Design §8: the browser's label is its own text (64 bytes, here right-to-left) and a vault name
+/// can be 512 bytes. At the smallest window (860x520) the label, "Remove…" and the long vault's
+/// check box stay inside the Settings card.
+fn connected_apps_long_names_stay_in_the_card() -> Result<String, String> {
+    let app = sized_window(Page::Main, 860.0, 520.0);
+    show_main(&app, &two_vaults_vm());
+    let label = "ש".repeat(32);
+    let vault = "W".repeat(512);
+    let mut vm = connected_apps_vm();
+    vm.apps.rows.truncate(1);
+    vm.apps.rows[0].label = label.clone();
+    vm.apps.rows[0].vaults[1].1 = vault.clone();
+    bridge::render_settings(&app, Some(&vm));
+    settle();
+    let card = sheet_card(&app, "Settings")?;
+    let edge = card.absolute_position().x + card.size().width;
+    let text = ElementHandle::find_by_accessible_label(&app, &label)
+        .next()
+        .ok_or("the label does not show")?;
+    let mut report = Vec::new();
+    for (what, element) in [
+        ("the label", text),
+        ("Remove…", one_button(&app, "Remove…")?),
+        ("the long vault", checkbox(&app, &vault)?),
+    ] {
+        let right = element.absolute_position().x + element.size().width;
+        if right > edge + 0.5 {
+            return Err(format!(
+                "{what} ends at {right}, past the card's edge at {edge}"
+            ));
+        }
+        report.push(format!("{what} ends at {right:.0}"));
+    }
+    app.hide().map_err(|e| e.to_string())?;
+    Ok(format!(
+        " ({}; the card ends at {edge:.0})",
+        report.join(", ")
+    ))
 }

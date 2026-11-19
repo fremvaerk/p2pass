@@ -1,8 +1,9 @@
 import { Theme } from "../theme.slint";
 
 // SVG path data in a 24-unit box (circles and rounded rectangles as arcs). Most come from the
-// mockups (recon §5); `secret`, `warning`, `up`, `down` and `remove` are drawn to match their
-// stroke style (the mockups have no icon for them).
+// mockups (recon §5); `secret`, `warning`, `up`, `down`, `remove` and `connected-apps` (a browser
+// window: Settings › Connected apps) are drawn to match their stroke style (the mockups have no
+// icon for them).
 export global Icons {
     out property <string> search: "M18 11a7 7 0 1 0 -14 0a7 7 0 1 0 14 0M20 20l-3.5-3.5";
     out property <string> plus: "M12 5v14M5 12h14";
@@ -36,6 +37,7 @@ export global Icons {
     out property <string> remove: "M6 6l12 12M18 6L6 18";
     out property <string> general: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 6a2 2 0 1 0 4 0a2 2 0 1 0-4 0M8 12a2 2 0 1 0 4 0a2 2 0 1 0-4 0M16 18a2 2 0 1 0 4 0a2 2 0 1 0-4 0";
     out property <string> devices: "M4 6h12a1 1 0 0 1 1 1v8H3V7a1 1 0 0 1 1-1zM1 18h17M19 9h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z";
+    out property <string> connected-apps: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM3 9h18M6.5 6.5h0.01M9.5 6.5h0.01";
 }
 
 // One icon of side `size`. `stroke` is the mockup's stroke in 24 units; the drawn width is

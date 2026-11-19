@@ -231,6 +231,8 @@ impl<T: Transport> AppController<T> {
             ConfirmAction::LeaveVault(_) => ("Leave vault", "Leave", "Cancel"),
             // Task 12 (R4, R145).
             ConfirmAction::EnrollTouchId => (OFFER_TITLE, OFFER_BUTTON, OFFER_LATER),
+            // Browser extension design 2026-11-19 §8.
+            ConfirmAction::RemoveClient(_) => ("Remove browser", "Remove", "Cancel"),
         };
         Some(ConfirmVm {
             title: title.into(),
@@ -242,7 +244,8 @@ impl<T: Transport> AppController<T> {
 
     /// The confirm button of the front confirmation: the delete of an item, (Task 8,
     /// `folders.rs`) the delete of a folder and the move of an item to another vault, (Task 9,
-    /// `devices.rs`) the leave of a vault, and (Task 12, `settings.rs`) the Touch ID enrolment.
+    /// `devices.rs`) the leave of a vault, (Task 12, `settings.rs`) the Touch ID enrolment, and
+    /// (browser extension design §8, `connected.rs`) the remove of a browser.
     pub fn confirm_modal(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
         let action = {
             let mut c = Self::guard(this);
@@ -265,6 +268,7 @@ impl<T: Transport> AppController<T> {
             }
             ConfirmAction::LeaveVault(vault) => Self::leave_vault(this, rt, vault),
             ConfirmAction::EnrollTouchId => Self::set_touch_id(this, rt, true),
+            ConfirmAction::RemoveClient(client) => Self::remove_client(this, rt, client),
         }
     }
 

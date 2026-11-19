@@ -13,19 +13,92 @@
 //! The browser's label is the browser's text: up to 64 UTF-8 bytes of anything. The dialog shows
 //! it without control, bidi and other format characters and without white space at its ends
 //! ([`shown_label`]); with nothing left, the default name "Chrome".
+//!
+//! Settings › Connected apps (design §8, ADR 0014), a section of the Settings sheet
+//! (`settings.rs`): one row per browser (`ClientKind::Browser`; the texts name Chrome, so a CLI
+//! client of ADR 0024 is not listed), in core's order, with its label as the dialog shows it, a
+//! check box per vault of the window in sidebar order (ticked: the browser may use it), and
+//! "Remove…". The browsers are read (`clients().list()`, on the blocking pool) when the section
+//! opens and on each `ClientsChanged` while it shows (a pairing, a change here, a vault leave);
+//! the newest read applies. A tick replaces the browser's vault set (`clients().set_vaults`) and
+//! reads the list back in the same call: one change at a time (two built from the same read would
+//! lose one), and a click while one runs does nothing. The set starts from the last read, with
+//! only the vaults that the window lists (core refuses a vault this session cannot read).
+//! "Remove…" asks first (`ConfirmAction::RemoveClient`: "Remove Chrome (*label*)? It must connect
+//! again before it can fill."); its confirm runs `clients().remove` and the read-back. Core sends
+//! `ClientsChanged` after each change, and the connected-app server then tells the browser
+//! (`AclChanged`, `Unpaired`). The section is sheet state: a new session empties it (R50).
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use super::settings::SettingsSection;
 use super::vaults::{RowKey, vault_label};
-use super::{AppController, Followup, Modal, Page};
+use super::{AppController, ConfirmAction, Followup, Modal, Page};
 use crate::connect::{PairingId, PairingReply};
-use crate::core_api::{EntryId, Transport, VaultId};
+use crate::core_api::{
+    ClientId, ClientInfo, ClientKind, EntryId, Error, Result, Transport, VaultId,
+};
+use crate::runtime::RtHandle;
 
 /// The title of the pairing dialog (design §8).
 const PAIRING_TITLE: &str = "Connect Chrome?";
 /// The name the dialog shows for a label with nothing left to show (the popup's default name).
 const DEFAULT_LABEL: &str = "Chrome";
+/// Settings › Connected apps with no browser (design §8, the designer's call).
+const NO_BROWSER: &str = "No browser is connected.";
+const LOADING: &str = "Loading…";
+const LOAD_FAILED: &str = "Could not load the connected apps.";
+const CHANGE_FAILED: &str = "Could not change the connected apps. Try again.";
+
+/// One browser of Settings › Connected apps: its id, its label as the window shows it, and every
+/// vault of the window in sidebar order, with its name and whether the browser may use it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ClientRowVm {
+    pub id: ClientId,
+    pub label: String,
+    pub vaults: Vec<(VaultId, String, bool)>,
+}
+
+/// Settings › Connected apps as the window shows it.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct ConnectedAppsVm {
+    pub rows: Vec<ClientRowVm>,
+    /// While loading, with no browser, or after a failure; else empty.
+    pub message: String,
+}
+
+/// Settings › Connected apps in the open sheet (`SettingsSheet::apps`).
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct ConnectedAppsState {
+    /// The browsers of the newest read that ended, in core's order; `None` until the first.
+    pub clients: Option<Vec<ClientInfo>>,
+    /// The number of the newest read (`AppsTrack`): an older one that ends later is dropped.
+    pub read: u64,
+    /// The newest read failed, or ended with no result.
+    pub read_failed: bool,
+    /// The last change (a tick, a remove) failed.
+    pub change_failed: bool,
+}
+
+/// The counters of Settings › Connected apps (`AppController::connected_apps`). Not session
+/// state: a change ends in any session.
+#[derive(Default)]
+pub(super) struct AppsTrack {
+    /// The number of the last read started (a read-back of a change too). Never reset.
+    reads: u64,
+    /// A change of a browser's vaults runs.
+    setting: bool,
+}
+
+/// The confirmation of "Remove…" for the browser `label` (design §8).
+fn remove_text(label: &str) -> String {
+    format!(
+        "Remove Chrome ({})? It must connect again before it can fill.",
+        shown_label(label)
+    )
+}
 
 /// The pairing dialog as the window shows it: the vaults in sidebar order, each with its name
 /// and whether it is ticked.
@@ -220,6 +293,286 @@ impl<T: Transport> AppController<T> {
                 })
                 .collect(),
         })
+    }
+
+    // ------------------------------------------------------- Settings › Connected apps
+
+    /// Settings › Connected apps shows: the sheet is open on it.
+    fn connected_apps_shown(&self) -> bool {
+        self.ui
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.section == SettingsSection::ConnectedApps)
+    }
+
+    /// `CoreEvent::ClientsChanged`: a new read of the browsers while the section shows.
+    pub(super) fn on_clients_changed(&self) -> Vec<Followup> {
+        if self.connected_apps_shown() {
+            vec![Followup::ConnectedApps]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `Followup::ConnectedApps` (the section opens, a `ClientsChanged`): the browsers
+    /// (`clients().list()`) on the blocking pool, while the section shows.
+    pub(super) fn load_connected_apps(this: &Arc<Mutex<Self>>, rt: &RtHandle) {
+        let (core, token) = {
+            let mut c = Self::guard(this);
+            if !c.connected_apps_shown() {
+                return;
+            }
+            let Some(token) = c.next_apps_read() else {
+                return;
+            };
+            (c.node.core().clone(), token)
+        };
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || core.clients().list(),
+            move |c| c.apps_read_ended(token),
+            move |c, result| {
+                c.show_clients(token, result);
+                Vec::new()
+            },
+        );
+    }
+
+    /// A new read number, now the newest of the open sheet; `None` with no sheet.
+    fn next_apps_read(&mut self) -> Option<u64> {
+        let sheet = self.ui.settings.as_mut()?;
+        self.connected_apps.reads += 1;
+        sheet.apps.read = self.connected_apps.reads;
+        Some(self.connected_apps.reads)
+    }
+
+    /// The section's state while read `token` is the newest.
+    fn apps_state(&mut self, token: u64) -> Option<&mut ConnectedAppsState> {
+        self.ui
+            .settings
+            .as_mut()
+            .map(|s| &mut s.apps)
+            .filter(|apps| apps.read == token)
+    }
+
+    /// The end of read `token`, in every completion (R59 shape): it runs before the result
+    /// applies and sets the failure, which a result then replaces. So a read that ends with no
+    /// result (a panic) says "Could not load the connected apps." instead of "Loading…".
+    fn apps_read_ended(&mut self, token: u64) -> Vec<Followup> {
+        if let Some(apps) = self.apps_state(token) {
+            apps.read_failed = true;
+        }
+        Vec::new()
+    }
+
+    /// The browsers of read `token`, while it is the newest.
+    fn show_clients(&mut self, token: u64, result: Result<Vec<ClientInfo>>) {
+        let Some(apps) = self.apps_state(token) else {
+            return;
+        };
+        match result {
+            Ok(clients) => {
+                apps.clients = Some(
+                    clients
+                        .into_iter()
+                        .filter(|c| c.kind == ClientKind::Browser)
+                        .collect(),
+                );
+                apps.read_failed = false;
+            }
+            Err(e) => {
+                eprintln!("p2pass-desktop: could not read the connected apps: {e}");
+                apps.read_failed = true;
+            }
+        }
+    }
+
+    /// The browser `client` of the last read, if the section lists it.
+    fn listed_client(&self, client: ClientId) -> Option<&ClientInfo> {
+        self.ui
+            .settings
+            .as_ref()?
+            .apps
+            .clients
+            .as_ref()?
+            .iter()
+            .find(|c| c.id == client)
+    }
+
+    /// A click (or Space) on the check box of `vault` in the row of the browser `client`: its
+    /// vaults of the last read that the window lists, with `vault` added or taken away, into core
+    /// (`clients().set_vaults`), and the list read back, in one call on the blocking pool. Nothing
+    /// while a change runs, off the section, for a vault that the window does not list or a
+    /// browser that the section does not list. The end of the call (in any session) frees the
+    /// next change.
+    pub fn toggle_client_vault(
+        this: &Arc<Mutex<Self>>,
+        rt: &RtHandle,
+        client: ClientId,
+        vault: VaultId,
+    ) {
+        let (core, token, vaults) = {
+            let mut guard = Self::guard(this);
+            let c = &mut *guard;
+            if c.connected_apps.setting
+                || !c.connected_apps_shown()
+                || !c.ui.vaults.iter().any(|v| v.summary.id == vault)
+            {
+                return;
+            }
+            let Some(info) = c.listed_client(client) else {
+                return;
+            };
+            let mut set: BTreeSet<VaultId> =
+                c.ui.vaults
+                    .iter()
+                    .map(|v| v.summary.id)
+                    .filter(|id| info.vaults.contains(id))
+                    .collect();
+            if !set.remove(&vault) {
+                set.insert(vault);
+            }
+            let Some(token) = c.next_apps_read() else {
+                return;
+            };
+            c.connected_apps.setting = true;
+            if let Some(sheet) = c.ui.settings.as_mut() {
+                sheet.apps.change_failed = false;
+            }
+            let vaults: Vec<VaultId> = set.into_iter().collect();
+            (c.node.core().clone(), token, vaults)
+        };
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || {
+                let clients = core.clients();
+                let set = clients.set_vaults(client, &vaults);
+                (set, clients.list())
+            },
+            move |c| {
+                c.connected_apps.setting = false;
+                c.apps_read_ended(token)
+            },
+            move |c, (set, list)| {
+                c.apply_client_change(Some(token), set, list);
+                Vec::new()
+            },
+        );
+    }
+
+    /// A change of a browser's vaults runs (tests settle on its end: the read that its
+    /// `ClientsChanged` starts can show the change before the call itself ends).
+    pub fn connected_apps_setting(&self) -> bool {
+        self.connected_apps.setting
+    }
+
+    /// "Remove…" of the browser `client`: the confirmation first, with its label as the section
+    /// shows it (design §8). A browser that the section does not list asks nothing.
+    pub fn remove_client_prompt(&mut self, client: ClientId) {
+        let Some(info) = self.listed_client(client) else {
+            return;
+        };
+        let text = remove_text(&info.label);
+        self.push_prompt(Modal::Confirm {
+            text,
+            action: ConfirmAction::RemoveClient(client),
+        });
+    }
+
+    /// The confirmed remove of `client` (`confirm_modal`): `clients().remove` (its token stops
+    /// working), and the list read back, in one call on the blocking pool.
+    pub(super) fn remove_client(this: &Arc<Mutex<Self>>, rt: &RtHandle, client: ClientId) {
+        let (core, token) = {
+            let mut c = Self::guard(this);
+            let token = c.next_apps_read();
+            if let Some(sheet) = c.ui.settings.as_mut() {
+                sheet.apps.change_failed = false;
+            }
+            (c.node.core().clone(), token)
+        };
+        Self::dispatch_blocking_finally(
+            this,
+            rt,
+            move || {
+                let clients = core.clients();
+                let removed = clients.remove(client);
+                (removed, clients.list())
+            },
+            move |c| token.map_or_else(Vec::new, |token| c.apps_read_ended(token)),
+            move |c, (removed, list)| {
+                c.apply_client_change(token, removed, list);
+                Vec::new()
+            },
+        );
+    }
+
+    /// The result of a change of the connected apps, and its read-back (read `token`). A failure
+    /// says so in the section; not `Locked` (a lock raced the change: its event takes the sheet)
+    /// and not `NotFound` (the browser or a vault went meanwhile: the read-back shows what core
+    /// has).
+    fn apply_client_change(
+        &mut self,
+        token: Option<u64>,
+        change: Result<()>,
+        list: Result<Vec<ClientInfo>>,
+    ) {
+        match change {
+            Ok(()) | Err(Error::Locked | Error::NotFound) => {}
+            Err(e) => {
+                eprintln!("p2pass-desktop: could not change a connected app: {e}");
+                if let Some(sheet) = self.ui.settings.as_mut() {
+                    sheet.apps.change_failed = true;
+                }
+            }
+        }
+        if let Some(token) = token {
+            self.show_clients(token, list);
+        }
+    }
+
+    /// Settings › Connected apps as the window shows it: a row per browser of the last read, with
+    /// its cleaned label and every vault of the window in sidebar order; the message while
+    /// loading, with no browser and after a failure.
+    pub(super) fn connected_apps_vm(&self, apps: &ConnectedAppsState) -> ConnectedAppsVm {
+        let rows = apps
+            .clients
+            .iter()
+            .flatten()
+            .map(|client| ClientRowVm {
+                id: client.id,
+                label: shown_label(&client.label),
+                vaults: self
+                    .ui
+                    .vaults
+                    .iter()
+                    .map(|v| {
+                        let id = v.summary.id;
+                        (
+                            id,
+                            vault_label(&v.summary.name),
+                            client.vaults.contains(&id),
+                        )
+                    })
+                    .collect(),
+            })
+            .collect();
+        let message = if apps.change_failed {
+            CHANGE_FAILED
+        } else if apps.read_failed {
+            LOAD_FAILED
+        } else {
+            match &apps.clients {
+                None => LOADING,
+                Some(clients) if clients.is_empty() => NO_BROWSER,
+                Some(_) => "",
+            }
+        };
+        ConnectedAppsVm {
+            rows,
+            message: message.into(),
+        }
     }
 
     /// "Open in p2pass" (`OpenEntry`, design §8): `entry` is selected in `vault`, as a click in

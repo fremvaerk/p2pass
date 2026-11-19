@@ -1,5 +1,6 @@
 //! The connected-app server's side of the bridge (browser extension design 2026-11-19 §7.1, §8):
-//! [`BridgeConnectUi`], the app's [`ConnectUi`], and the pairing dialog's callbacks and render.
+//! [`BridgeConnectUi`], the app's [`ConnectUi`], the pairing dialog's callbacks and render, and
+//! those of Settings › Connected apps.
 //!
 //! The server calls [`BridgeConnectUi`] on its runtime threads. Each method only posts to the
 //! event loop (`upgrade_in_event_loop`) and returns; the controller's guard is taken only there,
@@ -13,14 +14,14 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use slint::{ComponentHandle, Model, VecModel};
+use slint::{ComponentHandle, SharedString};
 
-use super::{Ctl, Link, changed, render, tray};
+use super::{Ctl, Link, render, tray, update_in_place};
 use crate::connect::{ConnectUi, PairingId, PairingReply};
-use crate::controller::{AppController, PairingVm};
-use crate::core_api::{EntryId, Transport, VaultId};
+use crate::controller::{AppController, ConnectedAppsVm, PairingVm};
+use crate::core_api::{ClientId, EntryId, Transport, VaultId};
 use crate::runtime::{Rt, RtHandle};
-use crate::{AppWindow, PairingState, PairingVault};
+use crate::{AppWindow, ConnectedAppRow, PairingState, PairingVault, SettingsState};
 
 /// The app's [`ConnectUi`]. It holds weak references only: the window and the controller live in
 /// `main`.
@@ -82,9 +83,11 @@ impl ConnectUi for BridgeConnectUi {
 }
 
 /// The callbacks of the pairing dialog: a click on a vault's check box (its key, the vault id
-/// in hex; one that does not parse does nothing), "Allow", and "Don't Allow" (also Escape). Each
-/// calls its controller method, then renders. Generic over the transport, so the snapshot
-/// harness installs these same handlers on its controller.
+/// in hex; one that does not parse does nothing), "Allow", and "Don't Allow" (also Escape). And
+/// those of Settings › Connected apps: a click on a vault's check box of a browser (the browser's
+/// id and the vault's id, in hex) and "Remove…" (the browser's id); ids that do not parse do
+/// nothing. Each calls its controller method, then renders. Generic over the transport, so the
+/// snapshot harness installs these same handlers on its controller.
 pub fn install_connect_callbacks<T: Transport + 'static>(
     app: &AppWindow,
     ctl: &Arc<Mutex<AppController<T>>>,
@@ -108,10 +111,30 @@ pub fn install_connect_callbacks<T: Transport + 'static>(
         let link = link.clone();
         move || link.call(|ctl, _| AppController::guard(ctl).answer_pairing(true))
     });
-    state.on_deny(move || link.call(|ctl, _| AppController::guard(ctl).answer_pairing(false)));
+    state.on_deny({
+        let link = link.clone();
+        move || link.call(|ctl, _| AppController::guard(ctl).answer_pairing(false))
+    });
+
+    let settings = app.global::<SettingsState>();
+    settings.on_toggle_app_vault({
+        let link = link.clone();
+        move |client, vault| {
+            if let (Some(client), Ok(vault)) =
+                (ClientId::from_hex(&client), VaultId::from_hex(&vault))
+            {
+                link.call(|ctl, rt| AppController::toggle_client_vault(ctl, rt, client, vault));
+            }
+        }
+    });
+    settings.on_remove_app(move |client| {
+        if let Some(client) = ClientId::from_hex(&client) {
+            link.call(|ctl, _| AppController::guard(ctl).remove_client_prompt(client));
+        }
+    });
 }
 
-/// The pairing dialog; `None` closes it. The vault rows change in place ([`update_vaults`]).
+/// The pairing dialog; `None` closes it. The vault rows change in place ([`update_in_place`]).
 /// Public for the snapshot tests.
 pub fn render_pairing(app: &AppWindow, vm: Option<&PairingVm>) {
     let state = app.global::<PairingState>();
@@ -128,30 +151,45 @@ pub fn render_pairing(app: &AppWindow, vm: Option<&PairingVm>) {
             })
             .collect()
     });
-    update_vaults(&state, vaults);
+    // With the same vaults in the same order (a tick, a new dialog in place of the open one), the
+    // rows change in place.
+    if let Some(rows) = update_in_place(&state.get_vaults(), vaults, |v| v.key.clone()) {
+        state.set_vaults(rows);
+    }
 }
 
-/// Makes the vault rows show `vaults`. With the same vaults in the same order (a tick, a new
-/// dialog in place of the open one), only the rows that changed are set, in the same model: Slint
-/// keeps each row, so a check box that has the keyboard keeps it after Space (R126, R131), and
-/// its `checked` follows the new row (`controlled`: its binding stays). Another vault list is a
-/// new model; an unchanged one is not set.
-fn update_vaults(state: &PairingState<'_>, vaults: Vec<PairingVault>) {
-    let current = state.get_vaults();
-    let same_keys = current.row_count() == vaults.len()
-        && vaults
-            .iter()
-            .enumerate()
-            .all(|(i, v)| current.row_data(i).is_some_and(|row| row.key == v.key));
-    if same_keys && let Some(model) = current.as_any().downcast_ref::<VecModel<PairingVault>>() {
-        for (i, vault) in vaults.into_iter().enumerate() {
-            if model.row_data(i).as_ref() != Some(&vault) {
-                model.set_row_data(i, vault);
-            }
-        }
-        return;
+/// Settings › Connected apps (design §8); `None` empties it. Each browser is a head row (its
+/// label, "Remove…") and a row per vault (its check box), keyed by the ids: with the same
+/// browsers and vaults (a tick, a read), the rows change in place ([`update_in_place`]), so a
+/// check box that has the keyboard keeps it after Space.
+pub(super) fn render_connected_apps(app: &AppWindow, vm: Option<&ConnectedAppsVm>) {
+    let state = app.global::<SettingsState>();
+    state.set_apps_message(vm.map_or("", |v| v.message.as_str()).into());
+    let mut rows = Vec::new();
+    for client in vm.iter().flat_map(|v| &v.rows) {
+        let key: SharedString = client.id.to_hex().into();
+        rows.push(ConnectedAppRow {
+            client: key.clone(),
+            vault: SharedString::new(),
+            text: client.label.as_str().into(),
+            ticked: false,
+            heading: true,
+        });
+        rows.extend(
+            client
+                .vaults
+                .iter()
+                .map(|(id, name, ticked)| ConnectedAppRow {
+                    client: key.clone(),
+                    vault: id.to_hex().into(),
+                    text: name.as_str().into(),
+                    ticked: *ticked,
+                    heading: false,
+                }),
+        );
     }
-    if let Some(rows) = changed(&current, vaults) {
-        state.set_vaults(rows);
+    let key = |row: &ConnectedAppRow| (row.client.clone(), row.vault.clone());
+    if let Some(rows) = update_in_place(&state.get_apps(), rows, key) {
+        state.set_apps(rows);
     }
 }

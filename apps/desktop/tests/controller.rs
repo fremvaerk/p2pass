@@ -31,21 +31,23 @@ use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::bridge;
 use p2pass_desktop::connect::{PairingId, PairingReply};
 use p2pass_desktop::controller::{
-    AppController, Banner, BannerAction, CardForm, CloseAction, ConfirmAction, ConfirmVm, DetailVm,
-    DeviceRowVm, EditForm, EntryDetail, EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget,
-    FolderChoice, FolderSheet, FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions,
-    IdentityForm, InviteSheet, InviteState, JoinEnd, JoinStage, KindForm,
-    LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget,
-    NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PairingVm, PasskeyForm, PasswordState, RowKey,
-    ScanCamera, ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet,
-    SidebarRow, SlowTimerProbe, SshKeyForm, SyncDetailsVm, SyncDeviceRowVm, Timing, TrayLockItem,
-    VaultMembers, VaultStatusVm, VaultView, join_text, should_lock, sync_time_text,
+    AppController, Banner, BannerAction, CardForm, ClientRowVm, CloseAction, ConfirmAction,
+    ConfirmVm, ConnectedAppsVm, DetailVm, DeviceRowVm, EditForm, EntryDetail, EntryRow, Epoch,
+    FieldRow, FieldValueForm, FileTarget, FolderChoice, FolderSheet, FolderSheetVm, Followup,
+    GeneralState, GeneralVm, GeneratorOptions, IdentityForm, InviteSheet, InviteState, JoinEnd,
+    JoinStage, KindForm, LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet,
+    MoveSheetVm, MoveTarget, NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PairingVm,
+    PasskeyForm, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState, SecretFieldForm,
+    SecretForm, SettingsSection, SettingsSheet, SidebarRow, SlowTimerProbe, SshKeyForm,
+    SyncDetailsVm, SyncDeviceRowVm, Timing, TrayLockItem, VaultMembers, VaultStatusVm, VaultView,
+    join_text, should_lock, sync_time_text,
 };
 use p2pass_desktop::core_api::{
-    BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
-    EntryId, EntrySummary, Error, Floor, Folder, FolderFilter, Identity, JoinRequestId, KdfParams,
-    KeyStore, Kind, LockState, Login, MemberInfo, Mode, Node, Passkey, PeerId, Sas, Secret,
-    SecretField, SecretValue, SshKey, SyncStatus, TransportError, VaultId, VaultSummary, code,
+    BiometricStatus, Card, ClientKind, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry,
+    EntryBody, EntryId, EntrySummary, Error, Floor, Folder, FolderFilter, Identity, JoinRequestId,
+    KdfParams, KeyStore, Kind, LockState, Login, MemberInfo, Mode, Node, Passkey, PeerId, Sas,
+    Secret, SecretField, SecretValue, SshKey, SyncStatus, TransportError, VaultId, VaultSummary,
+    code,
 };
 use p2pass_desktop::health_store;
 use p2pass_desktop::platform::camera::{CameraAccess, StartError};
@@ -486,6 +488,7 @@ fn fill_entry_state(c: &mut Ctl, vault: VaultId) {
             },
             ..GeneralState::default()
         },
+        apps: Default::default(),
     });
 }
 
@@ -7531,10 +7534,18 @@ fn devices_reload_only_while_open() {
         WAIT,
     );
     // Task 11: "General" first, and the sheet opens on it; the member lists load all the same.
+    // Browser extension Task 10: "Connected apps" last.
     let vm = rig.guard(a).settings_vm().expect("Settings");
     assert_eq!(
         (vm.sections, vm.section),
-        (vec!["General".to_owned(), "Devices".to_owned()], 0)
+        (
+            vec![
+                "General".to_owned(),
+                "Devices".to_owned(),
+                "Connected apps".to_owned()
+            ],
+            0
+        )
     );
     assert_eq!(
         rig.guard(a).handle_event(CoreEvent::VaultsChanged),
@@ -7919,6 +7930,7 @@ fn a_devices_read_with_no_result_says_so() {
         error: None,
         read: 5,
         general: GeneralState::default(),
+        apps: Default::default(),
     });
     assert_eq!(c.settings_vm().expect("Settings").message, "Loading…");
     assert_eq!(c.devices_read_ended(4), []);
@@ -12683,4 +12695,221 @@ fn open_entry_selects_entry() {
     assert_eq!(c.ui.page, Page::Lock);
     assert_eq!(c.ui.selected_vault, None);
     assert_eq!(c.ui.selected_entry, None);
+}
+
+// --------------------------------------- browser extension Task 10: Settings › Connected apps
+
+/// The text of Settings › Connected apps with no browser (design §8, the designer's call).
+const NO_BROWSER: &str = "No browser is connected.";
+
+/// Opens the Settings sheet of device `d` on "Connected apps" (the third section), whose read
+/// starts there.
+fn open_connected_apps(rig: &TestRig, d: usize) {
+    AppController::open_settings(rig.ctl(d), &rig.handle());
+    let followups = rig.guard(d).select_settings_section(2);
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    let vm = rig.guard(d).settings_vm().expect("Settings opens");
+    assert_eq!(vm.sections[vm.section], "Connected apps");
+    assert_eq!(vm.shown, SettingsSection::ConnectedApps);
+}
+
+/// Settings › Connected apps as the window of `c` shows it.
+fn connected_apps(c: &Ctl) -> ConnectedAppsVm {
+    c.settings_vm().expect("Settings").apps
+}
+
+/// The vaults of the browser rows of `c`: id, name, ticked.
+fn client_vaults(c: &Ctl) -> Vec<Vec<(VaultId, String, bool)>> {
+    connected_apps(c)
+        .rows
+        .into_iter()
+        .map(|row| row.vaults)
+        .collect()
+}
+
+/// Design 2026-11-19 §8, ADR 0014: one row per browser, with its cleaned label and a check box per
+/// vault of the window (sidebar order), its vaults ticked. A toggle replaces the browser's vault
+/// set in core (`clients().set_vaults`), and the row shows what core has. A vault that the window
+/// does not list and a browser that is not listed change nothing.
+#[test]
+fn connected_apps_section_lists_and_toggles() {
+    let mut rig = TestRig::new();
+    let (d, home, work) = add_with_two_vaults(&mut rig);
+    let (id, token) = rig
+        .core(d)
+        .clients()
+        .create(ClientKind::Browser, " Work laptop\u{202E}\u{0007}", &[home])
+        .expect("create client");
+    open_connected_apps(&rig, d);
+    let vaults =
+        |h: bool, w: bool| vec![(home, "Home".to_owned(), h), (work, "Work".to_owned(), w)];
+    rig.settle_on(d, |c| client_vaults(c) == [vaults(true, false)], WAIT);
+    let vm = connected_apps(&rig.guard(d));
+    assert_eq!(
+        vm.rows,
+        [ClientRowVm {
+            id,
+            label: "Work laptop".into(),
+            vaults: vaults(true, false),
+        }]
+    );
+    assert_eq!(vm.message, "");
+
+    AppController::toggle_client_vault(rig.ctl(d), &rig.handle(), id, work);
+    rig.settle_on(
+        d,
+        |c| !c.connected_apps_setting() && client_vaults(c) == [vaults(true, true)],
+        WAIT,
+    );
+    let stored = |rig: &TestRig| {
+        let client = rig
+            .core(d)
+            .clients()
+            .get(id)
+            .expect("get")
+            .expect("the browser");
+        client.vaults.into_iter().collect::<Vec<_>>()
+    };
+    let mut both = vec![home, work];
+    both.sort();
+    assert_eq!(stored(&rig), both, "core has A and B");
+
+    AppController::toggle_client_vault(rig.ctl(d), &rig.handle(), id, home);
+    rig.settle_on(
+        d,
+        |c| !c.connected_apps_setting() && client_vaults(c) == [vaults(false, true)],
+        WAIT,
+    );
+    assert_eq!(stored(&rig), [work]);
+
+    // Not a vault of the window, not a listed browser (a CLI client): nothing starts, so the
+    // next toggle runs.
+    AppController::toggle_client_vault(rig.ctl(d), &rig.handle(), id, VaultId([9; 32]));
+    let (other, _) = rig
+        .core(d)
+        .clients()
+        .create(ClientKind::Cli, "terminal", &[])
+        .expect("create client");
+    AppController::toggle_client_vault(rig.ctl(d), &rig.handle(), other, home);
+    AppController::toggle_client_vault(rig.ctl(d), &rig.handle(), id, home);
+    rig.settle_on(
+        d,
+        |c| !c.connected_apps_setting() && client_vaults(c) == [vaults(true, true)],
+        WAIT,
+    );
+    assert_eq!(stored(&rig), both);
+    let cli = rig
+        .core(d)
+        .clients()
+        .get(other)
+        .expect("get")
+        .expect("the CLI client");
+    assert!(
+        cli.vaults.is_empty(),
+        "a client that is not listed keeps its vaults"
+    );
+    assert!(rig.core(d).clients().find(&token).expect("find").is_some());
+}
+
+/// Design §8: "Remove…" asks first, with the cleaned label; Cancel keeps the browser, the confirm
+/// removes it in core (`clients().remove`) and its row goes.
+#[test]
+fn remove_client_confirms_then_removes() {
+    let mut rig = TestRig::new();
+    let (d, home, _work) = add_with_two_vaults(&mut rig);
+    let (id, token) = rig
+        .core(d)
+        .clients()
+        .create(ClientKind::Browser, "\u{2066}Work laptop\u{2069} ", &[home])
+        .expect("create client");
+    open_connected_apps(&rig, d);
+    rig.settle_on(d, |c| connected_apps(c).rows.len() == 1, WAIT);
+
+    rig.guard(d).remove_client_prompt(id);
+    let confirm = rig.guard(d).confirm_vm().expect("the confirmation");
+    assert_eq!(
+        confirm,
+        ConfirmVm {
+            title: "Remove browser".into(),
+            text: "Remove Chrome (Work laptop)? It must connect again before it can fill.".into(),
+            confirm: "Remove".into(),
+            cancel: "Cancel".into(),
+        }
+    );
+    assert!(matches!(
+        rig.guard(d).ui.modals.front(),
+        Some(Modal::Confirm { action: ConfirmAction::RemoveClient(client), .. }) if *client == id
+    ));
+    rig.guard(d).dismiss_modal();
+    assert!(rig.guard(d).ui.modals.is_empty());
+    assert!(
+        rig.core(d).clients().find(&token).expect("find").is_some(),
+        "Cancel keeps it"
+    );
+
+    rig.guard(d).remove_client_prompt(id);
+    AppController::confirm_modal(rig.ctl(d), &rig.handle());
+    rig.settle_on(
+        d,
+        |c| {
+            let vm = connected_apps(c);
+            vm.rows.is_empty() && vm.message == NO_BROWSER
+        },
+        WAIT,
+    );
+    assert!(rig.core(d).clients().find(&token).expect("find").is_none());
+    assert!(rig.guard(d).ui.settings.is_some(), "the sheet stays");
+
+    // A browser that is not listed asks nothing.
+    rig.guard(d).remove_client_prompt(id);
+    assert!(rig.guard(d).ui.modals.is_empty());
+}
+
+/// Design §8: a `ClientsChanged` while the section shows reads the browsers again (here: a
+/// pairing's `create` through core). A CLI client is not a browser: no row. On another section,
+/// or with the sheet closed, the event reads nothing.
+#[test]
+fn clients_changed_refreshes_open_section() {
+    let mut rig = TestRig::new();
+    let (d, home, work) = add_with_two_vaults(&mut rig);
+    open_connected_apps(&rig, d);
+    rig.settle_on(d, |c| connected_apps(c).message == NO_BROWSER, WAIT);
+    assert_eq!(
+        rig.guard(d).handle_event(CoreEvent::ClientsChanged),
+        [Followup::ConnectedApps]
+    );
+    rig.core(d)
+        .clients()
+        .create(ClientKind::Cli, "terminal", &[home])
+        .expect("create client");
+    let (id, _) = rig
+        .core(d)
+        .clients()
+        .create(ClientKind::Browser, "Chrome", &[work])
+        .expect("create client");
+    let row = ClientRowVm {
+        id,
+        label: "Chrome".into(),
+        vaults: vec![(home, "Home".into(), false), (work, "Work".into(), true)],
+    };
+    rig.settle_on(d, |c| connected_apps(c).rows == [row.clone()], WAIT);
+    assert_eq!(connected_apps(&rig.guard(d)).message, "");
+
+    let _ = rig.guard(d).select_settings_section(0);
+    assert_eq!(rig.guard(d).handle_event(CoreEvent::ClientsChanged), []);
+    rig.guard(d).close_settings();
+    assert_eq!(rig.guard(d).handle_event(CoreEvent::ClientsChanged), []);
+}
+
+/// Design §8 (the designer's call): with no browser, the section shows one line, "No browser is
+/// connected.", and not before its read has ended.
+#[test]
+fn empty_section_text() {
+    let mut rig = TestRig::new();
+    let (d, _home, _work) = add_with_two_vaults(&mut rig);
+    open_connected_apps(&rig, d);
+    let vm = connected_apps(&rig.guard(d));
+    assert_eq!((vm.rows, vm.message.as_str()), (Vec::new(), "Loading…"));
+    rig.settle_on(d, |c| connected_apps(c).message == NO_BROWSER, WAIT);
+    assert!(connected_apps(&rig.guard(d)).rows.is_empty());
 }

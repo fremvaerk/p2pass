@@ -390,11 +390,12 @@ fn install_pairing_callbacks(app: &AppWindow, link: &Link) {
     // Task 11: the section list, the auto-lock picker (the minutes in the choice's key; a key that
     // does not parse does nothing) and "Change password" (the three fields' texts go into
     // `Zeroizing<String>`s at once).
+    // Connected apps reads its browsers when it opens (`connect.rs` has its callbacks).
     settings.on_select_section({
         let link = link.clone();
         move |index| {
             if let Ok(index) = usize::try_from(index) {
-                link.call(|ctl, _| AppController::guard(ctl).select_settings_section(index));
+                link.change(|c| c.select_settings_section(index));
             }
         }
     });
@@ -1281,7 +1282,10 @@ pub fn render_settings(app: &AppWindow, vm: Option<&SettingsVm>) {
     state.set_open(vm.is_some());
     state.set_general_shown(vm.is_some_and(|v| v.shown == SettingsSection::General));
     state.set_devices_shown(vm.is_some_and(|v| v.shown == SettingsSection::Devices));
+    state.set_apps_shown(vm.is_some_and(|v| v.shown == SettingsSection::ConnectedApps));
     render_general(app, vm.map(|v| &v.general));
+    // Browser extension design 2026-11-19 §8 (`connect.rs`).
+    connect::render_connected_apps(app, vm.map(|v| &v.apps));
     let sections = vm.map_or_else(Vec::new, |v| {
         v.sections
             .iter()
@@ -1939,6 +1943,33 @@ fn changed<T: Clone + PartialEq + 'static>(
             .enumerate()
             .all(|(i, item)| current.row_data(i).as_ref() == Some(item));
     (!same).then(|| ModelRc::from(Rc::new(VecModel::from(items))))
+}
+
+/// Makes `current` show `items`, the rows of a list with a key each (`key`). With the same keys in
+/// the same order, only the rows that changed are set, in the same `VecModel`: Slint keeps each
+/// row, so a check box that has the keyboard keeps it after Space (R126, R131), and its `checked`
+/// follows the new row (`controlled`: its binding stays). Then, and for an unchanged list, `None`;
+/// else a new model to set (`changed`).
+fn update_in_place<T: Clone + PartialEq + 'static, K: PartialEq>(
+    current: &ModelRc<T>,
+    items: Vec<T>,
+    key: impl Fn(&T) -> K,
+) -> Option<ModelRc<T>> {
+    let same_keys = current.row_count() == items.len()
+        && items.iter().enumerate().all(|(i, item)| {
+            current
+                .row_data(i)
+                .is_some_and(|row| key(&row) == key(item))
+        });
+    if same_keys && let Some(model) = current.as_any().downcast_ref::<VecModel<T>>() {
+        for (i, item) in items.into_iter().enumerate() {
+            if model.row_data(i).as_ref() != Some(&item) {
+                model.set_row_data(i, item);
+            }
+        }
+        return None;
+    }
+    changed(current, items)
 }
 
 /// The length of an entry row's key: 64 + 1 + 32 characters.

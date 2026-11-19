@@ -45,8 +45,8 @@ use zeroize::Zeroizing;
 
 use crate::connect::{PairingId, PairingReply};
 use crate::core_api::{
-    BiometricStatus, CoreEvent, Diagnostics, EntryId, EntrySummary, FolderFilter, JoinRequestId,
-    Kind, LockState, Node, Sas, Transport, VaultId,
+    BiometricStatus, ClientId, CoreEvent, Diagnostics, EntryId, EntrySummary, FolderFilter,
+    JoinRequestId, Kind, LockState, Node, Sas, Transport, VaultId,
 };
 use crate::platform::clipboard::Clipboard;
 use crate::runtime::RtHandle;
@@ -67,7 +67,7 @@ mod sync_details;
 mod vaults;
 mod window;
 
-pub use connected::PairingVm;
+pub use connected::{ClientRowVm, ConnectedAppsState, ConnectedAppsVm, PairingVm};
 pub use detail::{DetailVm, EntryDetail, FieldRow, TotpVm};
 pub use devices::{DeviceRowVm, VaultMembers};
 pub use entries::{ConfirmVm, EntryStats};
@@ -289,6 +289,9 @@ pub struct AppController<T: Transport> {
     /// Design 2026-11-19 §7.1: the answer of the open `Modal::Pairing` (`connected.rs`). It goes
     /// with its modal: a drop without an answer is Don't Allow for the server.
     pairing: Option<(PairingId, PairingReply)>,
+    /// Design 2026-11-19 §8: the read counter and the running change of Settings › Connected apps
+    /// (`connected.rs`). Not session state.
+    connected_apps: connected::AppsTrack,
     pub ui: UiState,
 }
 
@@ -346,6 +349,9 @@ pub enum Followup {
     /// Sync details design §5: a read of the open "Sync details" sheet
     /// (`refresh_sync_details`), on the blocking pool.
     SyncDetails,
+    /// Design 2026-11-19 §8: a read of the browsers of Settings › Connected apps
+    /// (`clients().list()`), while the section shows.
+    ConnectedApps,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -652,6 +658,8 @@ pub enum ConfirmAction {
     /// Task 12 (R4, R145): the offer to unlock with Touch ID, after the setup or after a change of
     /// the master password.
     EnrollTouchId,
+    /// Design 2026-11-19 §8: "Remove…" of a browser in Settings › Connected apps.
+    RemoveClient(ClientId),
 }
 
 /// What reached the UI thread from the event pump.
@@ -762,6 +770,7 @@ impl<T: Transport> AppController<T> {
             sync_times: sync_details::SyncTimes::default(),
             sync_sheet: sync_details::SheetTrack::default(),
             pairing: None,
+            connected_apps: connected::AppsTrack::default(),
             ui: UiState::new(page),
         }
     }
@@ -783,8 +792,8 @@ impl<T: Transport> AppController<T> {
     pub fn handle_event(&mut self, ev: CoreEvent) -> Vec<Followup> {
         let main = self.ui.page == Page::Main;
         match ev {
-            // Task 10 refreshes the Settings list of connected apps here.
-            CoreEvent::ClientsChanged => Vec::new(),
+            // Design 2026-11-19 §8: Settings › Connected apps reads again while it shows.
+            CoreEvent::ClientsChanged => self.on_clients_changed(),
             CoreEvent::Locked => {
                 // Selection, query, revealed value, edit form, list models, every modal (core
                 // closes its join dialogs on lock and burns every invite), busy and any unlock
@@ -1205,6 +1214,7 @@ impl<T: Transport> AppController<T> {
                 Followup::TouchIdStatus => Self::read_touch_id(this, rt),
                 Followup::TouchIdUnlock => Self::unlock_touch_id(this, rt),
                 Followup::SyncDetails => Self::refresh_sync_details(this, rt),
+                Followup::ConnectedApps => Self::load_connected_apps(this, rt),
                 Followup::Attention => {
                     let hook = Self::guard(this).on_attention.clone();
                     if let Some(hook) = hook {

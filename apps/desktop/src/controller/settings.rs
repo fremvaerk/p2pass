@@ -1,8 +1,10 @@
 //! The Settings sheet (Task 9 R94, Task 11), its "General" section, and the auto-lock (spec §7).
 //!
 //! The sheet has a list of sections: "General" (first; the gear button and the menu's
-//! "Settings…" open the sheet on it) and "Devices" (`devices.rs`). It opens only on the main
-//! window with no other sheet and no dialog open (R123), and a new session empties it (R50).
+//! "Settings…" open the sheet on it), "Devices" (`devices.rs`) and "Connected apps"
+//! (`connected.rs`, browser extension design 2026-11-19 §8: its read starts when it opens). It
+//! opens only on the main window with no other sheet and no dialog open (R123), and a new session
+//! empties it (R50).
 //!
 //! Auto-lock (R121). The auto-lock minutes are a cache of the device setting (not session state:
 //! a lock or a new session does not touch it). Only two writers (fix round 4), so a wrong value
@@ -82,6 +84,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use zeroize::Zeroizing;
 
+use super::connected::{ConnectedAppsState, ConnectedAppsVm};
 use super::devices::{DeviceRowVm, VaultMembers};
 use super::lock::{REENROL_OFFER, SETUP_EMPTY, SETUP_MISMATCH, WRONG_PASSWORD, stamped_status};
 use super::{AppController, Followup, IDLE_CHECK, Page};
@@ -95,6 +98,7 @@ const AUTO_LOCK_CHOICES: [u32; 5] = [1, 5, 15, 30, 60];
 
 const GENERAL: &str = "General";
 const DEVICES: &str = "Devices";
+const CONNECTED_APPS: &str = "Connected apps";
 const NEVER: &str = "Never";
 const SAVE_FAILED: &str = "Could not save the setting. Try again.";
 const CHANGE_FAILED: &str = "Could not change the master password. Try again.";
@@ -113,15 +117,22 @@ pub fn should_lock(idle_secs: u64, minutes: u32) -> bool {
 pub enum SettingsSection {
     General,
     Devices,
+    /// Browser extension design 2026-11-19 §8 (`connected.rs`).
+    ConnectedApps,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 2] = [SettingsSection::General, SettingsSection::Devices];
+    const ALL: [SettingsSection; 3] = [
+        SettingsSection::General,
+        SettingsSection::Devices,
+        SettingsSection::ConnectedApps,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             SettingsSection::General => GENERAL,
             SettingsSection::Devices => DEVICES,
+            SettingsSection::ConnectedApps => CONNECTED_APPS,
         }
     }
 }
@@ -138,6 +149,8 @@ pub struct SettingsSheet {
     pub read: u64,
     /// General (Task 11).
     pub general: GeneralState,
+    /// Connected apps (`connected.rs`).
+    pub apps: ConnectedAppsState,
 }
 
 /// The state of Settings → General. It holds no password.
@@ -242,6 +255,8 @@ pub struct SettingsVm {
     /// Devices: while loading, with no vault, or after a failed read; else empty.
     pub message: String,
     pub general: GeneralVm,
+    /// Connected apps.
+    pub apps: ConnectedAppsVm,
 }
 
 /// The stored auto-lock minutes, or 15 (the core default) with a stderr line when they do not read
@@ -310,6 +325,7 @@ impl<T: Transport> AppController<T> {
                 error: None,
                 read: 0,
                 general: GeneralState::default(),
+                apps: ConnectedAppsState::default(),
             });
         }
         Self::load_devices(this, rt);
@@ -347,12 +363,20 @@ impl<T: Transport> AppController<T> {
     }
 
     /// A click (or Return) on a section of the list: `index` into `SettingsVm::sections`.
-    pub fn select_settings_section(&mut self, index: usize) {
-        if let (Some(sheet), Some(section)) =
+    /// Connected apps reads its browsers when it opens (`Followup::ConnectedApps`), without the
+    /// failure text of an earlier visit.
+    pub fn select_settings_section(&mut self, index: usize) -> Vec<Followup> {
+        let (Some(sheet), Some(section)) =
             (self.ui.settings.as_mut(), SettingsSection::ALL.get(index))
-        {
-            sheet.section = *section;
+        else {
+            return Vec::new();
+        };
+        sheet.section = *section;
+        if *section != SettingsSection::ConnectedApps {
+            return Vec::new();
         }
+        sheet.apps.change_failed = false;
+        vec![Followup::ConnectedApps]
     }
 
     /// The Settings sheet as the window shows it.
@@ -373,6 +397,7 @@ impl<T: Transport> AppController<T> {
             rows,
             message: message.into(),
             general: self.general_vm(&sheet.general),
+            apps: self.connected_apps_vm(&sheet.apps),
         })
     }
 

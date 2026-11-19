@@ -316,7 +316,7 @@ fn names_vault(action: &ConfirmAction, vault: VaultId) -> bool {
         | ConfirmAction::DeleteFolder { vault: v, .. }
         | ConfirmAction::LeaveVault(v) => v == vault,
         ConfirmAction::MoveToVault { from, to, .. } => from == vault || to == vault,
-        // Task 12: the Touch ID offer names no vault.
-        ConfirmAction::EnrollTouchId => false,
+        // Task 12: the Touch ID offer names no vault, nor does the remove of a browser.
+        ConfirmAction::EnrollTouchId | ConfirmAction::RemoveClient(_) => false,
     }
 }

@@ -3,8 +3,9 @@
 // `SettingsVm` into `SettingsState` (`bridge::render_settings`), and no `changed` handler here
 // calls back into Rust (Task 3 m7).
 //
-// A list of sections on the left ("General", then "Devices"; R94), the shown section on the
-// right. The gear button and the menu's "Settings…" (⌘,) open the sheet on General.
+// A list of sections on the left ("General", then "Devices"; R94; then "Connected apps"), the
+// shown section on the right. The gear button and the menu's "Settings…" (⌘,) open the sheet on
+// General.
 //
 // General: first the switch "Keep running in the menu bar when the window closes" (a device
 // setting, `controller/window.rs`: it shows the value the controller has; a click asks for the
@@ -22,12 +23,20 @@
 //
 // Devices: per vault, in sidebar order, its name, then its member devices; this Mac has the label
 // "This Mac". Names come from other devices: plain text that elides. Read only.
+//
+// Connected apps (browser extension design 2026-11-19 §8, ADR 0014): per browser its label (the
+// browser's own text, which the controller cleaned: plain text that elides) with "Remove…", then
+// a check box per vault of the window in sidebar order. Each check box shows what core has
+// (`controlled`): a click asks for the other value, and the box does not flip by itself. The
+// bridge changes the rows in place, so a box that has the keyboard keeps it after Space. With no
+// browser, one line ("No browser is connected.").
 
 import { Theme, TypeScale } from "theme.slint";
 import { FrontDialog } from "join_confirm.slint";
 import { PrimaryButton } from "widgets/buttons.slint";
 import { Icon, Icons } from "widgets/icons.slint";
 import { ChoiceItem, ChoiceList, MenuCard } from "widgets/choice_list.slint";
+import { Checkbox } from "widgets/checkbox.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { PasswordField } from "widgets/password_field.slint";
 import { Sheet } from "widgets/sheet.slint";
@@ -40,6 +49,18 @@ export struct SettingsRow {
     heading: bool,
 }
 
+// One row of Settings › Connected apps (`bridge::render_connected_apps`): a browser's head (its
+// label in `text`, with "Remove…"), or a vault of that browser (its name in `text`, `ticked`: the
+// browser may use it). `client` is the browser's id and `vault` the vault's id, in hex (empty on a
+// head).
+export struct ConnectedAppRow {
+    client: string,
+    vault: string,
+    text: string,
+    ticked: bool,
+    heading: bool,
+}
+
 export global SettingsState {
     in property <bool> open;
     in property <[ChoiceItem]> sections;
@@ -47,11 +68,17 @@ export global SettingsState {
     in property <int> section;
     in property <bool> general-shown;
     in property <bool> devices-shown;
+    in property <bool> apps-shown;
 
     // Devices.
     in property <[SettingsRow]> rows;
     // While loading, with no vault, or after a failed read; else empty.
     in property <string> message;
+
+    // Connected apps: the heads and vaults of the browsers, and the line while loading, with no
+    // browser ("No browser is connected.") or after a failure; else empty.
+    in property <[ConnectedAppRow]> apps;
+    in property <string> apps-message;
 
     // General: the auto-lock picker. Each choice: `key` the minutes ("0" is Never), `label` what
     // shows. `auto-lock-index`: the stored value among them; -1 before the first read.
@@ -95,6 +122,10 @@ export global SettingsState {
     callback set-touch-id(bool);
     // The value the "Keep running in the menu bar…" switch asks for.
     callback set-keep-running(bool);
+    // Connected apps: a click (or Space, Return) on the check box of the vault `vault` in the
+    // rows of the browser `client` (both ids in hex), and "Remove…" of the browser `client`.
+    callback toggle-app-vault(string, string);
+    callback remove-app(string);
 }
 
 // Task 13 (spec 7.6): the head of a part of a section, drawn in upper case (12/600, tracked).
@@ -530,6 +561,56 @@ component DevicesSection inherits VerticalLayout {
     }
 }
 
+// Settings › Connected apps: one card; each browser's label is a head with its "Remove…", then
+// its vaults' check boxes.
+component ConnectedAppsSection inherits VerticalLayout {
+    spacing: 14px;
+
+    if SettingsState.apps-message != "": Text {
+        text: SettingsState.apps-message;
+        color: Theme.secondary;
+        font-size: TypeScale.body;
+        wrap: word-wrap;
+    }
+
+    if SettingsState.apps.length > 0: Card {
+        gap: 8px;
+
+        for row[i] in SettingsState.apps: HorizontalLayout {
+            padding-top: row.heading && i > 0 ? 14px : 0px;
+            spacing: 10px;
+
+            // The browser's label: up to 64 bytes of its own text, so drawn in a clipping box.
+            if row.heading: ClippedText {
+                horizontal-stretch: 1;
+                min-width: 24px;
+                text: row.text;
+                text-color: Theme.text;
+                font-size: TypeScale.body;
+                font-weight: 600;
+            }
+
+            if row.heading: PrimaryButton {
+                text: "Remove…";
+                secondary: true;
+                clicked => {
+                    SettingsState.remove-app(row.client);
+                }
+            }
+
+            if !row.heading: Checkbox {
+                horizontal-stretch: 1;
+                text: row.text;
+                checked: row.ticked;
+                controlled: true;
+                toggled => {
+                    SettingsState.toggle-app-vault(row.client, row.vault);
+                }
+            }
+        }
+    }
+}
+
 export component SettingsSheet inherits Sheet {
     title: "Settings";
     // Task 13: the 200 px navigation, a 28 px gap and the content (spec 7.6).
@@ -562,7 +643,7 @@ export component SettingsSheet inherits Sheet {
 
                 ChoiceList {
                     items: SettingsState.sections;
-                    icons: [Icons.general, Icons.devices];
+                    icons: [Icons.general, Icons.devices, Icons.connected-apps];
                     radio: true;
                     checked: SettingsState.section;
                     row-height: 34px;
@@ -595,6 +676,8 @@ export component SettingsSheet inherits Sheet {
             if SettingsState.general-shown: GeneralSection { }
 
             if SettingsState.devices-shown: DevicesSection { }
+
+            if SettingsState.apps-shown: ConnectedAppsSection { }
         }
     }
 }
