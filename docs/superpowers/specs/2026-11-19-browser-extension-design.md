@@ -1,7 +1,8 @@
 # p2pass browser extension, phase 2a (pairing, popup autofill, save-on-submit, popup search) — design
 
-Date: 2026-11-19 · Status: draft, revised after a Claude builder check and a Codex review ("not
-ready", §15) and with the user's answers of 2026-11-19 (§13); waits for the user's approval ·
+Date: 2026-11-19 · Status: draft, revised after a Claude builder check, a Codex review and a Codex
+re-review (both "not ready", §15) and with the user's answers of 2026-11-19 (§13); waits for the
+user's approval ·
 Builds on: the p2pass design (`docs/superpowers/specs/2026-08-23-p2pass-design.md` §9, the "spec"),
 ADR 0013 (thin client over Native Messaging, origin binding) and ADR 0014 (pair once, vault ACL per
 browser).
@@ -176,10 +177,11 @@ created if it is missing.
 - **Pushes.** On a core lock event it sends `Locked` to every connection, on unlock `Unlocked`. When
   a client's vault set changes (Settings, a vault left), it sends `AclChanged` to that client's
   connections. When a client is removed, it sends `Unpaired` to its connections and closes them.
-- **Answers check again.** Just before it sends an answer that holds entry data (`Matches`,
-  `Credential`, `SearchResults`, `LoginCheck`), the server checks again that the token is valid,
+- **Answers check again.** Just before it sends an answer that holds vault or entry data (`Status`,
+  `Matches`, `Credential`, `SearchResults`, `LoginCheck`), the server checks again that the token is valid,
   that each vault is still in the client's set and that the core is unlocked. If not, it sends
-  `Unpaired`, `NotFound` or `Locked` instead. A push and an answer on one connection go out in the
+  `Unpaired`, `NotFound` or `Locked` instead (for `Status`: `Unpaired`, or the locked answer with
+  no vaults). A push and an answer on one connection go out in the
   order they were made.
 - The server's logic (token, kind, ACL, lock, origin match, the message handlers) has no Slint
   dependency, so tests run it against a temp SQLite with a fake for the dialogs and the window
@@ -241,12 +243,14 @@ Requests (extension → desktop, client kind `Browser`). "Token" says whether th
 | `SaveCredential{origin, vault_id, username, password}` | yes | `Saved{entry_id}` · `NotFound` | `Locked` | Spec §9.3. |
 | `UpdatePassword{vault_id, entry_id, origin, username, password}` | yes | `Updated` · `Refused` · `NotFound` · `Changed` | `Locked` | New, §7.4, the password patch of §4.3. |
 | `OpenEntry{vault_id, entry_id}` | yes | `Done` · `NotFound` | `Locked` | New, §8. |
-| `ShowApp` | yes | `Done` | `Done` | New, §8. Works while locked (it shows the lock screen). |
+| `ShowApp{token}` | optional | `Done` | `Done` | New, §8. Works while locked (it shows the lock screen) and without a token, so that a browser that is not paired yet can bring a locked app to the front (§7.1). It gives nothing: every local process can bring an app to the front through LaunchServices. A token that is sent and unknown still gets `Unpaired`. |
 | `Cancel{target_request_id}` | no | none | — | Spec §9.3. Connection-local: it can cancel only a request of its own connection; an unknown or finished target is ignored. |
 
 An item of `Matches`, `SearchResults` and `LoginCheck` is `{vault_id, vault_name, entry_id, title,
-username, secure}`, where `secure` is false for an entry that matched through an `http:` URL (§6.2);
-never a password or a URL list. A request with a token can also get `Unpaired` (unknown or removed
+username}`, never a password or a URL list. Items of `Matches` and `LoginCheck`, which belong to one
+origin, also have `secure`: false when that origin is `http:` (§6.2). `SearchResults` has no origin
+and no `secure`; for a search result that is also in the site's matches, the popup takes `secure`
+from the `Matches` item. A request with a token can also get `Unpaired` (unknown or removed
 token). Any request can get `ProtocolError`, and then the connection closes. A request for a vault
 outside the token's vault set gets `NotFound`, the same answer as an entry that does not exist (no
 leak of other vaults).
@@ -332,8 +336,8 @@ Spec §9.2, made exact (designer's calls where the spec is silent):
   private section included (so `alice.github.io` does not match `bob.github.io`). An IP address or
   a single-label host (`localhost`, `router`) matches only itself.
 - An entry matches if any of its URLs matches. Only non-deleted Login entries in the client's vaults
-  take part. An entry that matches only through `http:` URLs is marked `secure: false`; the popup
-  shows "Not secure (http)" on it (designer's call).
+  take part. Because the schemes must be equal, every match for an `http:` origin is marked
+  `secure: false`; the popup shows "Not secure (http)" on it (designer's call).
 - The public suffix list comes compiled in (a pinned crate), updated with the dependency updates.
 
 ## 7. Flows
@@ -343,7 +347,8 @@ Spec §9.2, made exact (designer's calls where the spec is silent):
 1. The extension has no token. The popup shows "Connect this browser to p2pass", a name field
    (default "Chrome", designer's call: Chrome has no API for the profile name) and "Connect".
 2. The background sends `Pair{kind: "Browser", label}`. If the desktop is locked, the answer is
-   `Locked`, and the popup shows the locked state (§7.5).
+   `Locked`, and the popup shows the locked state (§7.5). Its "Unlock p2pass" button sends
+   `ShowApp` without a token (§5).
 3. The desktop shows the pairing dialog (§8). Allow → it creates the client with the ticked vaults
    and answers `Paired{client_id, token}`; the extension stores both in `chrome.storage.local`,
    whose access level it set to trusted contexts first (§9). Don't Allow, a closed connection or
@@ -387,25 +392,35 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
    save per tab (the latest wins): `{id, origin and document from the sender, username, password,
    current_password, time}`, in `chrome.storage.session` (memory only, not readable by content
    scripts, kept over a service worker restart; the builder verifies both points). It waits for a
-   **success sign** for up to 10 s (designer's call): the frame that captured reports that it has
-   no visible password field any more (`PageState`), or the tab's top frame has a new document
-   whose content script reports no visible password field. A failed login that shows the form
-   again gives no sign, and the pending save is dropped. A pending save is also dropped after 10
-   minutes (designer's call), when the tab closes, after Save, Update or Not now, when the desktop
-   sends `Locked`, and when the native port closes (the app quit).
+   **success sign** (designer's calls for the times): within 15 s after the capture, one of these
+   two must be true, and stay true for 3 s without a break (the settle time):
+   - the frame that captured has no visible password field (its `PageState` reports), or
+   - the tab's top frame has a new document, and every content script of that tab that reports
+     (`PageState`) has no visible password field.
+   A visible password field in the capture's origin during the settle time cancels the sign. Thus a
+   page that hides its form while it waits for the server, then shows it again with an error, gives
+   no sign, and a failed login that shows the form again gives no sign. With no sign, the pending
+   save is dropped. A remaining risk: a site that answers a failed login with a page that has no
+   password field gives a sign. The user still decides with "Update", and the previous password
+   (G7) is the way back. A pending save is also dropped after 10 minutes (designer's call), when
+   the tab closes, after Save, Update or Not now, when the desktop sends `Locked`, and when the
+   native port closes (the app quit).
 3. **Check.** After the success sign: if the port is open and the desktop unlocked, the background
    sends `CheckLogin`. If the port is not open, the background does not open it for a capture
    (designer's call: a login in Chrome does not start p2pass); the check waits until the popup opens
    the port. If the desktop is locked, the check waits for `Unlocked`. The desktop compares against
    the candidates, the matching Logins of §6.2, with usernames equal only when they are exactly
-   equal (Codex finding 9):
-   - `Known`: a candidate has the same password, and the captured username is empty or equals the
-     candidate's username. The background drops the pending save. No badge.
-   - `Changed`: not `Known`, and the list below is not empty: with a captured username, the
-     candidates with that username; with an empty username and a `current_password`, the
-     candidates whose password equals `current_password` (a change-password page without a username
-     field).
-   - `New`: everything else.
+   equal (Codex finding 9). The desktop first selects the account set, then decides inside it
+   (re-review finding 2):
+   - With a captured username: the set is the candidates with that username. `Known` if one of them
+     has the captured password; else `Changed` with the set if the set is not empty; else `New`.
+   - With an empty username and a `current_password` (a change-password page without a username
+     field): the set is the candidates whose password equals `current_password`. `Changed` with the
+     set if it is not empty (another account that already has the new password does not stop it);
+     else `Known` if any candidate has the captured password; else `New`.
+   - With an empty username and no `current_password` (the password page of a multi-step login):
+     `Known` if any candidate has the captured password; else `New`.
+   - `Known`: the background drops the pending save. No badge.
    For `Changed`, `New`, and a capture whose check waits, the background sets a badge on the
    toolbar icon for that tab.
 4. **Prompt.** The popup on that tab shows at the top:
@@ -426,8 +441,8 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
 
 ### 7.5 Locked, not running, removed
 
-- Locked: the popup shows "p2pass is locked" and "Unlock p2pass" (`ShowApp`). On `Unlocked`, an
-  open popup refreshes.
+- Locked: the popup shows "p2pass is locked" and "Unlock p2pass" (`ShowApp`, with the token if the
+  browser has one). On `Unlocked`, an open popup refreshes.
 - Not running: when the popup opens the port, the native host starts the app (§4.1). If the port
   closes with no frame, the popup shows "p2pass is not running. Start p2pass, then open this popup
   again."
@@ -496,8 +511,10 @@ section and the previous-password row in light and dark.
   connection closes its dialog, and a late Allow adds no client; the pushes; an answer whose vault
   left the ACL, or whose core locked, while the request ran gives `NotFound` or `Locked`; every
   `CheckLogin` case of §7.4 step 3 (exact and case-different usernames, empty username with and
-  without `current_password`); `SaveCredential` writes the Login of §7.4; `UpdatePassword` refuses
-  an entry that does not match the origin or has another username.
+  without `current_password`, two accounts where one has the old and the other already has the new
+  password); `SaveCredential` writes the Login of §7.4; `UpdatePassword` refuses an entry that does
+  not match the origin or has another username; `ShowApp` without a token works and with an unknown
+  token gets `Unpaired`; `Status` after a lock during the request gives the locked answer.
 - **10.3 Native host:** verbatim forwarding both ways; a wrong origin argument exits; an oversize
   frame closes; the app start path (with a seam); the directory mode check.
 - **10.4 Extension unit tests:** form detection and the capture rules of §7.4 on fixtures; a capture
@@ -506,7 +523,9 @@ section and the previous-password row in light and dark.
   refused); the data given to the popup has no password; the epochs (an answer after `Locked`,
   `AclChanged` or a port close is dropped; an old `LoginCheck` does not change a newer pending
   save); the pending-save rules (success sign, no sign, expiry, tab close, `Locked`, port close,
-  one per tab).
+  one per tab); the success sign (the form gone for 3 s; a form hidden while it waits, then shown
+  again with an error, gives no sign; a new document with a password field gives no sign; no sign
+  within 15 s).
 - **10.5 Extension end-to-end** (Playwright, Chromium with the unpacked extension and a mock native
   host that speaks §5): fill in the top frame; fill in a cross-origin iframe reaches only that
   frame; a navigation while `GetCredential` waits drops the fill; a service worker stopped before
@@ -561,14 +580,14 @@ section and the previous-password row in light and dark.
 9. A server module without Slint, tested with a fake (§4.2).
 10. Label ≤ 64 bytes (§4.3).
 11. Passwords as hex on the wire (§5).
-12. `Pair` while locked answers `Locked`; `ShowApp` works while locked (§5).
+12. `Pair` while locked answers `Locked`; `ShowApp` works while locked and without a token (§5).
 13. URLs without a scheme are `https:`; ports; IDNA; the private suffix section; single-label hosts
     match only themselves; "Not secure (http)" (§6.2).
 14. Default label "Chrome"; 2-minute pairing timeout (§7.1).
 15. Shortcut `Command+Shift+L` (§7.2).
-16. Capture rules, one capture per frame per second, the 10 s success-sign window, the 10-minute
-    pending save, exact usernames, the `Known`/`Changed`/`New` rules, the switch from Save to Update
-    for a typed existing username, the last used vault (§7.4).
+16. Capture rules, one capture per frame per second, the success sign (15 s window, 3 s settle
+    time), the 10-minute pending save, exact usernames, the `Known`/`Changed`/`New` rules, the
+    switch from Save to Update for a typed existing username, the last used vault (§7.4).
 17. The port opens only for a popup; a login in Chrome does not start p2pass (§7.4, §7.5).
 18. No vault ticked by default in the pairing dialog (§8).
 19. The previous password: the newest older version with a different password, with its date, no
@@ -624,3 +643,16 @@ Codex review (2026-11-19, verdict "not ready"), eleven findings:
 10. The server's start order against the runtime → §4.2 (after `Rt::start`, `spawn_blocking`).
 11. Contradictions in §5 → the per-message table (token, locked answer), `Cancel` connection-local,
     the item shape of `LoginCheck`.
+
+Codex re-review (2026-11-19, verdict "not ready"): findings 1, 2 and 4–11 fixed, 3 partly fixed;
+four new findings:
+
+- Finding 3, rest: `Status` was not in the final check → §4.2 "Answers check again" includes it.
+- New 1, major: a form that is hidden for a short time counts as success → §7.4 step 2 (the 3 s
+  settle time, the cancel rule, the remaining risk).
+- New 2, major: `Known` can stop a valid update when another account already has the new password
+  → §7.4 step 3 (the account set first).
+- New 3, major: a browser that is not paired cannot send `ShowApp` while the app is locked →
+  `ShowApp` without a token (§5, §7.1).
+- New 4, minor: `secure` has no meaning in search results → only in `Matches` and `LoginCheck`
+  items (§5, §6.2).
