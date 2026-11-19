@@ -65,9 +65,9 @@ pub(super) struct Shared {
     conns: Mutex<Conns>,
     /// Counts the `ClientsChanged` checks of the push task (see [`Shared::bind`]).
     clients_seen: AtomicU64,
-    /// The hook of [`super::testing::after_core_call`].
+    /// The hooks of [`super::testing`].
     #[cfg(feature = "test-seams")]
-    after_core_call: Mutex<Option<super::testing::Hook>>,
+    pub(super) hooks: super::testing::Hooks,
 }
 
 #[derive(Default)]
@@ -119,15 +119,6 @@ impl Shared {
 
     pub(super) fn clients_seen(&self) -> u64 {
         self.clients_seen.load(Ordering::SeqCst)
-    }
-
-    /// Takes the hook of [`super::testing::after_core_call`].
-    #[cfg(feature = "test-seams")]
-    pub(super) fn take_after_core_call(&self) -> Option<super::testing::Hook> {
-        self.after_core_call
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
     }
 
     /// Makes `client`, with its vault set `vaults`, the client of `conn`. A connection keeps
@@ -209,6 +200,23 @@ struct ConnState {
     client: Option<Binding>,
     /// The connection task, which the server's drop aborts.
     task: Option<AbortHandle>,
+    /// The pushes so far that can make the data of an answer stale: `Locked`, `AclChanged`,
+    /// `Unpaired` ([`Conn::push`], [`Conn::answer_fresh`]).
+    stale_pushes: u64,
+}
+
+impl ConnState {
+    /// Removes the request of `ticket` from the open ones; false if it is not open (cancelled).
+    fn end_request(&mut self, ticket: Ticket) -> bool {
+        let open = self
+            .requests
+            .get(&ticket.request_id)
+            .is_some_and(|open| open.serial == ticket.serial);
+        if open {
+            self.requests.remove(&ticket.request_id);
+        }
+        open
+    }
 }
 
 /// One connection.
@@ -256,11 +264,24 @@ impl Conn {
         if !self.is_open() {
             return false;
         }
-        let Ok(body) = proto::encode(msg) else {
-            eprintln!("p2pass-desktop: connected apps: could not encode a message");
-            self.close_now();
+        let Some(body) = self.encode(msg) else {
             return false;
         };
+        self.queue_body(body, written)
+    }
+
+    /// The JSON of `msg`; `None` when it does not encode, and the connection closes.
+    fn encode(&self, msg: &impl Serialize) -> Option<Zeroizing<Vec<u8>>> {
+        let body = proto::encode(msg).ok();
+        if body.is_none() {
+            eprintln!("p2pass-desktop: connected apps: could not encode a message");
+            self.close_now();
+        }
+        body
+    }
+
+    /// Queues one encoded frame; a full queue closes the connection.
+    fn queue_body(&self, body: Zeroizing<Vec<u8>>, written: Option<oneshot::Sender<()>>) -> bool {
         if self
             .out
             .try_send(Outgoing::Frame { body, written })
@@ -272,8 +293,46 @@ impl Conn {
         true
     }
 
+    /// Queues `push`. A push that can make the data of an answer stale (all but `Unlocked`) is
+    /// counted and queued under the state lock, the lock of [`Conn::answer_fresh`].
     fn push(&self, push: Push) {
+        let mut state = self.state();
+        if push != Push::Unlocked {
+            state.stale_pushes += 1;
+        }
         self.queue(&push, None);
+    }
+
+    /// The count of the pushes so far that can make the data of an answer stale.
+    pub(super) fn stale_pushes(&self) -> u64 {
+        self.state().stale_pushes
+    }
+
+    /// Sends `answer`, an answer with vault data, for the open request of `ticket`, but only if
+    /// no push that can make its data stale was queued since the count `seen`, which the handler
+    /// read before the answer's final check (design §4.2). The count is compared and the answer
+    /// queued under the state lock, under which [`Conn::push`] counts and queues: so the answer
+    /// goes out before such a push, or not at all. `Err` gives the answer back after such a
+    /// push; `Ok(false)` when the request was cancelled or the connection closes.
+    pub(super) fn answer_fresh(
+        &self,
+        ticket: Ticket,
+        answer: Answer,
+        seen: u64,
+    ) -> Result<bool, Answer> {
+        debug_assert_eq!(answer.request_id(), Some(ticket.request_id));
+        if !self.is_open() {
+            return Ok(false);
+        }
+        // Encoded before the lock: a push never waits for a large answer.
+        let Some(body) = self.encode(&answer) else {
+            return Ok(false);
+        };
+        let mut state = self.state();
+        if state.stale_pushes != seen {
+            return Err(answer);
+        }
+        Ok(state.end_request(ticket) && self.queue_body(body, None))
     }
 
     /// Sends `answer` for the open request of `ticket` and ends the request. False when the
@@ -296,15 +355,7 @@ impl Conn {
     /// Removes the request of `ticket` from the open ones; false if it is not open (cancelled).
     fn end_request(&self, ticket: Ticket, answer: &Answer) -> bool {
         debug_assert_eq!(answer.request_id(), Some(ticket.request_id));
-        let mut state = self.state();
-        let open = state
-            .requests
-            .get(&ticket.request_id)
-            .is_some_and(|open| open.serial == ticket.serial);
-        if open {
-            state.requests.remove(&ticket.request_id);
-        }
-        open
+        self.state().end_request(ticket)
     }
 
     /// Opens request `request_id` for its handler.
@@ -423,12 +474,8 @@ impl Drop for ConnectServer {
 
 #[cfg(feature = "test-seams")]
 impl ConnectServer {
-    pub(super) fn set_after_core_call(&self, hook: super::testing::Hook) {
-        *self
-            .shared
-            .after_core_call
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    pub(super) fn hooks(&self) -> &super::testing::Hooks {
+        &self.shared.hooks
     }
 }
 
@@ -462,7 +509,7 @@ pub fn start(
         conns: Mutex::default(),
         clients_seen: AtomicU64::new(0),
         #[cfg(feature = "test-seams")]
-        after_core_call: Mutex::default(),
+        hooks: super::testing::Hooks::default(),
     });
     let accept = rt.spawn(accept(Arc::clone(&shared), listener));
     let pushes = rt.spawn(push_events(Arc::clone(&shared), events));
@@ -667,9 +714,7 @@ async fn handle(shared: Arc<Shared>, conn: Arc<Conn>, req: Request, ticket: Tick
     if let Request::Pair { label, .. } = req {
         return pairing::pair(shared, conn, ticket, label).await;
     }
-    if let Some(answer) = handlers::answer(&shared, &conn, req, ticket).await {
-        conn.answer(ticket, answer);
-    }
+    handlers::answer(&shared, &conn, req, ticket).await;
 }
 
 /// The client of `token`. An unknown token gets `Unpaired`, a token of kind `Cli` or of another

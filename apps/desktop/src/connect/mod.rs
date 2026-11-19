@@ -50,6 +50,7 @@ pub trait ConnectUi: Send + Sync + 'static {
 #[cfg(feature = "test-seams")]
 pub mod testing {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
     use super::ConnectServer;
@@ -71,14 +72,46 @@ pub mod testing {
         }
     }
 
-    /// The hook of [`after_core_call`].
+    /// A hook of [`after_core_call`] or [`after_final_check`].
     pub(super) type Hook = Box<dyn FnOnce(&Core) + Send>;
+
+    /// The hooks of one server; each one runs once.
+    #[derive(Default)]
+    pub(super) struct Hooks {
+        after_core_call: Mutex<Option<Hook>>,
+        after_final_check: Mutex<Option<Hook>>,
+    }
+
+    fn take(slot: &Mutex<Option<Hook>>) -> Option<Hook> {
+        slot.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn set(slot: &Mutex<Option<Hook>>, hook: Hook) {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    impl Hooks {
+        pub(super) fn take_after_core_call(&self) -> Option<Hook> {
+            take(&self.after_core_call)
+        }
+
+        pub(super) fn take_after_final_check(&self) -> Option<Hook> {
+            take(&self.after_final_check)
+        }
+    }
 
     /// Runs `hook` once, in the next handler of `server` that answers with vault data
     /// (`Status`, `Matches`, `Credential`, `SearchResults`, `LoginCheck`): on the blocking pool,
     /// after its core call and before its final check (design §4.2 "Answers check again").
     /// Only the handlers of `server` see it, so tests that run at the same time do not.
     pub fn after_core_call(server: &ConnectServer, hook: impl FnOnce(&Core) + Send + 'static) {
-        server.set_after_core_call(Box::new(hook));
+        set(&server.hooks().after_core_call, Box::new(hook));
+    }
+
+    /// Runs `hook` once, in the next handler of `server` whose answer with vault data passed its
+    /// final check: on the blocking pool, after that check and before the answer goes into the
+    /// queue. The handler waits for the hook, so a hook that waits holds the answer back.
+    pub fn after_final_check(server: &ConnectServer, hook: impl FnOnce(&Core) + Send + 'static) {
+        set(&server.hooks().after_final_check, Box::new(hook));
     }
 }

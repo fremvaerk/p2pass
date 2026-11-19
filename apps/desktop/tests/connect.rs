@@ -223,6 +223,11 @@ impl Rig {
     fn after_core_call(&self, hook: impl FnOnce(&Core) + Send + 'static) {
         connect::testing::after_core_call(self.server.as_ref().expect("started"), hook);
     }
+
+    /// `connect::testing::after_final_check` on this rig's server.
+    fn after_final_check(&self, hook: impl FnOnce(&Core) + Send + 'static) {
+        connect::testing::after_final_check(self.server.as_ref().expect("started"), hook);
+    }
 }
 
 /// A client of the socket. It keeps the frames that a wait passed over: `answer` waits for one
@@ -1530,12 +1535,31 @@ fn data_requests(token: &str, vault: VaultId, entry: EntryId) -> Vec<(&'static s
     ]
 }
 
-/// The answer of `kind` with data: `Credential`, or an answer with a non-empty item list.
+/// The answer of `kind` with data: `Credential`, `Status` with vaults, or an answer with a
+/// non-empty item list.
 fn has_data(got: &Value, kind: &str) {
     assert_eq!(got["type"], kind, "{got}");
-    if kind != "Credential" {
-        assert!(!got["items"].as_array().unwrap().is_empty(), "{got}");
+    match kind {
+        "Credential" => {}
+        "Status" => assert!(!got["vaults"].as_array().unwrap().is_empty(), "{got}"),
+        _ => assert!(!got["items"].as_array().unwrap().is_empty(), "{got}"),
     }
+}
+
+/// A hook that runs `change`, then waits until the test sends on the returned channel (at most
+/// `WAIT`).
+fn paused(
+    change: impl FnOnce(&Core) + Send + 'static,
+) -> (
+    impl FnOnce(&Core) + Send + 'static,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (resume, wait) = std::sync::mpsc::channel();
+    let hook = move |core: &Core| {
+        change(core);
+        let _ = wait.recv_timeout(WAIT);
+    };
+    (hook, resume)
 }
 
 /// Vault A leaves the client's set after the core call and before the final check: the answer
@@ -1674,4 +1698,98 @@ async fn entry_messages_while_locked_are_locked() {
         c.send(request).await;
         assert_eq!(c.answer(id).await, answer("Locked", id), "{kind}");
     }
+}
+
+/// The core locks after the final check of a data answer, and the `Locked` push goes out while
+/// the answer waits: the answer after the push has no data (design §4.2, review F1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_data_after_lock_push() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "pw", &[ORIGIN]);
+    let mut requests = data_requests(&token, rig.a, e);
+    requests.push(("Status", status(0, &token)));
+    let mut c = rig.client().await;
+    let mut id = 0;
+    for (kind, request) in requests {
+        id += 1;
+        c.send(with_id(request.clone(), id)).await;
+        has_data(&c.answer(id).await, kind);
+        let (hook, resume) = paused(Core::lock);
+        rig.after_final_check(hook);
+        id += 1;
+        c.send(with_id(request, id)).await;
+        // The push comes first: the answer waits in the hook.
+        assert_eq!(c.next().await, Some(json!({"type": "Locked"})), "{kind}");
+        resume.send(()).unwrap();
+        let expected = if kind == "Status" {
+            json!({"type": "Status", "request_id": id, "locked": true, "vaults": []})
+        } else {
+            answer("Locked", id)
+        };
+        assert_eq!(c.next().await, Some(expected), "{kind}");
+        rig.core.unlock(PASSWORD).unwrap();
+        assert_eq!(c.next().await, Some(json!({"type": "Unlocked"})));
+    }
+}
+
+/// Vault A leaves the client's set after the final check of a data answer, and the
+/// `AclChanged` push goes out while the answer waits: the answer after the push has no data of
+/// A (for `Status`: the set without A).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_data_after_acl_push() {
+    let rig = Rig::new();
+    let (client, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "pw", &[ORIGIN]);
+    let mut requests = data_requests(&token, rig.a, e);
+    requests.push(("Status", status(0, &token)));
+    let mut c = rig.client().await;
+    let mut id = 0;
+    for (kind, request) in requests {
+        id += 1;
+        c.send(with_id(request.clone(), id)).await;
+        has_data(&c.answer(id).await, kind);
+        let b = rig.b;
+        let (hook, resume) = paused(move |core| core.clients().set_vaults(client, &[b]).unwrap());
+        rig.after_final_check(hook);
+        id += 1;
+        c.send(with_id(request, id)).await;
+        assert_eq!(
+            c.next().await,
+            Some(json!({"type": "AclChanged"})),
+            "{kind}"
+        );
+        resume.send(()).unwrap();
+        let expected = if kind == "Status" {
+            json!({"type": "Status", "request_id": id, "locked": false, "vaults": []})
+        } else {
+            answer("NotFound", id)
+        };
+        assert_eq!(c.next().await, Some(expected), "{kind}");
+        rig.core.clients().set_vaults(client, &[rig.a]).unwrap();
+        assert_eq!(c.next().await, Some(json!({"type": "AclChanged"})));
+    }
+}
+
+/// A lock and an unlock after the final check: the answer is checked again after the pushes,
+/// that check passes, and the data goes out after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_after_a_new_check_passes() {
+    let rig = Rig::new();
+    let (_, token) = rig.browser(&[rig.a]);
+    let e = rig.save(rig.a, "Site", "alice", "pw", &[ORIGIN]);
+    let mut c = rig.client().await;
+    let (hook, resume) = paused(Core::lock);
+    rig.after_final_check(hook);
+    c.send(list_matching(1, &token, ORIGIN)).await;
+    assert_eq!(c.next().await, Some(json!({"type": "Locked"})));
+    rig.core.unlock(PASSWORD).unwrap();
+    assert_eq!(c.next().await, Some(json!({"type": "Unlocked"})));
+    resume.send(()).unwrap();
+    assert_eq!(
+        c.next().await,
+        Some(json!({"type": "Matches", "request_id": 1, "items": [
+            item((rig.a, "Work"), e, "Site", "alice", Some(true)),
+        ]}))
+    );
 }
