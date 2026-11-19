@@ -17,6 +17,7 @@ import { EditPane, EditState } from "edit.slint";
 import { InviteSheet, InviteState } from "invite.slint";
 import { JoinSheet, JoinState } from "join.slint";
 import { FrontDialog, JoinConfirmDialog, JoinConfirmState, NoAckDialog } from "join_confirm.slint";
+import { PairingDialog, PairingState } from "pairing.slint";
 import { SettingsSheet, SettingsState } from "settings.slint";
 import { SyncDetailsSheet, SyncDetailsState } from "sync_details.slint";
 import { BannerView } from "widgets/banner.slint";
@@ -56,7 +57,8 @@ export component MainPage inherits Rectangle {
     property <bool> joining: JoinState.open;
     property <bool> setting: SettingsState.open;
     property <bool> syncing-details: SyncDetailsState.open;
-    property <bool> front-dialog: JoinConfirmState.open || JoinConfirmState.notice-open;
+    // Browser extension design 2026-11-19 §8: the pairing dialog of a browser is one of them.
+    property <bool> front-dialog: JoinConfirmState.open || JoinConfirmState.notice-open || PairingState.open;
     // A sheet is open (its keys are its own: no ⌘K, R42).
     property <bool> sheet-open: MainState.create-vault-open || root.about-open || MainState.confirm-open || MainState.folder-sheet-open || MainState.move-open || InviteState.open || JoinState.open || SettingsState.open || SyncDetailsState.open;
 
@@ -812,6 +814,10 @@ export component MainPage inherits Rectangle {
 
     // Task 9 (R90, R95): in front of any form or sheet, which stay underneath.
     if JoinConfirmState.notice-open && !JoinConfirmState.open: NoAckDialog { }
+
+    // Browser extension design 2026-11-19 §8: the pairing dialog of a browser, behind a join
+    // request (the controller shows one front dialog at a time).
+    if PairingState.open: PairingDialog { }
 
     if JoinConfirmState.open: JoinConfirmDialog { }
 

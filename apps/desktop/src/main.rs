@@ -3,9 +3,11 @@
 //! Order: refuse a build with core test features (R6) or the desktop's test seams (R183), the
 //! data directory, the single-instance
 //! lock (R20), the core, the window, the runtime, the transport, the `Node`, the controller (with
-//! the saved sync times of `health.json`) and the bridge (with the menu bar icon), the relay
-//! poll, the start read of the device settings ("Keep running in the menu bar…" and the
-//! auto-lock minutes); then the event loop and the quit sequence (1C carry-forward).
+//! the saved sync times of `health.json`) and the bridge (with the menu bar icon), the
+//! connected-app server on `ext.sock` and the write of Chrome's host manifest (browser extension
+//! design 2026-11-19 §4.1, §4.2), the relay poll, the start read of the device settings ("Keep
+//! running in the menu bar…" and the auto-lock minutes); then the event loop and the quit
+//! sequence (1C carry-forward).
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("p2pass-desktop is a macOS app (phase 1)");
@@ -22,6 +24,8 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use p2pass_desktop::bridge;
+use p2pass_desktop::bridge::connect::BridgeConnectUi;
+use p2pass_desktop::connect::{self, ConnectServer, host_manifest};
 use p2pass_desktop::controller::{AppController, OnlineCheck, SyncTimesSaver};
 use p2pass_desktop::core_api::{
     Clock, Core, CoreConfig, KdfParams, KeyStore, Node, TEST_FEATURES_ENABLED,
@@ -108,6 +112,17 @@ fn run() -> Result<(), String> {
     let ctl = Arc::new(Mutex::new(controller));
     // Held until the event loop ends: it runs the idle check (R121).
     let _installed = bridge::install(&app, Arc::clone(&ctl), &rt);
+    // Browser extension design §4.2: the connected-app server, kept until the quit sequence.
+    // Without its socket the app runs on, with no browser connection.
+    let server = connect::start(
+        core.clone(),
+        Arc::new(BridgeConnectUi::new(&app, &ctl, &rt)),
+        rt.tokio(),
+        &data.join("ext.sock"),
+    )
+    .map_err(|e| eprintln!("p2pass-desktop: connected apps: cannot open ext.sock: {e}"))
+    .ok();
+    write_host_manifest(&rt);
     // R33: the relay check, 5 s once, then 2 s every 60 s; it ends at the runtime shutdown.
     AppController::start_relay_poll(&ctl, &rt.handle());
     // The Local Network banner stays hidden for the first 60 s (the macOS prompt may be open).
@@ -120,6 +135,7 @@ fn run() -> Result<(), String> {
     let quit = Rc::new(Quit(Cell::new(Some(QuitParts {
         app: app.as_weak(),
         ctl: Arc::clone(&ctl),
+        server,
         rt,
         sync_times,
         node,
@@ -145,6 +161,28 @@ fn run() -> Result<(), String> {
     ran
 }
 
+/// Browser extension design §4.1: Chrome's manifest of the native host, written on the blocking
+/// pool when this executable runs from its bundle (`host_manifest::write_if_needed`). A failure is
+/// one stderr line; the app runs on.
+fn write_host_manifest(rt: &Rt) {
+    let (exe, home) = match (
+        std::env::current_exe().and_then(|exe| exe.canonicalize()),
+        std::env::var_os("HOME"),
+    ) {
+        (Ok(exe), Some(home)) => (exe, PathBuf::from(home)),
+        (Err(e), _) => {
+            eprintln!("p2pass-desktop: Chrome host manifest: no path of this executable: {e}");
+            return;
+        }
+        (_, None) => return,
+    };
+    rt.tokio().spawn_blocking(move || {
+        if let Err(e) = host_manifest::write_if_needed(&exe, &home) {
+            eprintln!("p2pass-desktop: Chrome host manifest: {e}");
+        }
+    });
+}
+
 /// `IrohTransport::online` for the controller.
 fn online_check(transport: &Arc<IrohTransport>) -> OnlineCheck {
     let transport = Arc::clone(transport);
@@ -167,6 +205,9 @@ struct QuitParts {
     /// R92: its join requests go first; R56: then its copy leaves the clipboard; R109: then the
     /// camera of a scan stops.
     ctl: Arc<Mutex<AppController<IrohTransport>>>,
+    /// Browser extension design §4.2: the connected-app server; `None` when its socket did not
+    /// open.
+    server: Option<ConnectServer>,
     rt: Rt,
     /// Sync details design §6: the last merge and save of the saved sync times.
     sync_times: SyncTimesSaver<IrohTransport>,
@@ -175,7 +216,9 @@ struct QuitParts {
 }
 
 impl Quit {
-    /// R92: first every join request goes (no answer is sent: core sends no `JoinConfirmClosed`
+    /// Browser extension design §4.2: first the connected-app server stops (its connections
+    /// close, its socket goes; no browser request reaches the app after this). R92: then every
+    /// join request goes (no answer is sent: core sends no `JoinConfirmClosed`
     /// at shutdown, and its shutdown rejects the joins). R56: then the clipboard (the copy p2pass
     /// put there, if it is still there: its 90 s timer stops with the runtime). R109: then the
     /// camera of a scan. Then the last merge and save of the saved sync times (sync details design
@@ -188,6 +231,7 @@ impl Quit {
         let Some(QuitParts {
             app,
             ctl,
+            server,
             rt,
             sync_times,
             node,
@@ -196,6 +240,8 @@ impl Quit {
         else {
             return;
         };
+        // Before `node.shutdown()` (in `stop`, below), on the main thread.
+        drop(server);
         // On the main thread. Only that thread takes the controller's guard; `try_lock` so that a
         // quit that ever came while it is held skips these steps instead of waiting for itself.
         let app = app.upgrade();

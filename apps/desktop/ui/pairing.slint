@@ -1,0 +1,72 @@
+// The pairing dialog of a browser (browser extension design 2026-11-19 §7.1, §8). Layout, styling
+// and bindings only: the bridge maps the controller's `PairingVm` into `PairingState`
+// (`bridge::render_pairing`), and no `changed` handler here calls back into Rust (Task 3 m7).
+//
+// A dialog in front of any open form or sheet, which stay underneath, as the join-confirm dialog
+// (`join_confirm.slint`); a join request comes in front of it. The title, the sentence with the
+// browser's label (the controller removed its control and format characters), the heading "Vaults
+// this browser can use" and one check box per vault, none ticked at the start; "Don't Allow" and
+// "Allow". Escape is Don't Allow. Each check box shows what the controller has (`controlled`): a
+// click asks for the other value, so the dialog never shows a vault ticked that Allow would not
+// give. A long vault name elides.
+
+import { Theme, TypeScale } from "theme.slint";
+import { Checkbox } from "widgets/checkbox.slint";
+import { Sheet } from "widgets/sheet.slint";
+
+// One vault of the dialog: `key` its id (hex), `name` as the sidebar shows it, `ticked`.
+export struct PairingVault {
+    key: string,
+    name: string,
+    ticked: bool,
+}
+
+export global PairingState {
+    in property <bool> open;
+    in property <string> title;
+    in property <string> text;
+    in property <[PairingVault]> vaults;
+
+    // A click (or Space, Return, the accessible action) on the check box of the vault `key`.
+    callback toggle(string);
+    callback allow();
+    callback deny();
+}
+
+export component PairingDialog inherits Sheet {
+    front: true;
+    card-width: 440px;
+    wide-buttons: true;
+    title: PairingState.title;
+    description: PairingState.text;
+    cancel-text: "Don't Allow";
+    confirm-text: "Allow";
+    init => {
+        self.focus();
+    }
+    dismissed => {
+        PairingState.deny();
+    }
+    cancel => {
+        PairingState.deny();
+    }
+    confirm => {
+        PairingState.allow();
+    }
+
+    Text {
+        text: "Vaults this browser can use";
+        color: Theme.label;
+        font-size: TypeScale.caption;
+        font-weight: 500;
+    }
+
+    for vault in PairingState.vaults: Checkbox {
+        text: vault.name;
+        checked: vault.ticked;
+        controlled: true;
+        toggled => {
+            PairingState.toggle(vault.key);
+        }
+    }
+}

@@ -44,16 +44,17 @@ use p2pass_core::keystore::MemoryKeyStore;
 use p2pass_core::transport::mem::MemNetwork;
 use p2pass_core::transport::mem::MemTransport;
 use p2pass_desktop::bridge;
+use p2pass_desktop::connect::{PairingId, PairingReply};
 use p2pass_desktop::controller::{
     AppController, AutoLockChoice, Banner, BannerAction, ConfirmVm, CreateVaultForm, DetailVm,
     DeviceRowVm, EditForm, EntryDetail, EntryRow, FieldRow, FieldValueForm, FolderChoice,
     FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions, GeneratorState,
     InviteSheet, InviteState as Invite, InviteVm, JoinConfirmVm, JoinVm, KindForm, LoginForm,
     MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget, NoticeVm, OnlineCheck, Page as CtlPage,
-    PasswordProblem, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState, SecretFieldForm,
-    SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow, SyncDetailsRead,
-    SyncDetailsSheet, SyncDetailsVm, SyncDeviceRowVm, SyncShown, TotpVm, VaultMembers,
-    VaultStatusVm, VaultView,
+    PairingVm, PasswordProblem, PasswordState, RowKey, ScanCamera, ScanHandle, ScanState,
+    SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SettingsVm, SidebarRow,
+    SyncDetailsRead, SyncDetailsSheet, SyncDetailsVm, SyncDeviceRowVm, SyncShown, TotpVm,
+    VaultMembers, VaultStatusVm, VaultView,
 };
 use p2pass_desktop::core_api::{
     BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
@@ -65,7 +66,7 @@ use p2pass_desktop::platform::clipboard::{Clipboard as CopyClipboard, MemoryClip
 use p2pass_desktop::runtime::{Rt, UiPost};
 use p2pass_desktop::{
     AppWindow, DetailState, EditState, InviteState, JoinConfirmState, JoinState, MainState, Page,
-    SecretEditState, Session, SettingsState, SyncDetailsState, Theme,
+    PairingState, SecretEditState, Session, SettingsState, SyncDetailsState, Theme,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{
@@ -75,6 +76,7 @@ use slint::{
     ComponentHandle, DataTransfer, LogicalPosition, Model, Rgb8Pixel, Rgba8Pixel,
     SharedPixelBuffer, SharedString,
 };
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 /// Logical window size and scale: the snapshot is 2200×1400 pixels.
@@ -466,6 +468,13 @@ fn main() {
         )
     });
 
+    // Browser extension design 2026-11-19 §8: the pairing dialog of a browser over the main
+    // window, one of two vaults ticked.
+    snapshot("pairing_modal", |app| {
+        show_main(app, &two_vaults_vm());
+        bridge::render_pairing(app, Some(&pairing_vm()));
+    });
+
     check("comparison_self_test", comparison_self_test);
     check(
         "password_field_hides_text_from_accessibility",
@@ -703,6 +712,10 @@ fn main() {
     check(
         "keep_running_switch_reaches_its_callback",
         keep_running_switch_reaches_its_callback,
+    );
+    check(
+        "pairing_dialog_reaches_the_controller",
+        pairing_dialog_reaches_the_controller,
     );
     finish();
 }
@@ -9022,4 +9035,159 @@ fn lock_keeps_the_tab_order_and_the_field_focus() -> Result<String, String> {
         " (field, Unlock arrow, Touch ID; a click on the arrow leaves the keyboard in the field)"
             .into(),
     )
+}
+
+// ------------------------------------- browser extension Task 9: the pairing dialog
+
+/// The pairing dialog of "Work laptop", with "Personal" ticked.
+fn pairing_vm() -> PairingVm {
+    PairingVm {
+        title: "Connect Chrome?".into(),
+        text: "Chrome (Work laptop) wants to connect to p2pass.".into(),
+        vaults: vec![
+            (vault_id(1), "Personal".into(), true),
+            (vault_id(2), "Work".into(), false),
+        ],
+    }
+}
+
+/// The one check box labelled `label`.
+fn checkbox(app: &AppWindow, label: &str) -> Result<ElementHandle, String> {
+    let found: Vec<_> = ElementHandle::find_by_accessible_label(app, label)
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::Checkbox))
+        .collect();
+    match found.as_slice() {
+        [checkbox] => Ok(checkbox.clone()),
+        _ => Err(format!(
+            "{} check boxes are labelled {label:?}",
+            found.len()
+        )),
+    }
+}
+
+/// Design 2026-11-19 §8: the pairing dialog through the bridge's own handlers
+/// (`bridge::install_connect_callbacks`) on a real controller. Its check boxes show what the
+/// controller has (`controlled`): a click that the controller refuses ticks nothing; clicks tick
+/// and untick the vault, with the render after each; a new dialog that replaces an open one shows
+/// nothing ticked. Allow sends the ticked vault, and Escape is Don't Allow. A 512-byte vault name
+/// elides in the card.
+fn pairing_dialog_reaches_the_controller() -> Result<String, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let (tx, _jobs) = mpsc::channel::<Job>();
+    let (mut c, rt, _core) = real_controller_with(dir.path(), Arc::new(ChannelPost(tx)))?;
+    let (personal, work, long) = (vault_id(1), vault_id(2), vault_id(3));
+    let long_name = "W".repeat(512);
+    let view = |id: VaultId, name: &str| VaultView {
+        summary: VaultSummary {
+            id,
+            name: name.into(),
+            entry_count: 0,
+            quarantined: 0,
+            allow_relay: false,
+            forked: Vec::new(),
+        },
+        folders: Vec::new(),
+        no_folder: 0,
+        others: false,
+    };
+    c.ui.vaults = vec![
+        view(personal, "Personal"),
+        view(work, "Work"),
+        view(long, &long_name),
+    ];
+    let (reply, mut answer) = PairingReply::for_test();
+    let _ = c.open_pairing(PairingId(1), "Work laptop".into(), reply);
+    let ctl = Arc::new(Mutex::new(c));
+    let app = shown_window(Page::Main);
+    bridge::render(&app, &lock(&ctl));
+    settle();
+    let result = (|| {
+        // A toggle that changes nothing (no render follows): the box does not flip by itself.
+        app.global::<PairingState>().on_toggle(|_| {});
+        click(&app, &checkbox(&app, "Work")?);
+        settle();
+        if checkbox(&app, "Work")?.accessible_checked() != Some(false) {
+            return Err("a refused click ticked the box".into());
+        }
+        bridge::install_connect_callbacks(&app, &ctl, &rt.handle());
+        let ticked = |label: &str| -> Result<(bool, bool), String> {
+            let shown = checkbox(&app, label)?.accessible_checked() == Some(true);
+            let vault = if label == "Work" { work } else { personal };
+            let held = lock(&ctl)
+                .pairing_vm()
+                .ok_or("the dialog is gone")?
+                .vaults
+                .iter()
+                .any(|(v, _, t)| *v == vault && *t);
+            Ok((shown, held))
+        };
+        if !app.global::<PairingState>().get_open() {
+            return Err("the dialog does not show".into());
+        }
+        if ticked("Work")? != (false, false) || ticked("Personal")? != (false, false) {
+            return Err("a vault is ticked at the start".into());
+        }
+        for (step, want) in [(1, true), (2, false), (3, true)] {
+            click(&app, &checkbox(&app, "Work")?);
+            settle();
+            if ticked("Work")? != (want, want) {
+                return Err(format!(
+                    "after click {step} the box and the controller show {:?}, expected {want}",
+                    ticked("Work")?
+                ));
+            }
+        }
+        // A new dialog in place of the open one, with no click: nothing shows ticked.
+        let (reply, second) = PairingReply::for_test();
+        let _ = lock(&ctl).open_pairing(PairingId(2), "Work laptop".into(), reply);
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        let dropped = answer.try_recv() == Err(oneshot::error::TryRecvError::Closed);
+        if !app.global::<PairingState>().get_open() || !dropped {
+            return Err("the first dialog was not replaced without an answer".into());
+        }
+        let mut answer = second;
+        if ticked("Work")? != (false, false) {
+            return Err(format!(
+                "the new dialog shows {:?} for Work, expected not ticked",
+                ticked("Work")?
+            ));
+        }
+        click(&app, &checkbox(&app, "Work")?);
+        settle();
+        let card = one_button(&app, "Allow")?;
+        let edge = card.absolute_position().x + card.size().width;
+        let row = checkbox(&app, &long_name)?;
+        if row.absolute_position().x + row.size().width > edge + 0.5 {
+            return Err("the 512-byte vault name runs out of the card".into());
+        }
+        click(&app, &card);
+        settle();
+        if answer.try_recv() != Ok(Some(vec![work])) {
+            return Err("Allow did not send the ticked vault".into());
+        }
+        if app.global::<PairingState>().get_open() {
+            return Err("the dialog stays after Allow".into());
+        }
+
+        // A third dialog, after the window closed the last one: nothing ticked; Escape is Don't
+        // Allow.
+        let (reply, mut answer) = PairingReply::for_test();
+        let _ = lock(&ctl).open_pairing(PairingId(3), "Chrome".into(), reply);
+        bridge::render(&app, &lock(&ctl));
+        settle();
+        if ticked("Work")? != (false, false) {
+            return Err("the third dialog shows Work ticked".into());
+        }
+        press(&app, Key::Escape);
+        if answer.try_recv() != Ok(None) {
+            return Err("Escape did not send Don't Allow".into());
+        }
+        if app.global::<PairingState>().get_open() {
+            return Err("the dialog stays after Escape".into());
+        }
+        Ok(" (a refused click, ticks that follow the controller, a replaced dialog, Allow, Escape, a long name)".to_owned())
+    })();
+    app.hide().map_err(|e| e.to_string())?;
+    result
 }

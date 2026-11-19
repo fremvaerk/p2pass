@@ -32,7 +32,7 @@
 //! reentrant). An `apply` closure is `&mut self` too: it returns its followups, and the
 //! completion runs them after it drops the guard.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::hash::RandomState;
 use std::pin::Pin;
@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use zeroize::Zeroizing;
 
+use crate::connect::{PairingId, PairingReply};
 use crate::core_api::{
     BiometricStatus, CoreEvent, Diagnostics, EntryId, EntrySummary, FolderFilter, JoinRequestId,
     Kind, LockState, Node, Sas, Transport, VaultId,
@@ -50,6 +51,7 @@ use crate::core_api::{
 use crate::platform::clipboard::Clipboard;
 use crate::runtime::RtHandle;
 
+mod connected;
 mod copy;
 mod detail;
 mod devices;
@@ -65,6 +67,7 @@ mod sync_details;
 mod vaults;
 mod window;
 
+pub use connected::PairingVm;
 pub use detail::{DetailVm, EntryDetail, FieldRow, TotpVm};
 pub use devices::{DeviceRowVm, VaultMembers};
 pub use entries::{ConfirmVm, EntryStats};
@@ -283,6 +286,9 @@ pub struct AppController<T: Transport> {
     sync_times: sync_details::SyncTimes,
     /// Sync details design §5: the read counters of the "Sync details" sheet. Never reset.
     sync_sheet: sync_details::SheetTrack,
+    /// Design 2026-11-19 §7.1: the answer of the open `Modal::Pairing` (`connected.rs`). It goes
+    /// with its modal: a drop without an answer is Don't Allow for the server.
+    pairing: Option<(PairingId, PairingReply)>,
     pub ui: UiState,
 }
 
@@ -619,6 +625,14 @@ pub enum Modal {
         text: String,
         action: ConfirmAction,
     },
+    /// Design 2026-11-19 §7.1, §8: a browser asks to connect (`connected.rs`). Behind the join
+    /// requests, in front of the other modals. `label` is the browser's text as it came; the
+    /// dialog shows it cleaned. The answer goes to the reply in `AppController::pairing`.
+    Pairing {
+        id: PairingId,
+        label: String,
+        ticked: BTreeSet<VaultId>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -747,6 +761,7 @@ impl<T: Transport> AppController<T> {
             keep_running: window::KeepRunning::default(),
             sync_times: sync_details::SyncTimes::default(),
             sync_sheet: sync_details::SheetTrack::default(),
+            pairing: None,
             ui: UiState::new(page),
         }
     }
@@ -947,6 +962,9 @@ impl<T: Transport> AppController<T> {
         ui.settings = None;
         // Sync details design §5: it closes on lock, like the other sheets.
         ui.sync_details = None;
+        // Browser extension design 2026-11-19 §7.1: the pairing dialog went with the modals; its
+        // reply goes without an answer (Don't Allow for the server, which then frees its desk).
+        self.pairing = None;
     }
 
     /// Every epoch change goes through here (R13, review N1): epoch + 1, `clear_entry_state()`,

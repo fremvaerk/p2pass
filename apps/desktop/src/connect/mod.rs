@@ -10,12 +10,14 @@
 //! - `server`: the accept loop, the connections, the token check, the pushes.
 //! - `handlers`: the answers to `Status` and the entry messages, checked again before they go.
 //! - `pairing`: the pairing dialog, one at a time.
+//! - [`host_manifest`]: Chrome's manifest of the native host, written at the start.
 
 use std::time::Duration;
 
 use crate::core_api::{EntryId, VaultId};
 
 mod handlers;
+pub mod host_manifest;
 mod pairing;
 pub mod proto;
 mod server;

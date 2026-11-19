@@ -5173,6 +5173,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "block2 0.6.2",
+ "data-encoding",
  "dispatch2",
  "i-slint-backend-testing",
  "image",
@@ -5192,6 +5193,7 @@ dependencies = [
  "rqrr",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "slint",
  "slint-build",
  "tempfile",

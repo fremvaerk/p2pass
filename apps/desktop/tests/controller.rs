@@ -29,16 +29,17 @@ use p2pass_core::testutil::{
 use p2pass_core::transport::mem::{MemNetwork, MemTransport};
 use p2pass_core::{Hlc, VaultKey};
 use p2pass_desktop::bridge;
+use p2pass_desktop::connect::{PairingId, PairingReply};
 use p2pass_desktop::controller::{
     AppController, Banner, BannerAction, CardForm, CloseAction, ConfirmAction, ConfirmVm, DetailVm,
     DeviceRowVm, EditForm, EntryDetail, EntryRow, Epoch, FieldRow, FieldValueForm, FileTarget,
     FolderChoice, FolderSheet, FolderSheetVm, Followup, GeneralState, GeneralVm, GeneratorOptions,
     IdentityForm, InviteSheet, InviteState, JoinEnd, JoinStage, KindForm,
     LOCAL_NETWORK_SETTINGS_URL, LoginForm, MainVm, Modal, MoveSheet, MoveSheetVm, MoveTarget,
-    NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PasskeyForm, PasswordState, RowKey, ScanCamera,
-    ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet, SidebarRow,
-    SlowTimerProbe, SshKeyForm, SyncDetailsVm, SyncDeviceRowVm, Timing, TrayLockItem, VaultMembers,
-    VaultStatusVm, VaultView, join_text, should_lock, sync_time_text,
+    NEW_ITEM_KINDS, NoAckNotice, OnlineCheck, Page, PairingVm, PasskeyForm, PasswordState, RowKey,
+    ScanCamera, ScanHandle, ScanState, SecretFieldForm, SecretForm, SettingsSection, SettingsSheet,
+    SidebarRow, SlowTimerProbe, SshKeyForm, SyncDetailsVm, SyncDeviceRowVm, Timing, TrayLockItem,
+    VaultMembers, VaultStatusVm, VaultView, join_text, should_lock, sync_time_text,
 };
 use p2pass_desktop::core_api::{
     BiometricStatus, Card, Clock, Core, CoreConfig, CoreEvent, Diagnostics, Entry, EntryBody,
@@ -53,6 +54,7 @@ use p2pass_desktop::platform::local_offset_secs;
 use p2pass_desktop::runtime::{Rt, RtHandle, UiPost};
 use tempfile::TempDir;
 use tokio::sync::broadcast;
+use tokio::sync::oneshot::error::TryRecvError;
 use zeroize::Zeroizing;
 
 type Ctl = AppController<MemTransport>;
@@ -6654,7 +6656,7 @@ fn requests(c: &Ctl) -> Vec<(JoinRequestId, String, String)> {
                 vault_name,
                 ..
             } => Some((*request, device_name.clone(), vault_name.clone())),
-            Modal::Confirm { .. } => None,
+            Modal::Confirm { .. } | Modal::Pairing { .. } => None,
         })
         .collect()
 }
@@ -7832,6 +7834,7 @@ fn prompts_go_behind_join_requests() {
                     ..
                 } => "leave",
                 Modal::Confirm { .. } => "delete folder",
+                Modal::Pairing { .. } => "pairing",
             })
             .collect();
     assert_eq!(kinds, ["request", "delete folder", "leave"]);
@@ -12397,4 +12400,287 @@ fn sync_details_shows_the_saved_times() {
     for (i, t) in texts.iter().enumerate() {
         assert!(!texts[i + 1..].contains(t), "{t} twice: {texts:?}");
     }
+}
+
+// ------------------------------- browser extension Task 9: the pairing dialog and Open entry
+
+/// A device on page Main with the vaults "Home" and "Work", both listed.
+fn add_with_two_vaults(rig: &mut TestRig) -> (usize, VaultId, VaultId) {
+    let d = rig.add_unlocked("Mac A");
+    let home = rig.core(d).vault().create("Home").expect("create vault");
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle_on(d, |c| c.ui.vaults.len() == 2, WAIT);
+    (d, home, work)
+}
+
+/// The vaults of the pairing dialog of device `d`: id, name, ticked.
+fn pairing_vaults(rig: &TestRig, d: usize) -> Vec<(VaultId, String, bool)> {
+    rig.guard(d).pairing_vm().expect("the dialog shows").vaults
+}
+
+/// The text of the pairing dialog of device `d`.
+fn pairing_text(rig: &TestRig, d: usize) -> String {
+    rig.guard(d).pairing_vm().expect("the dialog shows").text
+}
+
+/// Design 2026-11-19 §7.1, §8: the dialog lists every vault, none ticked; Allow sends the
+/// ticked vaults, and the dialog goes.
+#[test]
+fn pairing_modal_allow_sends_ticked_vaults() {
+    let mut rig = TestRig::new();
+    let (d, home, work) = add_with_two_vaults(&mut rig);
+    let (reply, mut answer) = PairingReply::for_test();
+    let followups = rig
+        .guard(d)
+        .open_pairing(PairingId(1), "Work laptop".into(), reply);
+    assert_eq!(followups, []);
+    assert_eq!(
+        pairing_vaults(&rig, d),
+        [(home, "Home".into(), false), (work, "Work".into(), false)],
+        "none ticked"
+    );
+    rig.guard(d).toggle_pairing_vault(work);
+    rig.guard(d).toggle_pairing_vault(home);
+    rig.guard(d).toggle_pairing_vault(home);
+    assert_eq!(
+        pairing_vaults(&rig, d),
+        [(home, "Home".into(), false), (work, "Work".into(), true)]
+    );
+    // A vault that the window does not list is not ticked.
+    rig.guard(d).toggle_pairing_vault(VaultId([9; 32]));
+    assert_eq!(
+        pairing_vaults(&rig, d),
+        [(home, "Home".into(), false), (work, "Work".into(), true)]
+    );
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "no answer yet");
+
+    rig.guard(d).answer_pairing(true);
+    assert_eq!(answer.try_recv(), Ok(Some(vec![work])));
+    let c = rig.guard(d);
+    assert_eq!(c.pairing_vm(), None);
+    assert!(c.ui.modals.is_empty());
+}
+
+/// Don't Allow sends no; a close of the server (its id) takes the dialog away and sends
+/// nothing; a close of another id, or an answer with no dialog, changes nothing.
+#[test]
+fn pairing_deny_and_close() {
+    let mut rig = TestRig::new();
+    let (d, home, _) = add_with_two_vaults(&mut rig);
+    let (reply, mut answer) = PairingReply::for_test();
+    let _ = rig
+        .guard(d)
+        .open_pairing(PairingId(1), "Chrome".into(), reply);
+    rig.guard(d).toggle_pairing_vault(home);
+    rig.guard(d).answer_pairing(false);
+    assert_eq!(answer.try_recv(), Ok(None));
+    assert_eq!(rig.guard(d).pairing_vm(), None);
+    assert!(rig.guard(d).ui.modals.is_empty());
+
+    let (reply, mut answer) = PairingReply::for_test();
+    let _ = rig
+        .guard(d)
+        .open_pairing(PairingId(2), "Chrome".into(), reply);
+    rig.guard(d).close_pairing(PairingId(1));
+    assert!(rig.guard(d).pairing_vm().is_some(), "another id");
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+    rig.guard(d).close_pairing(PairingId(2));
+    assert_eq!(rig.guard(d).pairing_vm(), None);
+    assert!(rig.guard(d).ui.modals.is_empty());
+    assert_eq!(
+        answer.try_recv(),
+        Err(TryRecvError::Closed),
+        "the reply is dropped without an answer"
+    );
+    rig.guard(d).answer_pairing(true);
+    assert!(rig.guard(d).ui.modals.is_empty());
+}
+
+/// The exact texts of design §8, with the vault names in sidebar order.
+#[test]
+fn pairing_texts_exact() {
+    let mut rig = TestRig::new();
+    let (d, home, work) = add_with_two_vaults(&mut rig);
+    let (reply, _answer) = PairingReply::for_test();
+    let _ = rig
+        .guard(d)
+        .open_pairing(PairingId(1), "Work laptop".into(), reply);
+    assert_eq!(
+        rig.guard(d).pairing_vm(),
+        Some(PairingVm {
+            title: "Connect Chrome?".into(),
+            text: "Chrome (Work laptop) wants to connect to p2pass.".into(),
+            vaults: vec![(home, "Home".into(), false), (work, "Work".into(), false)],
+        })
+    );
+}
+
+/// Task 5 carry-forward: the label comes from the browser. The dialog shows it without control,
+/// bidi and other format characters and without white space at its ends; with nothing left, the
+/// default name. Other text (emoji, right-to-left letters) stays.
+#[test]
+fn pairing_label_is_cleaned() {
+    let mut rig = TestRig::new();
+    let (d, _, _) = add_with_two_vaults(&mut rig);
+    let cases = [
+        ("\u{202E}Work\u{0007} laptop\u{200F}", "Work laptop"),
+        ("  Work\u{2066}\u{2069} laptop \t\n", "Work laptop"),
+        ("Wo\u{0000}rk\u{009F}\u{061C}\u{200E}\u{007F}", "Work"),
+        (
+            "\u{FEFF}Work\u{200B}\u{2060}\u{E0041}\u{2028}\u{2029}\u{00AD}",
+            "Work",
+        ),
+        ("Büro 💻 עבודה", "Büro 💻 עבודה"),
+        (
+            "\u{202A}\u{202B}\u{202C}\u{202D}\u{2067}\u{2068} \u{001F}\u{0085}",
+            "Chrome",
+        ),
+        ("", "Chrome"),
+    ];
+    for (n, (label, shown)) in cases.into_iter().enumerate() {
+        let (reply, _answer) = PairingReply::for_test();
+        let _ = rig
+            .guard(d)
+            .open_pairing(PairingId(n as u64 + 1), label.into(), reply);
+        assert_eq!(
+            pairing_text(&rig, d),
+            format!("Chrome ({shown}) wants to connect to p2pass."),
+            "{label:?}"
+        );
+        rig.guard(d).answer_pairing(false);
+    }
+}
+
+/// A new pairing in place of an open one (the server's close of the old one can come after the
+/// new one): the old reply goes without an answer, the new dialog shows.
+#[test]
+fn a_new_pairing_replaces_the_open_one() {
+    let mut rig = TestRig::new();
+    let (d, home, work) = add_with_two_vaults(&mut rig);
+    let (first, mut first_answer) = PairingReply::for_test();
+    let _ = rig.guard(d).open_pairing(PairingId(1), "One".into(), first);
+    rig.guard(d).toggle_pairing_vault(home);
+    let (second, mut second_answer) = PairingReply::for_test();
+    let _ = rig
+        .guard(d)
+        .open_pairing(PairingId(2), "Two".into(), second);
+    assert_eq!(first_answer.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(rig.guard(d).ui.modals.len(), 1, "one pairing dialog");
+    assert_eq!(
+        pairing_text(&rig, d),
+        "Chrome (Two) wants to connect to p2pass."
+    );
+    assert_eq!(
+        pairing_vaults(&rig, d),
+        [(home, "Home".into(), false), (work, "Work".into(), false)],
+        "the new dialog has nothing ticked"
+    );
+    // The late close of the first one leaves the second.
+    rig.guard(d).close_pairing(PairingId(1));
+    rig.guard(d).toggle_pairing_vault(work);
+    rig.guard(d).answer_pairing(true);
+    assert_eq!(second_answer.try_recv(), Ok(Some(vec![work])));
+}
+
+/// A lock takes the dialog with the entry state: its reply goes without an answer (Don't
+/// Allow for the server). On the lock screen no pairing dialog opens.
+#[test]
+fn pairing_goes_on_lock() {
+    let mut rig = TestRig::new();
+    let (d, _, _) = add_with_two_vaults(&mut rig);
+    let (reply, mut answer) = PairingReply::for_test();
+    let _ = rig
+        .guard(d)
+        .open_pairing(PairingId(1), "Chrome".into(), reply);
+    rig.guard(d).lock();
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(rig.guard(d).pairing_vm(), None);
+
+    let (reply, mut answer) = PairingReply::for_test();
+    let followups = rig
+        .guard(d)
+        .open_pairing(PairingId(2), "Chrome".into(), reply);
+    assert_eq!(followups, []);
+    assert!(rig.guard(d).ui.modals.is_empty());
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Closed));
+}
+
+/// R104: a join request stays in front of the pairing dialog. While it shows, the pairing
+/// dialog does not, and an answer does not reach it; it shows again when the request goes.
+#[test]
+fn pairing_waits_behind_a_join_request() {
+    let mut rig = TestRig::new();
+    let (d, home, _) = add_with_two_vaults(&mut rig);
+    let join_request = CoreEvent::JoinConfirm {
+        request: JoinRequestId(7),
+        device_name: "Mac B".into(),
+        vault_name: "Home".into(),
+        sas: Sas(123_456),
+        relayed: false,
+        vault: home,
+        peer: PeerId([8; 32]),
+    };
+    let _ = rig.guard(d).handle_event(join_request);
+    let (reply, mut answer) = PairingReply::for_test();
+    let _ = rig
+        .guard(d)
+        .open_pairing(PairingId(1), "Chrome".into(), reply);
+    assert!(matches!(
+        rig.guard(d).ui.modals.front(),
+        Some(Modal::JoinConfirm { .. })
+    ));
+    assert_eq!(rig.guard(d).pairing_vm(), None);
+    rig.guard(d).answer_pairing(true);
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+
+    let _ = rig.guard(d).handle_event(CoreEvent::JoinConfirmClosed {
+        request: JoinRequestId(7),
+    });
+    assert!(rig.guard(d).pairing_vm().is_some());
+    rig.guard(d).answer_pairing(false);
+    assert_eq!(answer.try_recv(), Ok(None));
+}
+
+/// Design §8 "Open in p2pass": the entry is selected in its vault, as a click in the list does,
+/// also from another vault with a kind filter and a search; on the lock screen nothing changes.
+#[test]
+fn open_entry_selects_entry() {
+    let mut rig = TestRig::new();
+    let (d, home, work) = add_with_two_vaults(&mut rig);
+    let core = rig.core(d).clone();
+    let bank = login("Bank", "me");
+    core.entry().save(home, &bank).expect("save");
+    core.entry().save(work, &login("VPN", "ops")).expect("save");
+    select(&rig, d, RowKey::Vault(work));
+    rig.settle_on(d, |c| titles(&vm(c)) == ["VPN"], WAIT);
+    select(&rig, d, RowKey::Kind(Kind::Card));
+    AppController::set_query(rig.ctl(d), &rig.handle(), "vpn".into());
+    rig.settle_on(d, |c| c.reads().idle, WAIT);
+
+    let followups = rig.guard(d).open_entry(home, bank.entry_id);
+    AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+    rig.settle_on(
+        d,
+        |c| detail_title(c).as_deref() == Some("Bank") && titles(&vm(c)) == ["Bank"],
+        WAIT,
+    );
+    {
+        let c = rig.guard(d);
+        assert_eq!(c.ui.selected_vault, Some(home));
+        assert_eq!(c.ui.selected_folder, FolderFilter::All);
+        assert_eq!(c.ui.selected_kind, None);
+        assert_eq!(c.ui.query, "");
+        assert_eq!(c.ui.selected_entry, Some(bank.entry_id));
+        let shown = vm(&c);
+        assert_eq!(shown.selected, [RowKey::Vault(home)]);
+        assert_eq!(shown.selected_entry, Some(bank.entry_id));
+    }
+
+    rig.guard(d).lock();
+    let followups = rig.guard(d).open_entry(home, bank.entry_id);
+    assert_eq!(followups, []);
+    let c = rig.guard(d);
+    assert_eq!(c.ui.page, Page::Lock);
+    assert_eq!(c.ui.selected_vault, None);
+    assert_eq!(c.ui.selected_entry, None);
 }

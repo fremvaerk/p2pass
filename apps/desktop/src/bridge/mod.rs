@@ -9,10 +9,12 @@
 //! make a UI call wait, and on an unsigned build a keychain prompt blocks a blocking-pool
 //! thread, so UI calls show `busy` and never block the UI thread.
 
+pub mod connect;
 mod scan;
 mod tile;
 mod tray;
 
+pub use connect::{install_connect_callbacks, render_pairing};
 pub use scan::{FramePoster, install_scan_callbacks, render_preview, show_frame};
 
 use std::path::PathBuf;
@@ -273,6 +275,8 @@ fn install_callbacks(app: &AppWindow, ctl: &Arc<Mutex<Ctl>>, rt: &RtHandle) {
     install_pairing_callbacks(app, &link);
     install_scan_callbacks(app, ctl, rt);
     install_join_confirm_callbacks(app, ctl, rt);
+    // Browser extension design 2026-11-19 §8: the pairing dialog of a browser.
+    install_connect_callbacks(app, ctl, rt);
 }
 
 /// The callbacks of Task 9: the entry points of the sidebar (R87), the invite and join sheets, and
@@ -1175,6 +1179,8 @@ pub fn render<T: Transport>(app: &AppWindow, c: &AppController<T>) {
     render_settings(app, c.settings_vm().filter(|_| main_page).as_ref());
     // Sync details design §5: the stored text of the sheet's last read (no core call here).
     render_sync_details(app, c.sync_details_vm().filter(|_| main_page).as_ref());
+    // Browser extension design 2026-11-19 §8: the pairing dialog of a browser.
+    render_pairing(app, c.pairing_vm().filter(|_| main_page).as_ref());
     // The menu bar icon's Lock/Unlock item, only when it changes (an AppKit menu item; nothing
     // calls back here).
     tray::push_lock_item(c.tray_lock_item());

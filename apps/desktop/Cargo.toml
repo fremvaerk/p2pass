@@ -79,6 +79,10 @@ p2pass-desktop = { path = ".", features = ["test-seams"] }
 i-slint-backend-testing = "=1.18.1"
 png = "0.18"
 tempfile = "3.27.0"
+# `connect::host_manifest`'s `extension_id_matches_manifest` (ruling R3): the SHA-256 and the
+# base64 decoder of the extension manifest's `key` (the versions of p2pass-core).
+data-encoding = "2"
+sha2 = "0.10"
 # The paused clock of the pairing timeout test (tests/connect.rs) and `#[tokio::test]`.
 tokio = { version = "1.54.1", features = ["test-util", "macros", "rt"] }
 

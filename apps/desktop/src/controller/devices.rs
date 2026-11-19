@@ -199,9 +199,14 @@ impl<T: Transport> AppController<T> {
         if ui.sync_details.as_ref().is_some_and(|s| s.vault == vault) {
             ui.sync_details = None;
         }
-        ui.modals.retain(|m| match m {
+        ui.modals.retain_mut(|m| match m {
             Modal::Confirm { action, .. } => !names_vault(action, vault),
             Modal::JoinConfirm { .. } => true,
+            // Design 2026-11-19 §7.1: the pairing dialog stays, without the vault.
+            Modal::Pairing { ticked, .. } => {
+                ticked.remove(&vault);
+                true
+            }
         });
         if ui.selected_vault != Some(vault) {
             return Vec::new();

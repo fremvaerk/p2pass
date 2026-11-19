@@ -16,6 +16,7 @@ import { Theme, TypeScale } from "theme.slint";
 import { ClippedText } from "widgets/clipped_text.slint";
 import { Icon, Icons } from "widgets/icons.slint";
 import { Sheet, SheetFocus } from "widgets/sheet.slint";
+import { PairingState } from "pairing.slint";
 
 export global JoinConfirmState {
     in property <bool> open;
@@ -47,9 +48,10 @@ export global JoinConfirmState {
 // R113 (amends R101): while a join request or the no-ack message shows, no opener takes the
 // keyboard back (the move picker's opener, a popup menu's opener: Slint gives the focus back to the
 // opener when a popup closes). An opener that gets the focus then hands it to the dialog
-// (`take-keyboard`), and an open popup menu closes when the dialog comes.
+// (`take-keyboard`), and an open popup menu closes when the dialog comes. The pairing dialog of a
+// browser (`pairing.slint`) is such a dialog too.
 export global FrontDialog {
-    out property <bool> shown: JoinConfirmState.open || JoinConfirmState.notice-open;
+    out property <bool> shown: JoinConfirmState.open || JoinConfirmState.notice-open || PairingState.open;
 
     public function take-keyboard() {
         SheetFocus.front-restore += 1;

@@ -228,6 +228,17 @@ fn request_show<T: Transport + 'static>(
     });
 }
 
+/// The show of the connected-app server (browser extension design 2026-11-19 §8: `ShowApp`,
+/// "Open in p2pass" and the pairing dialog): [`request_show`] as "Open main window" of the icon
+/// does, with no display, so the window keeps its place and comes to the active Space. Call it
+/// without the controller's guard.
+pub(crate) fn show_and_activate<T: Transport + 'static>(
+    app: &AppWindow,
+    ctl: &Arc<Mutex<AppController<T>>>,
+) {
+    request_show(app, ctl, None);
+}
+
 /// Opens the window and brings it to the front: the Dock icon, the app unhidden, the window on the
 /// active Space, for a show from the icon on the display of the click (`display`, module docs),
 /// also out of the Dock when it was minimized ([`place_steps`]: the move comes first), then the

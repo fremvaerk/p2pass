@@ -4,9 +4,16 @@ import { Icon } from "icons.slint";
 // A check box with the teal accent (the Cupertino one takes the system blue). The contract of
 // Slint 1.18.1 `cupertino/checkbox.slint`: a click, Space and Return flip `checked` and call
 // `toggled`; role checkbox, label `text`, checked state; one Tab stop. A click does not focus it.
+// A long `text` elides.
+//
+// `controlled` (the pairing dialog, browser extension design 2026-11-19 §8): the box shows
+// `checked` as the controller has it, as `Toggle` does. A click, Space, Return and the accessible
+// action only call `toggled`, and the controller sets `checked`: the box never flips by itself, so
+// its binding stays and it never shows a state that the controller did not confirm.
 export component Checkbox inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
+    in property <bool> controlled: false;
     in-out property <bool> checked;
     out property <bool> has-focus: keys.has-focus;
     callback toggled();
@@ -22,11 +29,18 @@ export component Checkbox inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => {
         if root.enabled {
-            root.checked = !root.checked;
+            root.flip();
             root.toggled();
         }
     }
     forward-focus: keys;
+
+    // A click, Space, Return or the accessible action: the new state, unless the controller sets it.
+    function flip() {
+        if !root.controlled {
+            root.checked = !root.checked;
+        }
+    }
 
     // The focus ring around the box.
     Rectangle {
@@ -67,6 +81,7 @@ export component Checkbox inherits Rectangle {
             color: Theme.text;
             font-size: 13px;
             vertical-alignment: center;
+            overflow: elide;
             accessible-role: none;
         }
     }
@@ -78,7 +93,7 @@ export component Checkbox inherits Rectangle {
         key-pressed(event) => {
             if event.text == " " || event.text == "\n" {
                 if root.enabled {
-                    root.checked = !root.checked;
+                    root.flip();
                     root.toggled();
                 }
                 return accept;
@@ -91,7 +106,7 @@ export component Checkbox inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
-            root.checked = !root.checked;
+            root.flip();
             root.toggled();
         }
     }
