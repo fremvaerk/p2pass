@@ -14,6 +14,7 @@ pub const BUNDLE_ID: &str = "dk.fremvaerk.p2pass.desktop";
 pub const TEST_SEAMS_ENABLED: bool = cfg!(feature = "test-seams");
 
 pub mod bridge;
+pub mod connect;
 pub mod controller;
 pub mod core_api;
 #[cfg(feature = "measure-first-frame")]

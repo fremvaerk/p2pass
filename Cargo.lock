@@ -5190,6 +5190,8 @@ dependencies = [
  "qrcode",
  "rfd",
  "rqrr",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "tempfile",

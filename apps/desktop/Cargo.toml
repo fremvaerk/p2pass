@@ -22,7 +22,11 @@ p2pass-net-iroh = { path = "../../crates/net-iroh" }
 # Skia renderer (Metal), winit backend, no web engine (ADR 0025). No default features: they
 # turn on FemtoVG (OpenGL) and the software renderer.
 slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-skia", "accessibility"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+# `net`, `io-util` and `macros` (`select!`): the connected-app socket `ext.sock` (`connect`).
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+# The messages of the connected-app socket (`connect::proto`).
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 zeroize = "1.9.1"
 # The QR code of an invite (Task 9, `qr.rs`). No default features: they add the `image` crate,
 # SVG and PIC output; the module matrix is enough.
@@ -75,6 +79,8 @@ p2pass-desktop = { path = ".", features = ["test-seams"] }
 i-slint-backend-testing = "=1.18.1"
 png = "0.18"
 tempfile = "3.27.0"
+# The paused clock of the pairing timeout test (tests/connect.rs) and `#[tokio::test]`.
+tokio = { version = "1.54.1", features = ["test-util", "macros", "rt"] }
 
 [build-dependencies]
 slint-build = "1.18"
