@@ -20,10 +20,14 @@
 //! check box per vault of the window in sidebar order (ticked: the browser may use it), and
 //! "Remove…". The browsers are read (`clients().list()`, on the blocking pool) when the section
 //! opens and on each `ClientsChanged` while it shows (a pairing, a change here, a vault leave);
-//! the newest read applies. A tick replaces the browser's vault set (`clients().set_vaults`) and
-//! reads the list back in the same call: one change at a time (two built from the same read would
-//! lose one), and a click while one runs does nothing. The set starts from the last read, with
-//! only the vaults that the window lists (core refuses a vault this session cannot read).
+//! the newest read applies. A click on a vault's check box asks for the state opposite to what the
+//! box shows; the call on the blocking pool reads the browser's vaults as core has them then,
+//! changes only that vault (no write when core already has that state), writes the set
+//! (`clients().set_vaults`) and reads the list back (review F1: the shown list can be older than
+//! core, as the write's `ClientsChanged` starts a newer read that drops the change's read-back;
+//! a set built from the shown list could give back a vault that a change removed, or take away
+//! one that it added). One change at a time, so two writes never interleave: a click while one
+//! runs does nothing.
 //! "Remove…" asks first (`ConfirmAction::RemoveClient`: "Remove Chrome (*label*)? It must connect
 //! again before it can fill."); its confirm runs `clients().remove` and the read-back. Core sends
 //! `ClientsChanged` after each change, and the connected-app server then tells the browser
@@ -38,7 +42,7 @@ use super::vaults::{RowKey, vault_label};
 use super::{AppController, ConfirmAction, Followup, Modal, Page};
 use crate::connect::{PairingId, PairingReply};
 use crate::core_api::{
-    ClientId, ClientInfo, ClientKind, EntryId, Error, Result, Transport, VaultId,
+    ClientApi, ClientId, ClientInfo, ClientKind, EntryId, Error, Result, Transport, VaultId,
 };
 use crate::runtime::RtHandle;
 
@@ -90,6 +94,27 @@ pub(super) struct AppsTrack {
     reads: u64,
     /// A change of a browser's vaults runs.
     setting: bool,
+}
+
+/// `vault` in the vaults of `client` (`want`) or out of them, the other vaults as core has them
+/// now. No write when core already has it so. `NotFound` for a browser that is gone.
+fn set_client_vault(
+    clients: &ClientApi<'_>,
+    client: ClientId,
+    vault: VaultId,
+    want: bool,
+) -> Result<()> {
+    let mut vaults = clients.get(client)?.ok_or(Error::NotFound)?.vaults;
+    let changed = if want {
+        vaults.insert(vault)
+    } else {
+        vaults.remove(&vault)
+    };
+    if !changed {
+        return Ok(());
+    }
+    let vaults: Vec<VaultId> = vaults.into_iter().collect();
+    clients.set_vaults(client, &vaults)
 }
 
 /// The confirmation of "Remove…" for the browser `label` (design §8).
@@ -400,19 +425,20 @@ impl<T: Transport> AppController<T> {
             .find(|c| c.id == client)
     }
 
-    /// A click (or Space) on the check box of `vault` in the row of the browser `client`: its
-    /// vaults of the last read that the window lists, with `vault` added or taken away, into core
-    /// (`clients().set_vaults`), and the list read back, in one call on the blocking pool. Nothing
-    /// while a change runs, off the section, for a vault that the window does not list or a
-    /// browser that the section does not list. The end of the call (in any session) frees the
-    /// next change.
+    /// A click (or Space) on the check box of `vault` in the row of the browser `client`: the
+    /// browser gets the state opposite to what the box shows (`want`). In one call on the blocking
+    /// pool, `vault` goes in or out of the browser's vaults as core has them then
+    /// ([`set_client_vault`]; a shown list that is older than core changes nothing else), and the
+    /// list is read back. Nothing while a change runs, off the section, for a vault that the window
+    /// does not list or a browser that the section does not list. The end of the call (in any
+    /// session) frees the next change.
     pub fn toggle_client_vault(
         this: &Arc<Mutex<Self>>,
         rt: &RtHandle,
         client: ClientId,
         vault: VaultId,
     ) {
-        let (core, token, vaults) = {
+        let (core, token, want) = {
             let mut guard = Self::guard(this);
             let c = &mut *guard;
             if c.connected_apps.setting
@@ -424,15 +450,7 @@ impl<T: Transport> AppController<T> {
             let Some(info) = c.listed_client(client) else {
                 return;
             };
-            let mut set: BTreeSet<VaultId> =
-                c.ui.vaults
-                    .iter()
-                    .map(|v| v.summary.id)
-                    .filter(|id| info.vaults.contains(id))
-                    .collect();
-            if !set.remove(&vault) {
-                set.insert(vault);
-            }
+            let want = !info.vaults.contains(&vault);
             let Some(token) = c.next_apps_read() else {
                 return;
             };
@@ -440,15 +458,14 @@ impl<T: Transport> AppController<T> {
             if let Some(sheet) = c.ui.settings.as_mut() {
                 sheet.apps.change_failed = false;
             }
-            let vaults: Vec<VaultId> = set.into_iter().collect();
-            (c.node.core().clone(), token, vaults)
+            (c.node.core().clone(), token, want)
         };
         Self::dispatch_blocking_finally(
             this,
             rt,
             move || {
                 let clients = core.clients();
-                let set = clients.set_vaults(client, &vaults);
+                let set = set_client_vault(&clients, client, vault, want);
                 (set, clients.list())
             },
             move |c| {

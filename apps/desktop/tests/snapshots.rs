@@ -5775,6 +5775,20 @@ fn sync_details_vm() -> SyncDetailsVm {
     }
 }
 
+/// The sections of the Settings sheet as the controller lists them (`SettingsSection::ALL`), and
+/// the index of `shown` among them: the fixtures cannot list other sections than the app.
+fn settings_sections(shown: SettingsSection) -> (Vec<String>, usize) {
+    let labels = SettingsSection::ALL
+        .iter()
+        .map(|s| s.label().to_owned())
+        .collect();
+    let index = SettingsSection::ALL
+        .iter()
+        .position(|s| *s == shown)
+        .unwrap_or(0);
+    (labels, index)
+}
+
 /// "Personal" with this Mac, a named Mac and one with no name (its id's first 8 hex
 /// characters); "Work" with this Mac alone.
 fn settings_vm() -> SettingsVm {
@@ -5783,9 +5797,10 @@ fn settings_vm() -> SettingsVm {
         detail: detail.into(),
         heading,
     };
+    let (sections, section) = settings_sections(SettingsSection::Devices);
     SettingsVm {
-        sections: vec!["General".into(), "Devices".into()],
-        section: 1,
+        sections,
+        section,
         shown: SettingsSection::Devices,
         rows: vec![
             row("Personal", "", true),
@@ -7307,9 +7322,10 @@ fn auto_lock_vm() -> GeneralVm {
 
 /// The Settings sheet on "General", showing `general`.
 fn general_vm(general: GeneralVm) -> SettingsVm {
+    let (sections, section) = settings_sections(SettingsSection::General);
     SettingsVm {
-        sections: vec!["General".into(), "Devices".into()],
-        section: 0,
+        sections,
+        section,
         shown: SettingsSection::General,
         rows: Vec::new(),
         message: String::new(),
@@ -9241,9 +9257,10 @@ fn connected_apps_vm() -> SettingsVm {
             (vault_id(2), "Work".into(), work),
         ],
     };
+    let (sections, section) = settings_sections(SettingsSection::ConnectedApps);
     SettingsVm {
-        sections: vec!["General".into(), "Devices".into(), "Connected apps".into()],
-        section: 2,
+        sections,
+        section,
         shown: SettingsSection::ConnectedApps,
         rows: Vec::new(),
         message: String::new(),

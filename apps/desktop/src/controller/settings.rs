@@ -122,13 +122,15 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 3] = [
+    /// The sections in the order of the list (`SettingsVm::sections`).
+    pub const ALL: [SettingsSection; 3] = [
         SettingsSection::General,
         SettingsSection::Devices,
         SettingsSection::ConnectedApps,
     ];
 
-    fn label(self) -> &'static str {
+    /// The section's name in the list.
+    pub fn label(self) -> &'static str {
         match self {
             SettingsSection::General => GENERAL,
             SettingsSection::Devices => DEVICES,

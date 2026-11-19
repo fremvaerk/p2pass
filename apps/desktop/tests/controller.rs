@@ -12913,3 +12913,96 @@ fn empty_section_text() {
     rig.settle_on(d, |c| connected_apps(c).message == NO_BROWSER, WAIT);
     assert!(connected_apps(&rig.guard(d)).rows.is_empty());
 }
+
+/// Review F1 (Task 10): a toggle changes only the clicked vault, relative to the browser's vaults
+/// as core has them when it writes. The race: the write's `ClientsChanged` starts a newer read, so
+/// the change's own read-back is dropped, and until that newer read ends the section still shows
+/// the list from before the change. A click in that period must not give back a vault that the
+/// change removed, nor take away one that it added; and a click on a box that shows a stale tick
+/// asks for the state opposite to what the box shows (no blind flip). Each case: a device with no
+/// event pump (the test plays `ClientsChanged`), the first change's completion run only after the
+/// newer read has started, then the second click in that period.
+#[test]
+fn a_click_behind_a_newer_read_keeps_the_earlier_change() {
+    // (the browser's vaults at the start, the first click, the second click, what core then has)
+    let cases: [(&[bool; 2], usize, usize, [bool; 2]); 3] = [
+        // A+B, untick A, then untick B: A stays removed.
+        (&[true, true], 0, 1, [false, false]),
+        // None, tick A, then tick B: A stays.
+        (&[false, false], 0, 1, [true, true]),
+        // A+B, untick A, then a click on A, whose box still shows it ticked: it stays unticked.
+        (&[true, true], 0, 0, [false, true]),
+    ];
+    for (n, (start, first, second, want)) in cases.into_iter().enumerate() {
+        let mut rig = TestRig::new();
+        let d = add_quiet_unlocked(&mut rig, "Mac A");
+        let ids = [
+            rig.core(d).vault().create("A").expect("create vault"),
+            rig.core(d).vault().create("B").expect("create vault"),
+        ];
+        load_main(&rig, d);
+        let has: Vec<VaultId> = (0..2).filter(|&i| start[i]).map(|i| ids[i]).collect();
+        let (id, _) = rig
+            .core(d)
+            .clients()
+            .create(ClientKind::Browser, "Chrome", &has)
+            .expect("create client");
+        let shown = |ticks: [bool; 2]| {
+            vec![vec![
+                (ids[0], "A".to_owned(), ticks[0]),
+                (ids[1], "B".to_owned(), ticks[1]),
+            ]]
+        };
+        rig.guard(d).ui.settings = Some(SettingsSheet {
+            section: SettingsSection::ConnectedApps,
+            devices: None,
+            error: None,
+            read: 0,
+            general: GeneralState::default(),
+            apps: Default::default(),
+        });
+        AppController::run_followups(rig.ctl(d), &rig.handle(), vec![Followup::ConnectedApps]);
+        rig.settle_on(d, |c| client_vaults(c) == shown(*start), WAIT);
+        // Nothing else waits: the next job is the first change's completion.
+        while let Ok(job) = rig.jobs.recv_timeout(Duration::from_millis(200)) {
+            job();
+        }
+
+        AppController::toggle_client_vault(rig.ctl(d), &rig.handle(), id, ids[first]);
+        let completion = rig.jobs.recv_timeout(WAIT).expect("the first change ends");
+        let followups = rig.guard(d).handle_event(CoreEvent::ClientsChanged);
+        assert_eq!(followups, [Followup::ConnectedApps], "case {n}");
+        AppController::run_followups(rig.ctl(d), &rig.handle(), followups);
+        completion();
+        assert!(!rig.guard(d).connected_apps_setting(), "case {n}");
+        assert_eq!(
+            client_vaults(&rig.guard(d)),
+            shown(*start),
+            "case {n}: the section still shows the list from before the change"
+        );
+
+        AppController::toggle_client_vault(rig.ctl(d), &rig.handle(), id, ids[second]);
+        let settled = rig.try_settle_on(
+            d,
+            |c| !c.connected_apps_setting() && client_vaults(c) == shown(want),
+            WAIT,
+        );
+        let stored = rig
+            .core(d)
+            .clients()
+            .get(id)
+            .expect("get")
+            .expect("the browser");
+        let expected: Vec<VaultId> = (0..2).filter(|&i| want[i]).map(|i| ids[i]).collect();
+        assert_eq!(
+            stored.vaults.into_iter().collect::<Vec<_>>(),
+            {
+                let mut e = expected;
+                e.sort();
+                e
+            },
+            "case {n}: core"
+        );
+        assert!(settled, "case {n}: the section shows what core has");
+    }
+}
