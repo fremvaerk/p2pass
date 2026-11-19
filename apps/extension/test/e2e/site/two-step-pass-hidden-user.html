@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sign in: password</title>
+<!-- Step 2 of a multi-step login, as two-step-pass.html, but the site keeps the username of step 1
+     in a hidden field marked autocomplete="username". -->
+<p>Password for <b>alice@example.com</b></p>
+<form id="form" method="post" action="success.html">
+  <input id="user" name="user" type="email" autocomplete="username" value="alice@example.com" hidden>
+  <p><label>Password <input id="pass" name="pass" type="password" autocomplete="current-password"></label></p>
+  <p><button id="submit" type="submit">Sign in</button></p>
+</form>
+</html>

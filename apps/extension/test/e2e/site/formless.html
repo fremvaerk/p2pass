@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sign in</title>
+<!-- A login without a <form> element, as a script-driven page makes it. The login group is
+     #login: its fields are in #fields (with a "Show" toggle), its controls in #actions (Sign in,
+     Cancel and two reset controls). The header search and the "Help" button are outside the
+     group. No control leaves the page. -->
+<header>
+  <p><label>Search <input id="search" type="text"></label> <button id="search-go" type="button">Go</button></p>
+</header>
+<div id="login">
+  <div id="fields">
+    <p><label>Email <input id="user" name="user" type="email" autocomplete="username"></label></p>
+    <p>
+      <label>Password <input id="pass" name="pass" type="password" autocomplete="current-password"></label>
+      <button id="show" type="button" aria-pressed="false">Show</button>
+    </p>
+  </div>
+  <div id="actions">
+    <button id="sign-in" type="button">Sign in</button>
+    <button id="cancel" type="button">Cancel</button>
+    <button id="clear" type="reset">Clear</button>
+    <input id="clear-all" type="reset" value="Clear all">
+  </div>
+</div>
+<p><button id="help" type="button">Help</button></p>
+<script>
+  const pass = document.getElementById("pass");
+  const show = document.getElementById("show");
+  show.addEventListener("click", () => {
+    const shown = pass.type === "password";
+    pass.type = shown ? "text" : "password";
+    show.setAttribute("aria-pressed", String(shown));
+  });
+</script>
+</html>

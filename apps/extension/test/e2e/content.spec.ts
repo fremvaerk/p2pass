@@ -527,3 +527,126 @@ test("fixture_pages_for_the_success_sign", async ({ page, sent }) => {
     .poll(() => ofType(sent, "PageState").filter((s) => s.frameUrl.endsWith("?error")).map((s) => s.message.has_password_field))
     .toEqual([true]);
 });
+
+test("formless_login_group", async ({ page, sent }) => {
+  // A login without a <form>: the group is #login (fields and controls), not the whole page.
+  await page.goto(site("formless.html"));
+  await deliver(page, { type: "Probe" });
+  await settle(page);
+  expect(ofType(sent, "RegisterFrame").length).toBe(2);
+  await deliver(page, FILL);
+  expect(await fieldsDiffering(page, { "#user": FILL.username, "#pass": FILL.password, "#search": "" })).toEqual([]);
+
+  // Controls that do not submit the group: the "Show" toggle (aria-pressed; clicked twice, so the
+  // field is a password field again), the two reset controls, and the buttons outside the group.
+  await page.fill("#user", "alice@example.com");
+  await page.fill("#pass", "formless-pw-1");
+  for (const control of ["#show", "#show", "#clear", "#clear-all", "#help", "#search-go"]) {
+    await page.click(control);
+  }
+  await settle(page);
+  expect(ofType(sent, "Captured").length).toBe(0);
+
+  // The group's submit control.
+  await page.click("#sign-in");
+  await expect.poll(() => ofType(sent, "Captured").length).toBe(1);
+  expect(
+    differing(ofType(sent, "Captured")[0].message, {
+      type: "Captured",
+      username: "alice@example.com",
+      password: "formless-pw-1",
+      current_password: null,
+    }),
+  ).toEqual([]);
+
+  // Enter: not in a field outside the group, but in a field of it.
+  await page.goto(site("formless.html"));
+  await page.fill("#user", "bob@example.com");
+  await page.fill("#pass", "formless-pw-2");
+  await page.fill("#search", "help");
+  await page.press("#search", "Enter");
+  await settle(page);
+  expect(ofType(sent, "Captured").length).toBe(1);
+  await page.press("#pass", "Enter");
+  await expect.poll(() => ofType(sent, "Captured").length).toBe(2);
+  expect(
+    differing(ofType(sent, "Captured")[1].message, {
+      type: "Captured",
+      username: "bob@example.com",
+      password: "formless-pw-2",
+      current_password: null,
+    }),
+  ).toEqual([]);
+
+  // A residual of the rule: "Cancel" inside the group is a control of it, so its click captures
+  // (no text matching). The success sign and the user's Save decision limit what follows.
+  await page.goto(site("formless.html"));
+  await page.fill("#user", "carol@example.com");
+  await page.fill("#pass", "formless-pw-3");
+  await page.click("#cancel");
+  await expect.poll(() => ofType(sent, "Captured").length).toBe(3);
+});
+
+test("show_password_toggle", async ({ page, sent }) => {
+  const states = () => ofType(sent, "PageState").map((s) => s.message.has_password_field);
+  await page.goto(site("show-password.html"));
+  await expect.poll(states).toEqual([true]);
+  await page.fill("#user", "alice@example.com");
+  await page.fill("#pass", "shown-pw-1");
+  // The shown password (type text now) is still a visible password field. (The check of the
+  // change runs within the wait.)
+  await page.click("#show");
+  expect(await page.getAttribute("#pass", "type")).toBe("text");
+  await page.waitForTimeout(300);
+  expect(states()).toEqual([true]);
+
+  // And it is still the password of a capture.
+  await page.click("#submit");
+  await page.waitForURL(/success\.html$/);
+  await expect.poll(() => ofType(sent, "Captured").length).toBe(1);
+  expect(
+    differing(ofType(sent, "Captured")[0].message, {
+      type: "Captured",
+      username: "alice@example.com",
+      password: "shown-pw-1",
+      current_password: null,
+    }),
+  ).toEqual([]);
+});
+
+test("hidden_username_on_password_step", async ({ page, sent }) => {
+  // The password step keeps the username in a hidden field marked autocomplete="username".
+  await page.goto(site("two-step-pass-hidden-user.html"));
+  // A fill does not write into the hidden field.
+  await deliver(page, FILL);
+  expect(await fieldsDiffering(page, { "#user": "alice@example.com", "#pass": FILL.password })).toEqual([]);
+  // The capture takes the username from it.
+  await page.fill("#pass", "step-pw-1");
+  await page.click("#submit");
+  await page.waitForURL(/success\.html$/);
+  await expect.poll(() => ofType(sent, "Captured").length).toBe(1);
+  expect(
+    differing(ofType(sent, "Captured")[0].message, {
+      type: "Captured",
+      username: "alice@example.com",
+      password: "step-pw-1",
+      current_password: null,
+    }),
+  ).toEqual([]);
+});
+
+test("page_state_sees_style_text_changes", async ({ page, sent }) => {
+  const states = () => ofType(sent, "PageState").map((s) => s.message.has_password_field);
+  await page.goto(site("spa-hide.html"));
+  await expect.poll(states).toEqual([true]);
+  // A change of the text of an existing <style> (no new node, no attribute) hides the form, then
+  // shows it again.
+  await page.evaluate(() => {
+    const text = document.querySelector("style")!.firstChild as Text;
+    (window as any).originalStyle = text.data;
+    text.data += "\n#form { display: none; }";
+  });
+  await expect.poll(states).toEqual([true, false]);
+  await page.evaluate(() => ((document.querySelector("style")!.firstChild as Text).data = (window as any).originalStyle));
+  await expect.poll(states).toEqual([true, false, true]);
+});

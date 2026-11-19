@@ -1,39 +1,53 @@
 // Captures a login at a user's submit (design 2026-11-19 §7.4 step 1). Only a user action counts:
 // a trusted `click` on a submit button of a login form, or a trusted `keydown` of Enter in a field
-// of it, with a non-empty password. A `submit` event is not used: `form.requestSubmit()` from a
-// page script makes a trusted one without a user. The values are read at that moment. The page
-// gets no answer about a capture.
+// of it, with a non-empty password. For a login without a `<form>` element, the submit button is a
+// control of the group inside its container, and the field is a field inside that container
+// (`isFormlessControl` and `formlessContainer` in `detect.ts`). A `submit` event is not used:
+// `form.requestSubmit()` from a page script makes a trusted one without a user. The values are
+// read at that moment. The page gets no answer about a capture.
 //
 // A press of Enter also makes Chrome click the form's submit button (a trusted click); the limit of
 // one capture per second keeps that to one capture.
 
 import type { Captured } from "../shared/internal.ts";
-import { loginFormOf, type LoginForm } from "./detect.ts";
+import { capturedUsername, isFormlessControl, loginFormOf, type LoginForm } from "./detect.ts";
 
 /** At most one capture in this time, in ms (one frame: one content script). */
 const CAPTURE_INTERVAL_MS = 1000;
 
+/** The login group without a `<form>` whose container holds `element`, or null. */
+function formlessLoginAround(element: Element): LoginForm | null {
+  const login = loginFormOf(document, null);
+  return login !== null && login.container.contains(element) ? login : null;
+}
+
 /**
- * The form whose fields a click on `target` submits: `undefined` when it is no submit button. In
- * a `<form>`, only a submit button counts. Outside any form (a login form without the element),
- * any button counts, and the form is `null`: the fields outside any form.
+ * The login form that a click on `target` submits, or null. In a `<form>`: a submit button of it
+ * (a `button` of type submit, an `input` of type submit or image). Without a `<form>`: a control
+ * of the group (`isFormlessControl`) inside the group's container.
  */
-function submittedForm(target: EventTarget | null): HTMLFormElement | null | undefined {
+function clickedLogin(target: EventTarget | null): LoginForm | null {
   if (!(target instanceof Element)) {
-    return undefined;
+    return null;
   }
-  const button = target.closest("button, input, [role=button]");
-  if (button instanceof HTMLButtonElement) {
-    return button.form === null || button.type === "submit" ? button.form : undefined;
+  const control = target.closest("button, input, [role=button]");
+  if (control === null) {
+    return null;
   }
-  if (button instanceof HTMLInputElement) {
-    if (button.type === "submit" || button.type === "image") {
-      return button.form;
-    }
-    return button.type === "button" && button.form === null ? null : undefined;
+  if ((control instanceof HTMLButtonElement || control instanceof HTMLInputElement) && control.form !== null) {
+    const submits = control.type === "submit" || (control instanceof HTMLInputElement && control.type === "image");
+    return submits ? loginFormOf(document, control.form) : null;
   }
-  // An element with the role of a button, outside any form.
-  return button !== null && button.closest("form") === null ? null : undefined;
+  return isFormlessControl(control) ? formlessLoginAround(control) : null;
+}
+
+/** The login form of an Enter in `target`: the form of the field, or, without one, the group
+ * whose container holds the field. */
+function enteredLogin(target: EventTarget | null): LoginForm | null {
+  if (!(target instanceof HTMLInputElement)) {
+    return null;
+  }
+  return target.form !== null ? loginFormOf(document, target.form) : formlessLoginAround(target);
 }
 
 /** The capture of a login form, or null when its password (the last password field) is empty. */
@@ -47,7 +61,7 @@ function captureOf(form: LoginForm): Captured | null {
   const first = values[0];
   return {
     type: "Captured",
-    username: form.username?.value.trim() ?? "",
+    username: capturedUsername(document, form),
     password,
     current_password: values.length > 1 && first !== password ? first : null,
   };
@@ -60,8 +74,7 @@ function captureOf(form: LoginForm): Captured | null {
 export function installCapture(send: (captured: Captured) => void, now: () => number): void {
   let last: number | undefined;
 
-  function capture(form: HTMLFormElement | null): void {
-    const login = loginFormOf(document, form);
+  function capture(login: LoginForm | null): void {
     const captured = login === null ? null : captureOf(login);
     if (captured === null) {
       return;
@@ -81,10 +94,7 @@ export function installCapture(send: (captured: Captured) => void, now: () => nu
         if (!event.isTrusted) {
           return;
         }
-        const form = submittedForm(event.target);
-        if (form !== undefined) {
-          capture(form);
-        }
+        capture(clickedLogin(event.target));
       } catch {
         // Nothing of a capture reaches the page.
       }
@@ -98,9 +108,7 @@ export function installCapture(send: (captured: Captured) => void, now: () => nu
         if (!event.isTrusted || event.key !== "Enter" || event.isComposing) {
           return;
         }
-        if (event.target instanceof HTMLInputElement) {
-          capture(event.target.form);
-        }
+        capture(enteredLogin(event.target));
       } catch {
         // Nothing of a capture reaches the page.
       }

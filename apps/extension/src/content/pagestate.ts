@@ -8,10 +8,10 @@ import { hasVisiblePasswordField } from "./detect.ts";
 const CHECK_DELAY_MS = 100;
 
 /**
- * Calls `check` `CHECK_DELAY_MS` after a change of the DOM, of the page's visibility or of the
- * window's size. The changes within that time share one check. The time does not start again at
- * each change, so a page that changes all the time is still checked. Gives the function that stops
- * the watch.
+ * Calls `check` `CHECK_DELAY_MS` after a change of the DOM (nodes, attributes, text), of the
+ * page's visibility or of the window's size. The changes within that time share one check. The
+ * time does not start again at each change, so a page that changes all the time is still checked.
+ * Gives the function that stops the watch.
  */
 export function watchPage(check: () => void): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -29,7 +29,8 @@ export function watchPage(check: () => void): () => void {
     }
   };
   const observer = new MutationObserver(schedule);
-  observer.observe(document, { subtree: true, childList: true, attributes: true });
+  // `characterData`: a change of the text of a `<style>` can hide or show a field.
+  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   document.addEventListener("visibilitychange", schedule);
   window.addEventListener("resize", schedule);
   return () => {
