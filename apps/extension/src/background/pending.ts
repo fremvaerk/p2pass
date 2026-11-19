@@ -66,8 +66,10 @@ export type PendingState = {
 /** The frame of a `Captured` message, from its sender. */
 export type CaptureSender = { origin: string; documentId: string; frameId: number };
 
-/** The frame of a `PageState` message, from its sender. */
-export type ReportSender = { documentId: string; frameId: number };
+/** The frame of a `PageState` message, from its sender. `active`: Chrome's
+ * `sender.documentLifecycle` is `"active"`; a `pagehide` report of an old or removed document is
+ * not (`"pending_deletion"`, `"cached"`), nor is a prerendered page (`"prerender"`). */
+export type ReportSender = { documentId: string; frameId: number; active: boolean };
 
 /** The answer of a `LoginCheck`. */
 export type CheckAnswer = { status: LoginStatus; items: Item[] };
@@ -154,6 +156,11 @@ export function onCapture(
  * every frame of the tab must report again, because a frame of the new page that reported before
  * the top frame did would else be lost.
  *
+ * A report of a document that is not active changes only the entry of that same document (a
+ * removed frame's own `pagehide`); for any other entry it changes nothing, so that a late report
+ * of a frame's old document cannot remove or change its new document's entry, or count as a new
+ * top document.
+ *
  * Only an undecided pending save watches; after the decision the sign no longer changes. `Gone`
  * + a report of a visible field: `Back`, the pending save is dropped at once. `Watching` → `Gone`
  * when no entry of the table shows a field.
@@ -168,6 +175,9 @@ export function onPageState(
   const key = String(tabId);
   const top = frame.frameId === 0;
   const before = state.frames[key] ?? {};
+  if (!frame.active && before[String(frame.frameId)]?.documentId !== frame.documentId) {
+    return { state, askFrames: false };
+  }
   const askFrames = top && before["0"]?.documentId !== frame.documentId;
   const report = { documentId: frame.documentId, top, visible: hasPasswordField };
   const frames = record(askFrames ? {} : before, frame.frameId, report);

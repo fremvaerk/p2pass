@@ -44,7 +44,13 @@ function captureAt(state: any = emptyState(), tabId = TAB, at = T0) {
 
 /** The report of frame `frameId` (document `documentId`) of `tabId` at `T0 + ms`. */
 function report(state: any, frameId: number, documentId: string, visible: boolean, ms: number, tabId = TAB) {
-  return onPageState(state, tabId, { frameId, documentId }, visible, T0 + ms).state;
+  return onPageState(state, tabId, { frameId, documentId, active: true }, visible, T0 + ms).state;
+}
+
+/** The report of a document that is not active any more (a `pagehide` of an old or removed
+ * document, as `sender.documentLifecycle` tells). */
+function lateReport(state: any, frameId: number, documentId: string, visible: boolean, ms: number) {
+  return onPageState(state, TAB, { frameId, documentId, active: false }, visible, T0 + ms);
 }
 
 /** The capturing top frame shows no password field at `T0 + ms`. */
@@ -139,7 +145,7 @@ test("back from another frame or origin also drops", () => {
 test("redirect_to_other_origin_with_password_drops", () => {
   let state = captureAt();
   // The top frame has a new document (another site's login or error form) with a visible field.
-  const result = onPageState(state, TAB, { frameId: 0, documentId: "D1" }, true, T0 + 1000);
+  const result = onPageState(state, TAB, { frameId: 0, documentId: "D1", active: true }, true, T0 + 1000);
   assert.equal(result.askFrames, true);
   state = result.state;
   assert.deepEqual(state.frames[String(TAB)], { 0: { documentId: "D1", top: true, visible: true } });
@@ -152,10 +158,10 @@ test("redirect_to_other_origin_with_password_drops", () => {
 test("a new top document removes the old page's frames and asks every frame again", () => {
   let state = report(captureAt(), 3, "F1", true, 500);
   // The same top document again, and another frame: nobody is asked.
-  assert.equal(onPageState(state, TAB, { frameId: 0, documentId: "D0" }, true, T0 + 600).askFrames, false);
-  assert.equal(onPageState(state, TAB, { frameId: 4, documentId: "F4" }, true, T0 + 600).askFrames, false);
+  assert.equal(onPageState(state, TAB, { frameId: 0, documentId: "D0", active: true }, true, T0 + 600).askFrames, false);
+  assert.equal(onPageState(state, TAB, { frameId: 4, documentId: "F4", active: true }, true, T0 + 600).askFrames, false);
   // The top frame navigates: the frames of its old document are gone with it.
-  const result = onPageState(state, TAB, { frameId: 0, documentId: "D1" }, false, T0 + 1000);
+  const result = onPageState(state, TAB, { frameId: 0, documentId: "D1", active: true }, false, T0 + 1000);
   assert.equal(result.askFrames, true);
   state = result.state;
   assert.deepEqual(state.frames[String(TAB)], { 0: { documentId: "D1", top: true, visible: false } });
@@ -205,8 +211,8 @@ for (const order of ["iframe first", "top first"]) {
     let state = report(emptyState(), 0, "DT", false, -5000);
     state = onCapture(state, TAB, captured, IFRAME, T0);
     // The login fails: the site reloads the top page, with a new login iframe (a new frame).
-    const iframe = (s: any, ms: number) => onPageState(s, TAB, { frameId: 5, documentId: "DI2" }, true, T0 + ms);
-    const top = (s: any, ms: number) => onPageState(s, TAB, { frameId: 0, documentId: "DT2" }, false, T0 + ms);
+    const iframe = (s: any, ms: number) => onPageState(s, TAB, { frameId: 5, documentId: "DI2", active: true }, true, T0 + ms);
+    const top = (s: any, ms: number) => onPageState(s, TAB, { frameId: 0, documentId: "DT2", active: true }, false, T0 + ms);
     let asked: boolean;
     if (order === "iframe first") {
       state = iframe(state, 1000).state;
@@ -240,7 +246,7 @@ test("F3: an iframe login whose iframe navigates (the top stays) reaches Gone", 
   let state = report(emptyState(), 0, "DT", false, -5000);
   state = onCapture(state, TAB, captured, IFRAME, T0);
   // A new document in the same frame replaces the frame's old one.
-  const result = onPageState(state, TAB, { frameId: 3, documentId: "DI-next" }, false, T0 + 1000);
+  const result = onPageState(state, TAB, { frameId: 3, documentId: "DI-next", active: true }, false, T0 + 1000);
   assert.equal(result.askFrames, false);
   state = result.state;
   assert.equal(of(state).sign, "Gone");
@@ -250,6 +256,49 @@ test("F3: an iframe login whose iframe navigates (the top stays) reaches Gone", 
   shows = report(shows, 3, "DI-next", true, 1000);
   assert.deepEqual(shows.frames[String(TAB)]["3"], { documentId: "DI-next", top: false, visible: true });
   assert.equal(of(shows).sign, "Watching");
+});
+
+test("N2: a late report of a frame's old document does not remove its new document's entry", () => {
+  let state = report(emptyState(), 0, "DT", false, -5000);
+  state = onCapture(state, TAB, captured, IFRAME, T0);
+  // The login inside the iframe fails: the frame's new document shows the form again.
+  state = report(state, 3, "DI-err", true, 1000);
+  assert.equal(of(state).sign, "Watching");
+  // Then the `pagehide` of the old document arrives late.
+  const late = lateReport(state, 3, "DI", false, 1100);
+  assert.equal(late.askFrames, false);
+  assert.deepEqual(late.state.frames[String(TAB)]["3"], { documentId: "DI-err", top: false, visible: true });
+  assert.equal(of(late.state).sign, "Watching");
+  assert.equal(decide(late.state, T0 + DECISION_MS).ready.length, 0);
+});
+
+test("a removed iframe reaches Gone with the report of its own document that is not active", () => {
+  let state = report(emptyState(), 0, "DT", false, -5000);
+  state = onCapture(state, TAB, captured, IFRAME, T0);
+  state = lateReport(state, 3, "DI", false, 1000).state;
+  assert.equal(of(state).sign, "Gone");
+  assert.equal(decide(state, T0 + DECISION_MS).ready.length, 1);
+});
+
+test("a late report of an old top document changes nothing and asks nobody", () => {
+  let state = report(emptyState(), 0, "DT1", true, 0);
+  state = captureAt(state);
+  state = report(state, 0, "DT2", false, 1000);
+  assert.equal(of(state).sign, "Gone");
+  const late = lateReport(state, 0, "DT1", true, 1100);
+  assert.equal(late.askFrames, false);
+  assert.equal(late.state, state, "no change, no Back");
+  // The `pagehide` of the current top document is its own: it counts.
+  const own = lateReport(report(captureAt(), 0, "D0", true, 500), 0, "D0", false, 1000);
+  assert.equal(own.askFrames, false);
+  assert.equal(of(own.state).sign, "Gone");
+});
+
+test("a document that is not active and has no entry changes nothing (a prerendered page)", () => {
+  const state = goneAt(captureAt(), 1000);
+  const prerender = lateReport(state, 9, "P1", true, 2000);
+  assert.equal(prerender.state, state);
+  assert.equal(of(prerender.state).sign, "Gone");
 });
 
 test("a report of another tab changes nothing of this tab", () => {

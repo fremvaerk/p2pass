@@ -9,6 +9,7 @@ import { type PendingAccess, PopupApi } from "./api.ts";
 import { allowed, classifySender } from "./contexts.ts";
 import {
   type PendingState,
+  type ReportSender,
   advance,
   badgeTabs,
   emptyState,
@@ -101,7 +102,7 @@ function updatePending(change?: (state: PendingState, now: number) => PendingSta
 function afterPendingChange(before: PendingState, after: PendingState, decided: boolean): void {
   showBadges(before, after);
   scheduleDecision(after);
-  keepExpiryAlarm(Object.keys(after).length > 0);
+  keepExpiryAlarm(Object.keys(after.pending).length > 0);
   if (decided) {
     // It never opens the port: with a closed port, the check waits for the popup.
     api.checkPending().catch(() => {});
@@ -244,7 +245,8 @@ function onContent(
   if (type === "PageState") {
     const visible = fields.has_password_field;
     if (typeof visible === "boolean") {
-      onPageStateReport(tabId, { documentId, frameId }, visible);
+      const active = sender.documentLifecycle === "active";
+      onPageStateReport(tabId, { documentId, frameId, active }, visible);
     }
   } else if (type === "Captured") {
     const { username, password, current_password } = fields;
@@ -264,11 +266,7 @@ function onContent(
 /** A frame's page state report. After a new top document, every frame of the tab is asked to
  * report again (all frames: no frame id), so that a frame of the new page that reported before
  * the top frame counts again (ruling R15). */
-function onPageStateReport(
-  tabId: number,
-  frame: { documentId: string; frameId: number },
-  visible: boolean,
-): void {
+function onPageStateReport(tabId: number, frame: ReportSender, visible: boolean): void {
   let askFrames = false;
   pending
     .update((state, now) => {
@@ -325,7 +323,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   pending
     .update()
     .then((state) => {
-      if (Object.keys(state).length === 0) {
+      if (Object.keys(state.pending).length === 0) {
         // An alarm that is left from a quick change of `alarmOn`.
         alarmOn = false;
         return chrome.alarms.clear(EXPIRY_ALARM);

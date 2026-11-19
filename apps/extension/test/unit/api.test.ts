@@ -91,7 +91,7 @@ function decidedPending(
 ) {
   const top = { origin: "https://a.example", documentId: "D0", frameId: 0 };
   let state = onCapture(emptyState(), tabId, values, top, T0);
-  state = onPageState(state, tabId, { frameId: 0, documentId: "D0" }, false, T0 + 1000).state;
+  state = onPageState(state, tabId, { frameId: 0, documentId: "D0", active: true }, false, T0 + 1000).state;
   return advance(state, T0 + 15_000).state;
 }
 
@@ -740,7 +740,7 @@ test("the last vault is selected when the browser still has it", async () => {
 test("a pending save before its decision is not in the state and takes no action", async () => {
   const top = { origin: "https://a.example", documentId: "D0", frameId: 0 };
   let early = onCapture(emptyState(), TAB, { username: "alice", password: newPassword, current_password: null }, top, T0);
-  early = onPageState(early, TAB, { frameId: 0, documentId: "D0" }, false, T0 + 1000).state;
+  early = onPageState(early, TAB, { frameId: 0, documentId: "D0", active: true }, false, T0 + 1000).state;
   const { api, ports, box } = setup({ pending: early });
   box.now = T0 + 14_000;
   const id = box.state.pending[TAB].id;
@@ -1014,7 +1014,7 @@ test("two clicks at once send one write", async () => {
 test("the decision runs at a popup open in every state", async () => {
   const top = { origin: "https://a.example", documentId: "D0", frameId: 0 };
   let watching = onCapture(emptyState(), TAB, { username: "alice", password: newPassword, current_password: null }, top, T0);
-  watching = onPageState(watching, TAB, { frameId: 0, documentId: "D0" }, true, T0 + 1000).state;
+  watching = onPageState(watching, TAB, { frameId: 0, documentId: "D0", active: true }, true, T0 + 1000).state;
   // Not paired: the state returns before any request, and the failed sign is still dropped.
   const { api, box } = setup({ token: null, pending: watching });
   assert.equal((await api.state(TAB)).kind, "not-paired");

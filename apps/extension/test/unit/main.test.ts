@@ -87,7 +87,7 @@ function installChrome(options: { failSessionSet?: boolean } = {}) {
       setBadgeBackgroundColor: async () => {},
     },
   };
-  return { calls, listeners, session, natives };
+  return { calls, listeners, session, natives, alarms };
 }
 
 let instance = 0;
@@ -96,11 +96,12 @@ let instance = 0;
 async function startWorker(options?: { failSessionSet?: boolean }) {
   const fake = installChrome(options);
   await import(`${MAIN}?worker=${++instance}`);
-  const content = (documentId: string, frameId = 0, tabId = TAB) => ({
+  const content = (documentId: string, frameId = 0, documentLifecycle = "active") => ({
     id: OWN,
-    tab: { id: tabId },
+    tab: { id: TAB },
     frameId,
     documentId,
+    documentLifecycle,
     origin: "https://a.example",
     url: "https://a.example/login",
   });
@@ -179,8 +180,30 @@ test("a new top document makes every frame of the tab report again", async () =>
   worker.send({ type: "PageState", has_password_field: false }, worker.content("T2"));
   await until(() => asked().length === 2);
   assert.deepEqual(asked()[1], ["tabs.sendMessage", TAB, { type: "ReportPageState" }]);
+  // A late `pagehide` of the old top document: Chrome's sender says it is not active, so it is
+  // not a new top document.
+  worker.send({ type: "PageState", has_password_field: false }, worker.content("T1", 0, "pending_deletion"));
+  await settle();
+  assert.equal(asked().length, 2);
   worker.listeners.removed[0](TAB);
   await settle();
+});
+
+test("the expiry alarm is there only while there is a pending save", async () => {
+  const worker = await startWorker();
+  await settle();
+  assert.deepEqual([...worker.alarms.keys()], [], "none at a start without a pending save");
+  worker.send({ type: "PageState", has_password_field: false }, worker.content("T1"));
+  await settle();
+  assert.deepEqual([...worker.alarms.keys()], [], "the frames alone need no alarm");
+  worker.send({ type: "Captured", username: "alice", password: "pw-alarm", current_password: null }, worker.content("T1"));
+  await until(() => worker.alarms.has("pending-expiry"));
+  worker.listeners.removed[0](TAB);
+  await until(() => !worker.alarms.has("pending-expiry"));
+  // An alarm that is left over is cleared at its next run.
+  await chrome.alarms.create("pending-expiry", { periodInMinutes: 1 });
+  worker.listeners.alarm[0]({ name: "pending-expiry" });
+  await until(() => !worker.alarms.has("pending-expiry"));
 });
 
 test("a failed write of the pending saves removes the stored copy", async () => {
