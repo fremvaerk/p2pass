@@ -38,6 +38,8 @@ fn run() -> Result<(), HostError> {
     // SAFETY: `geteuid` has no preconditions and always succeeds.
     host::check_socket_dir(&dir, unsafe { libc::geteuid() })?;
     let socket = host::connect_or_launch(&dir.join("ext.sock"), &mut launch, CONNECT_WAIT)?;
+    // Nothing may wait after `forward`: a copy thread can still block in a read of stdin or a
+    // write to stdout, and the exit of the process ends it.
     host::forward(io::stdin(), io::stdout(), socket)
 }
 

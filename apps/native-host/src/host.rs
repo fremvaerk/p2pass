@@ -132,33 +132,44 @@ pub fn connect_or_launch(
     }
 }
 
-/// Copies the frames between Chrome and the app until one side ends: Chrome to the app on a new
-/// thread, the app to Chrome on this one. A length over [`MAX_FRAME`] or a stream that ends
-/// inside a frame stops it. At the return the socket is shut down (the app sees the close) and
-/// `chrome_out` is dropped.
+/// Copies the frames between Chrome and the app, one thread for each direction, until one
+/// direction ends: its stream ends at a frame boundary, a length is over [`MAX_FRAME`], its
+/// stream ends inside a frame, or a read or a write fails. The result of that direction is the
+/// result. At the return the socket is shut down, so the app sees the close.
 ///
-/// The thread that reads `chrome_in` can still wait in a read after the return: nothing stops a
-/// read of stdin, so it ends with the process (hence `'static`).
+/// `forward` does not wait for the other direction. It can be blocked in a read of stdin, or in
+/// a write to stdout that Chrome does not read, and nothing stops either. So both threads are
+/// detached (hence `'static`): `main` returns right after `forward`, and the exit of the
+/// process ends them. A thread drops its reader and its writer when its direction ends.
 pub fn forward(
     mut chrome_in: impl Read + Send + 'static,
-    mut chrome_out: impl Write + Send,
+    mut chrome_out: impl Write + Send + 'static,
     socket: UnixStream,
 ) -> Result<(), HostError> {
     let mut to_app = socket.try_clone()?;
-    let (done, chrome_side) = mpsc::channel();
-    thread::Builder::new()
+    let mut from_app = socket.try_clone()?;
+    let (chrome_done, first) = mpsc::channel();
+    let app_done = chrome_done.clone();
+    let started = thread::Builder::new()
         .name("chrome-to-app".into())
         .spawn(move || {
-            let result = copy_frames(&mut chrome_in, &mut to_app);
-            // The result first: the shutdown ends the other direction, which then reads it.
-            let _ = done.send(result);
-            let _ = to_app.shutdown(Shutdown::Both);
-        })?;
-    let from_app = copy_frames(&mut &socket, &mut chrome_out);
-    // If the Chrome direction ended first, its end (and its shutdown) ended this one.
-    let result = chrome_side.try_recv().unwrap_or(from_app);
+            let _ = chrome_done.send(copy_frames(&mut chrome_in, &mut to_app));
+        })
+        .and_then(|_| {
+            thread::Builder::new()
+                .name("app-to-chrome".into())
+                .spawn(move || {
+                    let _ = app_done.send(copy_frames(&mut from_app, &mut chrome_out));
+                })
+        });
+    let result = match started {
+        // Each thread sends its result before it ends: `recv` fails only if both panicked.
+        Ok(_) => first
+            .recv()
+            .unwrap_or_else(|_| Err(io::Error::other("the copy threads stopped").into())),
+        Err(e) => Err(HostError::Io(e)),
+    };
     let _ = socket.shutdown(Shutdown::Both);
-    drop(chrome_out);
     result
 }
 
@@ -499,6 +510,61 @@ mod tests {
         chrome_reads.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty());
         drop(chrome);
+    }
+
+    /// Chrome's stdout when Chrome does not read it: a write blocks until the test drops the
+    /// sender of `gate`. `entered` tells the test that a write has started.
+    struct BlockedOutput {
+        gate: mpsc::Receiver<()>,
+        entered: mpsc::Sender<()>,
+    }
+
+    impl Write for BlockedOutput {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self.gate.recv();
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn forward_returns_while_chrome_output_is_blocked() {
+        let over = u32::try_from(MAX_FRAME + 1).unwrap().to_ne_bytes();
+        // Chrome's side ends with an oversize frame, then with the end of its stream.
+        for oversize in [true, false] {
+            let (gate, gate_rx) = mpsc::channel::<()>();
+            let (entered_tx, entered) = mpsc::channel();
+            let output = BlockedOutput {
+                gate: gate_rx,
+                entered: entered_tx,
+            };
+            let (chrome_in, mut chrome) = pair();
+            let (socket, mut app) = pair();
+            let done = spawn_forward(chrome_in, output, socket);
+            // A frame from the app: the app-to-Chrome direction blocks in its write.
+            app.write_all(&frame(b"{}")).unwrap();
+            entered.recv_timeout(LIMIT).unwrap();
+            if oversize {
+                chrome.write_all(&over).unwrap();
+            } else {
+                chrome.shutdown(Shutdown::Write).unwrap();
+            }
+            let result = done.recv_timeout(LIMIT).expect("forward returns");
+            if oversize {
+                assert!(matches!(result, Err(HostError::Oversize)));
+            } else {
+                assert!(result.is_ok());
+            }
+            // The socket is closed.
+            let mut rest = Vec::new();
+            app.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty());
+            drop(gate);
+        }
     }
 
     #[test]
