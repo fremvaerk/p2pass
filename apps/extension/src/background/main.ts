@@ -1,9 +1,11 @@
 // The background service worker: the only part that talks to the native host (design 2026-11-19
-// §6.1). It takes a message only from a context that may send it (`contexts.ts`). A refused
-// message gets no answer, and its content is never logged; no log line holds a password, a token
-// or a frame of the desktop. It also keeps the pending saves (design §7.4, `pending.ts`).
+// §6.1). It takes a message only from a context that may send it (`contexts.ts`): the popup's with
+// `chrome.runtime.onMessage`, a content script's only on a `CONTENT_PORT` port, one message for
+// each port. A refused message gets no answer, and its content is never logged; no log line holds
+// a password, a token or a frame of the desktop. It also keeps the pending saves (design §7.4,
+// `pending.ts`).
 
-import type { PopupMessage, ReportPageState } from "../shared/internal.ts";
+import { CONTENT_PORT, type PopupMessage, type ReportPageState } from "../shared/internal.ts";
 import { HOST_NAME } from "../shared/protocol.ts";
 import { type PendingAccess, PopupApi } from "./api.ts";
 import { allowed, classifySender } from "./contexts.ts";
@@ -234,8 +236,8 @@ function popupCall(message: Record<string, unknown>): Promise<unknown> | null {
   }
 }
 
-/** A content script's message. The frame (tab, frame, document, origin) comes from the sender
- * that Chrome set, never from the message (design §6.1). */
+/** A content script's message. The frame (tab, frame, document, origin, lifecycle) comes from
+ * the sender that Chrome set for its port, never from the message (design §6.1). */
 function onContent(
   type: string,
   fields: Record<string, unknown>,
@@ -297,7 +299,8 @@ function onPageStateReport(tabId: number, frame: ReportSender, visible: boolean)
     .catch(() => {});
 }
 
-// Registered at the top level, so that a message that starts the worker finds it.
+// Registered at the top level, so that a message that starts the worker finds it. Only the
+// popup's messages come this way.
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   const kind = classifySender(sender, ownId, popupUrl);
   if (kind === null) {
@@ -306,12 +309,9 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   }
   const fields: Record<string, unknown> =
     typeof message === "object" && message !== null ? (message as Record<string, unknown>) : {};
-  if (!isText(fields.type) || !allowed(kind, fields.type)) {
+  // A content script sends only on its port: a runtime message would also reach the popup.
+  if (kind !== "popup" || !isText(fields.type) || !allowed(kind, fields.type)) {
     console.warn(`p2pass: refused a message from the ${kind}`);
-    return;
-  }
-  if (kind === "content") {
-    onContent(fields.type, fields, sender);
     return;
   }
   const call = popupCall(fields);
@@ -324,6 +324,34 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
   });
   // The answer comes later through sendResponse.
   return true;
+});
+
+// A content script's port: one message, then the background closes it. Registered at the top
+// level, so that a port that starts the worker finds it. The sender is the one that Chrome set at
+// the connect; the port of any other context or name is closed at once.
+chrome.runtime.onConnect.addListener((port) => {
+  const sender = port.sender;
+  const kind = sender === undefined ? null : classifySender(sender, ownId, popupUrl);
+  if (sender === undefined || kind !== "content" || port.name !== CONTENT_PORT) {
+    console.warn(`p2pass: refused a port from the ${kind ?? "unknown sender"}`);
+    port.disconnect();
+    return;
+  }
+  let taken = false;
+  port.onMessage.addListener((message: unknown) => {
+    if (taken) {
+      return;
+    }
+    taken = true;
+    // After this task, so that each listener of the message gets it first.
+    setTimeout(() => port.disconnect(), 0);
+    const fields = isRecord(message) ? message : {};
+    if (!isText(fields.type) || !allowed(kind, fields.type)) {
+      console.warn(`p2pass: refused a message from the ${kind}`);
+      return;
+    }
+    onContent(fields.type, fields, sender);
+  });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {

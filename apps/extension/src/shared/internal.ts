@@ -1,12 +1,24 @@
-// The messages inside the extension (design 2026-11-19 §6.1): content scripts and the popup send
-// to the background with `chrome.runtime.sendMessage`; the background sends to one frame with
-// `chrome.tabs.sendMessage` and to the popup with `chrome.runtime.sendMessage`. The background
-// accepts each message only from the context that may send it (`background/contexts.ts`).
+// The messages inside the extension (design 2026-11-19 §6.1): a content script sends to the
+// background on a port of its own (`chrome.runtime.connect` with the name `CONTENT_PORT`, one port
+// for each message, which the background closes); the popup sends to the background with
+// `chrome.runtime.sendMessage`; the background sends to one frame with `chrome.tabs.sendMessage`
+// and to the popup with `chrome.runtime.sendMessage`. The background accepts each message only
+// from the context that may send it (`background/contexts.ts`).
+//
+// Why a port for the content scripts: Chrome gives a `chrome.runtime.sendMessage` message to every
+// extension page with an `onMessage` listener, the popup too, so a `Captured` message with its
+// passwords would reach an open popup. A port goes only to a context with an `onConnect` listener,
+// and only the background has one. One port for each message: Chrome sets `port.sender` at the
+// connect, so a port that stays open would keep an old `documentLifecycle` (a prerendered page
+// that the tab shows later, a `pagehide` report of a document that goes away).
 //
 // The popup receives no password: no type of an answer to the popup has a password field, and it
 // names an account by a `ref` that the background gave it, never by an origin or a frame.
 
 import type { VaultId } from "./protocol.ts";
+
+/** The name of the port of each content script message. */
+export const CONTENT_PORT = "p2pass-content";
 
 /** Content → background: this frame has a login form (the answer to `Probe`, or on its own when a
  * form first appears). No data: the background takes the frame from the sender. */

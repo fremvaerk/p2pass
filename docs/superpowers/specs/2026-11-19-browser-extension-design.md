@@ -347,6 +347,18 @@ would force a new pairing at each Chrome restart). The esbuild target is the sam
 the internal message `ReportPageState` (background to content scripts, §7.4 step 2); the content
 script allowlist of the senders above is unchanged.
 
+*Amended 2026-11-20 (execution, final review; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R21: a content
+script sends `RegisterFrame`, `PageState` and `Captured` on a `chrome.runtime.connect` port named
+`p2pass-content`, one port for each message, which the background closes after it; it no longer
+uses `chrome.runtime.sendMessage`. Chrome gives a runtime message to every extension page with an
+`onMessage` listener, so a `Captured` message with its passwords reached an open popup (which only
+ignored it); a port goes only to a context with an `onConnect` listener, and only the background
+has one. The sender checks above stay as they are, on `port.sender`, which Chrome sets at the
+connect: one port for each message keeps `documentLifecycle` and the frame data of the time of the
+message (a port that stays open would keep those of its connect). A runtime message of a content
+script and a port of the popup, of another name or of an unknown sender are refused. The messages
+from the background to the frames stay on `chrome.tabs.sendMessage`.
+
 ### 6.2 The match rule (core)
 
 Spec §9.2, made exact (designer's calls where the spec is silent):

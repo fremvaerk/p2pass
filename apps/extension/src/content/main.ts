@@ -1,21 +1,31 @@
 // The content script of each http and https frame (design 2026-11-19 §6.1, §7.2 step 3, §7.4
-// steps 1 and 2). It sends `RegisterFrame`, `PageState` and `Captured` to the background, and takes
-// `Probe` and `Fill` only from this extension. It has no channel for the page: no page script can
-// call it or send it a command. Each handler catches its own errors, so that nothing of this script
-// throws into the page. No value of a field is ever logged.
+// steps 1 and 2). It sends `RegisterFrame`, `PageState` and `Captured` to the background, each on
+// a new port (`CONTENT_PORT`, `shared/internal.ts`), so that no extension page but the background
+// receives them; it takes `Probe`, `Fill` and `ReportPageState` only from this extension. It has no
+// channel for the page: no page script can call it or send it a command. Each handler catches its
+// own errors, so that nothing of this script throws into the page. No value of a field is ever
+// logged.
 
-import type { ContentMessage } from "../shared/internal.ts";
+import { CONTENT_PORT, type ContentMessage } from "../shared/internal.ts";
 import { installCapture } from "./capture.ts";
 import { findLoginForm } from "./detect.ts";
 import { fillForm } from "./fill.ts";
 import { installPageState, watchPage } from "./pagestate.ts";
 
+/** Sends `message` on a new port. A port after a worker stop or a back/forward cache entry is
+ * closed, so each message has its own, and Chrome sets the sender (frame, document, lifecycle) at
+ * this connect. The background closes the port after the message: a close from this side could
+ * drop the message while Chrome still starts the worker. */
 function send(message: ContentMessage): void {
   try {
-    // Rejects when nobody receives the message (no background listener).
-    chrome.runtime.sendMessage(message).catch(() => {});
+    const port = chrome.runtime.connect({ name: CONTENT_PORT });
+    // Chrome sets `lastError` when nobody took the port; it is read so that Chrome does not
+    // report it.
+    port.onDisconnect.addListener(() => void chrome.runtime.lastError);
+    port.postMessage(message);
   } catch {
-    // The extension was reloaded or removed: this script has nobody to send to.
+    // The extension was reloaded or removed (`connect` throws), or the port is closed already:
+    // this message is lost, and the next one gets a new port.
   }
 }
 

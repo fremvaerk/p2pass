@@ -4,6 +4,11 @@
 // and `ReportPageState` through the stand-in, as the background does with
 // `chrome.tabs.sendMessage`.
 //
+// The content script sends each message on a new `chrome.runtime.connect` port named
+// `p2pass-content` and never closes it itself (the background does). The fixture fails a test in
+// which the script calls `chrome.runtime.sendMessage` (that message would also reach the popup),
+// uses a port of another name, posts twice on one port or closes a port.
+//
 // No value of a field goes to the test output: a failed check names the fields, not their values.
 import { existsSync, readFileSync } from "node:fs";
 
@@ -15,19 +20,45 @@ if (!existsSync(CONTENT_JS)) {
 }
 const CONTENT = readFileSync(CONTENT_JS, "utf8");
 
-/** The stand-in for the `chrome.runtime` of a content script. As in Chrome, `sendMessage` gives a
- * promise; it rejects (nobody answers), and in throw mode it also throws at once (an extension
- * context that is gone). `__p2passDeliver` calls the `onMessage` listeners. */
+/** The stand-in for the `chrome.runtime` of a content script. `connect` gives a port whose
+ * `postMessage` records the message with the port's number. Throw modes (`__p2passThrow`):
+ * `"connect"`, `connect` throws at once (an extension context that is gone; each try is counted
+ * in `__p2passConnects`); `"post"`, `postMessage` records, then throws (a port that is closed
+ * already). `__p2passDeliver` calls the `onMessage` listeners. */
 function shim() {
   const w = window as any;
   const listeners: ((message: unknown, sender: { id: string }, respond: () => void) => void)[] = [];
+  let ports = 0;
+  w.__p2passConnects = 0;
   const runtime = {
     id: "p2pass-test",
-    sendMessage(message: unknown) {
-      w.__p2passRecord(JSON.parse(JSON.stringify(message)), performance.now());
-      if (w.__p2passThrow === true) {
+    lastError: undefined,
+    connect(info?: { name?: string }) {
+      w.__p2passConnects += 1;
+      if (w.__p2passThrow === "connect") {
         throw new Error("Extension context invalidated.");
       }
+      const name = info?.name ?? "";
+      const id = ++ports;
+      let posts = 0;
+      return {
+        name,
+        onDisconnect: { addListener: () => {} },
+        onMessage: { addListener: () => {} },
+        postMessage(message: unknown) {
+          posts += 1;
+          w.__p2passRecord("port", { name, id, posts }, JSON.parse(JSON.stringify(message)), performance.now());
+          if (w.__p2passThrow === "post") {
+            throw new Error("Attempting to use a disconnected port object");
+          }
+        },
+        disconnect() {
+          w.__p2passRecord("disconnect", { name, id, posts: 0 }, null, performance.now());
+        },
+      };
+    },
+    sendMessage(message: unknown) {
+      w.__p2passRecord("sendMessage", null, { type: (message as { type?: unknown })?.type }, performance.now());
       return Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
     },
     onMessage: { addListener: (fn: (typeof listeners)[number]) => listeners.push(fn) },
@@ -48,7 +79,10 @@ ${CONTENT}
 }, { once: true });
 }`;
 
-type Sent = { frameUrl: string; at: number; message: Record<string, any> };
+/** A message that the content script sent: its frame, its time, its port (a number for each
+ * frame's ports, in the order of their connects) and the message. */
+type Sent = { frameUrl: string; at: number; port: number; message: Record<string, any> };
+type PortInfo = { name: string; id: number; posts: number };
 
 const test = base.extend<{ sent: Sent[]; pageErrors: string[] }>({
   pageErrors: async ({ page }, use) => {
@@ -60,13 +94,29 @@ const test = base.extend<{ sent: Sent[]; pageErrors: string[] }>({
   // After `pageErrors`, so that an error of the first load is seen.
   sent: async ({ page, pageErrors: _ }, use) => {
     const sent: Sent[] = [];
-    await page.exposeBinding("__p2passRecord", ({ frame }, message: Record<string, any>, at: number) => {
-      if (message.type !== "Settle") {
-        sent.push({ frameUrl: frame.url(), at, message });
-      }
-    });
+    const misuse: string[] = [];
+    await page.exposeBinding(
+      "__p2passRecord",
+      ({ frame }, via: string, port: PortInfo | null, message: Record<string, any> | null, at: number) => {
+        if (via === "settle") {
+          return;
+        }
+        if (via === "sendMessage") {
+          misuse.push(`sendMessage of ${message?.type}`);
+        } else if (via === "disconnect") {
+          misuse.push(`a close of port ${port?.id} by the content script`);
+        } else if (port?.name !== "p2pass-content") {
+          misuse.push(`a port named ${JSON.stringify(port?.name)}`);
+        } else if (port.posts !== 1) {
+          misuse.push(`message ${port.posts} on port ${port.id}`);
+        } else {
+          sent.push({ frameUrl: frame.url(), at, port: port.id, message: message ?? {} });
+        }
+      },
+    );
     await page.addInitScript({ content: INIT });
     await use(sent);
+    expect(misuse, "messages that did not go on a new p2pass-content port").toEqual([]);
   },
 });
 
@@ -83,7 +133,7 @@ function ofType(sent: Sent[], type: string): Sent[] {
 /** Returns when each message that `frame` sent before this call is in `sent`: the recorder calls
  * of a frame arrive in order. */
 async function settle(frame: Page | Frame): Promise<void> {
-  await frame.evaluate(() => (window as any).__p2passRecord({ type: "Settle" }, 0));
+  await frame.evaluate(() => (window as any).__p2passRecord("settle", null, null, 0));
 }
 
 /** A message from the background to the content script of `frame`. */
@@ -455,8 +505,9 @@ test("nothing_throws_into_page", async ({ page, sent, pageErrors }) => {
   await expect.poll(() => pageErrors.length).toBe(1);
   pageErrors.length = 0;
 
-  // `sendMessage` throws at once, in a message handler and in a page state report.
-  await page.evaluate(() => ((window as any).__p2passThrow = true));
+  // `postMessage` throws (a port that is closed already), in a message handler and in a page
+  // state report.
+  await page.evaluate(() => ((window as any).__p2passThrow = "post"));
   const before = ofType(sent, "RegisterFrame").length;
   await deliver(page, { type: "Probe" });
   await settle(page);
@@ -465,7 +516,17 @@ test("nothing_throws_into_page", async ({ page, sent, pageErrors }) => {
   await expect.poll(() => ofType(sent, "PageState").at(-1)?.message.has_password_field).toBe(false);
   await page.evaluate(() => (document.getElementById("form")!.hidden = false));
   await expect.poll(() => ofType(sent, "PageState").at(-1)?.message.has_password_field).toBe(true);
-  await page.evaluate(() => ((window as any).__p2passThrow = false));
+  // `connect` throws at once (the extension was reloaded): the tries are counted.
+  await page.evaluate(() => ((window as any).__p2passThrow = "connect"));
+  const connects = () => page.evaluate(() => (window as any).__p2passConnects as number);
+  const tries = await connects();
+  await deliver(page, { type: "Probe" });
+  await page.evaluate(() => (document.getElementById("form")!.hidden = true));
+  await expect.poll(connects).toBeGreaterThanOrEqual(tries + 2);
+  await page.evaluate(() => ((window as any).__p2passThrow = undefined));
+  // The next message gets a new port and arrives.
+  await page.evaluate(() => (document.getElementById("form")!.hidden = false));
+  await expect.poll(() => ofType(sent, "PageState").at(-1)?.message.has_password_field).toBe(true);
 
   // The page makes each read and write of an input's value throw.
   await page.evaluate(() => {
@@ -486,6 +547,20 @@ test("nothing_throws_into_page", async ({ page, sent, pageErrors }) => {
   await page.waitForURL(/success\.html$/);
   await settle(page);
   expect(ofType(sent, "Captured").length).toBe(0);
+});
+
+test("each_message_on_its_own_port", async ({ page, sent }) => {
+  await page.goto(site("login.html"));
+  await settle(page);
+  expect(ofType(sent, "RegisterFrame").length).toBe(1);
+  expect(ofType(sent, "PageState").length).toBe(1);
+  await deliver(page, { type: "Probe" });
+  await deliver(page, { type: "ReportPageState" });
+  await settle(page);
+  // Four messages, four ports (the fixture also checks the name, one message for each port and
+  // no close by the content script).
+  expect(sent.map((s) => s.message.type)).toEqual(["RegisterFrame", "PageState", "RegisterFrame", "PageState"]);
+  expect(new Set(sent.map((s) => s.port)).size).toBe(4);
 });
 
 test("iframe_form_registers_in_its_frame", async ({ page, sent }) => {

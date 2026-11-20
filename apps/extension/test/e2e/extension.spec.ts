@@ -712,3 +712,66 @@ test("navigation_reports_of_old_document_come_first", async ({ ext }) => {
     expect(reports.slice(firstNew).map((s) => s.documentLifecycle)).toEqual(reports.slice(firstNew).map(() => "active"));
   }
 });
+
+test("popup_page_receives_no_content_message", async ({ ext }) => {
+  await ext.pair();
+  await ext.mock.set({ logins: [alpha()] });
+  const { page, tabId } = await ext.newTab(site("login.html"));
+  await ext.registered(tabId);
+  // `popup.html` open in a tab while a capture happens on another tab. Each message that its
+  // `chrome.runtime.onMessage` gets is recorded in the page (the popup's own listener gets the
+  // same ones); a password check runs in the page, so that no value comes to the test output.
+  const popup = await ext.openPopup(tabId);
+  await expect(popup.getByRole("button", { name: /Alpha/ })).toBeVisible();
+  await popup.evaluate(() => {
+    const w = window as any;
+    w.__heard = [];
+    chrome.runtime.onMessage.addListener((message: unknown) => void w.__heard.push(message));
+  });
+  const password = "leak-pw-1";
+  await page.fill("#user", "carol@example.com");
+  await page.fill("#pass", password);
+  await submit(page, /success\.html$/);
+  // The control: the background got the capture on its port.
+  await ext.waitSeen((s) => s.type === "Captured" && s.tabId === tabId, "the capture in the background");
+  await expect.poll(() => ext.pendingTabs()).toEqual([String(tabId)]);
+  // The new page's report too, so that a message after the capture had time to come.
+  await ext.waitSeen((s) => s.type === "PageState" && s.tabId === tabId && s.url?.endsWith("/success.html") === true, "the next page's report");
+  const heard = await popup.evaluate((secret) => {
+    const messages: unknown[] = (window as any).__heard;
+    return {
+      types: messages.map((m) => String((m as { type?: unknown } | null)?.type)),
+      password: JSON.stringify(messages).includes(secret),
+      connectListeners: chrome.runtime.onConnect.hasListeners(),
+    };
+  }, password);
+  expect(heard.types.filter((type) => ["RegisterFrame", "PageState", "Captured"].includes(type))).toEqual([]);
+  expect(heard.password, "the typed password reached the popup page").toBe(false);
+  // The popup has no `onConnect` listener, so no content port reaches it.
+  expect(heard.connectListeners).toBe(false);
+});
+
+test("capture_after_worker_stop_reaches_new_worker", async ({ ext }) => {
+  // A single-page app: the submit stays in the document, so the frame is still there while the
+  // capture's port starts the worker again (the content script keeps no port of the old worker).
+  const { page, tabId } = await ext.newTab(site("spa-hide.html"));
+  await ext.registered(tabId);
+  const { restarted } = await ext.stopWorker();
+  await page.fill("#user", "carol@example.com");
+  await page.fill("#pass", "stop-pw-1");
+  await page.click("#submit");
+  await expect(page.locator("#signed-in")).toBeVisible();
+  await restarted;
+  // Playwright gives no handle of the new worker, so an extension page reads the stored state.
+  const reader = await ext.context.newPage();
+  await reader.goto(`${POPUP_URL}?tab=${tabId}`);
+  const pendingTabs = () =>
+    reader.evaluate(() =>
+      chrome.storage.session.get("pending").then((items) => Object.keys((items.pending as any)?.pending ?? {})),
+    );
+  await expect.poll(pendingTabs).toEqual([String(tabId)]);
+  // The next message of the page reaches the new worker on a new port too: the form is back
+  // before the decision, so the pending save is dropped.
+  await page.click("#sign-out");
+  await expect.poll(pendingTabs).toEqual([]);
+});

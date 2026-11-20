@@ -408,8 +408,9 @@ export class Extension {
     return { restarted };
   }
 
-  /** Records, in the running service worker, the content scripts' and the popup's messages with
-   * Chrome's sender data (`seen`). A new worker starts without it. */
+  /** Records, in the running service worker, the content scripts' messages (on their
+   * `p2pass-content` ports) and the popup's `PopupState` (a runtime message) with Chrome's sender
+   * data (`seen`; for a port, the sender of its connect). A new worker starts without it. */
   async watchMessages(): Promise<void> {
     const worker = await this.worker();
     await worker.evaluate(() => {
@@ -418,21 +419,33 @@ export class Extension {
         return;
       }
       g.__p2passSeen = [];
-      chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.MessageSender) => {
+      const record = (message: any, sender: chrome.runtime.MessageSender | undefined) => {
         const type = message?.type;
-        if (!["RegisterFrame", "PageState", "Captured", "PopupState"].includes(type)) {
-          return;
-        }
         g.__p2passSeen.push({
           type,
           visible: type === "PageState" ? message.has_password_field : undefined,
           tab: type === "PopupState" ? message.tab : undefined,
-          tabId: sender.tab?.id,
-          frameId: sender.frameId,
-          documentId: sender.documentId,
-          documentLifecycle: sender.documentLifecycle,
-          url: sender.url,
+          tabId: sender?.tab?.id,
+          frameId: sender?.frameId,
+          documentId: sender?.documentId,
+          documentLifecycle: sender?.documentLifecycle,
+          url: sender?.url,
         });
+      };
+      chrome.runtime.onConnect.addListener((port) => {
+        if (port.name !== "p2pass-content") {
+          return;
+        }
+        port.onMessage.addListener((message: any) => {
+          if (["RegisterFrame", "PageState", "Captured"].includes(message?.type)) {
+            record(message, port.sender);
+          }
+        });
+      });
+      chrome.runtime.onMessage.addListener((message: any, sender: chrome.runtime.MessageSender) => {
+        if (message?.type === "PopupState") {
+          record(message, sender);
+        }
       });
     });
   }
