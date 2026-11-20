@@ -38,3 +38,12 @@ recommended backup: it is a full member that syncs all the time and can restore 
 an invite. "Paired devices are the backup" still holds; the node is the paired device that stays
 on. Encrypted export/backup is still later, and a user with a single device and no node still has
 no safety net.
+
+## Note 2026-11-19 — phase 2 splits; the previous password
+Phase 2 now has two parts. Phase 2a is the Chrome extension with pairing, popup fill, save and
+update on submit and popup search, with the native host and the connected-app ACL (design
+`docs/superpowers/specs/2026-11-19-browser-extension-design.md`). Phase 2b is the in-page list,
+TOTP, passkeys, copy from the popup, the generator in the popup and the CLI (ADR 0024). The
+desktop's Login detail shows one value, the previous password with its change date, as the way
+back from a wrong update. This is not the history UI: that UI stays a v1 non-goal, and a later
+log compaction must keep this one value.

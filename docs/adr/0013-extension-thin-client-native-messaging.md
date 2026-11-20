@@ -30,3 +30,19 @@ authorization token.
 - The local unix socket is the same trust boundary as the user's keychain;
   the pairing dialog is the only way to mint a token.
 - Firefox/other browsers later need only their native-messaging manifest.
+
+## Note 2026-11-19 — popup-first fill, `http:` and the 2a messages
+Phase 2a (design `docs/superpowers/specs/2026-11-19-browser-extension-design.md`) builds the thin
+client with a popup-first fill: the user clicks an account in the toolbar popup, and the
+background worker takes the observed origin from the frames that registered in the target tab
+(`Probe` and `RegisterFrame`), never from a page claim. A fill is delivered only to the frame
+and document of the snapshot taken at the click, so a navigation drops it. The in-page list is
+phase 2b. `http:` origins are allowed for every host (user, 2026-11-19): the schemes of the
+origin and the entry URL must be equal, so an `https:` entry never fills on an `http:` page, and
+the popup shows "Not secure (http)". The native host checks only that the socket directory is
+owned by the user with mode 0700 and that its caller is the fixed extension origin
+(`ipogbahaohkgnnafjleojnlmaedbnlbe`); it does not check the server's code signature, because the
+browser token lives in Chrome's profile, which every same-user process can read. The extension
+keeps that token in `chrome.storage.local` with the access level set to trusted contexts, which
+needs Chrome 140 (`minimum_chrome_version`). The decision above stands: the desktop holds all
+keys, and the extension holds only its token.

@@ -816,6 +816,21 @@ Screens (phase 1):
 - "LAN sync is blocked by macOS settings" with the path System Settings →
   Privacy & Security → Local Network (§3.1)
 
+
+Amended 2026-11-19 (browser extension design `docs/superpowers/specs/2026-11-19-browser-extension-design.md` §8; execution notes
+`docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`): the pairing dialog is
+titled "Connect Chrome?" with the text "Chrome (*label*) wants to connect to p2pass." and the
+vault checkboxes "Vaults this browser can use", none ticked; "Allow" creates the client with the
+ticked vaults, "Don't Allow" and 2 minutes with no answer deny. Settings → Connected apps has one
+row per browser (label, vault checkboxes, "Remove…" with a confirmation). A Login's detail has a
+row "Previous password" under the password: the password of the newest older version whose
+password differs from the current one, hidden, with a reveal and a copy button as the password
+row has, and the line "Changed *time*" (the time text of the sync details). The row is read when
+the detail opens, off the UI thread. There is no row when the core read gives nothing, and none
+when the previous password is empty (R11: the detail omits empty fields, and a mask over an
+empty value suggests a value that is not there). The read gives nothing for a deleted entry or
+one that is not a Login (R5). "Open in p2pass" (`OpenEntry`) selects the entry in its vault as
+a click in the list does; `ShowApp` shows the main window as "Open main window" does.
 ## 9. Connected apps: Chrome extension and CLI (apps/extension, apps/native-host, apps/cli)
 
 The desktop app serves two kinds of local clients over one socket: the
@@ -884,6 +899,23 @@ are thin clients: they hold no keys and no vault data at rest.
   stays per vault and ignores folders. The extension does not use folders
   (it matches by website), and `SaveCredential` writes `folder = None`.
 
+
+Amended 2026-11-19 (browser extension design §4, §5, §7.1, §9): `Pair` while the desktop is
+locked answers `Locked` (the vault names are encrypted, so the pairing dialog cannot list
+vaults); the dialog has the vault checkboxes and none is ticked. A caller without a token can
+also send `ShowApp`, which shows the main window (also while locked) and gives nothing else. The
+native host does not check the server's code signature (that check is the CLI's, above): it
+checks that the socket directory is owned by the user with mode 0700, and that its first
+argument is `chrome-extension://<fixed id>/`; it starts the app one time through LaunchServices
+without activation if the connect fails, and tries again for up to 10 s. The app writes the
+host manifest `dk.fremvaerk.p2pass.json` to `~/Library/Application
+Support/Google/Chrome/NativeMessagingHosts/` at each start, only from an `.app` bundle with the
+host next to it. The server allows at most 16 connections, 8 open requests per connection and
+one pairing dialog (another `Pair` gets `Busy`). The extension keeps its token in
+`chrome.storage.local` after it has set the access level of that area to trusted contexts
+(`setAccessLevel`), so that content scripts cannot read it; this works for the `local` area
+from Chrome 140 (R12), so the manifest's `minimum_chrome_version` is `"140"`. The extension id
+is fixed by the manifest `key` (`ipogbahaohkgnnafjleojnlmaedbnlbe`).
 ### 9.2 Origin binding
 
 Every request that touches a credential is bound to a page origin the
@@ -912,6 +944,30 @@ extension has **observed**, never one the page claims:
 - **User authorization**: fills are user-initiated (click on the in-page
   dropdown or popup); there is no automatic fill on page load.
 
+
+Amended 2026-11-19 (browser extension design §6, §7): phase 2a has the popup fill only (the
+in-page dropdown is phase 2b). **Match rule** (design §6.2): the origin is `https://host[:port]`
+or `http://host[:port]`; `http:` is allowed for every host (user, 2026-11-19), not only
+localhost. The schemes of the origin and the entry URL must be equal, so an `https:` entry never
+fills on an `http:` page and the reverse; the match is marked `secure: false` for an `http:`
+origin and the popup shows "Not secure (http)". A URL without a scheme is read as `https:`; a URL
+that does not parse never matches; hosts compare in their ASCII (IDNA) form; an explicit port
+matches only that port and no port matches only the default port; hosts match when equal or when
+they share the registrable domain of the public suffix list with its private section (so
+`alice.github.io` does not match `bob.github.io`); an IP address or a single-label host matches
+only itself. Per-entry `match: Exact` is not part of 2a. An origin that does not parse gets
+`Refused` (R8). **Popup fill:** a popup click has no content-script sender, so the popup asks
+the background for the state of its target tab; the background probes every frame of that tab
+(`Probe`), each frame with a login form answers `RegisterFrame`, and the background takes
+`{tab_id, frame_id, document_id, origin}` from that message's sender. At the click it takes a
+snapshot of the target and delivers the credential only with `chrome.tabs.sendMessage(tab_id, …,
+{frameId, documentId})`, so that Chrome drops it when the frame has a new document. A cross-origin
+iframe is its own origin. **Context rules:** a content script may send only `RegisterFrame`,
+`PageState` and `Captured`; the popup page may send only the popup actions and never carries an
+origin, a password or a frame's metadata; there is no `externally_connectable`; a message without
+`sender.documentId`, with an opaque origin or from a scheme other than `http:` or `https:` is
+refused. `Captured` fields over 4096 UTF-8 bytes are refused, not cut (R16). A fill with an empty
+stored username does not write the username field (R13: "" would erase what the user typed).
 ### 9.3 Messages
 
 Every connected-app message, from a browser or the CLI, carries a
@@ -950,6 +1006,28 @@ origin-bound messages; `confirm_on_use` is the protection that holds against
 a holder of the token. Autofill uses only `ListMatching`, which never
 returns a `Secret`.
 
+
+Amended 2026-11-19 (browser extension design §5): the 2a browser messages are `Pair`, `Status`,
+`ListMatching`, `GetCredential{vault_id, entry_id, origin}`, `PopupSearch`, `CheckLogin`,
+`SaveCredential`, `UpdatePassword`, `OpenEntry`, `ShowApp` and `Cancel`; `Totp`, `PasskeyCreate`,
+`PasskeyGet` and `CopySecretField` are phase 2b. `Status` returns `{locked, vaults:
+[{vault_id, name}]}` and, while locked, `Status{locked: true, vaults: []}`; after a vault leaves
+the client's set it lists only the vaults still in the set (R7). `GetCredential` has `vault_id`,
+because core addresses an entry by vault and entry. `ListMatching` and `PopupSearch` return Logins
+only. `CheckLogin{origin, username, password, current_password}` returns `LoginCheck{status,
+items}` with `status` `Known`, `New` or `Changed` (R9: `Known` and `New` re-check only the client
+and the lock). `UpdatePassword{vault_id, entry_id, origin, username, password}` returns
+`Updated`, `Refused` (no match), `NotFound` or `Changed` (another username); `SaveCredential`
+returns `Saved{entry_id}` or `NotFound`; `OpenEntry` and `ShowApp` return `Done`. The extra
+answers `Refused` and `NotFound` of R8 are valid for `GetCredential`, `UpdatePassword` and, for an
+origin that does not parse, `ListMatching`, `CheckLogin` and `SaveCredential`; a store error in
+`Status` gives `NotFound`, so that the extension does not delete its token. Passwords are hex
+strings of their UTF-8 bytes on the wire, never JSON strings. A request carries `token` except
+`Pair`, `Cancel` and `ShowApp` (optional); the locked answer is `Locked` (for `Status` the answer
+above), a removed token gets `Unpaired`, and any request can get `ProtocolError`, which closes the
+connection. A write checks in its own transaction that the client still exists, has kind `Browser`
+and has the vault (R4). An answer that holds vault or entry data is checked again just before it is
+sent. Desktop → extension pushes: `Locked`, `Unlocked`, `AclChanged`, `Unpaired`.
 **CLI → desktop** (kind `Cli`, §9.7): `Pair{kind: Cli, label}` → client id +
 token ·
 `List{cursor: Option}` → `ListPage{items, next_cursor: Option}`, where each
@@ -981,6 +1059,27 @@ script (form detection, fill, submit capture, WebAuthn bridge); popup (React,
 with its own components in `apps/extension`, not shared with the Slint
 desktop app; state cleared on close and on `Locked`).
 
+
+Amended 2026-11-19 (browser extension design §9, §11 layout): the popup has no React. It is
+TypeScript without a UI framework, with no runtime npm dependencies, and the extension is
+bundled with esbuild, not Vite (one bundle for each of the three MV3 entry points; dev
+dependencies at exact versions, installed with `npm ci --ignore-scripts`). The manifest has the
+permissions `nativeMessaging`, `storage` and `alarms` (the alarm expires a pending save). The
+background service worker also owns the pending saves (at most one per tab, in
+`chrome.storage.session`), the success sign, the badge and the epochs that drop stale answers.
+**Success sign:** the background keeps for each tab the latest `PageState` of each frame, keyed
+by Chrome's frame id, in `chrome.storage.session` (R15); a new top document clears the entries
+of the other frames and the background broadcasts `ReportPageState`, which every content script
+answers even if its state is unchanged; a content script also reports `PageState` false on
+`pagehide`, so that a removed iframe is seen. A pending save becomes visible 15 s after the
+capture, only when no frame of any origin shows a visible password field and that has held for 3 s.
+**Badge** (R19): a pending save whose check is running shows no badge; the badge shows for `New`
+and `Changed`, and for a save that waits only when the check cannot run now (port closed or
+locked) or ended with no answer. Chrome clears a tab's badge at a navigation (R20): in 2a a page
+with a content script gets its badge again at its next report, and a page with no content script
+(`chrome://`, a PDF, `about:blank`) has no cue, but the popup still shows the prompt. The popup
+texts the design does not give are `Open p2pass` (the button of the no-vaults state), the
+placeholder `Search` and the accessible names `Search`, `Username` and `Vault` (R18).
 ### 9.5 Passkeys
 
 - A page-context script wraps `navigator.credentials.create/get` and forwards
@@ -1279,6 +1378,11 @@ invite, join, lock), a standalone/headless CLI, an MCP server,
   `status --require DEVICE`, a macOS build of the node, `.deb` packages, CLI write
   commands and `inject`/`run` templating.
 
+
+Amended 2026-11-19 (browser extension design §4.3): a later log compaction must keep the previous
+password of a Login (the password of the newest older version that differs from the current one,
+and the time of the version that changed it), which the desktop shows in the Login detail (§8).
+This is one value, not the history UI, which stays a non-goal.
 ## 11. Repository layout
 
 ```
@@ -1296,6 +1400,9 @@ apps/cli/               # `p2pass` read-only CLI (phase 2)
 docs/
 ```
 
+
+Amended 2026-11-19 (browser extension design §9): `apps/extension/` is Chrome MV3 in TypeScript
+bundled with esbuild, not Vite.
 ## 12. Testing
 
 - **core**: unit tests for crypto (known-answer vectors for wrap, seal,
@@ -1411,6 +1518,13 @@ docs/
 
 Each phase gets its own implementation plan.
 
+
+Amended 2026-11-19 (browser extension design §1): phase 2 splits. **Phase 2a** (the design above,
+built 2026-11-19/20): the extension with pairing, popup fill, save and update on submit and popup
+search, the native host, the `clients` table (schema version 2) and Settings → Connected apps; it is
+done when the automated tests and `scripts/check.sh` pass and the manual run X1–X12 of
+`docs/testing/extension-manual.md` passes on the user's Mac. **Phase 2b**: the in-page list, TOTP,
+passkeys, copy from the popup (`CopySecretField`), the generator in the popup, and the CLI (§9.7).
 ## Appendix — review log
 
 - 2026-08-23: initial design (grilling session).

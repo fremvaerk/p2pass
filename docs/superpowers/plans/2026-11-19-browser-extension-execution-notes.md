@@ -1,0 +1,126 @@
+# Browser extension (phase 2a) — execution notes (rulings and carry-forward)
+
+Design: `docs/superpowers/specs/2026-11-19-browser-extension-design.md` (approved by the user 2026-11-19, `cc3ef79`). Plan: `docs/superpowers/plans/2026-11-19-browser-extension.md` (`db11955`, interface gaps closed in `83b85cf`). Branch: `main` (no branch, no worktree; the user's standing rule). Range `83b85cf..2a666b4` for Tasks 1–16, then Task 17 (this documentation). Executed 2026-11-19/20 subagent-driven: each task had a Claude task review and a Codex review (`codex exec --sandbox read-only`), with findings merged and up to two fix rounds per task (Tasks 2–6, 8–10, 12, 13, 15, 16 had one; Task 14 had two; Tasks 1, 7 and 11 none).
+
+Result at `2a666b4` (Task 16): 146 unit tests and the e2e suite (75 tests, run 4 times in a row) green. `CARGO_INCREMENTAL=0 scripts/check.sh` now also runs the extension's type check, unit tests, build and e2e suite.
+
+| Task | Content | Commits |
+|---|---|---|
+| 1 | `ipc` framing (`read_frame`, `write_frame`, `MAX_FRAME`, `HexSecret`) | `83b85cf..2c53972` |
+| 2 | `Origin` and the match rule (`entry_matches`, public suffix list, strict parse) | `2c53972..de3a1d1` |
+| 3 | `clients` tables, schema version 2, `ClientApi`, `ClientsChanged` | `de3a1d1..42266a8` |
+| 4 | `ConnectedApi`: list, credential, check, save, password patch, previous password | `42266a8..0c979c1` |
+| 5 | desktop socket server: connections, token, pairing, pushes | `0c979c1..05b9ec6` |
+| 6 | message handlers, answers check again | `05b9ec6..0a774ed` |
+| 7 | extension protocol types, hex, host name, `EXTENSION_ID` | `0a774ed..d9b06a7` |
+| 8 | native host (`apps/native-host`), signed in the bundle | `d9b06a7..b5bd882` |
+| 9 | host manifest write, pairing dialog, `OpenEntry`, `ShowApp` | `b5bd882..959e588` |
+| 10 | Settings › Connected apps | `959e588..1a11cd9` |
+| 11 | "Previous password" row in the Login detail | `1a11cd9..4806e43` |
+| 12 | extension background: port, API, frame registry, popup actions | `4806e43..82d3058` |
+| 13 | content script: detection, fill, capture, page state; Playwright config and fixture server | `82d3058..2248916` |
+| 14 | pending saves, success sign, badge, expiry | `2248916..a61678c` |
+| 15 | popup UI | `a61678c..a31e7f9` |
+| 16 | end-to-end tests with a mock native host | `a31e7f9..2a666b4` |
+| 17 | spec amendments, ADR notes, manual test, README, these notes | the commit after `2a666b4` |
+
+## Rulings made during execution
+
+Each line: what was decided — why — cost if wrong. Copied from the SDD ledger (git-ignored), in ledger order.
+
+- R1: Task 5 adds `PairingReply::for_test()` behind `test-seams` — Task 9 needs it and Task 5 owns the type — cost if wrong: Task 9 adds it.
+- R2: Task 6's truncation test uses 50 Logins with ~40,000-byte usernames — titles are capped at 512 bytes by `NAME_LIMIT`, so titles alone cannot pass 1 MiB — cost if wrong: none, test data only.
+- R3: Task 9's `host_manifest.rs` also gets an `extension_id_matches_manifest` test like Task 8 — the id lives in three places and each Rust copy needs its own guard — cost: one small duplicate test.
+- R4: `ConnectedApi` also checks that the client kind is `Browser` (reads and the in-transaction write check) — design §4.3 says "has kind `Browser`" and binds over the brief's omission — cost if wrong: one extra column read.
+- R5: `previous_password` gives `Ok(None)` when the current version is a tombstone or not a Login — a deleted entry must not show an old password; the design is silent — cost if wrong: none (no row for a deleted entry).
+- R6: the `Status` final re-check (Codex Task 5 F1) is deferred to Task 6 — the plan's Task 6 owns "answers check again" — cost if wrong: none, Task 6 implemented it.
+- R7: `Status` after a vault leaves the set sends only the vaults still in the set (no `NotFound`) — design §4.2 gives `Status` only `Unpaired` or the locked answer — cost if wrong: the extension shows one fewer vault until `AclChanged` makes it ask again.
+- R8: `Refused` for an origin that does not parse (`ListMatching`, `CheckLogin`, `SaveCredential`) and `NotFound` for `Status` on a store error stay — the brief asks for `Refused`, and a store error must not make the extension delete its token — cost if wrong: Task 7 types accept two extra answers.
+- R9: `LoginCheck` `Known`/`New` (no items) re-checks only the client and the lock — literal brief text, no vault data in the answer — cost if wrong: none.
+- R10: `minimum_chrome_version` stays "106" until a task uses a newer API, then it is raised to that API's first version and stated in the report (`alarms.create` Promise → 111; `toSorted`/`toReversed`/`with` → 110) — superseded by R12 — cost if wrong: a runtime `TypeError` on Chrome 106–110, caught only by e2e on a new Chrome.
+- R11: an empty previous password gives no row — design §8 says "as the password row has" and "No row when the core read gives None" and is silent on `Some("")`; the detail already omits empty fields, and a mask over an empty value suggests a value that is not there — cost if wrong: the user does not see that a password was set where none was before (drop two filters and change one test).
+- R12: `minimum_chrome_version` "140" — `chrome.storage.local.setAccessLevel(TRUSTED_CONTEXTS)` works for `local` only from Chrome 140 (Chromium branches 7258/7339); the design keeps the token in `storage.local` away from content scripts, and `storage.session` would force a new pairing after each Chrome restart; the user's Chrome is 157.0.8103.52 — cost if wrong: Chrome 106–139 cannot install the extension (not the user's case).
+- R13: a fill with an empty stored username does not write the username field (Codex F2 rejected) — design §7.2 step 3 fills "whichever of the two exist"; writing "" erases what the user typed; the user sees the username before the submit — cost if wrong: a password-only Login can be submitted with a username already on the page.
+- R14: the throttle (not a restarting debounce) for `PageState` stays; "debounce" in the brief reads as "coalesce" — cost if wrong: none (the last state of a burst is still checked).
+- R15: the brief's frame model (frames keyed by `documentId`, reset on a new top `documentId`) is replaced — design §7.4 step 2 ("a redirect to a login or error form of another site never reaches `Gone`") is binding and the brief's rule fails it in some report orders — model: a per-tab table of the latest state of each frame keyed by `frameId`, kept always and stored in `storage.session`; a new top document clears non-top entries and broadcasts `ReportPageState` (content answers even if unchanged); content sends `PageState` false on `pagehide` — cost if wrong: one more internal message type and content-script changes in Task 13 files.
+- R16: `Captured` fields over 4096 UTF-8 bytes are refused (not cut); `HostPort.request` refuses a frame over 1,048,576 bytes without sending — the global framing rule — cost if wrong: no save prompt for absurd values.
+- R17: the changed prompt shows no `Update password for …?` heading while no candidate is chosen and the candidates' usernames differ; after a choice, `Update password for <stored username>?`, with the entry title in the slot when the stored username is empty — the exact text needs a username and design §7.4 selects the entry first — cost if wrong: a prompt with no heading line until the user picks.
+- R18: builder's texts `Open p2pass` (no-vaults button, design §7.1 step 4 gives no text), `placeholder="Search"` and the accessible names `Search`, `Username`, `Vault` are approved — cost if wrong: a text change.
+- R19: design §7.4 step 3 wins over the Task 14 brief: a decided pending whose check is in flight shows no badge; the badge shows for new/changed, and for waiting only when the check cannot run now (port closed/locked) or ended without an answer — cost if wrong: a pending with a slow check shows its badge only after the answer.
+- R20: Chrome clears a tab's badge on navigation; accepted as a v1 limit (pages with a content script re-badge at their next report; the popup still shows the prompt) — cost if wrong: no cue on `chrome://`, PDF, `about:blank` pages.
+
+## Spec amendments these rulings make
+
+Recorded as dated paragraphs in `docs/superpowers/specs/2026-08-23-p2pass-design.md` (§8, §9.1–§9.4, §10, §11, §13), and as "Amended 2026-11-20 (execution)" notes at the end of the affected sections of the browser extension design.
+
+- §9.1 (R12): `minimum_chrome_version` "140" (base spec); design §6.1 said "at least 106".
+- §9.2 (R13, R16, R8): a fill with an empty stored username does not write the username; `Captured` fields over 4096 bytes are refused; `Refused` for an origin that does not parse.
+- §9.3 (R4, R7, R8, R9): the message list with the extra `Refused` / `NotFound` answers; `Status` lists only the vaults still in the set; the kind check on reads.
+- §9.4 (R15, R19, R20, R18): the success-sign frame model, the badge rules, the popup texts.
+- §8 (R5, R11): the "Previous password" row has no row for an empty value, a deleted entry or a non-Login.
+- Design §7.4 (R14, R15, R16, R17, R19, R20), §7.2 (R13), §7.1 (R18), §6.2 (R12, R15), §5 (R7, R8, R9, R16), §4.3 (R4, R5), §8 (R11), §9 (the `alarms` permission, R12): notes at the section ends.
+- Manifest permissions: `nativeMessaging`, `storage` and `alarms` (the design §9 listed the first two); the alarm expires a pending save after 10 minutes.
+
+## Known residuals (accepted)
+
+- Task 13 (formless login): a Cancel control inside the formless group's container captures; the container's worst case is `body` (no control near the fields → any non-toggle, non-reset formless button captures); a former password field turned into a permanent visible text field still counts. Cost: a capture that the user did not mean, which still needs the success sign and the user's click on Save or Update.
+- R20: no badge cue on pages without a content script after a navigation (the popup still shows the prompt).
+- Task 8: the frame bytes in the host's 64 KiB copy buffer and the std stdin/stdout buffers are not zeroized (left for the final review of the whole branch).
+- Task 14: a prerendered page that the tab later activates never enters the frame table (no report after activation), so a false `Gone` is possible in a rare case. Manual check X18.
+- Task 16 (real Chrome): an old document's truly late `pagehide` report did not happen in any run; the rule is covered only by unit tests (manual check X17). The save and update in the real toolbar popup are not automated (X15), and the 10-minute expiry needs wall time (X14).
+- Task 9: `ld: __eh_frame section too large (max 16MB)` for the debug `p2pass-desktop` binary; not checked whether it is new.
+
+## Deferred minors (for later work)
+
+Core
+- Task 2: an entry URL with `://` in its query gets no `https://` prefix, so it never matches; missing test rows (single-label vs dotted origin, trailing-dot origin, IPv6 `to_entry_url`, mixed-case scheme).
+- Task 3: `token_is_stored_hashed` checks three columns, not the db and `-wal` files; no test that a failed v1→v2 migration rolls back; the token's hex encode/decode leaves non-zeroized stack copies; one corrupt `clients` row makes `ClientApi::list` fail as a whole; `set_test_hook` doc lacks `clients_after_commit`.
+- Task 4: the client-removed race tests remove before the call (a `write_before_store` hook test would prove the in-transaction check); reads give `Unpaired` before `Locked`, writes `Locked` first (untested order); `check_login` holds the store mutex during all candidate decrypts; repeated code in `check_login` closures and the save/update prologue; `connected.rs` is 1211 lines.
+- Task 10: the worker's get+set_vaults is not atomic in core and does not recheck the kind (safe: the UI serializes changes).
+
+Desktop server
+- Task 5: the pairing tail (`is_waiting` guard, remove-on-failed-ack) has no test that fails when removed; Cancel frees the open-request slot while a started `spawn_blocking` call still runs; `ConnectServer` drop always removes the socket file (could delete a newer server's socket); two concurrent client checks can store an older vault set (missed `AclChanged`); the oversize test also accepts a plain close and nothing tests the `Lagged` path.
+- Task 6: no test for the `Unpaired` result of the final check, for core's `more` flag in `PopupSearch`, for the stop after 4 re-checks, the retry panic arm and a data answer behind an `Unpaired` push; `Matches` and `LoginCheck` have no 1 MiB fit (an oversize answer closes the connection); `server.rs` is 848 lines.
+
+Native host and manifest
+- Task 8: `main` reads `HOME` before `check_caller`; `check_socket_dir` then connect is not atomic and has no symlink test; any first-connect error triggers the launch (could be only ENOENT/ECONNREFUSED); no test for "app sends a final frame, then closes at once".
+- Task 9: the host manifest write is not atomic (`fs::write`, not temp file + rename); no stderr line when `HOME` is unset in the manifest step.
+
+Desktop UI
+- Task 9: `open_entry` for the entry being edited drops the typed changes when a folder, search or other vault is shown; under an open sheet it selects the entry behind it; `push_prompt` puts a later Confirm in front of an open Pairing; an event lag closes the pairing dialog and sends `Denied`; no tests for the untick on vault leave, the still-listed filter in `answer_pairing` and a Don't Allow click; the Checkbox elide can elide a generator label in a narrow layout.
+- Task 10: `select_settings_section` returns `Vec<Followup>` without `#[must_use]`; accessible names repeat across browsers (add the browser label as a description); a click while a change runs is dropped with no busy sign; `connected_apps_setting()` is a test-only public getter; a test can skip `app.hide()` on `Err`; the `Loading…` constant is in three modules.
+- Task 11: "Changed never" when the change time is ahead of the local clock (clamp `changed_at` to `now_ms`, with a test); a hidden revealed previous password can stay in `UiState.revealed` when the row vanishes without an `updated_at` change; a failed `previous_password` read hides the row with no hint.
+
+Extension background
+- Task 7: `parseInbound` refuses a locked `Status` with vaults (stricter than needed); unit tests are not typechecked (no `@types/node`); lib ES2023 + DOM allow APIs newer than the minimum version and DOM globals in the service worker (R10, R12 cover the version).
+- Task 12: a port close changes the epoch but does not clear `#refs`; `setToken` failure after `Paired` is silent and keeps the port open; the password deep scan uses `texts.has`, not `includes`; `main.ts` listener has no test; `register` accepts a prerendered or bfcache document as a fill target; the registry keeps closed tabs while the worker lives; `tsconfig` includes DOM for the worker; `api.ts` repeats answer-type checks 9 times; search/fill/openEntry use the newest state, not the caller's tab (two popup contexts can cross).
+- Task 14: after `AclChanged` a decided pending keeps its old check result and candidates (Update then gets `NotFound`); a badge with no prompt (ready with no check answer); `api.ts` is 737 lines and `Target` has three roles; each `PageState` writes the full state to `storage.session`; a worker crash between the stored clear and the `ReportPageState` broadcast loses the ask.
+- Task 16: `Unpaired` while locked shows the locked state (unreachable today); `port.ts` has no request timeout (a `CheckLogin` that never answers keeps the tab without a badge until the port closes).
+
+Content script
+- Task 13: no test runs the content script in Chrome's isolated world (add a manifest test that the content entry has no `"world": "MAIN"`); bfcache — send `PageState` again on `pageshow` persisted; two full-document `MutationObserver`s per frame; old content scripts after an extension reload keep their observers (stop when `chrome.runtime.id` is undefined); shadow-root submit buttons make no capture (`composedPath()[0]`); `isVisible` ignores opacity 0, off-screen and clip; `formlessContainer` runs `querySelectorAll` at each ancestor level.
+- Task 14: `Captured` does not check `documentLifecycle` (safe in practice: only a trusted click or Enter).
+
+Popup
+- Task 15: the popup spec runs under `file://` with `--allow-file-access-from-files`, not under a real extension origin; two look-alike accounts swapped in order move the focus; `actionFocus` is not reset in a `finally`; an empty username and an empty title give `Update password for ?`; a failed Save keeps the focus on Save; a click between `acting=false` and the `loadState` answer can use a stale ref.
+
+Tests
+- Task 13: Playwright e2e was not in `scripts/check.sh` (now it is) and `test/` is not typechecked.
+- Task 16: the mock models neither `Cancel` nor `Busy`, and differs in small ways (`ShowApp` token null, `CheckLogin` without `current_password`, no own output size check, exact-origin matching); `late_form_fills` uses a fixed 2 s wait; `test/e2e` (~1300 lines) is not typechecked; errors in the stop window are not checked.
+
+## Manual checks for the user (after install)
+
+`docs/testing/extension-manual.md`: X1–X12 (the design §10.6 run) and X13–X20 (what the e2e suite could not automate: `codesign --verify --strict --deep` of the signed bundle with the host inside, the 10-minute expiry, Save and Update in the real toolbar popup, the idle stop of the worker, a late `pagehide`, a prerendered page, no badge on `chrome://`, the pairing kept over a Chrome restart). The pairing dialog in front of Chrome is checked in X3 and X10.
+
+## Delivery order (controller, with the user)
+
+1. The user renews the provisioning profile (design P1).
+2. With p2pass quit (`pgrep` first), copy `p2pass.sqlite3` and `p2pass.sqlite3-wal` to `….backup-2026-11-<day>` (design P2; the schema migration is one way).
+3. `apps/desktop/bundle/make-app.sh --sign … --profile …`, install to `~/Applications/p2pass.app`, `codesign --verify --deep --strict`.
+4. The user starts p2pass, loads `apps/extension/dist` unpacked and runs X1–X20.
+
+## Environment notes
+
+- The Bash tool of the agent has no macOS Local Network access, so LAN checks (X6) run from a normal terminal.
+- The e2e suite needs the Playwright Chromium build and its headless shell: `cd apps/extension && npx playwright install chromium` one time. `scripts/check.sh` fails with that command if they are missing.
+- The extension's lock file is installed with `npm ci --ignore-scripts`; the dev dependencies are at exact versions.

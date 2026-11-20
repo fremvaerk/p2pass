@@ -19,3 +19,12 @@ browser deletes its row.
 ## Consequences
 - Profile name is self-reported and used only as a label.
 - Leaving a vault clears its ACL entries; rejoining starts with none.
+
+## Note 2026-11-19 — the pairing dialog has the checkboxes
+Phase 2a puts the vault checkboxes in the pairing dialog itself ("Connect Chrome?", "Vaults this
+browser can use"), with no vault ticked by default; "Allow" creates the client with the ticked
+vaults. Settings → Connected apps shows the same checkboxes for each browser later, and
+"Remove…" deletes the row. A `Pair` while the desktop is locked answers `Locked`, because the
+vault names are encrypted and the dialog could not list them. The ACL is read from the plaintext
+`clients` table (schema version 2), so a token check works while locked, and a write checks the
+client and its vault in the same transaction as the write.

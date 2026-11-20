@@ -228,6 +228,10 @@ created if it is missing.
   value is zeroized like other secrets. A later log compaction (spec §10) must keep this value
   (a note in the spec).
 
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R5: the previous-password read gives `None` when the current version of the entry is a tombstone or
+not a Login (a deleted entry must not show an old password). R4: a read also checks that the client
+has kind `Browser`, as the write check already says.
+
 ## 5. Messages
 
 The framing is that of spec §9.1. Each message is a JSON object with a `"type"` tag and no unknown
@@ -266,6 +270,14 @@ outside the token's vault set gets `NotFound`, the same answer as an entry that 
 leak of other vaults).
 
 Pushes (desktop → extension, no `request_id`): `Locked`, `Unlocked`, `AclChanged`, `Unpaired`.
+
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R7: `Status` after a vault leaves the client's set lists only the vaults still in the set, and
+sends no `NotFound`. R8: besides the answers of the table, `Refused` is the answer of `ListMatching`,
+`CheckLogin` and `SaveCredential` for an origin that does not parse, and `NotFound` is the answer of
+`Status` on a store error (the extension must not delete its token for it). R9: a `LoginCheck` with
+status `Known` or `New` (no items) re-checks only the client and the lock. R16: the extension
+refuses a `Captured` field over 4096 UTF-8 bytes (it does not cut it), and `HostPort.request`
+refuses a frame over 1,048,576 bytes without sending it.
 
 ## 6. Origin binding, the extension's own trust rules and the match rule
 
@@ -328,6 +340,13 @@ answer that arrives in a later epoch is dropped (a `Credential` is then never de
 pending save has its own id; a `LoginCheck` answer changes only the pending save with that id, if
 it still exists, so an old `Known` cannot remove a newer capture.
 
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R12: `minimum_chrome_version` is `"140"`, not "at least 106".
+`chrome.storage.local.setAccessLevel(TRUSTED_CONTEXTS)` works for the `local` area only from Chrome
+140, and the design keeps the token in `storage.local` away from content scripts (`storage.session`
+would force a new pairing at each Chrome restart). The esbuild target is the same version. R15 adds
+the internal message `ReportPageState` (background to content scripts, §7.4 step 2); the content
+script allowlist of the senders above is unchanged.
+
 ### 6.2 The match rule (core)
 
 Spec §9.2, made exact (designer's calls where the spec is silent):
@@ -367,6 +386,9 @@ Spec §9.2, made exact (designer's calls where the spec is silent):
 4. With no vaults ticked, the popup shows "This browser has no vaults. Choose vaults in p2pass,
    Settings, Connected apps." and a button that sends `ShowApp`.
 
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R18: the button of the no-vaults state (step 4 of §7.1) has the text `Open p2pass`; the search
+field has the placeholder `Search` and the accessible names `Search`, `Username` and `Vault`.
+
 ### 7.2 Popup fill
 
 1. The user clicks the toolbar icon or presses the shortcut (designer's call: suggested
@@ -377,6 +399,9 @@ Spec §9.2, made exact (designer's calls where the spec is silent):
    field of the form in that frame, whichever of the two exist (a multi-step login fills one step).
    The content script sets the values the way a typed value arrives (input and change events), so
    that page frameworks see them. The popup closes after the fill.
+
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R13: a fill with an empty stored username does not write the username field. Writing "" would
+erase what the user typed, and the user sees the username before the submit.
 
 ### 7.3 Popup search
 
@@ -470,6 +495,23 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
      entry's detail in the desktop app (G7).
    - A check that waits: "Unlock p2pass to save the login for *site*." and "Unlock p2pass".
 
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R15: the "frame" rule of the `Gone` and `Back` states is this model. The background keeps for each
+tab the latest `PageState` of each frame, keyed by Chrome's frame id, always and in
+`chrome.storage.session`. A new top document clears the entries of the other frames and the
+background broadcasts `ReportPageState` to the tab; a content script answers it even if its state
+is unchanged. A content script also sends `PageState` false on `pagehide`, so that the removal of
+an iframe is seen. A redirect to a login or error form of another site never reaches `Gone`.
+R16: `Captured` fields over 4096 UTF-8 bytes make no pending save. R19: step 3 does not set a
+badge while the check of a decided pending save runs; the badge shows for `New` and `Changed`, and
+for a save that waits only when the check cannot run now (port closed or desktop locked) or ended
+with no answer. R20: Chrome clears the badge of a tab at a navigation; a page with a content script
+gets its badge again at its next report. A page without one (`chrome://`, a PDF, `about:blank`) has
+no cue in v1, and the popup still shows the prompt. R17: the `Changed` prompt shows no heading
+`Update password for *username*?` while no candidate is chosen and the candidates' usernames
+differ; after the choice it shows `Update password for <stored username>?`, with the entry title in
+the slot when the stored username is empty. R14: the `PageState` reports are throttled (the last
+state of a burst is still checked), not debounced with a restarting timer.
+
 ### 7.5 Locked, not running, removed
 
 - Locked: the popup shows "p2pass is locked" and "Unlock p2pass" (`ShowApp`, with the token if the
@@ -505,6 +547,9 @@ action; any other result shows "Not for this site" and "Open in p2pass" (`OpenEn
 New UI texts follow the desktop's existing text style; snapshot tests cover the dialog, the Settings
 section and the previous-password row in light and dark.
 
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R11: the "Previous password" row has no row either when the previous password is empty. The
+detail line reads "Changed *time*" with the time text of the sync details.
+
 ## 9. Extension
 
 - `apps/extension`: Chrome MV3, TypeScript, no UI framework (designer's call; the spec §9.4 says
@@ -525,6 +570,9 @@ section and the previous-password row in light and dark.
 - The look follows the design canvas ("quiet native", teal accent; the "Extension · Popup" and
   "Extension · Locked" artboards), adapted to the states of §7.
 - The popup's state is cleared when it closes and on `Locked` (spec §9.4).
+
+*Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* The manifest permissions are `nativeMessaging`, `storage` and `alarms` (the alarm of the 10-minute
+expiry of a pending save, §7.4 step 2). R12: `minimum_chrome_version` is `"140"` (§6.1).
 
 ## 10. Testing
 
