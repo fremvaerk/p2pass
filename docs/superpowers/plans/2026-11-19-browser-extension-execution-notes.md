@@ -127,6 +127,16 @@ The final review of the whole branch (`83b85cf..fc741e9`, a Claude and a Codex r
 
 Open finding of the fix wave (not fixed; for the user to decide): a capture is lost when the service worker is stopped at the submit and the page goes to the next page at once. The capture's port (and, before A, the runtime message) starts the worker, but the frame that opened it is gone before the worker runs, and Chrome drops the message. Checked in the e2e Chromium on the builds before and after A: the same loss, and the next page's report arrives. The worker stops after about 30 s with no event, so a login typed more than about 30 s after the page's last report, with no popup use since the Chrome start (an open native port keeps the worker alive), gives no Save question. A single-page login (no navigation) is not affected (`capture_after_worker_stop_reaches_new_worker`). X16 tells the tester to log in within about 20 s.
 
+## Parked in the final review (later work)
+
+Added by the controller after the fix wave's re-review; this section was not reviewed.
+
+- No shared golden fixture ties the three copies of the protocol (`proto.rs` tests, `protocol.test.ts`, `mock-host.mjs`); the final reviewer compared all 11 requests, 17 answers and 4 pushes and found them in agreement.
+- A save on an IDN site gets a punycode title (`connected.rs`, `title: origin.host()`); cosmetic.
+- Two `NotFound` answers to `Status` (a store error) show the "not running" text while p2pass runs; rare.
+- The `prerenderingchange` listener (like `pagehide` and `pageshow`) accepts synthetic events: a page can force extra reports of the real DOM state, never a false one; later: check `document.prerendering` at start or `event.isTrusted`.
+- R22 holds while the host manifest names the installed bundle's host: the app rewrites the manifest at each start when it differs, so starting a development bundle once points Chrome at that bundle's host (that bundle already uses the real data directory itself).
+
 ## Manual checks for the user (after install)
 
 `docs/testing/extension-manual.md`: X1–X12 (the design §10.6 run) and X13–X20 (what the e2e suite could not automate: `codesign --verify --strict --deep` of the signed bundle with the host inside, the 10-minute expiry, Save and Update in the real toolbar popup, the idle stop of the worker, a late `pagehide`, a prerendered page, no badge on `chrome://`, the pairing kept over a Chrome restart). The pairing dialog in front of Chrome is checked in X3 and X10.
