@@ -245,9 +245,11 @@ fn read_detail(core: &Core, vault: VaultId, entry: EntryId) -> Result<DetailRead
 }
 
 /// The line of the "Previous password" row: "Changed " and the time text of the sync details
-/// (`sync_time_text`, with the core clock and the local offset, as `read_sheet` has them). None
-/// when the Login has no previous password, or an empty one (a row with no value is left out, as
-/// in `rows_of`). A failed read leaves the row out; the item itself was read, so it shows.
+/// (`sync_time_text`, with the core clock and the local offset, as `read_sheet` has them). A
+/// change time ahead of the clock (a record from a device whose clock is ahead) counts as now, so
+/// that it is not "never". None when the Login has no previous password, or an empty one (a row
+/// with no value is left out, as in `rows_of`). A failed read leaves the row out; the item itself
+/// was read, so it shows.
 fn previous_line(core: &Core, vault: VaultId, entry: EntryId) -> Option<String> {
     let previous = match core.entry().previous_password(vault, entry) {
         Ok(previous) => previous?,
@@ -261,9 +263,10 @@ fn previous_line(core: &Core, vault: VaultId, entry: EntryId) -> Option<String> 
     if previous.password.is_empty() {
         return None;
     }
+    let now = core.now_ms();
     let time = sync_time_text(
-        Some(previous.changed_at_ms),
-        core.now_ms(),
+        Some(previous.changed_at_ms.min(now)),
+        now,
         local_offset_secs,
     );
     Some(format!("Changed {time}"))

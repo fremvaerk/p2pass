@@ -13107,6 +13107,42 @@ fn previous_password_row_after_change() {
     assert_eq!(row_fields(&shown), ["username", PREVIOUS]);
 }
 
+/// A change time ahead of the local clock (a record from a device whose clock is ahead, more than
+/// `AHEAD_LIMIT_MS`) is clamped to now: "Changed today …", not "Changed never".
+#[test]
+fn previous_password_change_ahead_of_the_clock_is_now() {
+    const DAY: u64 = 86_400_000;
+    let mut rig = TestRig::new();
+    let now = now_ms() - 10 * DAY;
+    let (clock, wall) = Clock::manual(now);
+    let d = rig.add_unlocked_at("Mac A", clock);
+    let work = rig.core(d).vault().create("Work").expect("create vault");
+    rig.settle(|c| c.ui.selected_vault == Some(work), WAIT);
+    let bank = login_with("Bank", "me", "hunter2");
+    rig.core(d).entry().save(work, &bank).expect("save");
+    // The change is made two days ahead of the clock that then reads the detail.
+    wall.store(now + 2 * DAY, Ordering::SeqCst);
+    change_password_of(&rig, d, work, bank.entry_id, "hunter3");
+    wall.store(now, Ordering::SeqCst);
+    assert_eq!(
+        sync_time_text(Some(now + 2 * DAY), now, local_offset_secs),
+        "never",
+        "unclamped, the time text is never"
+    );
+
+    open_entry(&rig, d, work, bank.entry_id);
+    let shown = detail(&rig.guard(d)).expect("detail");
+    let expected = format!(
+        "Changed {}",
+        sync_time_text(Some(now), now, local_offset_secs)
+    );
+    assert!(expected.starts_with("Changed today "), "{expected}");
+    assert_eq!(
+        field_row(&shown, PREVIOUS).note.as_deref(),
+        Some(expected.as_str())
+    );
+}
+
 /// Design §4.3: no row while no older version has another password: a new Login, and a Login
 /// whose edits kept its password.
 #[test]
