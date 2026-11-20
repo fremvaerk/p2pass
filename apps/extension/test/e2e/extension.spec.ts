@@ -547,11 +547,9 @@ test("states_locked_not_paired_not_running_removed", async ({ ext }) => {
   await ext.mock.set({ locked: true });
   await ext.mock.push("Locked");
   await expect(popup.getByText(LOCKED, { exact: true })).toBeVisible();
-  await ext.mock.set({ locked: false });
-  await ext.mock.push("Unlocked");
-  await expect(popup.getByRole("button", { name: /Alpha/ })).toBeVisible();
-  // Removed (in Settings, so while unlocked): `Unpaired` deletes the token, and the popup shows
-  // the pairing state.
+  // Removed while the extension last heard `Locked` (the mock keeps the connection open, as for an
+  // `Unpaired` answer): `Unpaired` deletes the token, and the popup shows the pairing state, not
+  // the locked one (design §7.5).
   await ext.mock.set({ token: "77".repeat(32) });
   await ext.mock.push("Unpaired");
   await expect(popup.getByText(CONNECT_TITLE, { exact: true })).toBeVisible();

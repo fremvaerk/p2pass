@@ -40,6 +40,8 @@ type Waiting = {
   reject: (error: PortError) => void;
   /** The epoch at the send; `null` for a `Pair`, whose answer is never stale. */
   epoch: number | null;
+  /** The number of `Locked` and `Unlocked` pushes at the send. */
+  lockPushes: number;
 };
 
 export class HostPort {
@@ -49,6 +51,9 @@ export class HostPort {
   #waiting = new Map<number, Waiting>();
   #epoch = 0;
   #locked: boolean | null = null;
+  /** The number of `Locked` and `Unlocked` pushes so far: an answer to a request sent before the
+   * latest of them does not change `#locked`, because the desktop made it before that push. */
+  #lockPushes = 0;
   #pushFns: ((push: Push) => void)[] = [];
   #closeFns: (() => void)[] = [];
 
@@ -67,7 +72,9 @@ export class HostPort {
   }
 
   /** Whether p2pass is locked, from the latest `Status` answer, `Locked` answer and
-   * `Locked`/`Unlocked` push; `null` before the first and after a close. Never opens the port. */
+   * `Locked`/`Unlocked` push; `null` before the first and after a close. An answer to a request
+   * that was sent before the latest push does not change it (the push is newer). Never opens the
+   * port. */
   get locked(): boolean | null {
     return this.#locked;
   }
@@ -103,7 +110,7 @@ export class HostPort {
     this.#nextId += 1;
     const epoch = message.type === "Pair" ? null : this.#epoch;
     const answer = new Promise<Answer>((resolve, reject) => {
-      this.#waiting.set(request_id, { resolve, reject, epoch });
+      this.#waiting.set(request_id, { resolve, reject, epoch, lockPushes: this.#lockPushes });
     });
     try {
       port.postMessage(frame);
@@ -173,10 +180,12 @@ export class HostPort {
       if (request.epoch !== null && request.epoch !== this.#epoch) {
         request.reject(new PortError("Stale"));
       } else {
-        if (message.type === "Status") {
-          this.#locked = message.locked;
-        } else if (message.type === "Locked") {
-          this.#locked = true;
+        if (request.lockPushes === this.#lockPushes) {
+          if (message.type === "Status") {
+            this.#locked = message.locked;
+          } else if (message.type === "Locked") {
+            this.#locked = true;
+          }
         }
         request.resolve(message);
       }
@@ -191,10 +200,12 @@ export class HostPort {
     switch (push.type) {
       case "Locked":
         this.#locked = true;
+        this.#lockPushes += 1;
         this.#epoch += 1;
         break;
       case "Unlocked":
         this.#locked = false;
+        this.#lockPushes += 1;
         break;
       case "AclChanged":
       case "Unpaired":

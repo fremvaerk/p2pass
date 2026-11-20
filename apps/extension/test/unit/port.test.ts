@@ -235,6 +235,36 @@ test("a stale Status answer does not change locked", async () => {
   assert.equal(port.locked, true);
 });
 
+test("an answer of a request sent before an Unlocked push does not set locked again", async () => {
+  const { ports, connect } = fakeConnect();
+  const port = new HostPort(connect);
+  const first = port.request({ type: "Status", token });
+  ports[0].receive({ type: "Status", request_id: ports[0].sent[0].request_id, locked: true, vaults: [] });
+  await first;
+  assert.equal(port.locked, true);
+  // Three requests go out while p2pass is locked; the desktop answers them after its push.
+  const status = port.request({ type: "Status", token });
+  const list = port.request({ type: "ListMatching", token, origin: "https://a.example" });
+  const pair = port.request({ type: "Pair", kind: "Browser", label: "Chrome" });
+  const [, statusFrame, listFrame, pairFrame] = ports[0].sent;
+  ports[0].receive({ type: "Unlocked" });
+  assert.equal(port.locked, false);
+  ports[0].receive({ type: "Status", request_id: statusFrame.request_id, locked: true, vaults: [] });
+  ports[0].receive({ type: "Locked", request_id: listFrame.request_id });
+  ports[0].receive({ type: "Locked", request_id: pairFrame.request_id });
+  // The answers still go to their requests (an Unlocked push makes none stale).
+  assert.equal((await status).type, "Status");
+  assert.equal((await list).type, "Locked");
+  assert.equal((await pair).type, "Locked");
+  assert.equal(port.locked, false, "the newer push wins");
+  // A request sent after the push sets it again.
+  const later = port.request({ type: "Status", token });
+  ports[0].receive({ type: "Status", request_id: ports[0].sent[4].request_id, locked: true, vaults: [] });
+  await later;
+  assert.equal(port.locked, true);
+  port.close();
+});
+
 test("a request whose frame would pass 1 MiB is refused without a send, and the port stays open", async () => {
   // The JSON of a request with request id 1 and an empty query, then a query that fills it to the
   // limit exactly.

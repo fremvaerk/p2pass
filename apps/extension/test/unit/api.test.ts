@@ -514,6 +514,36 @@ test("an Unpaired push clears the token and asks the popup to refresh", async ()
   assert.equal((await api.state(TAB)).kind, "not-paired");
 });
 
+test("an Unpaired push while p2pass is locked gives the pairing state, not the locked one (design §7.5)", async () => {
+  const reply = desktop({ Status: (m) => [{ type: "Status", request_id: m.request_id, locked: true, vaults: [] }] });
+  const { api, ports, storage } = setup({ reply });
+  assert.equal((await api.state(TAB)).kind, "locked");
+  assert.equal(ports[0].disconnected, false);
+  ports[0].receive({ type: "Unpaired" });
+  await settle();
+  assert.equal(storage.items.token, undefined);
+  assert.equal((await api.state(TAB)).kind, "not-paired");
+});
+
+test("an Unpaired answer while p2pass is locked gives the pairing state at the next state call", async () => {
+  let locked = true;
+  const reply = desktop({
+    Status: (m) =>
+      locked
+        ? [{ type: "Status", request_id: m.request_id, locked: true, vaults: [] }]
+        : [{ type: "Unpaired", request_id: m.request_id }],
+  });
+  const { api, ports, storage } = setup({ reply });
+  assert.equal((await api.state(TAB)).kind, "locked");
+  // The client is removed while the port stays open: the next request gets Unpaired.
+  locked = false;
+  assert.equal((await api.state(TAB)).kind, "not-paired");
+  assert.equal(storage.items.token, undefined);
+  assert.equal(ports.length, 1, "the same port");
+  // The popup's refresh after it: still the pairing state.
+  assert.equal((await api.state(TAB)).kind, "not-paired");
+});
+
 test("Locked, Unlocked and AclChanged pushes ask the popup to refresh, and Locked drops the refs", async () => {
   const { api, ports, counts, delivered } = setup();
   const state = await api.state(TAB);

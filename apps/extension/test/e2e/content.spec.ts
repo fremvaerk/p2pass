@@ -747,6 +747,24 @@ test("report_page_state_answers_unchanged", async ({ page, sent }) => {
   expect(states()).toEqual([true, true, false, false]);
 });
 
+test("prerendering_change_reports_again", async ({ page, sent }) => {
+  const states = () => ofType(sent, "PageState").map((s) => s.message.has_password_field);
+  await page.goto(site("login.html"));
+  await expect.poll(states).toEqual([true]);
+  // Chrome fires `prerenderingchange` on the document when the tab shows a prerendered page:
+  // the frame reports again, also with no change, so that the report has the sender of an active
+  // document (its reports while prerendered do not count). The headless Chromium of the tests
+  // does not prerender, so the event is dispatched here.
+  await page.evaluate(() => document.dispatchEvent(new Event("prerenderingchange")));
+  await settle(page);
+  expect(states()).toEqual([true, true]);
+  await page.evaluate(() => (document.getElementById("form")!.hidden = true));
+  await expect.poll(states).toEqual([true, true, false]);
+  await page.evaluate(() => document.dispatchEvent(new Event("prerenderingchange")));
+  await settle(page);
+  expect(states()).toEqual([true, true, false, false]);
+});
+
 test("pagehide_reports_no_field", async ({ page, sent }) => {
   const inner = site("iframe-inner.html", "b.example");
   const frameStates = () =>

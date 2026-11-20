@@ -139,6 +139,11 @@ export class PopupApi {
   #pairing = false;
   /** The port closed before the answer to the last `Pair`: the next state is `not-running`. */
   #pairClosed = false;
+  /** The last `Pair` got `Locked`: without a token, the state is `locked` while the port says
+   * that p2pass is locked (design §7.1 step 2). Without it, a browser with no token shows the
+   * pairing state, also when the port still says locked: after `Unpaired` (a removed client,
+   * design §7.5), the lock state is that of a client that is gone. */
+  #pairLocked = false;
   /** The check of each pending save that runs now, by the pending save's id. */
   #checks = new Map<string, Promise<boolean>>();
   /** The pending saves whose check `checkPending` starts (from its call, before `#checks` has
@@ -214,7 +219,7 @@ export class PopupApi {
         return view("not-running");
       }
       // A Pair while p2pass is locked gets `Locked`: the popup offers to unlock (design §7.1).
-      return view(this.#port.locked === true ? "locked" : "not-paired");
+      return view(this.#pairLocked && this.#port.locked === true ? "locked" : "not-paired");
     }
     const probe = this.#registry.probe(tabId);
     const status = await this.#status(token);
@@ -416,6 +421,7 @@ export class PopupApi {
     }
     this.#pairing = true;
     this.#pairClosed = false;
+    this.#pairLocked = false;
     void this.#waitForPairing(this.#port.request({ type: "Pair", kind: "Browser", label }));
     return { ok: true };
   }
@@ -699,6 +705,7 @@ export class PopupApi {
         // A connection keeps its first client: the new token goes on a new one.
         this.#port.close();
       }
+      this.#pairLocked = paired.type === "Locked";
       // `Denied`, `Busy`, `Locked` (then `locked` is true), `ProtocolError`: no token.
     } catch (error) {
       // The port closed (`Disconnected`), or the token was not stored.

@@ -52,7 +52,9 @@ export function watchPage(check: () => void): () => void {
  * answer again also when it did not change: the background asks every frame of a tab after a new
  * top document (ruling R15). At `pagehide` the frame reports no field: its document goes away (a
  * removed frame, a navigation) or into the back/forward cache, so that a frame that is gone does
- * not keep a field in the background's table. At a `pageshow` from that cache it reports again.
+ * not keep a field in the background's table. At a `pageshow` from that cache it reports again,
+ * and so it does at `prerenderingchange`, when the tab shows a prerendered page: the background
+ * does not count a report of a prerendered document (its sender is not active).
  */
 export function installPageState(
   send: (state: { has_password_field: boolean }) => void,
@@ -80,6 +82,13 @@ export function installPageState(
       if (event.persisted) {
         report(true);
       }
+    } catch {
+      // Nothing of a report reaches the page.
+    }
+  });
+  document.addEventListener("prerenderingchange", () => {
+    try {
+      report(true);
     } catch {
       // Nothing of a report reaches the page.
     }
