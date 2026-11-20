@@ -83,7 +83,7 @@ function installChrome(options: { failSessionSet?: boolean } = {}) {
       clear: async (name: string) => alarms.delete(name),
     },
     action: {
-      setBadgeText: async () => {},
+      setBadgeText: async (details: any) => void calls.push(["setBadgeText", details.tabId, details.text]),
       setBadgeBackgroundColor: async () => {},
     },
   };
@@ -211,5 +211,82 @@ test("a failed write of the pending saves removes the stored copy", async () => 
   worker.send({ type: "Captured", username: "alice", password: "pw-quota", current_password: null }, worker.content("D0"));
   await until(() => worker.calls.some((call) => call[0] === "session.remove" && call[1] === "pending"));
   worker.listeners.removed[0](TAB);
+  await settle();
+});
+
+/** Moves `Date.now` forward by `ms` for `run` (the decision reads the stored times). */
+async function later<T>(ms: number, run: () => Promise<T>): Promise<T> {
+  const realNow = Date.now;
+  Date.now = () => realNow() + ms;
+  try {
+    return await run();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+/** A worker with the native port open and p2pass unlocked: a popup state call answered by the
+ * test (the probe finds no frame). */
+async function openWorker() {
+  const worker = await startWorker();
+  const state = worker.send({ type: "PopupState", tab: 99 }, worker.popup);
+  await until(() => worker.natives[0]?.sent.some((m: any) => m.type === "Status"));
+  const status = worker.natives[0].sent.find((m: any) => m.type === "Status");
+  worker.natives[0].receive({ type: "Status", request_id: status.request_id, locked: false, vaults: [] });
+  await state;
+  return worker;
+}
+
+/** A capture on `TAB` whose form is gone at once: its decision comes 15 s later. */
+async function captureAndLeave(worker: any, password: string) {
+  worker.send({ type: "Captured", username: "alice", password, current_password: null }, worker.content("D0"));
+  await until(() => stored(worker.session).includes(password));
+  worker.send({ type: "PageState", has_password_field: false }, worker.content("D0"));
+  await until(() => stored(worker.session).includes('"Gone"'));
+}
+
+const badged = (worker: any) => worker.calls.filter((call: any) => call[0] === "setBadgeText" && call[2] === "1");
+
+test("a decided pending whose check runs on the open port shows no badge before a Known answer (ruling R19)", async () => {
+  const worker = await openWorker();
+  await captureAndLeave(worker, "pw-known");
+  await later(16_000, async () => {
+    // A use of the pending saves (a page report) runs the decision; the check goes out at once.
+    worker.send({ type: "PageState", has_password_field: false }, worker.content("D0"));
+    await until(() => worker.natives[0].sent.some((m: any) => m.type === "CheckLogin"));
+    await settle();
+    assert.deepEqual(badged(worker), [], "no badge while the check runs");
+    const check = worker.natives[0].sent.find((m: any) => m.type === "CheckLogin");
+    worker.natives[0].receive({ type: "LoginCheck", request_id: check.request_id, status: "Known", items: [] });
+    await until(() => !stored(worker.session).includes("pw-known"));
+    await settle();
+  });
+  assert.deepEqual(badged(worker), [], "no badge for a Known login");
+  worker.listeners.removed[0](TAB);
+  await settle();
+});
+
+test("a decided pending shows the badge after a New answer, and at once when its check cannot run", async () => {
+  const open = await openWorker();
+  await captureAndLeave(open, "pw-new");
+  await later(16_000, async () => {
+    open.send({ type: "PageState", has_password_field: false }, open.content("D0"));
+    await until(() => open.natives[0].sent.some((m: any) => m.type === "CheckLogin"));
+    const check = open.natives[0].sent.find((m: any) => m.type === "CheckLogin");
+    open.natives[0].receive({ type: "LoginCheck", request_id: check.request_id, status: "New", items: [] });
+    await until(() => badged(open).length > 0);
+  });
+  assert.equal(badged(open)[0][1], TAB);
+  open.listeners.removed[0](TAB);
+  await settle();
+  // No port: the check waits for the popup, and the badge shows at the decision.
+  const closed = await startWorker();
+  await captureAndLeave(closed, "pw-wait");
+  await later(16_000, async () => {
+    closed.send({ type: "PageState", has_password_field: false }, closed.content("D0"));
+    await until(() => badged(closed).length > 0);
+  });
+  assert.equal(closed.natives.length, 0, "the decision does not open the port");
+  closed.listeners.removed[0](TAB);
   await settle();
 });

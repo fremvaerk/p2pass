@@ -70,6 +70,8 @@ export type ApiDeps = {
   ) => Promise<unknown>;
   /** Asks an open popup to ask for the state again. */
   notify: () => void;
+  /** The set of `checking()` changed: the badges are set again. */
+  checksChanged: () => void;
 };
 
 /** What a `ref` stands for: an entry with its stored username; for an account of a site, that
@@ -123,6 +125,7 @@ export class PopupApi {
   #pending: PendingAccess;
   #deliver: ApiDeps["deliver"];
   #notify: () => void;
+  #checksChanged: () => void;
   /** Each state call takes the next number. A push that changes the access takes one too, so
    * every state call before it is older. */
   #seq = 0;
@@ -138,6 +141,9 @@ export class PopupApi {
   #pairClosed = false;
   /** The check of each pending save that runs now, by the pending save's id. */
   #checks = new Map<string, Promise<boolean>>();
+  /** The pending saves whose check `checkPending` starts (from its call, before `#checks` has
+   * them), with the number of those calls. */
+  #starting = new Map<string, number>();
 
   constructor(deps: ApiDeps) {
     this.#port = deps.port;
@@ -145,6 +151,7 @@ export class PopupApi {
     this.#pending = deps.pending;
     this.#deliver = deps.deliver;
     this.#notify = deps.notify;
+    this.#checksChanged = deps.checksChanged;
     this.#port.onPush((push) => {
       if (push.type !== "Unlocked") {
         // The refs, and those of a state call that runs now, are of the old access state.
@@ -511,15 +518,42 @@ export class PopupApi {
    * p2pass is unlocked. A capture never opens the port: the check then waits for the popup to
    * open it, or for `Unlocked` (design §7.4 step 3). An open popup is asked to refresh when a
    * check has an answer.
+   *
+   * `starting` (the pending saves that a decision made ready now) count in `checking()` from this
+   * call on, before its first await, so that the decision's badges leave them out: a check that
+   * runs now does not wait (ruling R19). They count until the call ends.
    */
-  async checkPending(): Promise<void> {
+  async checkPending(starting: readonly string[] = []): Promise<void> {
     if (!this.#port.isOpen || this.#port.locked !== false) {
       return;
     }
-    const token = await getToken();
-    if (token !== null && (await this.#checkWaiting(token))) {
-      this.#notify();
+    for (const id of starting) {
+      this.#starting.set(id, (this.#starting.get(id) ?? 0) + 1);
     }
+    try {
+      const token = await getToken();
+      if (token !== null && (await this.#checkWaiting(token))) {
+        this.#notify();
+      }
+    } finally {
+      for (const id of starting) {
+        const count = (this.#starting.get(id) ?? 1) - 1;
+        if (count > 0) {
+          this.#starting.set(id, count);
+        } else {
+          this.#starting.delete(id);
+        }
+      }
+      if (starting.length > 0) {
+        this.#checksChanged();
+      }
+    }
+  }
+
+  /** The ids of the pending saves whose check runs now (`CheckLogin` is sent or about to be).
+   * Their badge waits for the answer (design §7.4 step 3, ruling R19). */
+  checking(): ReadonlySet<string> {
+    return new Set([...this.#starting.keys(), ...this.#checks.keys()]);
   }
 
   /** The checks of every pending save whose check waits, one at a time. Gives whether a pending
@@ -539,8 +573,12 @@ export class PopupApi {
     if (running === undefined) {
       running = this.#runCheck(token, id)
         .catch(() => false)
-        .finally(() => this.#checks.delete(id));
+        .finally(() => {
+          this.#checks.delete(id);
+          this.#checksChanged();
+        });
       this.#checks.set(id, running);
+      this.#checksChanged();
     }
     return running;
   }

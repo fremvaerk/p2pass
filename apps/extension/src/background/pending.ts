@@ -332,10 +332,18 @@ export function waitingChecks(state: PendingState): Pending[] {
   return Object.values(state.pending).filter((p) => p.decided && p.check === "waiting");
 }
 
-/** The tabs whose toolbar icon shows the badge: a decided pending save that is new, changed or
- * whose check waits. */
-export function badgeTabs(state: PendingState): number[] {
+/** The tabs whose toolbar icon shows the badge: a decided pending save that is new or changed,
+ * or whose check waits (design §7.4 step 3). A check that runs now (its id in `checking`) does not
+ * wait: its badge comes with a `New` or `Changed` answer, never for a `Known` one, and when it
+ * ends without an answer (ruling R19). */
+export function badgeTabs(state: PendingState, checking: ReadonlySet<string> = new Set()): number[] {
   return Object.values(state.pending)
-    .filter((pending) => pending.decided && pending.check !== "known")
+    .filter(
+      (pending) =>
+        pending.decided &&
+        (pending.check === "new" ||
+          pending.check === "changed" ||
+          (pending.check === "waiting" && !checking.has(pending.id))),
+    )
     .map((pending) => pending.tabId);
 }

@@ -8,6 +8,7 @@ import { HOST_NAME } from "../shared/protocol.ts";
 import { type PendingAccess, PopupApi } from "./api.ts";
 import { allowed, classifySender } from "./contexts.ts";
 import {
+  type Pending,
   type PendingState,
   type ReportSender,
   advance,
@@ -75,7 +76,7 @@ const pending: PendingAccess = {
       const advanced = advance(before, now);
       const after = change(advanced.state, now);
       pendingState = after;
-      afterPendingChange(before, after, advanced.ready.length > 0);
+      afterPendingChange(before, after, advanced.ready);
       if (after !== before) {
         try {
           await chrome.storage.session.set({ [PENDING_KEY]: after });
@@ -99,30 +100,37 @@ function updatePending(change?: (state: PendingState, now: number) => PendingSta
   pending.update(change).catch(() => {});
 }
 
-function afterPendingChange(before: PendingState, after: PendingState, decided: boolean): void {
+function afterPendingChange(before: PendingState, after: PendingState, ready: Pending[]): void {
+  if (ready.length > 0) {
+    // First, so that the badges below leave out a check that runs now (ruling R19). It never
+    // opens the port: with a closed port, the check waits for the popup.
+    api.checkPending(ready.map((pending) => pending.id)).catch(() => {});
+  }
   showBadges(before, after);
   scheduleDecision(after);
   keepExpiryAlarm(Object.keys(after.pending).length > 0);
-  if (decided) {
-    // It never opens the port: with a closed port, the check waits for the popup.
-    api.checkPending().catch(() => {});
-  }
 }
 
-/** The badge of each tab with a decided pending save (new, changed, or its check waits), set
- * again at each use, so that a badge that the tab lost comes back; the badge of a tab whose
- * pending save is gone is cleared. */
+/** The tabs whose badge this worker set. */
+let badged = new Set<number>();
+
+/** The badge of each tab with a decided pending save (new, changed, or its check waits: not one
+ * that runs now), set again at each use, so that a badge that the tab lost comes back; the badge
+ * of any other tab that had one is cleared. */
 function showBadges(before: PendingState, after: PendingState): void {
-  const tabs = new Set(badgeTabs(after));
+  const tabs = new Set(badgeTabs(after, api.checking()));
   for (const tabId of tabs) {
     chrome.action.setBadgeBackgroundColor({ tabId, color: BADGE_COLOR }).catch(() => {});
     chrome.action.setBadgeText({ tabId, text: "1" }).catch(() => {});
   }
-  for (const tabId of badgeTabs(before)) {
+  // `badgeTabs(before)` counts the running checks too, and `badged` is empty after a restart:
+  // together they clear every badge that this or an earlier worker set.
+  for (const tabId of new Set([...badged, ...badgeTabs(before)])) {
     if (!tabs.has(tabId)) {
       chrome.action.setBadgeText({ tabId, text: "" }).catch(() => {});
     }
   }
+  badged = tabs;
 }
 
 /** A timer for the next decision. If the worker stops first, the next use decides. */
@@ -171,6 +179,12 @@ const api = new PopupApi({
   notify: () => {
     // No popup open: nobody receives it.
     chrome.runtime.sendMessage({ type: "Refresh" }).catch(() => {});
+  },
+  // A check started or ended: the badges of the current state again.
+  checksChanged: () => {
+    if (pendingState !== null) {
+      showBadges(pendingState, pendingState);
+    }
   },
 });
 

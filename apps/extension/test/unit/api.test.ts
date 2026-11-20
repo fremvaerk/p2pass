@@ -137,7 +137,7 @@ function setup(
     }
   }, 5);
   const delivered: any[] = [];
-  const counts = { notified: 0 };
+  const counts = { notified: 0, checksChanged: 0 };
   const api = new PopupApi({
     port,
     registry,
@@ -147,6 +147,9 @@ function setup(
     },
     notify: () => {
       counts.notified += 1;
+    },
+    checksChanged: () => {
+      counts.checksChanged += 1;
     },
   });
   return { api, port, ports, storage, delivered, counts, box };
@@ -792,6 +795,56 @@ test("a locked p2pass shows the pending save as waiting and sends no check", asy
   // No action on a waiting pending.
   assert.deepEqual(await api.save(id, work, "alice"), { ok: false });
   assert.equal(box.state.pending[TAB].id, id);
+});
+
+test("a check that starts at the decision counts as running at once, until its answer (ruling R19)", async () => {
+  let answer: (() => void) | undefined;
+  const reply = desktop({
+    CheckLogin: (m) => {
+      answer = () => ports[0].receive({ type: "LoginCheck", request_id: m.request_id, status: "Known", items: [] });
+      return undefined;
+    },
+  });
+  const { api, ports, box, counts } = setup({ reply });
+  await api.state(TAB);
+  box.state = decidedPending();
+  const id = box.state.pending[TAB].id;
+  const check = api.checkPending([id]);
+  // Running before the first await of checkPending: the decision's badge can leave it out.
+  assert.deepEqual([...api.checking()], [id]);
+  await settle();
+  assert.equal(sent(ports).filter((m) => m.type === "CheckLogin").length, 1);
+  assert.deepEqual([...api.checking()], [id], "running while the answer waits");
+  const changes = counts.checksChanged;
+  answer!();
+  await check;
+  assert.deepEqual([...api.checking()], []);
+  assert.ok(counts.checksChanged > changes, "the end of the check asks for the badges again");
+  assert.deepEqual(box.state.pending, {});
+});
+
+test("a check that cannot run now does not count as running (ruling R19)", async () => {
+  // The port is closed.
+  const closed = setup({ pending: decidedPending() });
+  await closed.api.checkPending([closed.box.state.pending[TAB].id]);
+  assert.deepEqual([...closed.api.checking()], []);
+  // p2pass is locked.
+  const reply = desktop({ Status: (m) => [{ type: "Status", request_id: m.request_id, locked: true, vaults: [] }] });
+  const locked = setup({ reply });
+  await locked.api.state(TAB);
+  locked.box.state = decidedPending();
+  const check = locked.api.checkPending([locked.box.state.pending[TAB].id]);
+  assert.deepEqual([...locked.api.checking()], []);
+  await check;
+  // A check without an answer ends: it does not count as running any more.
+  const busy = desktop({ CheckLogin: (m) => [{ type: "Busy", request_id: m.request_id }] });
+  const ended = setup({ reply: busy });
+  await ended.api.state(TAB);
+  ended.box.state = decidedPending();
+  await ended.api.checkPending([ended.box.state.pending[TAB].id]);
+  assert.deepEqual([...ended.api.checking()], []);
+  assert.equal(ended.box.state.pending[TAB].check, "waiting");
+  assert.ok(ended.counts.checksChanged > 0);
 });
 
 test("the check never opens the port", async () => {

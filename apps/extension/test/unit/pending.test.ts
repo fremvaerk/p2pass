@@ -319,6 +319,20 @@ test("nothing_visible_before_decision", () => {
   assert.deepEqual(badgeTabs(state), [TAB]);
 });
 
+test("the badge waits for a check that runs now (ruling R19)", () => {
+  const state = advance(goneAt(captureAt(), 1000), T0 + DECISION_MS).state;
+  const id = of(state).id;
+  // Its check waits (no running check): the badge shows.
+  assert.deepEqual(badgeTabs(state, new Set()), [TAB]);
+  // Its check runs now: no badge until the answer.
+  assert.deepEqual(badgeTabs(state, new Set([id])), []);
+  // An answer `New` or `Changed`: the badge shows, also while a check of that id still counts.
+  const fresh = applyCheck(state, id, { status: "New", items: [] });
+  assert.deepEqual(badgeTabs(fresh, new Set([id])), [TAB]);
+  const changed = applyCheck(state, id, { status: "Changed", items: [item] });
+  assert.deepEqual(badgeTabs(changed, new Set([id])), [TAB]);
+});
+
 test("decide_after_worker_restart", () => {
   // The state as it was stored at +2 s; the worker stopped and starts again at +40 s.
   const stored = JSON.parse(JSON.stringify(goneAt(captureAt(), 1000)));
