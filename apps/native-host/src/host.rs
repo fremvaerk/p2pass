@@ -1,5 +1,6 @@
 //! The native messaging host (design 2026-11-19 §4.1): the caller check, the check of the data
-//! directory, the connect with one app start, and the frames between Chrome and `ext.sock`.
+//! directory, the app bundle that holds the host, the connect with one app start, and the frames
+//! between Chrome and `ext.sock`.
 //!
 //! A frame is a `u32` length in native byte order, then that many bytes, at most [`MAX_FRAME`]:
 //! Chrome's native messaging framing, and the framing of `p2pass_core::ipc`, which this crate
@@ -12,15 +13,13 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// The fixed id of the p2pass extension: the `key` in `apps/extension/src/manifest.json`.
 pub const EXTENSION_ID: &str = "ipogbahaohkgnnafjleojnlmaedbnlbe";
-/// The bundle id of the desktop app, which `open -b` starts.
-pub const BUNDLE_ID: &str = "dk.fremvaerk.p2pass.desktop";
 /// The longest frame body in bytes (1 MiB), as `p2pass_core::ipc::MAX_FRAME`.
 pub const MAX_FRAME: usize = 1 << 20;
 
@@ -106,6 +105,33 @@ pub fn check_socket_dir(dir: &Path, uid: u32) -> Result<(), HostError> {
     } else {
         Err(HostError::DataDirUnsafe)
     }
+}
+
+/// The app bundle that `exe` is in: `…/<name>.app` for `…/<name>.app/Contents/MacOS/<file>`, else
+/// `None`. Only the path is read, so `exe` should have no symbolic link in it
+/// ([`containing_bundle`]).
+pub fn app_bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let is_app = bundle
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.len() > ".app".len() && name.ends_with(".app"));
+    (exe.file_name().is_some()
+        && macos.file_name() == Some("MacOS".as_ref())
+        && contents.file_name() == Some("Contents".as_ref())
+        && is_app)
+        .then(|| bundle.to_path_buf())
+}
+
+/// The app bundle that holds the file `exe` names, after its symbolic links are resolved: the
+/// app that the host starts (design §4.1). The host starts the bundle it is in, not an app found
+/// by its bundle id, so that it never starts another build (a development bundle that
+/// LaunchServices knows) against the user's data. `None` when `exe` cannot be resolved or is not
+/// in a bundle.
+pub fn containing_bundle(exe: &Path) -> Option<PathBuf> {
+    app_bundle_of(&fs::canonicalize(exe).ok()?)
 }
 
 /// Connects to `socket`. If that fails, it calls `launch` one time, then tries a connect every
@@ -340,6 +366,63 @@ mod tests {
             check_socket_dir(&dir.0.join("missing"), uid()),
             Err(HostError::DataDir(_))
         ));
+    }
+
+    #[test]
+    fn app_bundle_of_the_host_path() {
+        let bundle = |path: &str| app_bundle_of(Path::new(path));
+        assert_eq!(
+            bundle("/Users/me/Applications/p2pass.app/Contents/MacOS/p2pass-native-host"),
+            Some(PathBuf::from("/Users/me/Applications/p2pass.app"))
+        );
+        // Any bundle name: the host starts the bundle it is in, whatever its name.
+        assert_eq!(
+            bundle("/Users/me/.tmp/cargo/p2pass dev.app/Contents/MacOS/p2pass-native-host"),
+            Some(PathBuf::from("/Users/me/.tmp/cargo/p2pass dev.app"))
+        );
+        for outside in [
+            // A cargo build, and a copy outside a bundle.
+            "/Users/me/p2pass/target/debug/p2pass-native-host",
+            "/usr/local/bin/p2pass-native-host",
+            // Not the bundle layout.
+            "/Users/me/p2pass.app/Contents/Resources/p2pass-native-host",
+            "/Users/me/p2pass.app/MacOS/p2pass-native-host",
+            "/Users/me/p2pass/Contents/MacOS/p2pass-native-host",
+            "/Users/me/p2pass.App/Contents/MacOS/p2pass-native-host",
+            "/Users/me/.app/Contents/MacOS/p2pass-native-host",
+            "/Contents/MacOS/p2pass-native-host",
+            "p2pass-native-host",
+            "",
+        ] {
+            assert_eq!(bundle(outside), None, "{outside}");
+        }
+    }
+
+    #[test]
+    fn containing_bundle_follows_symlinks() {
+        let dir = TempDir::new();
+        let macos = dir.0.join("Real.app/Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let host = macos.join("p2pass-native-host");
+        fs::write(&host, b"").unwrap();
+        let real = fs::canonicalize(dir.0.join("Real.app")).unwrap();
+        assert_eq!(containing_bundle(&host), Some(real.clone()));
+        // A link to the host from outside a bundle: the bundle of the file it names.
+        let link = dir.0.join("p2pass-native-host");
+        std::os::unix::fs::symlink(&host, &link).unwrap();
+        assert_eq!(containing_bundle(&link), Some(real));
+        // A link in the bundle layout to a host outside any bundle: no bundle, not the link's.
+        let plain = dir.0.join("plain-host");
+        fs::write(&plain, b"").unwrap();
+        let fake = dir.0.join("Fake.app/Contents/MacOS");
+        fs::create_dir_all(&fake).unwrap();
+        std::os::unix::fs::symlink(&plain, fake.join("p2pass-native-host")).unwrap();
+        assert_eq!(containing_bundle(&fake.join("p2pass-native-host")), None);
+        // A path that does not exist.
+        assert_eq!(
+            containing_bundle(&dir.0.join("Gone.app/Contents/MacOS/x")),
+            None
+        );
     }
 
     #[test]

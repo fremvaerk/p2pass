@@ -43,12 +43,23 @@ fn run() -> Result<(), HostError> {
     host::forward(io::stdin(), io::stdout(), socket)
 }
 
-/// Starts the app with LaunchServices without activation, so Chrome stays in front. The child
-/// gets none of the host's streams: stdin and stdout are Chrome's, and its stderr would add lines
-/// to Chrome's log.
+/// Starts the app bundle that holds this host (`host::containing_bundle`) with LaunchServices
+/// without activation, so Chrome stays in front. Not by its bundle id: that could start another
+/// build that LaunchServices knows (a development bundle) against the user's data. A host that is
+/// not in a bundle starts nothing: one line on stderr, and the connect wait then ends as for an
+/// app that does not come up. The child gets none of the host's streams: stdin and stdout are
+/// Chrome's, and its stderr would add lines to Chrome's log.
 fn launch() -> io::Result<()> {
+    let Some(bundle) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| host::containing_bundle(&exe))
+    else {
+        eprintln!("p2pass-native-host: the host is not in an app bundle, so it starts no app");
+        return Ok(());
+    };
     let status = Command::new("/usr/bin/open")
-        .args(["-g", "-b", host::BUNDLE_ID])
+        .arg("-g")
+        .arg(&bundle)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

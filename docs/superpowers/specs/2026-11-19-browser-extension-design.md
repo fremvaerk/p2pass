@@ -164,6 +164,16 @@ and only when the running executable is inside an `.app` bundle with the host ne
 (designer's call: a `cargo run` build must not point Chrome at a `target/` path). The directory is
 created if it is missing.
 
+*Amended 2026-11-20 (execution, final review; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* R22: the host
+does not start the app by its bundle id (`open -g -b dk.fremvaerk.p2pass.desktop`). It starts the
+`.app` bundle that holds the host itself: it resolves the symbolic links of its own executable
+path (`std::env::current_exe`), takes `…/<name>.app` from `…/<name>.app/Contents/MacOS/<file>` and
+runs `/usr/bin/open -g <that bundle>`, at most one time. A start by bundle id could start any build
+that LaunchServices knows, a development bundle too, against the user's real data directory, and a
+build with a newer schema would migrate the real database one way. A host that is not in that
+layout starts nothing: it writes one line to stderr, and the connect wait then ends as for an app
+that does not come up (the extension shows "p2pass is not running").
+
 ### 4.2 Desktop socket server (`apps/desktop`)
 
 - It starts after the runtime (`Rt::start`, which needs the Slint backend, so after
