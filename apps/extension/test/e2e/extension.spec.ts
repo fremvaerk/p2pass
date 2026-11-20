@@ -247,17 +247,17 @@ test("synthetic_submit_no_capture", async ({ ext }) => {
   await ext.pair();
   await ext.mock.set({ logins: [alpha()] });
   const tabs = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const tab = await ext.newTab(site("login.html"));
     await ext.registered(tab.tabId);
     tabs.push(tab);
   }
   await openPort(ext, tabs[0].tabId);
-  for (const { page } of tabs) {
+  const [byRequestSubmit, byClick, byEvents, byUser] = tabs;
+  for (const { page } of [byRequestSubmit, byClick, byEvents]) {
     await page.fill("#user", "alice@example.com");
     await page.fill("#pass", "alice-pw-2");
   }
-  const [byRequestSubmit, byClick, byEvents] = tabs;
   // `form.requestSubmit()` from a page script: a trusted `submit` event without a user.
   await Promise.all([
     byRequestSubmit.page.waitForURL(/success\.html$/),
@@ -275,14 +275,24 @@ test("synthetic_submit_no_capture", async ({ ext }) => {
     document.getElementById("pass")!.dispatchEvent(new KeyboardEvent("keydown", enter));
   });
   await byEvents.page.goto(site("success.html"));
-  // Each form is gone: a capture would have the success sign and a badge at its decision.
-  await byEvents.page.waitForTimeout(AFTER_DECISION_MS);
-  for (const { tabId } of tabs) {
+  // The control, in the same window: a user's click on the same form makes a capture.
+  await byUser.page.fill("#user", "carol@example.com");
+  await byUser.page.fill("#pass", "carol-pw-1");
+  await submit(byUser.page, /success\.html$/);
+  // Each form is gone: a capture has the success sign and a badge at its decision.
+  await byUser.page.waitForTimeout(AFTER_DECISION_MS);
+  await expect.poll(() => ext.badge(byUser.tabId)).toBe("1");
+  for (const { tabId } of [byRequestSubmit, byClick, byEvents]) {
     expect(await ext.badge(tabId)).toBe("");
   }
-  expect((await ext.seen()).filter((s) => s.type === "Captured")).toEqual([]);
-  expect(await ext.pendingTabs()).toEqual([]);
-  expect(await ext.mock.requests("CheckLogin")).toEqual([]);
+  // The recorder of the worker that got the messages is there (it saw the forms register).
+  const seen = await ext.seen();
+  expect(seen.filter((s) => s.type === "RegisterFrame").map((s) => s.tabId)).toEqual(
+    expect.arrayContaining(tabs.map((tab) => tab.tabId)),
+  );
+  expect(seen.filter((s) => s.type === "Captured").map((s) => s.tabId)).toEqual([byUser.tabId]);
+  expect(await ext.pendingTabs()).toEqual([String(byUser.tabId)]);
+  expect((await ext.mock.requests("CheckLogin")).map((r) => r.username)).toEqual(["carol@example.com"]);
 });
 
 test("save_after_working_login", async ({ ext }) => {
@@ -455,30 +465,42 @@ test("update_after_change_and_on_change_page_without_username", async ({ ext }) 
 test("known_sets_no_badge", async ({ ext }) => {
   await ext.pair();
   await ext.mock.set({ logins: [alpha()] });
-  const { page, tabId } = await ext.newTab(site("login.html"));
-  await ext.registered(tabId);
-  await openPort(ext, tabId);
-  await page.fill("#user", "alice@example.com");
-  await page.fill("#pass", "alice-pw-1");
-  await submit(page, /success\.html$/);
-  await ext.waitSeen((s) => s.type === "Captured" && s.tabId === tabId, "the capture");
-  // At the decision, the check goes out on the open port and gets `Known`.
+  // A known login, and as the control a new one in a second tab, in the same decision window.
+  const known = await ext.newTab(site("login.html"));
+  const fresh = await ext.newTab(site("login.html"));
+  await ext.registered(known.tabId);
+  await ext.registered(fresh.tabId);
+  await openPort(ext, known.tabId);
+  await ext.recordBadges();
+  await known.page.fill("#user", "alice@example.com");
+  await known.page.fill("#pass", "alice-pw-1");
+  await fresh.page.fill("#user", "carol@example.com");
+  await fresh.page.fill("#pass", "carol-pw-1");
+  await submit(known.page, /success\.html$/);
+  await submit(fresh.page, /success\.html$/);
+  // At the decision, the checks go out on the open port: `Known`, and `New` for the control.
   await expect
-    .poll(async () => (await ext.mock.sent("LoginCheck")).map(body), DECISION_TIMEOUT)
-    .toEqual([{ type: "LoginCheck", status: "Known", items: [] }]);
-  expect((await ext.mock.requests("CheckLogin")).map(body)).toEqual([
-    {
-      type: "CheckLogin",
-      origin: origin("a.example"),
-      username: "alice@example.com",
-      password: hex("alice-pw-1"),
-      current_password: null,
-    },
-  ]);
-  // Between the decision and the answer the badge shows for the check's round trip (a few ms
-  // with the mock); after `Known` the pending save and its badge are gone.
-  await expect.poll(() => ext.pendingTabs()).toEqual([]);
-  expect(await ext.badge(tabId)).toBe("");
+    .poll(async () => (await ext.mock.sent("LoginCheck")).map((answer) => answer.status).sort(), DECISION_TIMEOUT)
+    .toEqual(["Known", "New"]);
+  await expect.poll(() => ext.badge(fresh.tabId)).toBe("1");
+  expect((await ext.mock.requests("CheckLogin")).map(body)).toEqual(
+    expect.arrayContaining([
+      {
+        type: "CheckLogin",
+        origin: origin("a.example"),
+        username: "alice@example.com",
+        password: hex("alice-pw-1"),
+        current_password: null,
+      },
+    ]),
+  );
+  await expect.poll(() => ext.pendingTabs()).toEqual([String(fresh.tabId)]);
+  // The badge of the known login was never set, also not while its check ran; the recorder saw
+  // the control's badge.
+  const calls = await ext.badgeCalls();
+  expect(calls?.filter((call) => call.tabId === fresh.tabId && call.text === "1").length).toBeGreaterThan(0);
+  expect(calls?.filter((call) => call.tabId === known.tabId && call.text !== "")).toEqual([]);
+  expect(await ext.badge(known.tabId)).toBe("");
 });
 
 test("http_site_fills_and_shows_not_secure", async ({ ext }) => {

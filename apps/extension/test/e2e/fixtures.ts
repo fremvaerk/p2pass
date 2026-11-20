@@ -437,6 +437,28 @@ export class Extension {
     });
   }
 
+  /** Records, in the running worker, every `chrome.action.setBadgeText` call (`badgeCalls`). A
+   * new worker starts without it. */
+  async recordBadges(): Promise<void> {
+    await (await this.worker()).evaluate(() => {
+      const g = globalThis as any;
+      if (g.__p2passBadges !== undefined) {
+        return;
+      }
+      g.__p2passBadges = [];
+      const set = chrome.action.setBadgeText.bind(chrome.action);
+      chrome.action.setBadgeText = ((details: chrome.action.BadgeTextDetails) => {
+        g.__p2passBadges.push({ tabId: details.tabId, text: details.text });
+        return set(details);
+      }) as typeof chrome.action.setBadgeText;
+    });
+  }
+
+  /** The recorded `setBadgeText` calls, in order; `null` when the worker has no recorder. */
+  async badgeCalls(): Promise<{ tabId?: number; text: string }[] | null> {
+    return (await this.worker()).evaluate(() => (globalThis as any).__p2passBadges ?? null);
+  }
+
   async seen(): Promise<Seen[]> {
     return (await this.worker()).evaluate(() => (globalThis as any).__p2passSeen ?? []);
   }
