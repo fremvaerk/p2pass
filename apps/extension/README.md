@@ -18,6 +18,8 @@ prints it). The native host manifest names this id.
 3. Build: `npm run build`. The unpacked extension is in `apps/extension/dist`.
 4. In Chrome open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and
    select `apps/extension/dist`. Check that the ID is `ipogbahaohkgnnafjleojnlmaedbnlbe`.
+   Reload the tabs that were open before you load or reload the extension: Chrome does not put
+   the content script into them, so they show their Logins as "Not for this site".
 5. Open the toolbar popup (or press `Command+Shift+L`), choose "Connect", and in p2pass tick the
    vaults the browser may use and press "Allow".
 

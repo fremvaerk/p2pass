@@ -831,6 +831,7 @@ when the previous password is empty (R11: the detail omits empty fields, and a m
 empty value suggests a value that is not there). The read gives nothing for a deleted entry or
 one that is not a Login (R5). "Open in p2pass" (`OpenEntry`) selects the entry in its vault as
 a click in the list does; `ShowApp` shows the main window as "Open main window" does.
+
 ## 9. Connected apps: Chrome extension and CLI (apps/extension, apps/native-host, apps/cli)
 
 The desktop app serves two kinds of local clients over one socket: the
@@ -906,16 +907,20 @@ vaults); the dialog has the vault checkboxes and none is ticked. A caller withou
 also send `ShowApp`, which shows the main window (also while locked) and gives nothing else. The
 native host does not check the server's code signature (that check is the CLI's, above): it
 checks that the socket directory is owned by the user with mode 0700, and that its first
-argument is `chrome-extension://<fixed id>/`; it starts the app one time through LaunchServices
-without activation if the connect fails, and tries again for up to 10 s. The app writes the
+argument is `chrome-extension://<fixed id>/`; if the connect fails, it starts the `.app` bundle
+that holds the host itself one time through LaunchServices without activation (`open -g
+<bundle>`, not by bundle id, so that it never starts a development bundle against the real data;
+R22; a host outside a bundle starts nothing), and tries again for up to 10 s. The app writes the
 host manifest `dk.fremvaerk.p2pass.json` to `~/Library/Application
-Support/Google/Chrome/NativeMessagingHosts/` at each start, only from an `.app` bundle with the
-host next to it. The server allows at most 16 connections, 8 open requests per connection and
-one pairing dialog (another `Pair` gets `Busy`). The extension keeps its token in
+Support/Google/Chrome/NativeMessagingHosts/` at each start, if the content differs, only from an
+`.app` bundle with the host next to it. The server allows at most 16 connections, 8 open
+requests per connection and one pairing dialog (another `Pair` gets `Busy`). The extension keeps
+its token in
 `chrome.storage.local` after it has set the access level of that area to trusted contexts
 (`setAccessLevel`), so that content scripts cannot read it; this works for the `local` area
 from Chrome 140 (R12), so the manifest's `minimum_chrome_version` is `"140"`. The extension id
 is fixed by the manifest `key` (`ipogbahaohkgnnafjleojnlmaedbnlbe`).
+
 ### 9.2 Origin binding
 
 Every request that touches a credential is bound to a page origin the
@@ -967,7 +972,12 @@ iframe is its own origin. **Context rules:** a content script may send only `Reg
 origin, a password or a frame's metadata; there is no `externally_connectable`; a message without
 `sender.documentId`, with an opaque origin or from a scheme other than `http:` or `https:` is
 refused. `Captured` fields over 4096 UTF-8 bytes are refused, not cut (R16). A fill with an empty
-stored username does not write the username field (R13: "" would erase what the user typed).
+stored username does not write the username field (R13: "" would erase what the user typed). A
+content script sends its messages on a `chrome.runtime.connect` port named `p2pass-content`, one
+port for each message, not with `chrome.runtime.sendMessage`, which would also give a `Captured`
+message with its passwords to an open popup; the background reads the sender from `port.sender`
+(R21).
+
 ### 9.3 Messages
 
 Every connected-app message, from a browser or the CLI, carries a
@@ -1025,9 +1035,11 @@ origin that does not parse, `ListMatching`, `CheckLogin` and `SaveCredential`; a
 strings of their UTF-8 bytes on the wire, never JSON strings. A request carries `token` except
 `Pair`, `Cancel` and `ShowApp` (optional); the locked answer is `Locked` (for `Status` the answer
 above), a removed token gets `Unpaired`, and any request can get `ProtocolError`, which closes the
-connection. A write checks in its own transaction that the client still exists, has kind `Browser`
-and has the vault (R4). An answer that holds vault or entry data is checked again just before it is
-sent. Desktop → extension pushes: `Locked`, `Unlocked`, `AclChanged`, `Unpaired`.
+connection. Reads and writes check that the client has kind `Browser` (R4); a write checks in its
+own transaction that the client still exists, has kind `Browser` and has the vault. An answer that
+holds vault or entry data is checked again just before it is sent. Desktop → extension pushes:
+`Locked`, `Unlocked`, `AclChanged`, `Unpaired`.
+
 **CLI → desktop** (kind `Cli`, §9.7): `Pair{kind: Cli, label}` → client id +
 token ·
 `List{cursor: Option}` → `ListPage{items, next_cursor: Option}`, where each
@@ -1080,6 +1092,7 @@ with a content script gets its badge again at its next report, and a page with n
 (`chrome://`, a PDF, `about:blank`) has no cue, but the popup still shows the prompt. The popup
 texts the design does not give are `Open p2pass` (the button of the no-vaults state), the
 placeholder `Search` and the accessible names `Search`, `Username` and `Vault` (R18).
+
 ### 9.5 Passkeys
 
 - A page-context script wraps `navigator.credentials.create/get` and forwards
@@ -1272,6 +1285,12 @@ desktop, not only by the CLI):
   socket buffer, or the consumer of stdout). Before that point, every
   cancellation rule above applies.
 
+Amended 2026-11-20 (browser extension final review, R22): the native host does not start the app
+by its bundle id; it starts the `.app` bundle that holds it (`open -g <bundle>`), because a start
+by bundle id can start a development bundle against the real data directory, where a newer schema
+migrates the database one way. "As the native host does" above no longer holds; how the CLI finds
+the app is for phase 2 to decide.
+
 **Exit codes** (designer's call): `0` success · `1` desktop unreachable or
 no answer within 65 s, server check failed, Keychain not accessible, a
 second `Unpaired`, `Busy`, protocol error (including bad base64), or failed
@@ -1383,6 +1402,7 @@ Amended 2026-11-19 (browser extension design §4.3): a later log compaction must
 password of a Login (the password of the newest older version that differs from the current one,
 and the time of the version that changed it), which the desktop shows in the Login detail (§8).
 This is one value, not the history UI, which stays a non-goal.
+
 ## 11. Repository layout
 
 ```
@@ -1403,6 +1423,7 @@ docs/
 
 Amended 2026-11-19 (browser extension design §9): `apps/extension/` is Chrome MV3 in TypeScript
 bundled with esbuild, not Vite.
+
 ## 12. Testing
 
 - **core**: unit tests for crypto (known-answer vectors for wrap, seal,
@@ -1525,6 +1546,7 @@ search, the native host, the `clients` table (schema version 2) and Settings →
 done when the automated tests and `scripts/check.sh` pass and the manual run X1–X12 of
 `docs/testing/extension-manual.md` passes on the user's Mac. **Phase 2b**: the in-page list, TOTP,
 passkeys, copy from the popup (`CopySecretField`), the generator in the popup, and the CLI (§9.7).
+
 ## Appendix — review log
 
 - 2026-08-23: initial design (grilling session).

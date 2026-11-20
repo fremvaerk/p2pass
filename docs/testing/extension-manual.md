@@ -55,6 +55,11 @@ Expected: the extension "p2pass" loads with no error, and its ID is
 `ipogbahaohkgnnafjleojnlmaedbnlbe`. The toolbar icon opens the popup, which shows "Connect this
 browser to p2pass" with the name "Chrome".
 
+Reload the tabs that were open before you load or reload the extension. Chrome does not put the
+content script into a tab that was open before, so such a tab shows its Logins as "Not for this
+site" until it is reloaded. This applies to every later check, and again after each reload of the
+extension.
+
 | Date | Build | Result | Evidence |
 |---|---|---|---|
 |  |  |  |  |
@@ -65,7 +70,8 @@ Unlock p2pass. In the popup press "Connect".
 
 Expected: the p2pass window comes in front of Chrome with the dialog "Connect Chrome?" and the
 text "Chrome (Chrome) wants to connect to p2pass.". "Vaults this browser can use" lists every vault
-and none is ticked. Tick one vault and press "Allow". The popup then shows the search (and the
+and none is ticked. Chrome closes the toolbar popup when p2pass takes the focus. Tick one vault and
+press "Allow". Then return to Chrome and open the popup again: it shows the search (and the
 accounts of the current site). Settings, Connected apps shows the browser with that one vault
 ticked.
 
@@ -151,8 +157,10 @@ Update question.
 Lock p2pass (Lock in the toolbar). Open the popup.
 
 Expected: the popup shows "p2pass is locked" and "Unlock p2pass". The button brings the p2pass
-window with the lock screen in front of Chrome. After the unlock, the open popup refreshes without
-a new click. (Also check that the pairing dialog came in front of Chrome in X3.)
+window with the lock screen in front of Chrome, and Chrome closes the toolbar popup. Unlock p2pass,
+return to Chrome and open the popup again: it shows the search and the accounts of the site. (The
+refresh of a popup that stays open at an unlock is covered by the e2e suite. Also check that the
+pairing dialog came in front of Chrome in X3.)
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
@@ -165,6 +173,8 @@ Quit p2pass (Cmd+Q; `pgrep -x p2pass-desktop` shows nothing). Open the popup.
 Expected: the host starts p2pass, which shows its lock screen, and Chrome stays in front (the
 launch has no activation). If the start takes longer than 10 s the popup shows "p2pass is not
 running. Start p2pass, then open this popup again."; start the app and open the popup again.
+Record whether p2pass takes the focus at the launch (whether the popup closes and the p2pass
+window comes in front of Chrome): the design expects that it does not.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
@@ -208,7 +218,10 @@ Do a working login on a site with no Login (as in X7), but do not open the popup
 
 Expected: the popup shows no Save question: the pending save expired at 10 minutes (the
 `chrome.alarms` alarm `pending-expiry`), and its password is gone from `chrome.storage.session`.
-A new login starts a new pending save.
+To see the stored state, open `chrome://extensions`, p2pass, "Inspect views: service worker", and
+in its Console run `Object.keys((await chrome.storage.session.get("pending")).pending?.pending ?? {})`:
+it lists the tab ids that have a pending save (not their values), and the tab of this check is not
+in it. A new login starts a new pending save.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
@@ -226,15 +239,27 @@ changes, and the badge is gone.
 |---|---|---|---|
 |  |  |  |  |
 
-### X16 — the idle stop of the service worker
+### X16 — the stop of the service worker
 
-Restart Chrome and do not open the popup (an open native port keeps the worker alive). Do a working
-login (X7) and then do not touch Chrome for about 2 minutes, so that Chrome stops the
-service worker by itself (`chrome://serviceworker-internals` shows it stopped). Open the popup
-after the 15 s window.
+Restart Chrome and do not open the popup (an open native port keeps the worker alive). In a second
+window open `chrome://serviceworker-internals` and find the entry whose scope is
+`chrome-extension://ipogbahaohkgnnafjleojnlmaedbnlbe/`. Do each login within about 20 s after its
+login page loaded: the worker stops after about 30 s with no event, and a capture whose page goes
+to the next page while Chrome starts the worker again is lost (see the execution notes, final
+review).
 
-Expected: the pending save is still there and the prompt shows (the decision runs from the stored
-times). The same with a stop in the middle of the 15 s window: the decision still holds.
+1. The idle stop. Do a working login (X7). Then do not touch Chrome until
+   `serviceworker-internals` shows the worker's running status as stopped. Open the popup.
+   Expected: the pending save is still there and the Save question shows (the decision runs from
+   the stored times).
+2. A stop inside the 15 s window. Do a working login on another site with no Login and record the
+   time of the submit. Within 15 s after the submit, press "Stop" on the worker's entry in
+   `serviceworker-internals` and record that time; the entry shows the worker stopped. Wait until
+   at least 20 s after the submit, then open the popup.
+   Expected: the Save question shows: the decision of the stopped worker holds, because the next
+   worker runs it from the stored times.
+
+Record both times of step 2 in the evidence.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
@@ -262,8 +287,9 @@ address bar suggestion), then open it. Press the popup on it.
 
 Expected: the page is a fill target and, after a working login that leaves the form, a Save
 question follows. If the popup lists no account for the shown page, or a working login gives a
-false "gone" and a question that it should not, record it: the deferred note (Task 14) says a
-prerendered page that the tab later activates never enters the frame table.
+false "gone" and a question that it should not, record it. The content script reports its page
+state again at `prerenderingchange` (final review, H), so the shown page enters the frame table;
+the e2e Chromium does not prerender, so only this check sees a real activation.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
@@ -283,12 +309,14 @@ the popup still shows the prompt. This is a known v1 limit, not a failure.
 
 ### X20 — the extension keeps its pairing over a Chrome restart
 
-Quit Chrome fully (Cmd+Q) and start it again. Open the popup on a site with a Login.
-
-Expected: no new pairing is needed; the popup lists the account. The token is in
-`chrome.storage.local`, which a content script cannot read: in the page's DevTools console, with
-the context set to the extension's content script, `chrome.storage.local.get(null)` throws "Access
-to storage is not allowed from this context.".
+1. Quit Chrome fully (Cmd+Q) and start it again. Do not open the popup yet.
+2. Open a site with a Login. Open DevTools (Option+Command+I), Console, and in the context list at
+   the top of the console choose "p2pass" (the extension's content script world, not "top"). Run
+   `await chrome.storage.local.get(null)`.
+   Expected: it throws "Access to storage is not allowed from this context.": a content script
+   cannot read the token, also after a restart before any popup opened.
+3. Open the popup on that site.
+   Expected: no new pairing is needed; the popup lists the account.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
