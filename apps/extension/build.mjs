@@ -1,6 +1,7 @@
-// Builds the unpacked extension into dist/: one bundle for each entry point, then the manifest and
-// the popup page as they are. The esbuild target is the manifest's `minimum_chrome_version`.
-import { copyFile, mkdir, readFile, rm } from "node:fs/promises";
+// Builds the unpacked extension into dist/: one bundle for each entry point, then the manifest, the
+// popup page and the icons as they are. The esbuild target is the manifest's `minimum_chrome_version`.
+// The icons are committed; `apps/desktop/bundle/icon/make-icons.swift --extension src/icons` draws them.
+import { copyFile, mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
 import { build } from "esbuild";
@@ -31,4 +32,8 @@ for (const [from, to] of [
   ["src/popup/popup.css", "popup.css"],
 ]) {
   await copyFile(`${root}${from}`, `${root}dist/${to}`);
+}
+await mkdir(`${root}dist/icons`);
+for (const name of await readdir(`${root}src/icons`)) {
+  if (name.endsWith(".png")) await copyFile(`${root}src/icons/${name}`, `${root}dist/icons/${name}`);
 }

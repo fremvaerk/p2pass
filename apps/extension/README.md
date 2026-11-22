@@ -19,7 +19,9 @@ prints it). The native host manifest names this id.
 4. In Chrome open `chrome://extensions`, turn on Developer mode, choose "Load unpacked" and
    select `apps/extension/dist`. Check that the ID is `ipogbahaohkgnnafjleojnlmaedbnlbe`.
    Reload the tabs that were open before you load or reload the extension: Chrome does not put
-   the content script into them, so they show their Logins as "Not for this site".
+   the content script into them, so they show their Logins as "Not for this site". After a new
+   build, use the reload arrow on the extension's card, not "Remove": Remove deletes the pairing
+   token.
 5. Open the toolbar popup (or press `Command+Shift+L`), choose "Connect", and in p2pass tick the
    vaults the browser may use and press "Allow".
 

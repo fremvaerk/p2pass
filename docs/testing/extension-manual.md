@@ -52,13 +52,16 @@ In `chrome://extensions` turn on Developer mode, choose "Load unpacked" and sele
 `apps/extension/dist`.
 
 Expected: the extension "p2pass" loads with no error, and its ID is
-`ipogbahaohkgnnafjleojnlmaedbnlbe`. The toolbar icon opens the popup, which shows "Connect this
-browser to p2pass" with the name "Chrome".
+`ipogbahaohkgnnafjleojnlmaedbnlbe`. The extension card and the toolbar show the p2pass mark (two
+white rings on a teal square), not a grey placeholder; pin the extension in the puzzle menu to see
+it in the toolbar. The toolbar icon opens the popup, which shows "Connect this browser to p2pass"
+with the name "Chrome".
 
 Reload the tabs that were open before you load or reload the extension. Chrome does not put the
 content script into a tab that was open before, so such a tab shows its Logins as "Not for this
 site" until it is reloaded. This applies to every later check, and again after each reload of the
-extension.
+extension. After a new build, reload the extension with the reload arrow on its card, not with
+"Remove": Remove deletes the pairing token, so the browser must pair again.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|
