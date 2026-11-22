@@ -5,6 +5,11 @@
 // user reloads the tab. The background puts the script into every frame of these tabs
 // (`scripting`, `host_permissions`); a frame where the script runs already starts no second one
 // (`content/main.ts`).
+//
+// Known limit: Chrome refuses an `allFrames` injection when the top frame is not accessible (a
+// `file:` or `about:blank` page), also for an http or https iframe in it, so such a frame gets the
+// script only at its next load. Listing the frames for an injection by document would need the
+// `webNavigation` permission.
 
 /** The tabs whose frames get the content script: the manifest's `content_scripts` matches. */
 const CONTENT_MATCHES = ["http://*/*", "https://*/*"];

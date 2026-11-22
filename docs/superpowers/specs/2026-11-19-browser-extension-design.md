@@ -609,7 +609,11 @@ of the extension before a reload runs in its own world, so it does not stop the 
 in Chromium). The host access adds no install warning, because the content scripts already match
 every http and https site. It also lets the background read the URLs of http and https tabs and
 make cross-origin requests; the background reads the URLs only in that tab query and makes no web
-requests.
+requests. Known limit (accepted): Chrome refuses the injection into all frames of a tab whose top
+document is not http or https (a `file:` or `about:blank` page), so an http or https login iframe
+in such a tab works only after the tab loads again; a fix would need `webNavigation` (a possible
+new install warning). Each reload also leaves the earlier script's page listeners in a tab that
+stays open; they can no longer send anything (parked, execution notes).
 
 ## 10. Testing
 

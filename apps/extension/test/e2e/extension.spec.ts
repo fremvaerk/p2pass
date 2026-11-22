@@ -778,12 +778,17 @@ test("reload_puts_content_script_into_open_tabs", async ({ ext }) => {
   await ext.mock.set({ logins: [alpha()] });
   await ext.pair();
   const { page, tabId } = await ext.newTab(site("login.html"));
-  await ext.registered(tabId);
+  const documentId = await ext.registered(tabId);
   // The tab is not reloaded: its old content script can no longer reach the extension, so only a
   // new one that the background puts in at the reload answers the popup's probe.
   await ext.reloadExtension();
   await expect.poll(() => ext.contentStarted(tabId), { message: "the new content script" }).toBe(true);
   const popup = await ext.openPopup(tabId);
+  // The answer to the probe comes from the same document: the tab was not loaded again.
+  await ext.waitSeen(
+    (s) => s.type === "RegisterFrame" && s.tabId === tabId && s.frameId === 0 && s.documentId === documentId,
+    "the probe answer of the same document",
+  );
   await clickAndClose(popup, /Alpha/);
   await expect.poll(() => page.inputValue("#pass")).toBe("alice-pw-1");
   expect(await page.inputValue("#user")).toBe("alice@example.com");

@@ -137,6 +137,16 @@ Added by the controller after the fix wave's re-review; this section was not rev
 - The `prerenderingchange` listener (like `pagehide` and `pageshow`) accepts synthetic events: a page can force extra reports of the real DOM state, never a false one; later: check `document.prerendering` at start or `event.isTrusted`.
 - R22 holds while the host manifest names the installed bundle's host: the app rewrites the manifest at each start when it differs, so starting a development bundle once points Chrome at that bundle's host (that bundle already uses the real data directory itself).
 
+## After delivery (2026-11-22)
+
+Changes after the install, from the user's first real use. The icons had no independent review; the open-tabs change had a Codex review.
+
+- Toolbar and extension icons (`4bd6273`): the manifest had none, so Chrome showed a grey placeholder.
+- The content script for the open tabs at an install or a reload (`e153500`, design §9 amendment of 2026-11-22): a tab that was open showed every Login as "Not for this site" until the user reloaded it. Codex review: CHANGES NEEDED with three findings.
+  - Ruling P1 (Important, accepted as a known limit): Chrome refuses the `allFrames` injection when the top frame is not accessible (verified: an `about:blank` top and a `file:` top both give "Cannot access contents of the page"), so an https login iframe under such a top gets the script only at its next load. A fix needs `webNavigation` (frames listed, injection by document id) — why not now: a possible new install warning for a rare case that a tab reload fixes — cost if wrong: such a frame shows "Not for this site" until a tab reload, as before the fix.
+  - Ruling P2 (Minor, parked): each reload leaves the earlier content script's DOM observers and capture listeners in a tab that stays open; they still scan the DOM and read a submitted form, but `connect` fails, so nothing leaves the old world. Fix later: an invalidated copy (`chrome.runtime.id` undefined, or `connect` throws) disconnects its observers and removes its listeners at its next callback (`capture.ts`, `pagestate.ts`) — cost if wrong: CPU in long-lived tabs after many reloads or updates.
+  - Fixed (Minor): the e2e reload test now requires the probe answer from the same document, so a tab that loaded again cannot pass it.
+
 ## Manual checks for the user (after install)
 
 `docs/testing/extension-manual.md`: X1–X12 (the design §10.6 run) and X13–X20 (what the e2e suite could not automate: `codesign --verify --strict --deep` of the signed bundle with the host inside, the 10-minute expiry, Save and Update in the real toolbar popup, the idle stop of the worker, a late `pagehide`, a prerendered page, no badge on `chrome://`, the pairing kept over a Chrome restart). The pairing dialog in front of Chrome is checked in X3 and X10.
