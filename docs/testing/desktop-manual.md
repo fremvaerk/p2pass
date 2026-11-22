@@ -60,7 +60,10 @@ D8a; use throwaway master passwords and vaults.
 3. Install the Rust toolchain on Mac B (`rustup`, with the version of `rust-toolchain.toml` or the
    workspace `rust-version`). The first build of the signed bundle downloads and builds Skia: it
    takes long and needs network and free disk (about 8 GiB for the target directory).
-4. There is no git remote, so move the code from Mac A at the same commit. On Mac A:
+4. Get the code on Mac B at Mac A's commit (`git rev-parse --short HEAD` on Mac A). If that commit
+   is on GitHub (on Mac A, `git fetch && git branch -r --contains <commit>` lists `origin/main`),
+   on Mac B: `git clone https://github.com/fremvaerk/p2pass.git p2pass && cd p2pass && git checkout
+   <commit>`. Otherwise move it with a bundle. On Mac A:
    `git bundle create "$HOME/p2pass.bundle" main`. Copy the file to Mac B (AirDrop or `scp`). On
    Mac B: `git clone "$HOME/p2pass.bundle" p2pass && cd p2pass && git checkout main`; the commit
    must equal Mac A's `git rev-parse --short HEAD` (a clone of a bundle of `main` has the same
