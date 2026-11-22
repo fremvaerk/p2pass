@@ -10,9 +10,9 @@ const TOKEN = "ab".repeat(32);
 const TAB = 7;
 
 /** A fake of the `chrome` parts that main.ts uses. `calls` lists the calls of interest. */
-function installChrome(options: { failSessionSet?: boolean } = {}) {
+function installChrome(options: { failSessionSet?: boolean; tabs?: { id?: number }[]; failScriptTab?: number } = {}) {
   const calls: any[] = [];
-  const listeners: Record<string, any[]> = { message: [], connect: [], removed: [], alarm: [] };
+  const listeners: Record<string, any[]> = { message: [], connect: [], removed: [], alarm: [], installed: [] };
   const session: Record<string, unknown> = {};
   const local: Record<string, unknown> = { token: TOKEN, client_id: "33".repeat(16) };
   const alarms = new Map<string, any>();
@@ -24,6 +24,7 @@ function installChrome(options: { failSessionSet?: boolean } = {}) {
       getURL: (path: string) => `chrome-extension://${OWN}/${path}`,
       onMessage: { addListener: (fn: any) => listeners.message.push(fn) },
       onConnect: { addListener: (fn: any) => listeners.connect.push(fn) },
+      onInstalled: { addListener: (fn: any) => listeners.installed.push(fn) },
       sendMessage: async () => {
         throw new Error("Could not establish connection. Receiving end does not exist.");
       },
@@ -76,6 +77,19 @@ function installChrome(options: { failSessionSet?: boolean } = {}) {
         calls.push(["tabs.sendMessage", ...args]);
         throw new Error("Could not establish connection. Receiving end does not exist.");
       },
+      query: async (info: any) => {
+        calls.push(["tabs.query", info]);
+        return options.tabs ?? [];
+      },
+    },
+    scripting: {
+      executeScript: async (details: any) => {
+        calls.push(["executeScript", details]);
+        if (details.target.tabId === options.failScriptTab) {
+          throw new Error("Cannot access contents of the page.");
+        }
+        return [];
+      },
     },
     alarms: {
       onAlarm: { addListener: (fn: any) => listeners.alarm.push(fn) },
@@ -95,7 +109,7 @@ function installChrome(options: { failSessionSet?: boolean } = {}) {
 let instance = 0;
 
 /** A new worker with a new fake `chrome`. */
-async function startWorker(options?: { failSessionSet?: boolean }) {
+async function startWorker(options?: { failSessionSet?: boolean; tabs?: { id?: number }[]; failScriptTab?: number }) {
   const fake = installChrome(options);
   await import(`${MAIN}?worker=${++instance}`);
   const content = (documentId: string, frameId = 0, documentLifecycle = "active") => ({
@@ -431,4 +445,36 @@ test("the frame of a content message comes from the port's sender, not from the 
   assert.ok(!state.includes("evil") && !state.includes("EVIL") && !state.includes('"99"'), "not the body's");
   worker.listeners.removed[0](TAB);
   await until(() => !stored(worker.session).includes("pw-sender"));
+});
+
+test("an install or a reload puts the content script into every frame of the open http and https tabs", async () => {
+  for (const reason of ["install", "update"]) {
+    // Tab 4 refuses the script (an error page): the other tabs still get it, and nothing throws.
+    const worker = await startWorker({ tabs: [{ id: 3 }, { id: 4 }, {}, { id: 5 }], failScriptTab: 4 });
+    worker.listeners.installed[0]({ reason });
+    await settle();
+    assert.deepEqual(
+      worker.calls.filter((call) => call[0] === "tabs.query"),
+      [["tabs.query", { url: ["http://*/*", "https://*/*"] }]],
+      reason,
+    );
+    assert.deepEqual(
+      worker.calls.filter((call) => call[0] === "executeScript").map((call) => call[1]),
+      [3, 4, 5].map((tabId) => ({ target: { tabId, allFrames: true }, files: ["content.js"] })),
+      reason,
+    );
+  }
+});
+
+test("a Chrome update or a shared module update puts no content script into the tabs", async () => {
+  for (const reason of ["chrome_update", "shared_module_update"]) {
+    const worker = await startWorker({ tabs: [{ id: 3 }] });
+    worker.listeners.installed[0]({ reason });
+    await settle();
+    assert.deepEqual(
+      worker.calls.filter((call) => call[0] === "tabs.query" || call[0] === "executeScript"),
+      [],
+      reason,
+    );
+  }
 });

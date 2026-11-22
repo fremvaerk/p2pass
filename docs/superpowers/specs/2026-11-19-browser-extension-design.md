@@ -596,6 +596,21 @@ detail line reads "Changed *time*" with the time text of the sync details.
 *Amended 2026-11-20 (execution; `docs/superpowers/plans/2026-11-19-browser-extension-execution-notes.md`):* The manifest permissions are `nativeMessaging`, `storage` and `alarms` (the alarm of the 10-minute
 expiry of a pending save, §7.4 step 2). R12: `minimum_chrome_version` is `"140"` (§6.1).
 
+*Amended 2026-11-22 (after delivery, user-approved small fix):* The manifest adds the permission
+`scripting` and `host_permissions` for `http://*/*` and `https://*/*`. Reason: Chrome puts the
+manifest's content script only into documents that load after an install or a reload of the
+extension. A tab that was open kept no working script, so its login form did not register and the
+popup marked every Login "Not for this site" until the user reloaded the tab (seen in the user's
+first real use). At `onInstalled` with the reason `install` or `update` (a reload of an unpacked
+extension is an update), the background puts `content.js` into every frame of each open http and
+https tab (`background/inject.ts`). The content script starts only in an http or https frame, and
+only once in a frame: a marker in the extension's isolated world stops a second copy; the script
+of the extension before a reload runs in its own world, so it does not stop the new one (verified
+in Chromium). The host access adds no install warning, because the content scripts already match
+every http and https site. It also lets the background read the URLs of http and https tabs and
+make cross-origin requests; the background reads the URLs only in that tab query and makes no web
+requests.
+
 ## 10. Testing
 
 - **10.1 Core:** the match rule (each line of §6.2, with tables: subdomain, other domain, private

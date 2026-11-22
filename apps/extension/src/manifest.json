@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3PEVt93dIi9zsfChrZ2k2uWB9EanVAZGy21feqYQVd2pBadlu8wlUV6tpKLkBiLxM8xT7FoxX4PwqwAwoX9G2gDOy+Lp2RTd6G/Q2wAd4vlnUayPNyh7v9jwvz+V3Cmed5Ax3Gw1kjwiQ+EMaVZxtfsc2iDg+te2K//Td6tj3L/7CNX0JPdMLSe7k82Hto7ZuIkugcKiJCzWG/OJFP6Ud7nW4XR0yL5mcn5kLFi3NPoGvjlw+7J7xqDM9plXh5Zpt76s8FbdYPtU+bS4L4ohIC1lDf1Huo3wzvpWQsQwVWL4SD+XJDJ9xetYBBqnQ8HLBj4M2zILmX7mwv6ANSAk+QIDAQAB",
   "minimum_chrome_version": "140",
-  "permissions": ["nativeMessaging", "storage", "alarms"],
+  "permissions": ["nativeMessaging", "storage", "alarms", "scripting"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "background.js", "type": "module" },
   "icons": {
     "16": "icons/icon-16.png",

@@ -9,6 +9,7 @@ import { CONTENT_PORT, type PopupMessage, type ReportPageState } from "../shared
 import { HOST_NAME } from "../shared/protocol.ts";
 import { type PendingAccess, PopupApi } from "./api.ts";
 import { allowed, classifySender } from "./contexts.ts";
+import { injectOpenTabs, injectsOn } from "./inject.ts";
 import {
   type Pending,
   type PendingState,
@@ -356,6 +357,12 @@ chrome.runtime.onConnect.addListener((port) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   updatePending((state) => onTabClosed(state, tabId));
+});
+
+chrome.runtime.onInstalled.addListener((details) => {
+  if (injectsOn(details.reason)) {
+    injectOpenTabs().catch(() => {});
+  }
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {

@@ -328,6 +328,10 @@ export class Extension {
       headless: true,
       ignoreHTTPSErrors: true,
       env,
+      // Playwright's default `--disable-extensions` lets only the `--load-extension` load through:
+      // a reload of the extension (`chrome.developerPrivate.reload`) then leaves it disabled.
+      // `--disable-extensions-except` still allows only this extension.
+      ignoreDefaultArgs: ["--disable-extensions"],
       args: [
         `--disable-extensions-except=${DIST}`,
         `--load-extension=${DIST}`,
@@ -450,6 +454,41 @@ export class Extension {
     });
   }
 
+  /** Reloads the extension as the reload arrow of `chrome://extensions` does (with developer mode
+   * on, as an unpacked extension needs it) and returns when its new service worker runs, with
+   * `watchMessages` in it. The open tabs keep their old content script, which can no longer reach
+   * the extension. */
+  async reloadExtension(): Promise<void> {
+    const old = await this.worker();
+    const page = await this.context.newPage();
+    try {
+      await page.goto("chrome://extensions/");
+      await page.evaluate(async (id) => {
+        const dev = (globalThis as any).chrome.developerPrivate;
+        await dev.updateProfileConfiguration({ inDeveloperMode: true });
+        await dev.reload(id, { failQuietly: true });
+      }, EXTENSION_ID);
+    } finally {
+      await page.close();
+    }
+    this.#stopped.add(old);
+    await this.watchMessages();
+  }
+
+  /** Whether a content script of the running extension has started in the top frame of `tabId`
+   * (the marker of `content/main.ts` in the extension's isolated world). */
+  async contentStarted(tabId: number): Promise<boolean> {
+    const results = await (await this.worker()).evaluate(
+      (tab) =>
+        chrome.scripting.executeScript({
+          target: { tabId: tab },
+          func: () => (globalThis as any)[Symbol.for("p2pass.content")] === true,
+        }),
+      tabId,
+    );
+    return results[0]?.result === true;
+  }
+
   /** Records, in the running worker, every `chrome.action.setBadgeText` call (`badgeCalls`). A
    * new worker starts without it. */
   async recordBadges(): Promise<void> {
@@ -498,8 +537,9 @@ export class Extension {
     return seen.documentId!;
   }
 
-  /** A new tab (with `url` loaded, else `about:blank`) and its tab id. Without the `tabs`
-   * permission the extension sees no URL of a tab, so the id is the one tab that is new. */
+  /** A new tab (with `url` loaded, else `about:blank`) and its tab id: the one tab that is new.
+   * Without the `tabs` permission the extension sees the URL only of an http or https tab (its
+   * host permissions), not of `about:blank`. */
   async newTab(url?: string): Promise<{ page: Page; tabId: number }> {
     const worker = await this.worker();
     const ids = () => worker.evaluate(() => chrome.tabs.query({}).then((tabs) => tabs.map((tab) => tab.id!)));

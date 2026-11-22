@@ -773,3 +773,41 @@ test("capture_after_worker_stop_reaches_new_worker", async ({ ext }) => {
   await page.click("#sign-out");
   await expect.poll(pendingTabs).toEqual([]);
 });
+
+test("reload_puts_content_script_into_open_tabs", async ({ ext }) => {
+  await ext.mock.set({ logins: [alpha()] });
+  await ext.pair();
+  const { page, tabId } = await ext.newTab(site("login.html"));
+  await ext.registered(tabId);
+  // The tab is not reloaded: its old content script can no longer reach the extension, so only a
+  // new one that the background puts in at the reload answers the popup's probe.
+  await ext.reloadExtension();
+  await expect.poll(() => ext.contentStarted(tabId), { message: "the new content script" }).toBe(true);
+  const popup = await ext.openPopup(tabId);
+  await clickAndClose(popup, /Alpha/);
+  await expect.poll(() => page.inputValue("#pass")).toBe("alice-pw-1");
+  expect(await page.inputValue("#user")).toBe("alice@example.com");
+});
+
+test("second_injection_starts_no_second_script", async ({ ext }) => {
+  await ext.mock.set({ logins: [alpha()] });
+  await ext.pair();
+  const { page, tabId } = await ext.newTab(site("login.html"));
+  await ext.registered(tabId);
+  // The background's injection after an install or a reload also reaches a frame where the
+  // manifest's content script already runs (a tab that loaded in between).
+  await (await ext.worker()).evaluate(
+    (tab) =>
+      chrome.scripting
+        .executeScript({ target: { tabId: tab, allFrames: true }, files: ["content.js"] })
+        .then(() => undefined),
+    tabId,
+  );
+  const popup = await ext.openPopup(tabId);
+  await clickAndClose(popup, /Alpha/);
+  await expect.poll(() => page.inputValue("#pass")).toBe("alice-pw-1");
+  // One script: a RegisterFrame at its start and one for the popup's probe. A second script in
+  // the frame would send one more of each.
+  const registers = (await ext.seen()).filter((s) => s.type === "RegisterFrame" && s.tabId === tabId);
+  expect(registers.length).toBe(2);
+});

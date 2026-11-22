@@ -57,11 +57,12 @@ white rings on a teal square), not a grey placeholder; pin the extension in the 
 it in the toolbar. The toolbar icon opens the popup, which shows "Connect this browser to p2pass"
 with the name "Chrome".
 
-Reload the tabs that were open before you load or reload the extension. Chrome does not put the
-content script into a tab that was open before, so such a tab shows its Logins as "Not for this
-site" until it is reloaded. This applies to every later check, and again after each reload of the
-extension. After a new build, reload the extension with the reload arrow on its card, not with
-"Remove": Remove deletes the pairing token, so the browser must pair again.
+At each load or reload the extension puts its content script into the http and https tabs that are
+open (design §9, amended 2026-11-22), so these tabs need no reload. Check it once after the pairing
+(X3): with a login page of a saved Login open, reload the extension with the reload arrow on its
+card and do not reload the tab. Expected: the popup on that tab lists the Login (not "Not for this
+site"), and a click fills it. After a new build, reload the extension with the reload arrow on its
+card, not with "Remove": Remove deletes the pairing token, so the browser must pair again.
 
 | Date | Build | Result | Evidence |
 |---|---|---|---|

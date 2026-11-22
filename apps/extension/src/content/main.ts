@@ -84,11 +84,34 @@ function registerOnce(): void {
   });
 }
 
-guard(() => chrome.runtime.onMessage.addListener(onMessage));
-guard(registerOnce);
+/** Set in the frame by the first content script of this extension that starts. The background
+ * also puts the script into the open tabs at an install or a reload (`background/inject.ts`), so a
+ * frame can get it twice; the second copy finds the marker and does nothing. The marker is in the
+ * extension's isolated world, which no page script can reach. The script of the extension before a
+ * reload has its own world, so its marker never stops a new script. */
+const STARTED = Symbol.for("p2pass.content");
+
+/** Only an http or https frame, as the manifest's matches: the background's injection into all
+ * frames of a tab could also reach an `about:blank` frame. */
+function isWebFrame(): boolean {
+  return location.protocol === "https:" || location.protocol === "http:";
+}
+
+function start(): void {
+  guard(() => chrome.runtime.onMessage.addListener(onMessage));
+  guard(registerOnce);
+  guard(() => {
+    reportPageState = installPageState((state) =>
+      send({ type: "PageState", has_password_field: state.has_password_field }),
+    );
+  });
+  guard(() => installCapture(send, () => performance.now()));
+}
+
 guard(() => {
-  reportPageState = installPageState((state) =>
-    send({ type: "PageState", has_password_field: state.has_password_field }),
-  );
+  const world = globalThis as unknown as Record<symbol, unknown>;
+  if (isWebFrame() && world[STARTED] !== true) {
+    world[STARTED] = true;
+    start();
+  }
 });
-guard(() => installCapture(send, () => performance.now()));
